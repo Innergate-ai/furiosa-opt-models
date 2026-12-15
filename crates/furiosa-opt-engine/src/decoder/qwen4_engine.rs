@@ -1,0 +1,3133 @@
+//! Qwen4 MoE served by the engine, version 1 (innergate, 2026-12-11): correct first. A call steps
+//! each request's rows in order, one row through the 40 layers at a time; the weight-heavy ops run
+//! on the chip as one launch each (projections, hyper-connection mixers, the gated delta-net token,
+//! full attention), the small ones on the host in this file, rounding to BF16 where Transformers'
+//! BF16 model rounds, so the reference it is checked against is that model.
+//!
+//! - A sequence's recurrent and attention state lives in one of `SLOTS` slots on the chip, held
+//!   from load (vLLM sizes its cache from what the load leaves). A slot is keyed by the request's
+//!   first block of the first delta-net group, which vLLM keeps for the request's life; a request
+//!   with nothing cached clears its slot. The engine's own cache pages are allocated but unused.
+//! - Dense attention: below the QSA indexer's 2048 budget the sparse attention attends every key.
+
+use super::qwen4_arena;
+use super::qwen4_attn::{self, AttnSequence};
+use super::qwen4_fused;
+use super::qwen4_gdn::{self, GdnSequence, GdnWeights};
+use super::qwen4_gemv;
+use super::qwen4_gemv8;
+use super::qwen4_hc::Gates;
+use super::qwen4_hc::Streams as HcStreams;
+use super::qwen4_hc::{HcScratch, HyperConnections};
+use super::qwen4_head8;
+use super::qwen4_moe::cache;
+use super::qwen4_prefill::Lines as PfLines;
+use super::qwen4_profile as profile;
+use super::qwen4_project::{self, Projections};
+use super::qwen4_project::{Half, Hidden, Row, Wide};
+use super::qwen4_rope;
+use super::qwen4_route;
+use super::qwen4_tail::{self, Rows16};
+use super::{Batch, Decoder, Limits, Output, Rows};
+use crate::residency::block_on;
+use furiosa_opt_models::load::{Checkpoint, Context, Held, Load, LoadError};
+use furiosa_opt_models::models::{Class, Implements};
+use furiosa_opt_models::ops::attention::full::paged::Tiling;
+use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::{HbmBuffer, launch};
+use safetensors::Dtype;
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::io;
+use std::time::Instant;
+
+/// Submits fused kernel `$k`, or `$exact` under QWEN4_EXACT_MIXER, on `$args`.
+macro_rules! fused_launch {
+    ($k:ident, $exact:ident, $args:expr) => {
+        if exact_mixer() {
+            launch(qwen4_fused::$exact, $args).submit()
+        } else {
+            launch(qwen4_fused::$k, $args).submit()
+        }
+    };
+}
+
+static TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+const P: &str = "model.language_model";
+const LAYERS: usize = 40;
+const HIDDEN: usize = 2048;
+const STREAMS: usize = 4;
+const WIDE: usize = HIDDEN * STREAMS;
+const EPS: f32 = 1e-6;
+const EOS: i64 = 248_044;
+const VOCABULARY: usize = 248_320;
+/// Sequences the chip holds state for at once.
+pub const SLOTS: usize = 16;
+/// The layer the n-gram embedding is added before.
+const PLE_LAYER: usize = 1;
+const NGRAM: usize = 3;
+const NGRAM_HEADS: usize = 16;
+const NGRAM_ROW: usize = 128;
+const CONV_TAPS: usize = 4;
+
+// Rows one call runs at most: up to 16 prompt chunks of 128 batch-prefill together.
+axes![Calls = 2048];
+
+fn is_attention(layer: usize) -> bool {
+    layer % 4 == 3
+}
+
+fn r(x: f32) -> f32 {
+    bf16::from_f32(x).to_f32()
+}
+
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn to_bf16(values: &[f32]) -> Vec<bf16> {
+    values.iter().map(|&v| bf16::from_f32(v)).collect()
+}
+
+fn from_bf16(values: &[bf16]) -> Vec<f32> {
+    values.iter().map(|v| v.to_f32()).collect()
+}
+
+fn other(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(error.to_string())
+}
+
+fn invalid(name: &str, reason: impl Into<String>) -> LoadError {
+    LoadError::InvalidData {
+        name: name.into(),
+        reason: reason.into(),
+    }
+}
+
+/// E4M3 bits as a float.
+fn e4m3(bits: u8) -> f32 {
+    let sign = if bits & 0x80 != 0 { -1.0 } else { 1.0 };
+    let exponent = (bits >> 3) & 0xf;
+    let mantissa = (bits & 7) as f32;
+    if exponent == 0 {
+        sign * mantissa / 8.0 * 2f32.powi(-6)
+    } else {
+        sign * (1.0 + mantissa / 8.0) * 2f32.powi(exponent as i32 - 7)
+    }
+}
+
+/// A checkpoint tensor's values as floats (BF16 or F32).
+fn floats(checkpoint: &Checkpoint, name: &str) -> Result<Vec<f32>, LoadError> {
+    let held = hold(checkpoint, name)?;
+    match held.dtype {
+        Dtype::BF16 => Ok((held.bytes().chunks_exact(2))
+            .map(|b| bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+            .collect()),
+        Dtype::F32 => Ok((held.bytes().chunks_exact(4))
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect()),
+        other => Err(invalid(name, format!("{other:?} is not BF16 or F32"))),
+    }
+}
+
+fn integers(checkpoint: &Checkpoint, name: &str) -> Result<Vec<i64>, LoadError> {
+    let held = hold(checkpoint, name)?;
+    match held.dtype {
+        Dtype::I64 => Ok((held.bytes().chunks_exact(8))
+            .map(|b| i64::from_le_bytes(b.try_into().expect("eight bytes")))
+            .collect()),
+        other => Err(invalid(name, format!("{other:?} is not I64"))),
+    }
+}
+
+fn hold(checkpoint: &Checkpoint, name: &str) -> Result<Held, LoadError> {
+    checkpoint
+        .hold(name)
+        .ok_or_else(|| LoadError::missing([name.to_owned()]))
+}
+
+/// Row `row` of a BF16 matrix of `width` columns.
+fn bf16_row(held: &Held, row: usize, width: usize) -> Vec<f32> {
+    let bytes = &held.bytes()[row * width * 2..(row + 1) * width * 2];
+    (bytes.chunks_exact(2))
+        .map(|b| bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+        .collect()
+}
+
+/// `W x` of a row-major [out, in] matrix, FP32 sums rounded to BF16 (Transformers' CPU BF16 linear).
+fn linear(weight: &[f32], x: &[f32]) -> Vec<f32> {
+    let width = x.len();
+    (weight.chunks_exact(width))
+        .map(|row| r(row.iter().zip(x).map(|(w, v)| w * v).sum()))
+        .collect()
+}
+
+/// Qwen4's RMS norm, `x / rms(x) * (1 + w)`, in FP32 over groups of `group`, rounded to BF16.
+fn rms_offset(x: &[f32], weight: &[f32], group: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(x.len());
+    for (chunk, w) in x.chunks_exact(group).zip(weight.chunks_exact(group)) {
+        let mean = chunk.iter().map(|v| v * v).sum::<f32>() / group as f32;
+        let scale = 1.0 / (mean + EPS).sqrt();
+        out.extend(chunk.iter().zip(w).map(|(v, w)| r(v * scale * (1.0 + w))));
+    }
+    out
+}
+
+/// One gated delta-net layer's host weights.
+struct DeltaHost {
+    a: Vec<f32>,
+    b: Vec<f32>,
+    norm: Vec<f32>,
+    /// The gated norm's 128 weights tiled over the 32 heads, on the chip.
+    tiled: Row<Half>,
+    weights: GdnWeights,
+}
+
+/// One attention layer's host weights.
+struct AttentionHost {
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    /// `1 + w` of each norm tiled over its heads, on the chip.
+    q_rows: qwen4_rope::NormRows<qwen4_rope::Qh>,
+    k_rows: qwen4_rope::NormRows<qwen4_rope::Kh>,
+}
+
+/// The n-gram embedding's tables and weights.
+struct PleHost {
+    multipliers: Vec<i64>,
+    sizes: Vec<i64>,
+    offsets: Vec<i64>,
+    shards: Vec<Held>,
+    shard_rows: usize,
+    scale: f32,
+    conv: Vec<f32>,
+    norm_key: Vec<f32>,
+    norm_query: Vec<f32>,
+    norm_conv: Vec<f32>,
+}
+
+/// A sequence's state on the chip and host.
+struct Slot {
+    key: Option<u32>,
+    used: u64,
+    position: usize,
+    deltas: Vec<GdnSequence>,
+    attention: AttnSequence,
+    /// The last two tokens, oldest first.
+    context: [i64; 2],
+    /// The PLE convolution's input rows at t-3, t-6, t-9 and those between: the last 9, oldest first.
+    conv: Vec<Vec<f32>>,
+}
+
+/// Zeros to clear a slot's delta-net state with.
+struct Zeros {
+    state: qwen4_gdn::State,
+    key: qwen4_gdn::KeyRow,
+    value: qwen4_gdn::ValueRow,
+}
+
+struct Slots {
+    slots: Vec<Slot>,
+    clock: u64,
+}
+
+/// Tensors the chunk prefill makes once: mixer offsets repeated over 128 rows, padded shared gates.
+#[derive(Default)]
+struct PrefillCache {
+    offsets: HashMap<String, std::sync::Arc<super::qwen4_prefill::Rows<Wide>>>,
+    gate16: HashMap<usize, std::sync::Arc<super::qwen4_prefill::GateRows16>>,
+}
+
+/// Qwen4 MoE's text model, version 1 of the engine's call.
+pub struct Qwen4 {
+    /// Chunk-prefill tensors made on first use (`prefill_chunk`).
+    prefill_cache: std::sync::Mutex<PrefillCache>,
+    projections: Projections,
+    greedy: qwen4_project::Greedy,
+    /// Our LM head (`qwen4_gemv::lm_head`) and its tail fill, unless QWEN4_FOM_HEAD.
+    head: Option<(qwen4_gemv::HeadWeight, qwen4_gemv::HeadFixRow)>,
+    /// The block-FP8 LM head (`qwen4_head8::lm_head8`) under QWEN4_FP8_HEAD, in place of `head`.
+    /// Layer 0's qkv, z and out in block FP8 (QWEN4_GEMV8_CHECK), to check `qwen4_gemv8` against
+    /// the BF16 GEMVs on real rows.
+    gemv8_probe: Option<(
+        (qwen4_gemv8::WIDE8Codes, qwen4_gemv8::WIDE8Scales),
+        (qwen4_gemv8::HALF8Codes, qwen4_gemv8::HALF8Scales),
+        (qwen4_gemv8::FROM_HALF8Codes, qwen4_gemv8::FROM_HALF8Scales),
+    )>,
+    /// Each layer's qkv (GDN) or q (attention) projection in block FP8, under QWEN4_FP8_DENSE.
+    dense8: HashMap<usize, (qwen4_gemv8::WIDE8Codes, qwen4_gemv8::WIDE8Scales)>,
+    head8: Option<(
+        qwen4_head8::HeadCodes,
+        qwen4_head8::HeadScales,
+        qwen4_gemv::HeadFixRow,
+    )>,
+    /// fom's top-8 router and each layer's shared-expert gate row on the chip.
+    router: qwen4_route::Router,
+    gate_rows: Vec<Row<Hidden>>,
+    hyper: HyperConnections,
+    embed: Held,
+    deltas: HashMap<usize, DeltaHost>,
+    attentions: HashMap<usize, AttentionHost>,
+    shared_gates: Vec<Vec<f32>>,
+    ple: PleHost,
+    rotary: Vec<f32>,
+    zeros: Zeros,
+    slots: tokio::sync::Mutex<Slots>,
+    scratch: Scratch,
+    /// The RMS norm (no weight, epsilon `EPS`) the gated norm kernel applies.
+    tail_norm: qwen4_tail::Norm,
+}
+
+/// Device rows one token's chained launches write, reused by every token (calls run one at a time).
+struct Scratch {
+    hc: HcScratch,
+    qkv: HbmBuffer,
+    z: HbmBuffer,
+    q: HbmBuffer,
+    k: HbmBuffer,
+    v: HbmBuffer,
+    logits: HbmBuffer,
+    lm: HbmBuffer,
+    ab: HbmBuffer,
+    o: HbmBuffer,
+    /// The input of `out_proj` / `o_proj`, [Half] BF16.
+    core: HbmBuffer,
+    /// A branch's output row, [Hidden] BF16.
+    y: HbmBuffer,
+    /// The experts' rows, [16, Hidden] BF16, and their weights, [16] BF16.
+    rows: HbmBuffer,
+    weights: HbmBuffer,
+    /// Attention's query and bias, written with the row's key and value in one transfer.
+    staged: HbmBuffer,
+    /// Attention's attended rows, [16 heads, 256] BF16.
+    attended: HbmBuffer,
+    /// The shared expert's output row, [Hidden] BF16.
+    shared: HbmBuffer,
+    /// The greedy token, [1 # 4] i32.
+    token: HbmBuffer,
+    /// The chip's routing: picked experts ([8, 1 # 2] i32), weights ([8, 1 # 8] FP32), the shared gate.
+    picked: HbmBuffer,
+    pick_weights: HbmBuffer,
+    shared_gate: HbmBuffer,
+    /// The position's rotary angles: query cos, sin ([16, 32] FP32 each), key cos, sin ([2, 32]).
+    angles: HbmBuffer,
+}
+
+impl Scratch {
+    fn new(device: &mut Device) -> io::Result<Self> {
+        let mut arena = qwen4_arena::Arena::new(device, 2 << 20)?;
+        Ok(Self {
+            hc: HcScratch::new(&mut arena)?,
+            qkv: arena.take(8192 * 2)?,
+            z: arena.take(4096 * 2)?,
+            q: arena.take(8192 * 2)?,
+            k: arena.take(512 * 2)?,
+            v: arena.take(512 * 2)?,
+            logits: arena.take(256 * 2)?,
+            lm: arena.take(qwen4_project::Padded::SIZE * 2)?,
+            ab: arena.take(256 * 2)?,
+            o: arena.take(4096 * 2)?,
+            core: arena.take(4096 * 2)?,
+            y: arena.take(HIDDEN * 2)?,
+            rows: arena.take(16 * HIDDEN * 2)?,
+            weights: arena.take(16 * 2)?,
+            staged: arena.take(qwen4_attn::AttnSequence::STAGED)?,
+            attended: arena.take(16 * 256 * 2)?,
+            shared: arena.take(HIDDEN * 2)?,
+            token: arena.take(16)?,
+            picked: arena.take(64)?,
+            pick_weights: arena.take(256)?,
+            shared_gate: arena.take(8)?,
+            angles: arena.take(2 * (16 + 2) * 32 * 4)?,
+        })
+    }
+}
+
+impl Implements for Qwen4 {
+    const SIZE: &'static str = "35B-A3B";
+    const CLASS: Class = Class {
+        family: "qwen4_moe",
+        name: "ForConditionalGeneration",
+    };
+
+    fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
+        <furiosa_opt_models::models::decoder::hybrid::qwen4_moe::Weights as Implements>::scope(
+            source,
+        )
+    }
+}
+
+impl<'a> Load<&'a Checkpoint> for Qwen4 {
+    fn load(context: &mut Context<'_>, checkpoint: &'a Checkpoint) -> Result<Self, LoadError> {
+        profile::trace_start();
+        let device = context.device();
+        let mut projections = Projections::load(device, checkpoint, |layer| {
+            eprintln!("qwen4: layer {layer} projections loaded")
+        })?;
+        let fail = |error: io::Error| invalid("qwen4 load", error.to_string());
+        for layer in 0..LAYERS {
+            let mut blocks = Vec::with_capacity(256);
+            for e in 0..256 {
+                let block = |part: &str| -> Result<[f32; 64], LoadError> {
+                    let at = format!("{P}.layers.{layer}.mlp.experts.{e}.{part}");
+                    let v = floats(checkpoint, &format!("{at}.weight_scale_inv"))
+                        .or_else(|_| floats(checkpoint, &format!("{at}.weight_scale")))?;
+                    v.try_into()
+                        .map_err(|_| invalid(&at, "expected 64 block scales"))
+                };
+                blocks.push((block("gate_proj")?, block("up_proj")?, block("down_proj")?));
+            }
+            let (gu, dn) = super::qwen4_batch::scale_tables(&blocks);
+            block_on(projections.push_scale_tables(device, gu, dn)).map_err(fail)?;
+        }
+        let mut hyper = block_on(HyperConnections::new(device, EPS)).map_err(fail)?;
+        let raw = |v: Vec<f32>| to_bf16(&v);
+        let mut mixer =
+            |device: &mut Device, name: String, inject: bool| -> Result<(), LoadError> {
+                let offset = floats(checkpoint, &format!("{name}.hc_norm.weight"))?;
+                let down: Vec<f32> =
+                    floats(checkpoint, &format!("{name}.input_mix_weight_down.weight"))?
+                        .iter()
+                        .map(|v| v / STREAMS as f32)
+                        .collect();
+                let up = floats(checkpoint, &format!("{name}.input_mix_weight_up.weight"))?;
+                let inject = match inject {
+                    true => {
+                        let mut w: Vec<f32> =
+                            floats(checkpoint, &format!("{name}.block_inject_weight.weight"))?
+                                .iter()
+                                .map(|v| v / STREAMS as f32)
+                                .collect();
+                        w.resize(Gates::SIZE * WIDE, 0.0);
+                        Some(raw(w))
+                    }
+                    false => None,
+                };
+                block_on(hyper.add(device, name, raw(offset), raw(down), raw(up), inject))
+                    .map_err(fail)
+            };
+        for layer in 0..LAYERS {
+            for part in ["attn_hyper_connection", "mlp_hyper_connection"] {
+                mixer(device, format!("{P}.layers.{layer}.{part}"), true)?;
+            }
+        }
+        mixer(device, format!("{P}.hyper_connection_mixer"), false)?;
+
+        let mut deltas = HashMap::new();
+        let mut attentions = HashMap::new();
+        let mut shared_gates = Vec::new();
+        for layer in 0..LAYERS {
+            let at = format!("{P}.layers.{layer}");
+            shared_gates.push(floats(
+                checkpoint,
+                &format!("{at}.mlp.shared_expert_gate.weight"),
+            )?);
+            if is_attention(layer) {
+                let q_norm = floats(checkpoint, &format!("{at}.self_attn.q_norm.weight"))?;
+                let k_norm = floats(checkpoint, &format!("{at}.self_attn.k_norm.weight"))?;
+                let tiled = |w: &[f32], heads: usize| -> Vec<f32> {
+                    (0..heads).flat_map(|_| w.iter().map(|v| 1.0 + v)).collect()
+                };
+                let q_rows = block_on(put(device, tiled(&q_norm, 16))).map_err(fail)?;
+                let k_rows = block_on(put(device, tiled(&k_norm, 2))).map_err(fail)?;
+                attentions.insert(
+                    layer,
+                    AttentionHost {
+                        q_norm,
+                        k_norm,
+                        q_rows,
+                        k_rows,
+                    },
+                );
+                continue;
+            }
+            let at = format!("{at}.linear_attn");
+            // conv1d [8192, 1, 4], tap 0 oldest, into the kernel's layouts.
+            let w = floats(checkpoint, &format!("{at}.conv1d.weight"))?;
+            let tap = |channel: usize, t: usize| w[channel * CONV_TAPS + t];
+            let mut q_taps = Vec::with_capacity(2048 * 4);
+            let mut k_taps = Vec::with_capacity(2048 * 4);
+            for (base, taps) in [(0, &mut q_taps), (2048, &mut k_taps)] {
+                // [Kh 16, Kd/16 8, Tap 4, Kd%16 16]
+                for kh in 0..16 {
+                    for kd in 0..8 {
+                        for t in 0..4 {
+                            for lane in 0..16 {
+                                taps.push(tap(base + kh * 128 + kd * 16 + lane, t));
+                            }
+                        }
+                    }
+                }
+            }
+            // [Kh 16, Vg 2, Vc 16, Tap 4, Vr 8]
+            let mut v_taps = Vec::with_capacity(4096 * 4);
+            for kh in 0..16 {
+                for vg in 0..2 {
+                    for vc in 0..16 {
+                        for t in 0..4 {
+                            for vr in 0..8 {
+                                v_taps.push(tap(4096 + kh * 256 + vg * 128 + vc * 8 + vr, t));
+                            }
+                        }
+                    }
+                }
+            }
+            let dt_bias = floats(checkpoint, &format!("{at}.dt_bias"))?;
+            let a_log = floats(checkpoint, &format!("{at}.A_log"))?;
+            let (mut shift, mut sign, mut factor) =
+                (vec![0f32; 256], vec![0f32; 256], vec![0f32; 256]);
+            for head in 0..32 {
+                shift[head * 8] = dt_bias[head];
+                sign[head * 8] = 1.0;
+                sign[head * 8 + 1] = -1.0;
+                factor[head * 8] = -a_log[head].exp();
+                factor[head * 8 + 1] = -1.0;
+            }
+            let weights = block_on(GdnWeights::new(
+                device, q_taps, k_taps, v_taps, shift, sign, factor,
+            ))
+            .map_err(fail)?;
+            let (a, b) = (
+                floats(checkpoint, &format!("{at}.in_proj_a.weight"))?,
+                floats(checkpoint, &format!("{at}.in_proj_b.weight"))?,
+            );
+            // The gate inputs as one projection in the kernel's [head, 8] layout: a, b, then zeros.
+            let mut ab = vec![bf16::from_bits(0); 256 * HIDDEN];
+            for head in 0..32 {
+                for i in 0..HIDDEN {
+                    ab[(head * 8) * HIDDEN + i] = bf16::from_f32(a[head * HIDDEN + i]);
+                    ab[(head * 8 + 1) * HIDDEN + i] = bf16::from_f32(b[head * HIDDEN + i]);
+                }
+            }
+            block_on(projections.insert_router_shaped(device, format!("{at}.in_proj_ab"), ab))
+                .map_err(fail)?;
+            let norm = floats(checkpoint, &format!("{at}.norm.weight"))?;
+            let tiled = (0..4096).map(|i| bf16::from_f32(norm[i % 128])).collect();
+            let tiled = block_on(put::<bf16, m![Half]>(device, tiled)).map_err(fail)?;
+            deltas.insert(
+                layer,
+                DeltaHost {
+                    a,
+                    b,
+                    norm,
+                    tiled,
+                    weights,
+                },
+            );
+        }
+
+        let at = format!("{P}.layers.{PLE_LAYER}.ple");
+        let table = format!("{at}.ple_embedding");
+        let shards: Vec<Held> = (0..)
+            .map_while(|i| checkpoint.hold(&format!("{table}.ngram_embedding.shard_{i}.weight")))
+            .collect();
+        let shard_rows = shards.first().map_or(0, |s| s.shape[0]);
+        if shards.is_empty()
+            || shards
+                .iter()
+                .any(|s| s.shape != [shard_rows, NGRAM_ROW] || s.dtype != Dtype::F8_E4M3)
+        {
+            return Err(invalid(
+                &table,
+                "the n-gram table is E4M3 shards of equal rows of 128",
+            ));
+        }
+        let ple = PleHost {
+            multipliers: integers(checkpoint, &format!("{table}.layer_multipliers"))?,
+            sizes: integers(checkpoint, &format!("{table}.ngram_heads_vocab_sizes"))?,
+            offsets: integers(checkpoint, &format!("{table}.ngram_heads_offsets"))?,
+            scale: floats(checkpoint, &format!("{table}.ngram_embedding.weight_scale"))?[0],
+            shards,
+            shard_rows,
+            conv: floats(checkpoint, &format!("{at}.conv1d.weight"))?,
+            norm_key: floats(checkpoint, &format!("{at}.norm_key.weight"))?,
+            norm_query: floats(checkpoint, &format!("{at}.norm_query.weight"))?,
+            norm_conv: floats(checkpoint, &format!("{at}.norm_conv.weight"))?,
+        };
+        if ple.multipliers.len() != NGRAM
+            || ple.sizes.len() != NGRAM_HEADS
+            || ple.offsets.len() != NGRAM_HEADS
+        {
+            return Err(invalid(&table, "3 multipliers, 16 head sizes and offsets"));
+        }
+
+        // inv_freq over the 64 rotated coordinates, theta 1e7, as Transformers computes it in FP32.
+        let rotary = (0..32)
+            .map(|i| 1.0 / 1e7f32.powf((2 * i) as f32 / 64.0))
+            .collect();
+
+        let zeros = Zeros {
+            state: block_on(put(device, vec![0f32; 2 * 16 * 16 * 128 * 8])).map_err(fail)?,
+            key: block_on(put(device, vec![bf16::from_f32(0.0); 2048])).map_err(fail)?,
+            value: block_on(put(device, vec![bf16::from_f32(0.0); 4096])).map_err(fail)?,
+        };
+        let mut slots = Vec::with_capacity(SLOTS);
+        for _ in 0..SLOTS {
+            // One allocation a slot: thousands of small ones would slow every later allocation.
+            let bytes = deltas.len() * GdnSequence::BYTES.next_multiple_of(512)
+                + qwen4_attn::AttnSequence::bytes(attentions.len());
+            let mut arena = qwen4_arena::Arena::new(device, bytes).map_err(fail)?;
+            let mut sequences = Vec::new();
+            for _ in 0..deltas.len() {
+                sequences.push(block_on(GdnSequence::new_in(device, &mut arena)).map_err(fail)?);
+            }
+            slots.push(Slot {
+                key: None,
+                used: 0,
+                position: 0,
+                deltas: sequences,
+                attention: block_on(AttnSequence::new_in(device, &mut arena, attentions.len()))
+                    .map_err(fail)?,
+                context: [EOS; 2],
+                conv: vec![vec![0.0; WIDE]; (CONV_TAPS - 1) * NGRAM],
+            });
+        }
+        let scratch = Scratch::new(device).map_err(fail)?;
+        let greedy =
+            qwen4_project::Greedy::load(&mut Context::new(&mut *device), &Checkpoint::default())?;
+        let router =
+            qwen4_route::Router::load(&mut Context::new(&mut *device), &Checkpoint::default())?;
+        let gemv8_probe = if std::env::var_os("QWEN4_GEMV8_CHECK").is_some() {
+            let at = format!("{P}.layers.0.linear_attn");
+            let q =
+                |name: &str, cols: usize, r: usize| -> Result<(Vec<f8e4m3>, Vec<f32>), LoadError> {
+                    Ok(qwen4_gemv8::quantize_host(
+                        hold(checkpoint, &format!("{at}.{name}.weight"))?.bytes(),
+                        cols,
+                        r,
+                    ))
+                };
+            let (wc, ws) = q("in_proj_qkv", 2048, 16)?;
+            let (hc, hs) = q("in_proj_z", 2048, 8)?;
+            let (oc, os) = q("out_proj", 4096, 4)?;
+            Some((
+                (
+                    block_on(put(device, wc)).map_err(fail)?,
+                    block_on(put(device, ws)).map_err(fail)?,
+                ),
+                (
+                    block_on(put(device, hc)).map_err(fail)?,
+                    block_on(put(device, hs)).map_err(fail)?,
+                ),
+                (
+                    block_on(put(device, oc)).map_err(fail)?,
+                    block_on(put(device, os)).map_err(fail)?,
+                ),
+            ))
+        } else {
+            None
+        };
+        let mut dense8 = HashMap::new();
+        if std::env::var_os("QWEN4_FP8_DENSE").is_some() {
+            // Quantized on the host, a thread a layer, then uploaded in order.
+            let names: Vec<String> = (0..LAYERS)
+                .map(|layer| match is_attention(layer) {
+                    true => format!("{P}.layers.{layer}.self_attn.q_proj.weight"),
+                    false => format!("{P}.layers.{layer}.linear_attn.in_proj_qkv.weight"),
+                })
+                .collect();
+            let held = names
+                .iter()
+                .map(|n| hold(checkpoint, n))
+                .collect::<Result<Vec<_>, _>>()?;
+            let quantized: Vec<(Vec<f8e4m3>, Vec<f32>)> = std::thread::scope(|scope| {
+                let jobs: Vec<_> = held
+                    .iter()
+                    .map(|h| scope.spawn(move || qwen4_gemv8::quantize_host(h.bytes(), 2048, 16)))
+                    .collect();
+                jobs.into_iter()
+                    .map(|j| j.join().expect("quantize"))
+                    .collect()
+            });
+            for (layer, (codes, scales)) in quantized.into_iter().enumerate() {
+                let codes = block_on(put(device, codes)).map_err(fail)?;
+                let scales = block_on(put(device, scales)).map_err(fail)?;
+                dense8.insert(layer, (codes, scales));
+            }
+        }
+        let fp8_head = std::env::var_os("QWEN4_FP8_HEAD").is_some();
+        let head8 = if fp8_head {
+            let held = hold(checkpoint, "lm_head.weight")?;
+            let (codes, scales) = qwen4_head8::quantize_host(held.bytes());
+            let codes = block_on(put(device, codes)).map_err(fail)?;
+            let scales = block_on(put(device, scales)).map_err(fail)?;
+            let fill = vec![bf16::from_bits(0xFF7F); 31 * 8192 - VOCABULARY];
+            let fill = block_on(put(device, fill)).map_err(fail)?;
+            Some((codes, scales, fill))
+        } else {
+            None
+        };
+        let head = if !fp8_head && std::env::var_os("QWEN4_FOM_HEAD").is_none() {
+            // lm_head [248320, 2048] padded with zero rows to [32, 8192, 2048].
+            let held = hold(checkpoint, "lm_head.weight")?;
+            let bytes = held.bytes();
+            let mut w: Vec<bf16> = Vec::with_capacity(qwen4_project::Padded::SIZE * Hidden::SIZE);
+            w.extend(
+                bytes
+                    .chunks_exact(2)
+                    .map(|b| bf16::from_bits(u16::from_le_bytes([b[0], b[1]]))),
+            );
+            w.resize(
+                qwen4_project::Padded::SIZE * Hidden::SIZE,
+                bf16::from_bits(0),
+            );
+            let weight = block_on(put(device, w)).map_err(fail)?;
+            let fill = vec![bf16::from_bits(0xFF7F); 31 * 8192 - VOCABULARY];
+            let fill = block_on(put(device, fill)).map_err(fail)?;
+            Some((weight, fill))
+        } else {
+            None
+        };
+        let mut gate_rows = Vec::with_capacity(shared_gates.len());
+        for row in &shared_gates {
+            gate_rows.push(block_on(put::<bf16, m![Hidden]>(device, to_bf16(row))).map_err(fail)?);
+        }
+        {
+            // The padded logits' tail: the lowest finite BF16, written once; lm_head writes the head.
+            let tail = qwen4_project::Padded::SIZE - VOCABULARY;
+            let bytes: Vec<u8> = std::iter::repeat_n(0xFF7Fu16.to_le_bytes(), tail)
+                .flatten()
+                .collect();
+            let mut lm = scratch
+                .lm
+                .alias(VOCABULARY * 2..)
+                .map_err(other)
+                .map_err(fail)?;
+            let pairs = vec![(
+                bytes.as_slice(),
+                lm.slice_mut(0, ..).map_err(other).map_err(fail)?,
+            )];
+            block_on(async { device.pdma.to_hbm(pairs).await })
+                .map_err(other)
+                .map_err(fail)?;
+        }
+        let epsilon = block_on(put::<f32, m![1 # 8]>(
+            device,
+            std::iter::once(EPS).chain([0.0; 7]).collect(),
+        ))
+        .map_err(fail)?;
+        let tail_norm = qwen4_tail::Norm::new((), epsilon);
+        eprintln!("qwen4: {SLOTS} sequence slots on the chip");
+        // Every checkpoint name not read through the context: the load reads what it serves.
+        context.ignore("");
+        let engine = Self {
+            prefill_cache: Default::default(),
+            projections,
+            greedy,
+            head,
+            head8,
+            gemv8_probe,
+            dense8,
+            router,
+            gate_rows,
+            hyper,
+            embed: hold(checkpoint, &format!("{P}.embed_tokens.weight"))?,
+            deltas,
+            attentions,
+            shared_gates,
+            ple,
+            rotary,
+            zeros,
+            slots: tokio::sync::Mutex::new(Slots { slots, clock: 0 }),
+            scratch,
+            tail_norm,
+        };
+        block_on(engine.warm(context.device())).map_err(fail)?;
+        Ok(engine)
+    }
+}
+
+async fn put<D: MaterializableScalar, A: M>(
+    device: &mut Device,
+    values: Vec<D>,
+) -> io::Result<HbmTensor<D, m![1], A>> {
+    (HostTensor::<D, A>::from_vec(values).to_hbm::<m![1], A>(&mut device.pdma))
+        .await
+        .map_err(io::Error::other)
+}
+
+impl Qwen4 {
+    async fn project(&self, device: &mut Device, name: &str, x: &[f32]) -> io::Result<Vec<f32>> {
+        Ok(from_bf16(
+            &self.projections.project(device, name, to_bf16(x)).await?,
+        ))
+    }
+
+    /// Hyper-connection `name` of the streams `h`: the mixed row and the 4 injection weights.
+    /// Mixer `name` of `h`, then each projection of `then` of its mixed row into its buffer, all
+    /// on the device: the mixed row, the gates (the first 4, doubled; none for the final mixer)
+    /// and every projection, from one read.
+    async fn mix_then(
+        &self,
+        device: &mut Device,
+        name: &str,
+        h: &[f32],
+        then: &[(&str, &HbmBuffer)],
+    ) -> io::Result<(Vec<f32>, Vec<f32>, Vec<Vec<f32>>)> {
+        let (work, gated) = self.mix_submit(device, name, h, then).await?;
+        let outputs: Vec<&HbmBuffer> = then.iter().map(|(_, output)| *output).collect();
+        self.mix_finish(device, work, gated, &outputs).await
+    }
+
+    /// Submits mixer `name` of `h` and each projection of `then` of its mixed row: the work, and
+    /// whether the mixer has gates.
+    async fn mix_submit(
+        &self,
+        device: &mut Device,
+        name: &str,
+        h: &[f32],
+        then: &[(&str, &HbmBuffer)],
+    ) -> io::Result<(Vec<qwen4_arena::Pending>, bool)> {
+        let mut work = Vec::new();
+        let gated = self
+            .hyper
+            .submit(device, name, to_bf16(h), &self.scratch.hc, &mut work)
+            .await?;
+        let x: Row<Hidden> = qwen4_arena::tensor(&self.scratch.hc.x)?;
+        for (projection, output) in then {
+            self.projections
+                .submit_into(device, projection, &x, output, &mut work)?;
+        }
+        Ok((work, gated))
+    }
+
+    /// Awaits `work` and reads the mixed row, the gates (the first 4, doubled) and `outputs`.
+    async fn mix_finish(
+        &self,
+        device: &mut Device,
+        work: Vec<qwen4_arena::Pending>,
+        gated: bool,
+        outputs: &[&HbmBuffer],
+    ) -> io::Result<(Vec<f32>, Vec<f32>, Vec<Vec<f32>>)> {
+        let mut reads = vec![&self.scratch.hc.x];
+        if gated {
+            reads.push(&self.scratch.hc.gates);
+        }
+        reads.extend(outputs.iter().copied());
+        let mut rows = qwen4_arena::finish(device, work, &reads).await?.into_iter();
+        let x = from_bf16(&rows.next().expect("the mixed row"));
+        let gates = match gated {
+            true => from_bf16(&rows.next().expect("the gates")[..STREAMS])
+                .iter()
+                .map(|v| 2.0 * v)
+                .collect(),
+            false => Vec::new(),
+        };
+        Ok((x, gates, rows.map(|row| from_bf16(&row)).collect()))
+    }
+
+    #[allow(dead_code)]
+    async fn mix(
+        &self,
+        device: &mut Device,
+        name: &str,
+        h: &[f32],
+    ) -> io::Result<(Vec<f32>, Vec<f32>)> {
+        let (mixed, gates) = self.hyper.forward(device, name, to_bf16(h)).await?;
+        let gates = gates.map(|g| from_bf16(&g[..STREAMS]).iter().map(|v| 2.0 * v).collect());
+        Ok((from_bf16(&mixed), gates.unwrap_or_default()))
+    }
+
+    /// `h + y (x) gates`, BF16 as Transformers.
+    #[allow(dead_code)]
+    fn inject_host(h: &mut [f32], y: &[f32], gates: &[f32]) {
+        for (stream, gate) in gates.iter().enumerate() {
+            for (at, v) in y.iter().enumerate() {
+                let i = stream * HIDDEN + at;
+                h[i] = r(h[i] + r(v * gate));
+            }
+        }
+    }
+
+    /// Runs two tokens through slot 0 and clears it: every kernel image's first use happens at load
+    /// (a fresh process can miscompute one, furiosa-kernel-validation).
+    async fn warm(&self, device: &mut Device) -> io::Result<()> {
+        let mut slots = self.slots.lock().await;
+        let slot = &mut slots.slots[0];
+        self.clear(device, slot).await?;
+        for token in [0, 1] {
+            self.step_inner(device, slot, token, true).await?;
+        }
+        self.clear(device, slot).await
+    }
+
+    async fn clear(&self, device: &mut Device, slot: &mut Slot) -> io::Result<()> {
+        for sequence in &mut slot.deltas {
+            launch(
+                qwen4_gdn::copy_state,
+                (&mut *device, &self.zeros.state, &mut sequence.state),
+            )
+            .await
+            .map_err(other)?;
+            for at in 0..4 {
+                launch(
+                    qwen4_gdn::copy_key,
+                    (&mut *device, &self.zeros.key, &mut sequence.q[at]),
+                )
+                .await
+                .map_err(other)?;
+                launch(
+                    qwen4_gdn::copy_key,
+                    (&mut *device, &self.zeros.key, &mut sequence.k[at]),
+                )
+                .await
+                .map_err(other)?;
+                launch(
+                    qwen4_gdn::copy_value,
+                    (&mut *device, &self.zeros.value, &mut sequence.v[at]),
+                )
+                .await
+                .map_err(other)?;
+            }
+            sequence.seen = 0;
+        }
+        slot.position = 0;
+        slot.context = [EOS; 2];
+        slot.conv = vec![vec![0.0; WIDE]; (CONV_TAPS - 1) * NGRAM];
+        Ok(())
+    }
+
+    /// The n-gram injection of token `token` into the streams `h`.
+    async fn ple(
+        &self,
+        device: &mut Device,
+        slot: &mut Slot,
+        token: i64,
+        h: &[f32],
+    ) -> io::Result<Vec<f32>> {
+        let embedding = self.ngram_embedding(slot, token);
+        let at = format!("{P}.layers.{PLE_LAYER}.ple");
+        let (key_name, value_name) = (format!("{at}.key_proj"), format!("{at}.value_proj"));
+        let rows = self
+            .projections
+            .project_many(device, &[&key_name, &value_name], to_bf16(&embedding))
+            .await?;
+        Ok(self.ple_tail(slot, &rows[0], &rows[1], h))
+    }
+
+    /// The n-gram embedding of `token` after the slot's context, which it advances.
+    fn ngram_embedding(&self, slot: &mut Slot, token: i64) -> Vec<f32> {
+        let ple = &self.ple;
+        let [older, old] = slot.context;
+        let shifted = [token, old, if old == EOS { EOS } else { older }];
+        let mut embedding = Vec::with_capacity(HIDDEN);
+        for head in 0..NGRAM_HEADS {
+            let n = head / 8 + 2;
+            let mixed = (0..n).fold(0i64, |acc, s| {
+                acc ^ shifted[s].wrapping_mul(ple.multipliers[s])
+            });
+            let row = (mixed.rem_euclid(ple.sizes[head]) + ple.offsets[head]) as usize;
+            let shard = &ple.shards[row / ple.shard_rows];
+            let at = row % ple.shard_rows * NGRAM_ROW;
+            embedding.extend(
+                shard.bytes()[at..at + NGRAM_ROW]
+                    .iter()
+                    .map(|&b| r(e4m3(b) * ple.scale)),
+            );
+        }
+        slot.context = [old, token];
+        embedding
+    }
+
+    /// The PLE injection of a row from its projected key and value rows; advances the conv history.
+    fn ple_tail(&self, slot: &mut Slot, key: &[bf16], value: &[bf16], h: &[f32]) -> Vec<f32> {
+        let ple = &self.ple;
+        let key = rms_offset(&from_bf16(key), &ple.norm_key, HIDDEN);
+        let value = from_bf16(value);
+        let query = rms_offset(h, &ple.norm_query, HIDDEN);
+        let mut gated = Vec::with_capacity(WIDE);
+        for stream in 0..STREAMS {
+            let range = stream * HIDDEN..(stream + 1) * HIDDEN;
+            let dot: f32 = key[range.clone()]
+                .iter()
+                .zip(&query[range])
+                .map(|(k, q)| r(k * q))
+                .sum();
+            let g = r(r(dot) / (HIDDEN as f32).sqrt());
+            let g = r(g.abs().max(1e-6).sqrt()) * g.signum() * if g == 0.0 { 0.0 } else { 1.0 };
+            let s = r(sigmoid(g));
+            gated.extend(value.iter().map(|v| r(s * v)));
+        }
+        let normed = rms_offset(&gated, &ple.norm_conv, HIDDEN);
+        // Dilated causal conv: taps at t-9, t-6, t-3, t (tap 3 the current row), SiLU.
+        let history = &slot.conv;
+        let mut out = Vec::with_capacity(WIDE);
+        for c in 0..WIDE {
+            let w = &ple.conv[c * CONV_TAPS..(c + 1) * CONV_TAPS];
+            let x = [history[0][c], history[3][c], history[6][c], normed[c]];
+            let sum: f32 = w.iter().zip(x).map(|(w, x)| w * x).sum();
+            out.push(r(gated[c] + r(silu(r(sum)))));
+        }
+        slot.conv.remove(0);
+        slot.conv.push(normed);
+        out
+    }
+
+    /// [`Self::ple_tail`] over all `h` rows (`WIDE` each) on every host core, and each row's injection
+    /// added to it: the same bits as row by row. `keys` and `values` are the rows' projections.
+    fn ple_tails(&self, slot: &mut Slot, keys: &[bf16], values: &[bf16], h: &[bf16]) -> Vec<bf16> {
+        let ple = &self.ple;
+        let rows = h.len() / WIDE;
+        let threads = std::thread::available_parallelism()
+            .map_or(8, |n| n.get())
+            .clamp(1, 32);
+        let per = rows.div_ceil(threads).max(1);
+        // The gated values and their normalized form, independent row by row.
+        let gate = |row: usize| -> (Vec<f32>, Vec<f32>) {
+            let key = rms_offset(
+                &from_bf16(&keys[row * WIDE..(row + 1) * WIDE]),
+                &ple.norm_key,
+                HIDDEN,
+            );
+            let value = from_bf16(&values[row * HIDDEN..(row + 1) * HIDDEN]);
+            let query = rms_offset(
+                &from_bf16(&h[row * WIDE..(row + 1) * WIDE]),
+                &ple.norm_query,
+                HIDDEN,
+            );
+            let mut gated = Vec::with_capacity(WIDE);
+            for stream in 0..STREAMS {
+                let range = stream * HIDDEN..(stream + 1) * HIDDEN;
+                let dot: f32 = key[range.clone()]
+                    .iter()
+                    .zip(&query[range])
+                    .map(|(k, q)| r(k * q))
+                    .sum();
+                let g = r(r(dot) / (HIDDEN as f32).sqrt());
+                let g = r(g.abs().max(1e-6).sqrt()) * g.signum() * if g == 0.0 { 0.0 } else { 1.0 };
+                let s = r(sigmoid(g));
+                gated.extend(value.iter().map(|v| r(s * v)));
+            }
+            let normed = rms_offset(&gated, &ple.norm_conv, HIDDEN);
+            (gated, normed)
+        };
+        let parts: Vec<(Vec<f32>, Vec<f32>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..rows)
+                .step_by(per)
+                .map(|first| {
+                    let gate = &gate;
+                    scope.spawn(move || {
+                        (first..(first + per).min(rows))
+                            .map(gate)
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("ple thread"))
+                .collect()
+        });
+        let history = slot.conv.clone();
+        let taps = history.len() as isize;
+        let normed_at = |t: isize| -> &[f32] {
+            if t < 0 {
+                &history[(taps + t) as usize]
+            } else {
+                &parts[t as usize].1
+            }
+        };
+        // Dilated causal conv: taps at t-9, t-6, t-3, t (tap 3 the current row), SiLU.
+        let inject = |row: usize| -> Vec<bf16> {
+            let t = row as isize;
+            let (a, b, c3, d) = (
+                normed_at(t - 9),
+                normed_at(t - 6),
+                normed_at(t - 3),
+                normed_at(t),
+            );
+            let gated = &parts[row].0;
+            let mut hr = from_bf16(&h[row * WIDE..(row + 1) * WIDE]);
+            for c in 0..WIDE {
+                let w = &ple.conv[c * CONV_TAPS..(c + 1) * CONV_TAPS];
+                let x = [a[c], b[c], c3[c], d[c]];
+                let sum: f32 = w.iter().zip(x).map(|(w, x)| w * x).sum();
+                let q = r(gated[c] + r(silu(r(sum))));
+                hr[c] = r(hr[c] + q);
+            }
+            to_bf16(&hr)
+        };
+        let out: Vec<bf16> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..rows)
+                .step_by(per)
+                .map(|first| {
+                    let inject = &inject;
+                    scope.spawn(move || {
+                        (first..(first + per).min(rows))
+                            .flat_map(inject)
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("ple thread"))
+                .collect()
+        });
+        let mut conv: Vec<Vec<f32>> = (rows as isize - taps..rows as isize)
+            .map(|t| normed_at(t).to_vec())
+            .collect();
+        std::mem::swap(&mut slot.conv, &mut conv);
+        out
+    }
+
+    /// The scaled, normalized, rotated query rows, the gate rows, and the normalized, rotated keys
+    /// of attention layer `layer`.
+    fn attention_inputs(
+        &self,
+        slot: &Slot,
+        layer: usize,
+        qg: &[f32],
+        k: &[f32],
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let host = &self.attentions[&layer];
+        let position = slot.position as f32;
+        let (cos, sin): (Vec<f32>, Vec<f32>) = (0..64)
+            .map(|i| {
+                let angle = position * self.rotary[i % 32];
+                (r(angle.cos()), r(angle.sin()))
+            })
+            .unzip();
+        let rotate = |head: &[f32]| -> Vec<f32> {
+            let mut out = head.to_vec();
+            for i in 0..64 {
+                let half = if i < 32 { -head[i + 32] } else { head[i - 32] };
+                out[i] = r(r(head[i] * cos[i]) + r(half * sin[i]));
+            }
+            out
+        };
+        let mut q = Vec::with_capacity(16 * 256);
+        let mut gate = Vec::with_capacity(16 * 256);
+        for head in 0..16 {
+            let row = &qg[head * 512..(head + 1) * 512];
+            q.extend(
+                rotate(&rms_offset(&row[..256], &host.q_norm, 256))
+                    .iter()
+                    .map(|v| v / 16.0),
+            );
+            gate.extend_from_slice(&row[256..]);
+        }
+        let mut keys = Vec::with_capacity(512);
+        for head in 0..2 {
+            keys.extend(rotate(&rms_offset(
+                &k[head * 256..(head + 1) * 256],
+                &host.k_norm,
+                256,
+            )));
+        }
+        (q, gate, keys)
+    }
+
+    /// Attention layer `layer` of the row on the chip (innergate, 2026-12-11): the host normalizes
+    /// and rotates the query and key, writes them, the value and the bias in one transfer, then
+    /// submits the attention and its output gate into `core`, so the layer's chain goes on.
+    async fn attention_submit(
+        &self,
+        device: &mut Device,
+        slot: &mut Slot,
+        layer: usize,
+        qg: &[f32],
+        k: &[f32],
+        v: &[f32],
+        work: &mut Vec<qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        let s = &self.scratch;
+        let (q, _, keys) = self.attention_inputs(slot, layer, qg, k);
+        let index = layer / 4;
+        let sequence = &slot.attention;
+        sequence
+            .write_token(
+                device,
+                index,
+                slot.position,
+                &q,
+                &to_bf16(&keys),
+                &to_bf16(v),
+                &s.staged,
+            )
+            .await?;
+        sequence.submit_attend(device, index, &s.staged, &s.attended, work)?;
+        let attended: qwen4_tail::QHeadRows = qwen4_arena::tensor(&s.attended)?;
+        let rows: qwen4_tail::QRows = qwen4_arena::tensor(&s.q)?;
+        let mut core: qwen4_tail::QHeadRows = qwen4_arena::tensor(&s.core)?;
+        work.push(qwen4_arena::pending(
+            launch(
+                qwen4_tail::gate_out,
+                (&mut *device, &attended, &rows, &mut core),
+            )
+            .submit(),
+        ));
+        Ok(())
+    }
+
+    /// Writes position `position`'s causal bias and rotary angles, which every attention layer of
+    /// the token reads, in one host transfer.
+    async fn write_position(&self, device: &mut Device, position: usize) -> io::Result<()> {
+        let s = &self.scratch;
+        let floats = |values: &mut dyn Iterator<Item = f32>| {
+            values.flat_map(f32::to_le_bytes).collect::<Vec<u8>>()
+        };
+        let bias = floats(
+            &mut (0..qwen4_attn::POSITIONS).map(|p| if p <= position { 0.0 } else { -1e30 }),
+        );
+        let (cos, sin): (Vec<f32>, Vec<f32>) = (0..32)
+            .map(|i| {
+                let angle = position as f32 * self.rotary[i];
+                (r(angle.cos()), r(angle.sin()))
+            })
+            .unzip();
+        let mut angles = Vec::with_capacity(2 * 18 * 32 * 4);
+        for (table, heads) in [(&cos, 16), (&sin, 16), (&cos, 2), (&sin, 2)] {
+            angles.extend(floats(&mut (0..heads).flat_map(|_| table.iter().copied())));
+        }
+        let at = 2 * 8 * 256 * 4;
+        let mut bias_place = s.staged.alias(at..at + bias.len()).map_err(other)?;
+        let mut angle_place = s.angles.alias(..).map_err(other)?;
+        let pairs = vec![
+            (bias.as_slice(), bias_place.slice_mut(0, ..).map_err(other)?),
+            (
+                angles.as_slice(),
+                angle_place.slice_mut(0, ..).map_err(other)?,
+            ),
+        ];
+        device.pdma.to_hbm(pairs).await.map_err(other)
+    }
+
+    /// Attention layer `layer` on the chip after its projections (innergate, 2026-12-12): the
+    /// prologue (norms, rotary, the key and value into the cache), the attention and its gate.
+    fn attention_device(
+        &self,
+        device: &mut Device,
+        slot: &Slot,
+        layer: usize,
+        gate: bool,
+        work: &mut Vec<qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        use qwen4_arena::{pending, tensor};
+        let s = &self.scratch;
+        let host = &self.attentions[&layer];
+        let index = layer / 4;
+        let q: qwen4_rope::QRows = tensor(&s.q)?;
+        let k: qwen4_rope::KRows = tensor(&s.k)?;
+        let v: qwen4_attn::Row = tensor(&s.v)?;
+        let a = |range: std::ops::Range<usize>| -> io::Result<HbmBuffer> {
+            s.angles.alias(range).map_err(other)
+        };
+        let q_cos: qwen4_rope::Angles<qwen4_rope::Qh> = tensor(&a(0..2048)?)?;
+        let q_sin: qwen4_rope::Angles<qwen4_rope::Qh> = tensor(&a(2048..4096)?)?;
+        let k_cos: qwen4_rope::Angles<qwen4_rope::Kh> = tensor(&a(4096..4352)?)?;
+        let k_sin: qwen4_rope::Angles<qwen4_rope::Kh> = tensor(&a(4352..4608)?)?;
+        let mut query: qwen4_attn::Query =
+            tensor(&s.staged.alias(..2 * 8 * 256 * 4).map_err(other)?)?;
+        let (mut key, mut value) = slot.attention.cache_rows(index, slot.position)?;
+        work.push(pending(
+            launch(
+                qwen4_rope::prologue,
+                (
+                    &mut *device,
+                    &q,
+                    &k,
+                    &v,
+                    &host.q_rows,
+                    &host.k_rows,
+                    (&q_cos, &q_sin),
+                    (&k_cos, &k_sin),
+                    &mut query,
+                    &mut key,
+                    &mut value,
+                ),
+            )
+            .submit(),
+        ));
+        slot.attention
+            .submit_attend(device, index, &s.staged, &s.attended, work)?;
+        if !gate {
+            return Ok(());
+        }
+        let attended: qwen4_tail::QHeadRows = tensor(&s.attended)?;
+        let rows: qwen4_tail::QRows = tensor(&s.q)?;
+        let mut core: qwen4_tail::QHeadRows = tensor(&s.core)?;
+        work.push(pending(
+            launch(
+                qwen4_tail::gate_out,
+                (&mut *device, &attended, &rows, &mut core),
+            )
+            .submit(),
+        ));
+        Ok(())
+    }
+
+    /// Attention layer `layer` of the row whose projections are `qg`, `k`, `v`, on the host
+    /// between launches (`QWEN4_HOST_ATTN`).
+    async fn attention(
+        &self,
+        device: &mut Device,
+        slot: &mut Slot,
+        layer: usize,
+        qg: &[f32],
+        k: &[f32],
+        v: &[f32],
+    ) -> io::Result<Vec<f32>> {
+        let (q, gate, keys) = self.attention_inputs(slot, layer, qg, k);
+        let index = layer / 4;
+        let attended = slot
+            .attention
+            .token(device, index, slot.position, q, to_bf16(&keys), to_bf16(v))
+            .await?;
+        // [8 groups, 2 KV heads, 256] -> head kv * 8 + g, gated by sigmoid(gate).
+        let mut o = vec![0f32; 16 * 256];
+        for g in 0..8 {
+            for kv in 0..2 {
+                for d in 0..256 {
+                    let head = kv * 8 + g;
+                    let value = r(attended[(g * 2 + kv) * 256 + d]);
+                    o[head * 256 + d] = r(value * r(sigmoid(gate[head * 256 + d])));
+                }
+            }
+        }
+        Ok(o)
+    }
+
+    /// The gated RMS norm of GDN layer `layer`'s output `o` by `z`, then its `out_proj`.
+    async fn gated_out(
+        &self,
+        device: &mut Device,
+        layer: usize,
+        z: &[f32],
+        o: &[f32],
+    ) -> io::Result<Vec<f32>> {
+        let at = format!("{P}.layers.{layer}.linear_attn");
+        let core = self.gated_core(layer, z, o);
+        self.project(device, &format!("{at}.out_proj"), &core).await
+    }
+
+    /// GDN layer `layer`'s gated RMS norm of `o` by `z`, per head of 128.
+    fn gated_core(&self, layer: usize, z: &[f32], o: &[f32]) -> Vec<f32> {
+        let host = &self.deltas[&layer];
+        // Gated RMS norm per head of 128: w * bf16(norm(o)) * sigmoid(z).
+        let mut core = Vec::with_capacity(4096);
+        for head in 0..32 {
+            let x = &o[head * 128..(head + 1) * 128];
+            let mean = x.iter().map(|v| v * v).sum::<f32>() / 128.0;
+            let scale = 1.0 / (mean + EPS).sqrt();
+            for d in 0..128 {
+                let normed = r(r(x[d] * scale) * host.norm[d]);
+                core.push(r(normed * sigmoid(z[head * 128 + d])));
+            }
+        }
+        core
+    }
+
+    /// MoE layer `layer` of the mixed row `x`, also on the device in the scratch, its router `logits`.
+    /// Layer `layer`'s routing of the mixed row `x` with router `logits`: the top 8 experts in
+    /// ascending order, then their BF16 weights and the shared expert's gate after them.
+    fn route(&self, layer: usize, x: &[f32], logits: &[f32]) -> (Vec<usize>, Vec<f32>) {
+        let top = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let exp: Vec<f32> = logits.iter().map(|l| (l - top).exp()).collect();
+        let total: f32 = exp.iter().sum();
+        let mut order: Vec<usize> = (0..exp.len()).collect();
+        order.sort_by(|&i, &j| {
+            exp[j]
+                .partial_cmp(&exp[i])
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(i.cmp(&j))
+        });
+        let mut chosen: Vec<(usize, f32)> =
+            order[..8].iter().map(|&e| (e, exp[e] / total)).collect();
+        let sum: f32 = chosen.iter().map(|(_, p)| p).sum();
+        for (_, p) in &mut chosen {
+            *p = r(*p / sum);
+        }
+        chosen.sort_by_key(|(e, _)| *e);
+        let mut weights: Vec<f32> = chosen.iter().map(|(_, p)| *p).collect();
+        weights.push(r(sigmoid(linear(&self.shared_gates[layer], x)[0])));
+        (chosen.iter().map(|(e, _)| *e).collect(), weights)
+    }
+
+    /// Submits layer `layer`'s mixer half fused: the read and input projections, the GDN token or
+    /// the attention, then the output projection and inject (`qwen4_fused`).
+    fn mixer_half(
+        &self,
+        device: &mut Device,
+        slot: &mut Slot,
+        layer: usize,
+        mixer: &str,
+        work: &mut Vec<qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        use qwen4_arena::{pending, tensor};
+        let s = &self.scratch;
+        let p = &self.projections;
+        let at = format!("{P}.layers.{layer}");
+        let (norm, offset, down, up, inject) = self.hyper.parts(mixer)?;
+        let inject = inject.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("{mixer} has no inject"))
+        })?;
+        let h: qwen4_tail::Streamed = tensor(s.hc.h())?;
+        let mut x: Row<Hidden> = tensor(&s.hc.x)?;
+        let mut gates: Row<Gates> = tensor(&s.hc.gates)?;
+        if is_attention(layer) {
+            let a = format!("{at}.self_attn");
+            let (wq, wk, wv) = (
+                p.wide(&format!("{a}.q_proj"))?,
+                p.narrow(&format!("{a}.k_proj"))?,
+                p.narrow(&format!("{a}.v_proj"))?,
+            );
+            let mut q: Row<qwen4_project::Wide> = tensor(&s.q)?;
+            let mut k: Row<qwen4_project::Narrow> = tensor(&s.k)?;
+            let mut v: Row<qwen4_project::Narrow> = tensor(&s.v)?;
+            work.push(pending(if let Some((c8, s8)) = self.dense8.get(&layer) {
+                launch(
+                    qwen4_fused::attn_front8,
+                    (
+                        &mut *device,
+                        (norm, offset),
+                        (down, up, inject),
+                        ((c8, s8), wk, wv),
+                        &h,
+                        (&mut x, &mut gates),
+                        (&mut q, &mut k, &mut v),
+                    ),
+                )
+                .submit()
+            } else {
+                fused_launch!(
+                    attn_front,
+                    attn_front_exact,
+                    (
+                        &mut *device,
+                        (norm, offset),
+                        (down, up, inject),
+                        (wq, wk, wv),
+                        &h,
+                        (&mut x, &mut gates),
+                        (&mut q, &mut k, &mut v)
+                    )
+                )
+            }));
+            self.attention_device(device, slot, layer, false, work)?;
+            let attended: qwen4_tail::QHeadRows = tensor(&s.attended)?;
+            let rows: qwen4_tail::QRows = tensor(&s.q)?;
+            let out = p.from_half(&format!("{a}.o_proj"))?;
+            let gates: Row<Gates> = tensor(&s.hc.gates)?;
+            let mut h: qwen4_tail::Streamed = tensor(s.hc.h())?;
+            work.push(pending(fused_launch!(
+                attn_back,
+                attn_back_exact,
+                (&mut *device, &attended, &rows, out, &gates, &mut h)
+            )));
+        } else {
+            let l = format!("{at}.linear_attn");
+            let (wqkv, wz, wab) = (
+                p.wide(&format!("{l}.in_proj_qkv"))?,
+                p.half(&format!("{l}.in_proj_z"))?,
+                p.experts_leaf(&format!("{l}.in_proj_ab"))?,
+            );
+            let mut qkv: Row<qwen4_project::Wide> = tensor(&s.qkv)?;
+            let mut z: Row<Half> = tensor(&s.z)?;
+            let mut ab: Row<qwen4_project::Experts> = tensor(&s.ab)?;
+            work.push(pending(if let Some((c8, s8)) = self.dense8.get(&layer) {
+                launch(
+                    qwen4_fused::gdn_front8,
+                    (
+                        &mut *device,
+                        (norm, offset),
+                        (down, up, inject),
+                        ((c8, s8), wz, wab),
+                        &h,
+                        (&mut x, &mut gates),
+                        (&mut qkv, &mut z, &mut ab),
+                    ),
+                )
+                .submit()
+            } else {
+                fused_launch!(
+                    gdn_front,
+                    gdn_front_exact,
+                    (
+                        &mut *device,
+                        (norm, offset),
+                        (down, up, inject),
+                        (wqkv, wz, wab),
+                        &h,
+                        (&mut x, &mut gates),
+                        (&mut qkv, &mut z, &mut ab)
+                    )
+                )
+            }));
+            let host = &self.deltas[&layer];
+            slot.deltas[layer - layer / 4].submit_token(
+                device,
+                &host.weights,
+                &s.qkv,
+                &s.ab,
+                &s.o,
+                work,
+            )?;
+            let o: qwen4_tail::HeadRows = tensor(&s.o)?;
+            let z: Row<Half> = tensor(&s.z)?;
+            let out = p.from_half(&format!("{l}.out_proj"))?;
+            let gates: Row<Gates> = tensor(&s.hc.gates)?;
+            let mut h: qwen4_tail::Streamed = tensor(s.hc.h())?;
+            work.push(pending(fused_launch!(
+                gdn_back,
+                gdn_back_exact,
+                (
+                    &mut *device,
+                    (&self.tail_norm, &host.tiled),
+                    (&o, &z),
+                    out,
+                    &gates,
+                    &mut h
+                )
+            )));
+        }
+        Ok(())
+    }
+
+    /// 128 prompt tokens through the model at once (innergate, `QWEN4_PREFILL`): the residual
+    /// streams of all 128 rows stay on the chip through every layer's chunk kernels
+    /// (`qwen4_prefill`); PLE runs on the host a row at a time; the last row's streams go through
+    /// the LM head if `keep`.
+    async fn prefill_chunk(
+        &self,
+        device: &mut Device,
+        slot: &mut Slot,
+        tokens: &[i64],
+        keep: bool,
+    ) -> io::Result<Option<i32>> {
+        use super::qwen4_prefill as pf;
+        let t0 = Instant::now();
+        if tokens.len() != 128 || tokens.iter().any(|&t| t < 0 || t as usize >= VOCABULARY) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a chunk is 128 valid tokens",
+            ));
+        }
+        let start = slot.position;
+        let mut h: Vec<bf16> = Vec::with_capacity(128 * STREAMS * HIDDEN);
+        for &token in tokens {
+            let embedding = to_bf16(&bf16_row(&self.embed, token as usize, HIDDEN));
+            for _ in 0..STREAMS {
+                h.extend_from_slice(&embedding);
+            }
+        }
+        let mut rows: pf::StreamRows = pf::upload::<m![PfLines, Hidden]>(device, h).await?;
+        let p = &self.projections;
+        for layer in 0..LAYERS {
+            if layer == PLE_LAYER {
+                let t = Instant::now();
+                let all = pf::fetch(device, rows).await?;
+                let mut embeddings = Vec::with_capacity(128 * HIDDEN);
+                for &token in tokens {
+                    embeddings.extend(to_bf16(&self.ngram_embedding(slot, token)));
+                }
+                let at = format!("{P}.layers.{PLE_LAYER}.ple");
+                let (keys, values) = pf::ple_rows(
+                    device,
+                    p.wide(&format!("{at}.key_proj"))?,
+                    p.square(&format!("{at}.value_proj"))?,
+                    embeddings.clone(),
+                )
+                .await?;
+                if std::env::var_os("QWEN4_PLE_CHECK").is_some() {
+                    let (kn, vn) = (format!("{at}.key_proj"), format!("{at}.value_proj"));
+                    for row in [0usize, 1, 64, 127] {
+                        let e = embeddings[row * HIDDEN..(row + 1) * HIDDEN].to_vec();
+                        let one = self
+                            .projections
+                            .project_many(device, &[&kn, &vn], e)
+                            .await?;
+                        let cmp = |a: &[bf16], b: &[bf16]| {
+                            let (mut n, mut worst, mut scale) = (0usize, 0f32, 0f32);
+                            for (x, y) in a.iter().zip(b) {
+                                let (x, y) = (x.to_f32(), y.to_f32());
+                                n += usize::from(x != y);
+                                worst = worst.max((x - y).abs());
+                                scale = scale.max(y.abs());
+                            }
+                            format!(
+                                "{n} of {} differ, worst {worst:.3e} (max {scale:.3e})",
+                                b.len()
+                            )
+                        };
+                        eprintln!(
+                            "qwen4 ple check row {row}: key {}; value {}",
+                            cmp(&keys[row * WIDE..(row + 1) * WIDE], &one[0]),
+                            cmp(&values[row * HIDDEN..(row + 1) * HIDDEN], &one[1])
+                        );
+                    }
+                }
+                let mut out = Vec::with_capacity(all.len());
+                for row in 0..tokens.len() {
+                    let mut hr = from_bf16(&all[row * WIDE..(row + 1) * WIDE]);
+                    let injected = self.ple_tail(
+                        slot,
+                        &keys[row * WIDE..(row + 1) * WIDE],
+                        &values[row * HIDDEN..(row + 1) * HIDDEN],
+                        &hr,
+                    );
+                    for (v, q) in hr.iter_mut().zip(injected) {
+                        *v = r(*v + q);
+                    }
+                    out.extend(to_bf16(&hr));
+                }
+                rows = pf::upload::<m![PfLines, Hidden]>(device, out).await?;
+                profile::note(
+                    "prefill.ple",
+                    format!("{:.1} ms", t.elapsed().as_secs_f64() * 1e3),
+                );
+                profile::record("prefill.ple", t);
+            }
+            let at = format!("{P}.layers.{layer}");
+            let t = Instant::now();
+            let mixer = format!("{at}.attn_hyper_connection");
+            let (_, offset, down, up, inject) = self.hyper.parts(&mixer)?;
+            let inject = inject.ok_or_else(|| io::Error::other("no inject"))?;
+            let offsets = self.prefill_offsets(device, &mixer, offset).await?;
+            if is_attention(layer) {
+                let a = format!("{at}.self_attn");
+                let host = &self.attentions[&layer];
+                let parts = pf::AttnParts {
+                    offset,
+                    mixer: (down, up, inject),
+                    inputs: (
+                        p.wide(&format!("{a}.q_proj"))?,
+                        p.narrow(&format!("{a}.k_proj"))?,
+                        p.narrow(&format!("{a}.v_proj"))?,
+                    ),
+                    q_norm: &host.q_rows,
+                    k_norm: &host.k_rows,
+                    rotary: &self.rotary,
+                    out: p.from_half(&format!("{a}.o_proj"))?,
+                };
+                pf::attn_half(
+                    device,
+                    &parts,
+                    &slot.attention,
+                    layer / 4,
+                    start,
+                    &offsets,
+                    &mut rows,
+                )
+                .await?;
+                profile::record("prefill.attn", t);
+            } else {
+                let l = format!("{at}.linear_attn");
+                let host = &self.deltas[&layer];
+                let parts = pf::GdnParts {
+                    offset,
+                    mixer: (down, up, inject),
+                    inputs: (
+                        p.wide(&format!("{l}.in_proj_qkv"))?,
+                        p.half(&format!("{l}.in_proj_z"))?,
+                        p.experts_leaf(&format!("{l}.in_proj_ab"))?,
+                    ),
+                    conv: &host.weights,
+                    tiled: &host.tiled,
+                    out: p.from_half(&format!("{l}.out_proj"))?,
+                };
+                let seq = &mut slot.deltas[layer - layer / 4];
+                pf::gdn_half(device, &parts, seq, &offsets, &mut rows).await?;
+                profile::record("prefill.gdn", t);
+            }
+            let t = Instant::now();
+            let mixer = format!("{at}.mlp_hyper_connection");
+            let (_, offset, down, up, inject) = self.hyper.parts(&mixer)?;
+            let inject = inject.ok_or_else(|| io::Error::other("no inject"))?;
+            let offsets = self.prefill_offsets(device, &mixer, offset).await?;
+            let (router_weight, (sg, su, sd), bank) = p.moe_parts(layer)?;
+            let gate16 = self.prefill_gate16(device, layer).await?;
+            let parts = pf::MoeParts2 {
+                offset,
+                mixer: (down, up, inject),
+                router: router_weight,
+                gate16: &gate16,
+                shared: (sg, su, sd),
+                bank,
+                tables: self.projections.scale_tables(layer),
+            };
+            pf::moe_half_rows2(device, &parts, &offsets, &mut rows).await?;
+            profile::record("prefill.moe", t);
+        }
+        slot.position += 128;
+        pf::note_chunk(t0);
+        if !keep {
+            return Ok(None);
+        }
+        let all = pf::fetch(device, rows).await?;
+        HyperConnections::upload(device, all[127 * WIDE..].to_vec(), &self.scratch.hc).await?;
+        self.head_tail(device, Vec::new()).await
+    }
+
+    async fn prefill_batch(
+        &self,
+        device: &mut Device,
+        slot: &mut Slot,
+        tokens: &[i64],
+        keep: bool,
+    ) -> io::Result<Option<i32>> {
+        use super::qwen4_prefill as pf;
+        let t0 = Instant::now();
+        let chunks = tokens.len() / 128;
+        if tokens.len() % 128 != 0
+            || chunks == 0
+            || chunks * 128 > 2048
+            || tokens.iter().any(|&t| t < 0 || t as usize >= VOCABULARY)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a batch is 1 to 16 chunks of 128 valid tokens",
+            ));
+        }
+        let scratch = pf::BatchScratch::new(device)?;
+        let start = slot.position;
+        let mut all_rows: Vec<pf::StreamRows> = Vec::with_capacity(chunks);
+        for chunk in tokens.chunks(128) {
+            let mut h: Vec<bf16> = Vec::with_capacity(128 * STREAMS * HIDDEN);
+            for &token in chunk {
+                let embedding = to_bf16(&bf16_row(&self.embed, token as usize, HIDDEN));
+                for _ in 0..STREAMS {
+                    h.extend_from_slice(&embedding);
+                }
+            }
+            all_rows.push(pf::upload::<m![PfLines, Hidden]>(device, h).await?);
+        }
+        let p = &self.projections;
+        for layer in 0..LAYERS {
+            if layer == PLE_LAYER {
+                for (c, rows) in all_rows.iter_mut().enumerate() {
+                    let tokens = &tokens[c * 128..(c + 1) * 128];
+                    let rows_in = std::mem::replace(
+                        rows,
+                        HbmTensor::alloc(device).map_err(io::Error::other)?,
+                    );
+                    let t = Instant::now();
+                    let all = pf::fetch(device, rows_in).await?;
+                    let t_fetch = t.elapsed();
+                    let mut embeddings = Vec::with_capacity(128 * HIDDEN);
+                    for &token in tokens {
+                        embeddings.extend(to_bf16(&self.ngram_embedding(slot, token)));
+                    }
+                    let t_embed = t.elapsed();
+                    let at = format!("{P}.layers.{PLE_LAYER}.ple");
+                    let (keys, values) = pf::ple_rows(
+                        device,
+                        p.wide(&format!("{at}.key_proj"))?,
+                        p.square(&format!("{at}.value_proj"))?,
+                        embeddings.clone(),
+                    )
+                    .await?;
+                    if std::env::var_os("QWEN4_PLE_CHECK").is_some() {
+                        let (kn, vn) = (format!("{at}.key_proj"), format!("{at}.value_proj"));
+                        for row in [0usize, 1, 64, 127] {
+                            let e = embeddings[row * HIDDEN..(row + 1) * HIDDEN].to_vec();
+                            let one = self
+                                .projections
+                                .project_many(device, &[&kn, &vn], e)
+                                .await?;
+                            let cmp = |a: &[bf16], b: &[bf16]| {
+                                let (mut n, mut worst, mut scale) = (0usize, 0f32, 0f32);
+                                for (x, y) in a.iter().zip(b) {
+                                    let (x, y) = (x.to_f32(), y.to_f32());
+                                    n += usize::from(x != y);
+                                    worst = worst.max((x - y).abs());
+                                    scale = scale.max(y.abs());
+                                }
+                                format!(
+                                    "{n} of {} differ, worst {worst:.3e} (max {scale:.3e})",
+                                    b.len()
+                                )
+                            };
+                            eprintln!(
+                                "qwen4 ple check row {row}: key {}; value {}",
+                                cmp(&keys[row * WIDE..(row + 1) * WIDE], &one[0]),
+                                cmp(&values[row * HIDDEN..(row + 1) * HIDDEN], &one[1])
+                            );
+                        }
+                    }
+                    let t_proj = t.elapsed();
+                    let conv_before = slot.conv.clone();
+                    let out = self.ple_tails(slot, &keys, &values, &all);
+                    if std::env::var_os("QWEN4_PLE_CHECK").is_some() {
+                        let conv_after = std::mem::replace(&mut slot.conv, conv_before);
+                        let mut serial = Vec::with_capacity(all.len());
+                        for row in 0..tokens.len() {
+                            let mut hr = from_bf16(&all[row * WIDE..(row + 1) * WIDE]);
+                            let injected = self.ple_tail(
+                                slot,
+                                &keys[row * WIDE..(row + 1) * WIDE],
+                                &values[row * HIDDEN..(row + 1) * HIDDEN],
+                                &hr,
+                            );
+                            for (v, q) in hr.iter_mut().zip(injected) {
+                                *v = r(*v + q);
+                            }
+                            serial.extend(to_bf16(&hr));
+                        }
+                        let differ = out
+                            .iter()
+                            .zip(&serial)
+                            .filter(|(a, b)| a.to_bits() != b.to_bits())
+                            .count();
+                        eprintln!(
+                            "qwen4 ple tails check chunk {c}: {differ} of {} differ, conv equal {}",
+                            out.len(),
+                            slot.conv == conv_after
+                        );
+                    }
+                    let t_tail = t.elapsed();
+                    *rows = pf::upload::<m![PfLines, Hidden]>(device, out).await?;
+                    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+                    profile::note(
+                        "prefill.ple.parts",
+                        format!(
+                            "fetch {:.1} embed {:.1} proj {:.1} tail {:.1} upload {:.1} ms",
+                            ms(t_fetch),
+                            ms(t_embed - t_fetch),
+                            ms(t_proj - t_embed),
+                            ms(t_tail - t_proj),
+                            ms(t.elapsed() - t_tail)
+                        ),
+                    );
+                    profile::note(
+                        "prefill.ple",
+                        format!("{:.1} ms", t.elapsed().as_secs_f64() * 1e3),
+                    );
+                    profile::record("prefill.ple", t);
+                }
+            }
+            let at = format!("{P}.layers.{layer}");
+            let t = Instant::now();
+            let mixer = format!("{at}.attn_hyper_connection");
+            let (_, offset, down, up, inject) = self.hyper.parts(&mixer)?;
+            let inject = inject.ok_or_else(|| io::Error::other("no inject"))?;
+            let offsets = self.prefill_offsets(device, &mixer, offset).await?;
+            for (c, rows) in all_rows.iter_mut().enumerate() {
+                if is_attention(layer) {
+                    let a = format!("{at}.self_attn");
+                    let host = &self.attentions[&layer];
+                    let parts = pf::AttnParts {
+                        offset,
+                        mixer: (down, up, inject),
+                        inputs: (
+                            p.wide(&format!("{a}.q_proj"))?,
+                            p.narrow(&format!("{a}.k_proj"))?,
+                            p.narrow(&format!("{a}.v_proj"))?,
+                        ),
+                        q_norm: &host.q_rows,
+                        k_norm: &host.k_rows,
+                        rotary: &self.rotary,
+                        out: p.from_half(&format!("{a}.o_proj"))?,
+                    };
+                    pf::attn_half(
+                        device,
+                        &parts,
+                        &slot.attention,
+                        layer / 4,
+                        start + c * 128,
+                        &offsets,
+                        rows,
+                    )
+                    .await?;
+                    profile::record("prefill.attn", t);
+                } else {
+                    let l = format!("{at}.linear_attn");
+                    let host = &self.deltas[&layer];
+                    let parts = pf::GdnParts {
+                        offset,
+                        mixer: (down, up, inject),
+                        inputs: (
+                            p.wide(&format!("{l}.in_proj_qkv"))?,
+                            p.half(&format!("{l}.in_proj_z"))?,
+                            p.experts_leaf(&format!("{l}.in_proj_ab"))?,
+                        ),
+                        conv: &host.weights,
+                        tiled: &host.tiled,
+                        out: p.from_half(&format!("{l}.out_proj"))?,
+                    };
+                    let seq = &mut slot.deltas[layer - layer / 4];
+                    pf::gdn_half(device, &parts, seq, &offsets, rows).await?;
+                    profile::record("prefill.gdn", t);
+                }
+            }
+            let t = Instant::now();
+            let mixer = format!("{at}.mlp_hyper_connection");
+            let (_, offset, down, up, inject) = self.hyper.parts(&mixer)?;
+            let inject = inject.ok_or_else(|| io::Error::other("no inject"))?;
+            let offsets = self.prefill_offsets(device, &mixer, offset).await?;
+            let (router_weight, (sg, su, sd), bank) = p.moe_parts(layer)?;
+            let gate16 = self.prefill_gate16(device, layer).await?;
+            let parts = pf::MoeParts2 {
+                offset,
+                mixer: (down, up, inject),
+                router: router_weight,
+                gate16: &gate16,
+                shared: (sg, su, sd),
+                bank,
+                tables: self.projections.scale_tables(layer),
+            };
+            let check = std::env::var_os("QWEN4_BATCH_MOE_CHECK").is_some();
+            let mut before = Vec::new();
+            if check {
+                for r in all_rows.iter_mut() {
+                    let taken =
+                        std::mem::replace(r, HbmTensor::alloc(device).map_err(io::Error::other)?);
+                    let host = pf::fetch(device, taken).await?;
+                    *r = pf::upload::<m![PfLines, Hidden]>(device, host.clone()).await?;
+                    before.push(host);
+                }
+            }
+            pf::moe_half_batch(device, &parts, &offsets, &mut all_rows, &scratch).await?;
+            if check {
+                for (c, host) in before.into_iter().enumerate() {
+                    let taken = std::mem::replace(
+                        &mut all_rows[c],
+                        HbmTensor::alloc(device).map_err(io::Error::other)?,
+                    );
+                    let got = pf::fetch(device, taken).await?;
+                    all_rows[c] = pf::upload::<m![PfLines, Hidden]>(device, got.clone()).await?;
+                    let mut reference = pf::upload::<m![PfLines, Hidden]>(device, host).await?;
+                    pf::moe_half_rows2(device, &parts, &offsets, &mut reference).await?;
+                    let want = pf::fetch(device, reference).await?;
+                    let (mut n, mut worst, mut rows_hit) =
+                        (0usize, 0f32, std::collections::BTreeSet::new());
+                    for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                        let (a, b) = (a.to_f32(), b.to_f32());
+                        if a.to_bits() != b.to_bits() {
+                            n += 1;
+                            worst = worst.max((a - b).abs() / b.abs().max(1e-2));
+                            rows_hit.insert(i / (STREAMS * HIDDEN));
+                        }
+                    }
+                    eprintln!(
+                        "qwen4 batch moe check layer {layer} chunk {c}: {n} of {} differ in {} rows, worst rel {worst:.4}",
+                        want.len(),
+                        rows_hit.len()
+                    );
+                }
+            }
+            profile::record("prefill.moe", t);
+        }
+        slot.position += chunks * 128;
+        pf::note_rows(t0, chunks * 128);
+        if !keep {
+            return Ok(None);
+        }
+        let last = all_rows.pop().expect("a chunk");
+        let all = pf::fetch(device, last).await?;
+        HyperConnections::upload(device, all[127 * WIDE..].to_vec(), &self.scratch.hc).await?;
+        self.head_tail(device, Vec::new()).await
+    }
+
+    /// A mixer's offsets repeated for 128 rows, made once.
+    async fn prefill_offsets(
+        &self,
+        device: &mut Device,
+        mixer: &str,
+        offset: &Row<Wide>,
+    ) -> io::Result<std::sync::Arc<super::qwen4_prefill::Rows<Wide>>> {
+        if let Some(t) = self.prefill_cache.lock().unwrap().offsets.get(mixer) {
+            return Ok(t.clone());
+        }
+        let t = std::sync::Arc::new(super::qwen4_prefill::row_offsets(device, offset).await?);
+        self.prefill_cache
+            .lock()
+            .unwrap()
+            .offsets
+            .insert(mixer.to_string(), t.clone());
+        Ok(t)
+    }
+
+    /// Layer `layer`'s shared gate as `GateRows16`, made once.
+    async fn prefill_gate16(
+        &self,
+        device: &mut Device,
+        layer: usize,
+    ) -> io::Result<std::sync::Arc<super::qwen4_prefill::GateRows16>> {
+        if let Some(t) = self.prefill_cache.lock().unwrap().gate16.get(&layer) {
+            return Ok(t.clone());
+        }
+        let t = std::sync::Arc::new(
+            super::qwen4_prefill::gate_rows16(device, &self.gate_rows[layer]).await?,
+        );
+        self.prefill_cache
+            .lock()
+            .unwrap()
+            .gate16
+            .insert(layer, t.clone());
+        Ok(t)
+    }
+
+    /// `QWEN4_PREFILL_CHECK` for a GDN layer's mixer half (innergate): records the streams
+    /// before and after each of a sequence's first 128 tokens, then runs them as one chunk from a
+    /// fresh recurrence and compares.
+    async fn gdn_rows_check(
+        &self,
+        device: &mut Device,
+        slot: &Slot,
+        layer: usize,
+        before: Vec<bf16>,
+        work: &mut Vec<qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        let position = slot.position;
+        let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+        qwen4_arena::finish(device, std::mem::take(work), &[]).await?;
+        let h: qwen4_tail::Streamed = qwen4_arena::tensor(self.scratch.hc.h())?;
+        let after: Vec<bf16> = h
+            .to_host::<m![HcStreams, Hidden]>(&mut device.pdma)
+            .await
+            .map_err(other)?
+            .into_vec();
+        let full = {
+            let mut all = super::qwen4_prefill::RECORD.lock().unwrap();
+            let r = all.entry(1000 + layer).or_default();
+            if position == 0 {
+                r.clear();
+            }
+            r.push((before, after));
+            if r.len() == 128 {
+                Some(std::mem::take(r))
+            } else {
+                None
+            }
+        };
+        let Some(rows) = full else { return Ok(()) };
+        let at = format!("{P}.layers.{layer}");
+        let (_, offset, down, up, inject) =
+            self.hyper.parts(&format!("{at}.attn_hyper_connection"))?;
+        let inject = inject.ok_or_else(|| io::Error::other("no inject"))?;
+        let p = &self.projections;
+        let want: Vec<bf16> = rows.iter().flat_map(|r| r.1.clone()).collect();
+        if is_attention(layer) {
+            let a = format!("{at}.self_attn");
+            let host = &self.attentions[&layer];
+            let parts = super::qwen4_prefill::AttnParts {
+                offset,
+                mixer: (down, up, inject),
+                inputs: (
+                    p.wide(&format!("{a}.q_proj"))?,
+                    p.narrow(&format!("{a}.k_proj"))?,
+                    p.narrow(&format!("{a}.v_proj"))?,
+                ),
+                q_norm: &host.q_rows,
+                k_norm: &host.k_rows,
+                rotary: &self.rotary,
+                out: p.from_half(&format!("{a}.o_proj"))?,
+            };
+            let t = Instant::now();
+            let got = super::qwen4_prefill::attn_half_rows(
+                device,
+                &parts,
+                &slot.attention,
+                layer / 4,
+                0,
+                rows.iter().flat_map(|r| r.0.clone()).collect(),
+            )
+            .await?;
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            eprint!("(attn half) ");
+            super::qwen4_prefill::report(layer, ms, &rows, &got, &want);
+            return Ok(());
+        }
+        let l = format!("{at}.linear_attn");
+        let host = &self.deltas[&layer];
+        let parts = super::qwen4_prefill::GdnParts {
+            offset,
+            mixer: (down, up, inject),
+            inputs: (
+                p.wide(&format!("{l}.in_proj_qkv"))?,
+                p.half(&format!("{l}.in_proj_z"))?,
+                p.experts_leaf(&format!("{l}.in_proj_ab"))?,
+            ),
+            conv: &host.weights,
+            tiled: &host.tiled,
+            out: p.from_half(&format!("{l}.out_proj"))?,
+        };
+        let mut seq = qwen4_gdn::GdnSequence::new(device).await?;
+        let t = Instant::now();
+        let got = super::qwen4_prefill::gdn_half_rows(
+            device,
+            &parts,
+            &mut seq,
+            rows.iter().flat_map(|r| r.0.clone()).collect(),
+        )
+        .await?;
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        eprint!("(gdn half) ");
+        super::qwen4_prefill::report(layer, ms, &rows, &got, &want);
+        Ok(())
+    }
+
+    /// Submits the branch row in `scratch.y` into the residual streams, weighted by the gates.
+    fn inject(&self, device: &mut Device, work: &mut Vec<qwen4_arena::Pending>) -> io::Result<()> {
+        let s = &self.scratch;
+        let mut h: qwen4_tail::Streamed = qwen4_arena::tensor(s.hc.h())?;
+        let y: Row<Hidden> = qwen4_arena::tensor(&s.y)?;
+        let gates: HbmTensor<bf16, m![1], m![Gates]> = qwen4_arena::tensor(&s.hc.gates)?;
+        work.push(qwen4_arena::pending(
+            launch(qwen4_tail::inject, (&mut *device, &mut h, &y, &gates)).submit(),
+        ));
+        Ok(())
+    }
+
+    /// One row of a sequence: its token through the model; the next token if `keep`.
+    async fn step(
+        &self,
+        device: &mut Device,
+        slot: &mut Slot,
+        token: i64,
+        keep: bool,
+    ) -> io::Result<Option<i32>> {
+        let start = Instant::now();
+        let result = self.step_inner(device, slot, token, keep).await;
+        profile::record("token", start);
+        let tokens = TOKENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if tokens % 64 == 0 {
+            profile::report(64);
+        }
+        result
+    }
+
+    async fn step_inner(
+        &self,
+        device: &mut Device,
+        slot: &mut Slot,
+        token: i64,
+        keep: bool,
+    ) -> io::Result<Option<i32>> {
+        if token < 0 || token as usize >= VOCABULARY || slot.position >= qwen4_attn::POSITIONS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "token or position out of range",
+            ));
+        }
+        let embedding = bf16_row(&self.embed, token as usize, HIDDEN);
+        let h: Vec<f32> = (0..STREAMS)
+            .flat_map(|_| embedding.iter().copied())
+            .collect();
+        let s = &self.scratch;
+        HyperConnections::upload(device, to_bf16(&h), &s.hc).await?;
+        // QWEN4_CHAIN_ATTN / QWEN4_HOST_ATTN: the host normalizes and rotates (and attends).
+        let device_attn = std::env::var_os("QWEN4_CHAIN_ATTN").is_none()
+            && std::env::var_os("QWEN4_HOST_ATTN").is_none();
+        if device_attn {
+            self.write_position(device, slot.position).await?;
+        }
+        // The residual streams stay on the chip; the host waits only where it computes.
+        let mut work: Vec<qwen4_arena::Pending> = Vec::new();
+        let rows_of = |buffer: &HbmBuffer| -> io::Result<HbmTensor<bf16, m![1], m![Half]>> {
+            qwen4_arena::tensor(buffer)
+        };
+        for layer in 0..LAYERS {
+            if layer == PLE_LAYER {
+                let t = Instant::now();
+                let read =
+                    qwen4_arena::finish(device, std::mem::take(&mut work), &[s.hc.h()]).await?;
+                let mut h = from_bf16(&read[0]);
+                let injected = self.ple(device, slot, token, &h).await?;
+                for (v, p) in h.iter_mut().zip(injected) {
+                    *v = r(*v + p);
+                }
+                HyperConnections::upload(device, to_bf16(&h), &s.hc).await?;
+                profile::record("layer.ple", t);
+            }
+            let at = format!("{P}.layers.{layer}");
+            let t = Instant::now();
+            let mixer = format!("{at}.attn_hyper_connection");
+            let x: Row<Hidden> = qwen4_arena::tensor(&s.hc.x)?;
+            if fused() {
+                let gdn_check = std::env::var("QWEN4_PREFILL_CHECK")
+                    .ok()
+                    .is_some_and(|v| v.split(',').any(|l| l.parse::<usize>().ok() == Some(layer)));
+                let mut before: Option<Vec<bf16>> = None;
+                if gdn_check {
+                    qwen4_arena::finish(device, std::mem::take(&mut work), &[]).await?;
+                    let h: qwen4_tail::Streamed = qwen4_arena::tensor(s.hc.h())?;
+                    before = Some(
+                        h.to_host::<m![HcStreams, Hidden]>(&mut device.pdma)
+                            .await
+                            .map_err(|e| io::Error::other(e.to_string()))?
+                            .into_vec(),
+                    );
+                }
+                self.mixer_half(device, slot, layer, &mixer, &mut work)?;
+                profile::record("layer.mixer_submit", t);
+                if let Some(before) = before {
+                    self.gdn_rows_check(device, slot, layer, before, &mut work)
+                        .await?;
+                }
+            } else {
+                self.hyper
+                    .submit_resident(device, &mixer, &s.hc, &mut work)?;
+                if std::env::var_os("QWEN4_MIX_CHECK").is_some() {
+                    qwen4_arena::finish(device, std::mem::take(&mut work), &[]).await?;
+                    let name = &mixer;
+                    let (count, worst, first) = self.hyper.mix_check(device, name, &s.hc).await?;
+                    eprintln!(
+                        "qwen4 mix check {name}: {count} of 2048 differ, worst {worst:e}, first {first:?}"
+                    );
+                    if std::env::var_os("QWEN4_NORM_CHECK").is_some() {
+                        let (norm, inject) =
+                            self.hyper.norm_inject_check(device, name, &s.hc).await?;
+                        eprintln!(
+                            "qwen4 norm check {name}: {norm} of 8192 differ; inject {inject:?}"
+                        );
+                    }
+                    if std::env::var_os("QWEN4_HCROWS_CHECK").is_some() {
+                        let [x, g] = self.hyper.rows_check(device, name, &s.hc).await?;
+                        eprintln!("qwen4 hc rows check {name}: x {x:?} gates {g:?}");
+                    }
+                    let (ours, fom) = self.hyper.gates_check(device, name, &s.hc).await?;
+                    eprintln!(
+                        "qwen4 gates check {name}: {} ours {ours:?} fom {fom:?}",
+                        if ours == fom { "equal" } else { "DIFFER" }
+                    );
+                }
+                let output = match is_attention(layer) {
+                    true => {
+                        for (name, buffer) in [("q_proj", &s.q), ("k_proj", &s.k), ("v_proj", &s.v)]
+                        {
+                            self.projections.submit_into(
+                                device,
+                                &format!("{at}.self_attn.{name}"),
+                                &x,
+                                buffer,
+                                &mut work,
+                            )?;
+                        }
+                        if device_attn {
+                            self.attention_device(device, slot, layer, true, &mut work)?;
+                            profile::record("layer.attention", t);
+                            format!("{at}.self_attn.o_proj")
+                        } else {
+                            let rows = qwen4_arena::finish(
+                                device,
+                                std::mem::take(&mut work),
+                                &[&s.q, &s.k, &s.v],
+                            )
+                            .await?;
+                            profile::record("layer.attn_sync", t);
+                            let t = Instant::now();
+                            let (q, k, v) = (
+                                from_bf16(&rows[0]),
+                                from_bf16(&rows[1]),
+                                from_bf16(&rows[2]),
+                            );
+                            if std::env::var_os("QWEN4_HOST_ATTN").is_some() {
+                                let o = self.attention(device, slot, layer, &q, &k, &v).await?;
+                                let mut core = rows_of(&s.core)?;
+                                (HostTensor::<bf16, m![Half]>::from_vec(to_bf16(&o))
+                                    .to_hbm::<m![1], m![Half]>(&mut device.pdma))
+                                .output(&mut core)
+                                .await
+                                .map_err(io::Error::other)?;
+                            } else {
+                                self.attention_submit(device, slot, layer, &q, &k, &v, &mut work)
+                                    .await?;
+                            }
+                            profile::record("layer.attention", t);
+                            format!("{at}.self_attn.o_proj")
+                        }
+                    }
+                    false => {
+                        for (name, buffer) in [
+                            ("in_proj_qkv", &s.qkv),
+                            ("in_proj_z", &s.z),
+                            ("in_proj_ab", &s.ab),
+                        ] {
+                            self.projections.submit_into(
+                                device,
+                                &format!("{at}.linear_attn.{name}"),
+                                &x,
+                                buffer,
+                                &mut work,
+                            )?;
+                        }
+                        let host = &self.deltas[&layer];
+                        slot.deltas[layer - layer / 4].submit_token(
+                            device,
+                            &host.weights,
+                            &s.qkv,
+                            &s.ab,
+                            &s.o,
+                            &mut work,
+                        )?;
+                        let mut core = rows_of(&s.core)?;
+                        // QWEN4_HOST_NORM: the gated norm on the host, as Transformers rounds it exactly; the
+                        // chip's FP32 scale is a little low and flips ~1e-5 of values by one BF16 ulp.
+                        if std::env::var_os("QWEN4_HOST_NORM").is_some() {
+                            let read = qwen4_arena::finish(
+                                device,
+                                std::mem::take(&mut work),
+                                &[&s.z, &s.o],
+                            )
+                            .await?;
+                            let values =
+                                self.gated_core(layer, &from_bf16(&read[0]), &from_bf16(&read[1]));
+                            (HostTensor::<bf16, m![Half]>::from_vec(to_bf16(&values))
+                                .to_hbm::<m![1], m![Half]>(&mut device.pdma))
+                            .output(&mut core)
+                            .await
+                            .map_err(io::Error::other)?;
+                        } else {
+                            let o: qwen4_tail::HeadRows = qwen4_arena::tensor(&s.o)?;
+                            let z = rows_of(&s.z)?;
+                            work.push(qwen4_arena::pending(
+                                launch(
+                                    qwen4_tail::gated_norm,
+                                    (
+                                        &mut *device,
+                                        &self.tail_norm,
+                                        &host.tiled,
+                                        &o,
+                                        &z,
+                                        &mut core,
+                                    ),
+                                )
+                                .submit(),
+                            ));
+                        }
+                        format!("{at}.linear_attn.out_proj")
+                    }
+                };
+                let core = rows_of(&s.core)?;
+                self.projections
+                    .submit_half(device, &output, &core, &s.y, &mut work)?;
+                self.inject(device, &mut work)?;
+            }
+            let t = Instant::now();
+            let router = format!("{at}.mlp.gate");
+            let prefill_check = std::env::var("QWEN4_PREFILL_CHECK")
+                .ok()
+                .is_some_and(|v| v.split(',').any(|l| l.parse::<usize>().ok() == Some(layer)));
+            let mut before: Option<Vec<bf16>> = None;
+            if prefill_check {
+                qwen4_arena::finish(device, std::mem::take(&mut work), &[]).await?;
+                let h: qwen4_tail::Streamed = qwen4_arena::tensor(s.hc.h())?;
+                before = Some(
+                    h.to_host::<m![HcStreams, Hidden]>(&mut device.pdma)
+                        .await
+                        .map_err(|e| io::Error::other(e.to_string()))?
+                        .into_vec(),
+                );
+            }
+            if fused() {
+                // One launch for the MLP half (QWEN4_UNFUSED: nine).
+                let mixer = format!("{at}.mlp_hyper_connection");
+                let (norm, offset, down, up, inject) = self.hyper.parts(&mixer)?;
+                let inject = inject.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, format!("{mixer} has no inject"))
+                })?;
+                let (router_weight, (sg, su, sd), bank) = self.projections.moe_parts(layer)?;
+                let mut h: qwen4_tail::Streamed = qwen4_arena::tensor(s.hc.h())?;
+                work.push(qwen4_arena::pending(
+                    if std::env::var_os("QWEN4_EXACT_MOE").is_some() {
+                        launch(
+                            qwen4_fused::moe_half_exact,
+                            (
+                                &mut *device,
+                                norm,
+                                offset,
+                                down,
+                                up,
+                                inject,
+                                router_weight,
+                                &self.router,
+                                &self.gate_rows[layer],
+                                sg,
+                                su,
+                                sd,
+                                bank,
+                                &mut h,
+                            ),
+                        )
+                        .submit()
+                    } else if qwen4_project::batched()
+                        && std::env::var_os("QWEN4_MOE_SERIAL").is_none()
+                    {
+                        launch(
+                            qwen4_fused::moe_half_overlap,
+                            (
+                                &mut *device,
+                                norm,
+                                offset,
+                                down,
+                                up,
+                                inject,
+                                router_weight,
+                                &self.router,
+                                &self.gate_rows[layer],
+                                sg,
+                                su,
+                                sd,
+                                bank,
+                                &mut h,
+                            ),
+                        )
+                        .submit()
+                    } else if qwen4_project::batched() {
+                        launch(
+                            qwen4_fused::moe_half_batched,
+                            (
+                                &mut *device,
+                                norm,
+                                offset,
+                                down,
+                                up,
+                                inject,
+                                router_weight,
+                                &self.router,
+                                &self.gate_rows[layer],
+                                sg,
+                                su,
+                                sd,
+                                bank,
+                                &mut h,
+                            ),
+                        )
+                        .submit()
+                    } else {
+                        launch(
+                            qwen4_fused::moe_half,
+                            (
+                                &mut *device,
+                                norm,
+                                offset,
+                                down,
+                                up,
+                                inject,
+                                router_weight,
+                                &self.router,
+                                &self.gate_rows[layer],
+                                sg,
+                                su,
+                                sd,
+                                bank,
+                                &mut h,
+                            ),
+                        )
+                        .submit()
+                    },
+                ));
+                profile::record("layer.moe_submit", t);
+                if let Some(before) = before {
+                    qwen4_arena::finish(device, std::mem::take(&mut work), &[]).await?;
+                    let h: qwen4_tail::Streamed = qwen4_arena::tensor(s.hc.h())?;
+                    let after: Vec<bf16> = h
+                        .to_host::<m![HcStreams, Hidden]>(&mut device.pdma)
+                        .await
+                        .map_err(|e| io::Error::other(e.to_string()))?
+                        .into_vec();
+                    let full = {
+                        let mut all = super::qwen4_prefill::RECORD.lock().unwrap();
+                        let r = all.entry(layer).or_default();
+                        r.push((before, after));
+                        if r.len() == 128 {
+                            Some(std::mem::take(r))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(rows) = full {
+                        let gate_row: Vec<f32> = self.gate_rows[layer]
+                            .to_host::<m![Hidden]>(&mut device.pdma)
+                            .await
+                            .map_err(|e| io::Error::other(e.to_string()))?
+                            .into_vec()
+                            .iter()
+                            .map(|v| v.to_f32())
+                            .collect();
+                        let _ = gate_row;
+                        let gate16 =
+                            super::qwen4_prefill::gate_rows16(device, &self.gate_rows[layer])
+                                .await?;
+                        let parts = super::qwen4_prefill::MoeParts2 {
+                            offset,
+                            mixer: (down, up, inject),
+                            router: router_weight,
+                            gate16: &gate16,
+                            shared: (sg, su, sd),
+                            bank,
+                            tables: self.projections.scale_tables(layer),
+                        };
+                        let t = Instant::now();
+                        let got = super::qwen4_prefill::moe_half_rows2_host(
+                            device,
+                            &parts,
+                            rows.iter().flat_map(|r| r.0.clone()).collect(),
+                        )
+                        .await?;
+                        let ms = t.elapsed().as_secs_f64() * 1e3;
+                        let want: Vec<bf16> = rows.iter().flat_map(|r| r.1.clone()).collect();
+                        super::qwen4_prefill::report(layer, ms, &rows, &got, &want);
+                    }
+                }
+                continue;
+            }
+            self.hyper.submit_resident(
+                device,
+                &format!("{at}.mlp_hyper_connection"),
+                &s.hc,
+                &mut work,
+            )?;
+            if std::env::var_os("QWEN4_MIX_CHECK").is_some() {
+                qwen4_arena::finish(device, std::mem::take(&mut work), &[]).await?;
+                let name = &format!("{at}.mlp_hyper_connection");
+                let (count, worst, first) = self.hyper.mix_check(device, name, &s.hc).await?;
+                eprintln!(
+                    "qwen4 mix check {name}: {count} of 2048 differ, worst {worst:e}, first {first:?}"
+                );
+                if std::env::var_os("QWEN4_NORM_CHECK").is_some() {
+                    let (norm, inject) = self.hyper.norm_inject_check(device, name, &s.hc).await?;
+                    eprintln!("qwen4 norm check {name}: {norm} of 8192 differ; inject {inject:?}");
+                }
+                let (ours, fom) = self.hyper.gates_check(device, name, &s.hc).await?;
+                eprintln!(
+                    "qwen4 gates check {name}: {} ours {ours:?} fom {fom:?}",
+                    if ours == fom { "equal" } else { "DIFFER" }
+                );
+            }
+            self.projections
+                .submit_into(device, &router, &x, &s.logits, &mut work)?;
+            if std::env::var_os("QWEN4_HOST_ROUTE").is_none()
+                && std::env::var_os("QWEN4_MOE_UNFUSED").is_none()
+            {
+                // The chip routes: top-8, weights and the shared gate, then the experts it picked.
+                let logits: qwen4_route::Logits = qwen4_arena::tensor(&s.logits)?;
+                let mut picked: qwen4_route::Picked = qwen4_arena::tensor(&s.picked)?;
+                let mut weights: qwen4_route::PickWeights = qwen4_arena::tensor(&s.pick_weights)?;
+                let mut gate: qwen4_route::SharedGate = qwen4_arena::tensor(&s.shared_gate)?;
+                work.push(qwen4_arena::pending(
+                    launch(
+                        qwen4_route::route,
+                        (
+                            &mut *device,
+                            &self.router,
+                            &logits,
+                            &self.gate_rows[layer],
+                            &x,
+                            &mut picked,
+                            &mut weights,
+                            &mut gate,
+                        ),
+                    )
+                    .submit(),
+                ));
+                if std::env::var_os("QWEN4_LOAD_PROBE").is_some() {
+                    qwen4_arena::finish(device, std::mem::take(&mut work), &[]).await?;
+                    self.projections
+                        .load_probe(device, layer, &s.picked)
+                        .await?;
+                }
+                if let (0, Some(((wc, ws), (hc, hs), (oc, os)))) = (layer, &self.gemv8_probe) {
+                    // BF16 and FP8 GEMVs of layer 0's GDN projections on this MLP row (z's output
+                    // feeds out_proj): relative L2 error and worst gap a pair.
+                    qwen4_arena::finish(device, std::mem::take(&mut work), &[]).await?;
+                    let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+                    let at = format!("{P}.layers.0.linear_attn");
+                    let p = &self.projections;
+                    let compare = |name: &str, a: &[bf16], b: &[bf16]| {
+                        let (mut d2, mut n2, mut worst) = (0.0f64, 0.0f64, 0.0f32);
+                        for (x, y) in a.iter().zip(b) {
+                            let (x, y) = (x.to_f32(), y.to_f32());
+                            d2 += ((x - y) as f64).powi(2);
+                            n2 += (x as f64).powi(2);
+                            worst = worst.max((x - y).abs());
+                        }
+                        eprintln!(
+                            "qwen4 gemv8 check {name}: relative error {:.4e}, worst {worst}",
+                            (d2 / n2).sqrt()
+                        );
+                    };
+                    let w = p.wide(&format!("{at}.in_proj_qkv"))?;
+                    let a = launch(qwen4_gemv::gemv_wide, (&mut *device, w, &x))
+                        .await
+                        .map_err(other)?;
+                    let b = launch(qwen4_gemv8::wide8, (&mut *device, wc, ws, &x))
+                        .await
+                        .map_err(other)?;
+                    let (a, b) = (
+                        qwen4_project::download(device, a).await?,
+                        qwen4_project::download(device, b).await?,
+                    );
+                    compare("qkv", &a, &b);
+                    let w = p.half(&format!("{at}.in_proj_z"))?;
+                    let z = launch(qwen4_gemv::gemv_to_half, (&mut *device, w, &x))
+                        .await
+                        .map_err(other)?;
+                    let b = launch(qwen4_gemv8::half8, (&mut *device, hc, hs, &x))
+                        .await
+                        .map_err(other)?;
+                    let w = p.from_half(&format!("{at}.out_proj"))?;
+                    let c = launch(qwen4_gemv::gemv_from_half, (&mut *device, w, &z))
+                        .await
+                        .map_err(other)?;
+                    let d = launch(qwen4_gemv8::from_half8, (&mut *device, oc, os, &z))
+                        .await
+                        .map_err(other)?;
+                    let (z, b) = (
+                        qwen4_project::download(device, z).await?,
+                        qwen4_project::download(device, b).await?,
+                    );
+                    compare("z", &z, &b);
+                    let (c, d) = (
+                        qwen4_project::download(device, c).await?,
+                        qwen4_project::download(device, d).await?,
+                    );
+                    compare("out", &c, &d);
+                }
+                if std::env::var_os("QWEN4_OP_PROBE").is_some() && layer == 0 {
+                    // Device cost of N dependent tiny passes / small DMAs (read in the trace).
+                    qwen4_arena::finish(device, std::mem::take(&mut work), &[]).await?;
+                    let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+                    let mut out: Row<Hidden> = HbmTensor::alloc(device).map_err(other)?;
+                    for _ in 0..3 {
+                        launch(super::qwen4_hc::probe_vec10, (&mut *device, &x, &mut out))
+                            .await
+                            .map_err(other)?;
+                        launch(super::qwen4_hc::probe_vec40, (&mut *device, &x, &mut out))
+                            .await
+                            .map_err(other)?;
+                        launch(super::qwen4_hc::probe_dma10, (&mut *device, &x, &mut out))
+                            .await
+                            .map_err(other)?;
+                        launch(super::qwen4_hc::probe_dma40, (&mut *device, &x, &mut out))
+                            .await
+                            .map_err(other)?;
+                    }
+                }
+                if std::env::var_os("QWEN4_ROUTER_CHECK").is_some() {
+                    // fom's `dense` and `qwen4_gemv::router` on this row: differing logits, and
+                    // whether the top 8 (the picked experts) agree as a set.
+                    qwen4_arena::finish(device, std::mem::take(&mut work), &[]).await?;
+                    let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+                    let (w, _, _) = self.projections.moe_parts(layer)?;
+                    let a = launch(qwen4_project::dense, (&mut *device, w, &x))
+                        .await
+                        .map_err(other)?;
+                    let b = launch(qwen4_gemv::router, (&mut *device, w, &x))
+                        .await
+                        .map_err(other)?;
+                    let a = from_bf16(&qwen4_project::download(device, a).await?);
+                    // `route` on these logits against `route_dm` (router and routing in one).
+                    use qwen4_route::{Picks, Single};
+                    let logits: qwen4_route::Logits = unsafe { b.reshape() };
+                    let mut runs = Vec::new();
+                    for dm in [false, true] {
+                        let mut p: qwen4_route::Picked = HbmTensor::alloc(device).map_err(other)?;
+                        let mut wt: qwen4_route::PickWeights =
+                            HbmTensor::alloc(device).map_err(other)?;
+                        let mut g: qwen4_route::SharedGate =
+                            HbmTensor::alloc(device).map_err(other)?;
+                        let gw = &self.gate_rows[layer];
+                        if dm {
+                            launch(
+                                qwen4_route::route_dm,
+                                (
+                                    &mut *device,
+                                    &self.router,
+                                    w,
+                                    gw,
+                                    &x,
+                                    &mut p,
+                                    &mut wt,
+                                    &mut g,
+                                ),
+                            )
+                            .await
+                            .map_err(other)?;
+                        } else {
+                            launch(
+                                qwen4_route::route,
+                                (
+                                    &mut *device,
+                                    &self.router,
+                                    &logits,
+                                    gw,
+                                    &x,
+                                    &mut p,
+                                    &mut wt,
+                                    &mut g,
+                                ),
+                            )
+                            .await
+                            .map_err(other)?;
+                        }
+                        let p = p
+                            .to_host::<m![Single, Picks, 1 # 2]>(&mut device.pdma)
+                            .await
+                            .map_err(other)?
+                            .into_vec();
+                        let wt = wt
+                            .to_host::<m![Picks, 1 # 8]>(&mut device.pdma)
+                            .await
+                            .map_err(other)?
+                            .into_vec();
+                        let g = g
+                            .to_host::<m![1 # 4]>(&mut device.pdma)
+                            .await
+                            .map_err(other)?
+                            .into_vec();
+                        runs.push((
+                            p,
+                            wt.iter().map(|v| v.to_bits()).collect::<Vec<u32>>(),
+                            g.iter().map(|v| v.to_bits()).collect::<Vec<u16>>(),
+                        ));
+                    }
+                    eprintln!(
+                        "qwen4 route_dm check layer {layer}: picks {} weights {} gate {}",
+                        if runs[0].0 == runs[1].0 {
+                            "same"
+                        } else {
+                            "DIFFER"
+                        },
+                        if runs[0].1 == runs[1].1 {
+                            "same"
+                        } else {
+                            "DIFFER"
+                        },
+                        if runs[0].2 == runs[1].2 {
+                            "same"
+                        } else {
+                            "DIFFER"
+                        },
+                    );
+                    let b = launch(qwen4_gemv::router, (&mut *device, w, &x))
+                        .await
+                        .map_err(other)?;
+                    let b = from_bf16(&qwen4_project::download(device, b).await?);
+                    let top = |v: &[f32]| {
+                        let mut i: Vec<usize> = (0..v.len()).collect();
+                        i.sort_by(|&p, &q| v[q].total_cmp(&v[p]).then(p.cmp(&q)));
+                        let mut t = i[..8].to_vec();
+                        t.sort();
+                        t
+                    };
+                    let differ = a.iter().zip(&b).filter(|(p, q)| p != q).count();
+                    let worst = a
+                        .iter()
+                        .zip(&b)
+                        .map(|(p, q)| (p - q).abs())
+                        .fold(0.0f32, f32::max);
+                    eprintln!(
+                        "qwen4 router check layer {layer}: {differ} of 256 differ, worst {worst}, top8 {}",
+                        if top(&a) == top(&b) { "same" } else { "DIFFER" }
+                    );
+                }
+                if std::env::var_os("QWEN4_SHARED_CHECK").is_some() {
+                    qwen4_arena::finish(device, std::mem::take(&mut work), &[]).await?;
+                    let (count, ulps, first) =
+                        self.projections.shared_compare(device, layer, &x).await?;
+                    eprintln!(
+                        "qwen4 shared check layer {layer}: {count} of 2048 differ, max {ulps} ulp, first {first:?}"
+                    );
+                }
+                if std::env::var_os("QWEN4_ROWS8_CHECK").is_some() {
+                    qwen4_arena::finish(device, std::mem::take(&mut work), &[]).await?;
+                    let [(count, first), (terms, tfirst)] = self
+                        .projections
+                        .rows8_check(device, layer, &x, &s.picked, &s.pick_weights)
+                        .await?;
+                    eprintln!(
+                        "qwen4 rows8 check layer {layer}: {count} of 8192 differ, first {first:?}; terms {terms} of 16384 differ, first {tfirst:?}"
+                    );
+                }
+                if std::env::var_os("QWEN4_BANK_CHECK").is_some() {
+                    qwen4_arena::finish(device, std::mem::take(&mut work), &[]).await?;
+                    let (count, first) = self
+                        .projections
+                        .bank_check(device, layer, &x, &s.picked)
+                        .await?;
+                    eprintln!(
+                        "qwen4 bank check layer {layer}: {count} of 1024 differ, first {first:?}"
+                    );
+                    self.projections
+                        .shared_submit(device, layer, &x, &s.shared, &mut work)?;
+                    qwen4_arena::finish(device, std::mem::take(&mut work), &[]).await?;
+                    let [first, out] = self
+                        .projections
+                        .bank_compare(
+                            device,
+                            layer,
+                            &x,
+                            (&s.picked, &s.pick_weights),
+                            (&s.shared, &s.shared_gate),
+                        )
+                        .await?;
+                    eprintln!("qwen4 bank compare layer {layer}: partial {first:?} out {out:?}");
+                }
+                if std::env::var_os("QWEN4_ROUTE_CHECK").is_some() {
+                    let read = qwen4_arena::finish(
+                        device,
+                        std::mem::take(&mut work),
+                        &[
+                            &s.hc.x,
+                            &s.logits,
+                            &s.picked,
+                            &s.pick_weights,
+                            &s.shared_gate,
+                        ],
+                    )
+                    .await?;
+                    let (experts, weights) =
+                        self.route(layer, &from_bf16(&read[0]), &from_bf16(&read[1]));
+                    let word = |row: &[bf16], i: usize| {
+                        (row[2 * i].to_bits() as u32) | ((row[2 * i + 1].to_bits() as u32) << 16)
+                    };
+                    let picks: Vec<usize> =
+                        (0..8).map(|k| word(&read[2], 2 * k) as usize).collect();
+                    let chip: Vec<f32> = (0..8)
+                        .map(|k| f32::from_bits(word(&read[3], 8 * k)))
+                        .collect();
+                    let mut sorted = picks.clone();
+                    sorted.sort();
+                    let host: Vec<f32> = picks
+                        .iter()
+                        .map(|e| {
+                            experts
+                                .iter()
+                                .position(|x| x == e)
+                                .map_or(f32::NAN, |i| weights[i])
+                        })
+                        .collect();
+                    let worst = chip
+                        .iter()
+                        .zip(&host)
+                        .map(|(a, b)| ((a - b) / b).abs())
+                        .fold(0f32, f32::max);
+                    let gate = read[4][0].to_f32();
+                    if sorted != experts || worst > 1e-2 || gate != weights[8] {
+                        eprintln!(
+                            "qwen4 route check layer {layer}: chip {picks:?} {chip:?} gate {gate}; host {experts:?} {:?}",
+                            weights
+                        );
+                    } else {
+                        eprintln!(
+                            "qwen4 route check layer {layer}: ok, worst relative weight {worst:e}"
+                        );
+                    }
+                }
+                self.projections
+                    .shared_submit(device, layer, &x, &s.shared, &mut work)?;
+                let partial = s.rows.alias(..HIDDEN * 2).map_err(other)?;
+                self.projections.moe_bank_submit(
+                    device,
+                    layer,
+                    &x,
+                    (&s.picked, &s.pick_weights),
+                    (&s.shared, &s.shared_gate),
+                    &partial,
+                    &s.y,
+                    &mut work,
+                )?;
+                self.inject(device, &mut work)?;
+                profile::record("layer.moe_submit", t);
+                continue;
+            }
+            // The shared expert runs while the host routes: submitted after the router, awaited later.
+            let mut ahead = Vec::with_capacity(1);
+            let fused = std::env::var_os("QWEN4_MOE_UNFUSED").is_none();
+            if fused {
+                self.projections
+                    .shared_submit(device, layer, &x, &s.shared, &mut ahead)?;
+            }
+            let rows =
+                qwen4_arena::finish(device, std::mem::take(&mut work), &[&s.hc.x, &s.logits])
+                    .await?;
+            work.extend(ahead);
+            profile::record("layer.router_sync", t);
+            let t = Instant::now();
+            let (x_host, logits) = (from_bf16(&rows[0]), from_bf16(&rows[1]));
+            let (experts, weights) = self.route(layer, &x_host, &logits);
+            let mut on_chip: qwen4_tail::RowWeights = qwen4_arena::tensor(&s.weights)?;
+            let mut padded = to_bf16(&weights);
+            padded.resize(16, bf16::from_bits(0));
+            (HostTensor::<bf16, m![Rows16]>::from_vec(padded)
+                .to_hbm::<m![1], m![Rows16]>(&mut device.pdma))
+            .output(&mut on_chip)
+            .await
+            .map_err(io::Error::other)?;
+            if !fused {
+                self.projections
+                    .experts_submit(device, layer, &experts, &x, &s.rows, &mut work)?;
+                let rows: qwen4_tail::ExpertRows = qwen4_arena::tensor(&s.rows)?;
+                let mut y: Row<Hidden> = qwen4_arena::tensor(&s.y)?;
+                work.push(qwen4_arena::pending(
+                    launch(qwen4_tail::combine, (&mut *device, &rows, &on_chip, &mut y)).submit(),
+                ));
+            } else {
+                let partial = s.rows.alias(..HIDDEN * 2).map_err(other)?;
+                self.projections.moe_submit(
+                    device, layer, &experts, &x, &on_chip, &s.shared, &partial, &s.y, &mut work,
+                )?;
+            }
+            self.inject(device, &mut work)?;
+            profile::record("layer.moe_submit", t);
+        }
+        slot.position += 1;
+        if !keep {
+            qwen4_arena::finish(device, work, &[]).await?;
+            return Ok(None);
+        }
+        self.head_tail(device, work).await
+    }
+
+    /// The final mixer, the LM head and the greedy token of the streams in `scratch.hc`.
+    async fn head_tail(
+        &self,
+        device: &mut Device,
+        mut work: Vec<qwen4_arena::Pending>,
+    ) -> io::Result<Option<i32>> {
+        let t = Instant::now();
+        let s = &self.scratch;
+        self.hyper.submit_resident(
+            device,
+            &format!("{P}.hyper_connection_mixer"),
+            &s.hc,
+            &mut work,
+        )?;
+        let x: Row<Hidden> = qwen4_arena::tensor(&s.hc.x)?;
+        let head = s.lm.alias(..VOCABULARY * 2).map_err(other)?;
+        if let Some((codes, scales, fill)) = &self.head8 {
+            let mut logits: Row<qwen4_project::Padded> = qwen4_arena::tensor(&s.lm)?;
+            work.push(qwen4_arena::pending(
+                launch(
+                    qwen4_head8::lm_head8,
+                    (&mut *device, codes, scales, &x, &mut logits, fill),
+                )
+                .submit(),
+            ));
+        } else if let Some((weight, fill)) = &self.head {
+            let mut logits: Row<qwen4_project::Padded> = qwen4_arena::tensor(&s.lm)?;
+            work.push(qwen4_arena::pending(
+                launch(
+                    qwen4_gemv::lm_head,
+                    (&mut *device, weight, &x, &mut logits, fill),
+                )
+                .submit(),
+            ));
+        } else {
+            self.projections
+                .submit_into(device, "lm_head", &x, &head, &mut work)?;
+        }
+        if (self.head.is_some() || self.head8.is_some())
+            && std::env::var_os("QWEN4_HEAD_CHECK").is_some()
+        {
+            // Ours against fom's `dense` on the same row: differing logits, worst gap, argmaxes.
+            let ours = qwen4_arena::finish(device, std::mem::take(&mut work), &[&head]).await?;
+            self.projections
+                .submit_into(device, "lm_head", &x, &head, &mut work)?;
+            let fom = qwen4_arena::finish(device, std::mem::take(&mut work), &[&head]).await?;
+            let (a, b) = (from_bf16(&ours[0]), from_bf16(&fom[0]));
+            let differ = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+            let worst = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            let top =
+                |v: &[f32]| (0..v.len()).fold(0, |best, i| if v[i] > v[best] { i } else { best });
+            eprintln!(
+                "qwen4 head check: {differ} of {} differ, worst {worst}, argmax ours {} fom {}",
+                a.len(),
+                top(&a),
+                top(&b)
+            );
+        }
+        if std::env::var_os("QWEN4_HOST_ARGMAX").is_none() {
+            let logits: Row<qwen4_project::Padded> = qwen4_arena::tensor(&s.lm)?;
+            let mut token: qwen4_project::Token = qwen4_arena::tensor(&s.token)?;
+            work.push(qwen4_arena::pending(
+                launch(
+                    qwen4_project::greedy,
+                    (&mut *device, &self.greedy, &logits, &mut token),
+                )
+                .submit(),
+            ));
+            let rows = qwen4_arena::finish(device, work, &[&s.token]).await?;
+            profile::record("head", t);
+            let bits = |i: usize| rows[0][i].to_bits() as u32;
+            return Ok(Some((bits(0) | bits(1) << 16) as i32));
+        }
+        let rows = qwen4_arena::finish(device, work, &[&head]).await?;
+        let logits = from_bf16(&rows[0]);
+        profile::record("head", t);
+        let mut best = 0;
+        for (at, &v) in logits.iter().enumerate() {
+            if v > logits[best] {
+                best = at;
+            }
+        }
+        Ok(Some(best as i32))
+    }
+}
+
+/// fom's gates and dense projections in the mixer kernels (QWEN4_EXACT_MIXER), a bisection aid.
+fn exact_mixer() -> bool {
+    std::env::var_os("QWEN4_EXACT_MIXER").is_some()
+}
+
+/// Each layer as four or five launches (`qwen4_fused`), unless QWEN4_UNFUSED, a fallback path or
+/// a check needs the separate kernels and their scratch rows.
+fn fused() -> bool {
+    let set = |k: &str| std::env::var_os(k).is_some();
+    ![
+        "QWEN4_UNFUSED",
+        "QWEN4_HOST_ROUTE",
+        "QWEN4_CHAIN_ATTN",
+        "QWEN4_HOST_ATTN",
+        "QWEN4_HOST_NORM",
+        "QWEN4_FOM_DENSE",
+        "QWEN4_MOE_UNFUSED",
+        "QWEN4_FOM_BANK",
+        "QWEN4_FOM_MIX",
+        "QWEN4_MIX_CHECK",
+        "QWEN4_NORM_CHECK",
+        "QWEN4_BANK_CHECK",
+        "QWEN4_ROWS8_CHECK",
+        "QWEN4_SHARED_CHECK",
+        "QWEN4_GEMV8_CHECK",
+        "QWEN4_ROUTER_CHECK",
+        "QWEN4_OP_PROBE",
+        "QWEN4_ROUTE_CHECK",
+        "QWEN4_LOAD_PROBE",
+    ]
+    .iter()
+    .any(|k| set(k))
+}
+
+impl Decoder for Qwen4 {
+    const OUTPUT: Output = Output::Tokens;
+    type Output = Rows<i32, m![1]>;
+    type Layers = Vec<HbmBuffer>;
+    type Adapter = Infallible;
+
+    fn limits(&self, _: Tiling) -> Limits {
+        Limits {
+            window: qwen4_attn::POSITIONS,
+            rows: Calls::SIZE,
+            prompt_slots: None,
+            cache: cache(),
+            adapters: 0,
+        }
+    }
+
+    fn layers(storage: &[HbmBuffer]) -> io::Result<Self::Layers> {
+        (storage.iter())
+            .map(|layer| layer.alias(..).map_err(io::Error::other))
+            .collect()
+    }
+
+    fn call(
+        &self,
+        device: &mut Device,
+        _: &mut Self::Layers,
+        batch: Batch<'_, Self::Adapter>,
+        _: Tiling,
+    ) -> impl Future<Output = io::Result<Self::Output>> + Send {
+        let kept = batch.kept().to_vec();
+        let sequences = batch.sequences().to_vec();
+        async move {
+            let mut tokens_out = vec![0i32; Calls::SIZE];
+            let mut slots = self.slots.lock().await;
+            for sequence in &sequences {
+                let key = (sequence.blocks.get(1).and_then(|ids| ids.first()).copied())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "a request holds a delta-net block",
+                        )
+                    })?;
+                let mut bytes = vec![0u8; sequence.tokens.len() * 4];
+                (sequence.tokens.buffer().slice(0, ..).map_err(other)?)
+                    .to_host(&mut device.pdma)
+                    .output(&mut bytes)
+                    .await
+                    .map_err(other)?;
+                let tokens: Vec<i64> = (bytes.chunks_exact(4))
+                    .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64)
+                    .collect();
+                slots.clock += 1;
+                let clock = slots.clock;
+                let found = slots.slots.iter().position(|slot| slot.key == Some(key));
+                let at = match (found, sequence.cached) {
+                    (Some(at), _) => at,
+                    (None, 0) => (0..SLOTS)
+                        .min_by_key(|&at| (slots.slots[at].key.is_some(), slots.slots[at].used))
+                        .expect("slots"),
+                    (None, _) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "a continued sequence has no slot",
+                        ));
+                    }
+                };
+                let slot = &mut slots.slots[at];
+                slot.key = Some(key);
+                slot.used = clock;
+                if sequence.cached == 0 {
+                    self.clear(device, slot).await?;
+                }
+                if slot.position != sequence.cached {
+                    return Err(io::Error::other(format!(
+                        "sequence holds {} positions, the request {}",
+                        slot.position, sequence.cached
+                    )));
+                }
+                let mut i = 0;
+                while i < tokens.len() {
+                    let row = sequence.rows.start + i;
+                    // QWEN4_PREFILL_BATCH=K: up to K chunks of 128 at once, the MoE half over
+                    // all of them, when no row but the last is kept.
+                    let batch: usize = std::env::var("QWEN4_PREFILL_BATCH")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let n = ((tokens.len() - i) / 128)
+                        .min(batch)
+                        .min(qwen4_attn::POSITIONS.saturating_sub(slot.position) / 128);
+                    if n >= 2 && (0..n * 128 - 1).all(|j| !kept.contains(&(row + j))) {
+                        let place = kept.iter().position(|&k| k == row + n * 128 - 1);
+                        let next = self
+                            .prefill_batch(device, slot, &tokens[i..i + n * 128], place.is_some())
+                            .await?;
+                        if let Some(next) = next {
+                            tokens_out[place.expect("kept")] = next;
+                        }
+                        i += n * 128;
+                        continue;
+                    }
+                    // QWEN4_PREFILL: 128 prompt tokens at once when no row but the last is kept.
+                    if std::env::var_os("QWEN4_PREFILL").is_some()
+                        && i + 128 <= tokens.len()
+                        && slot.position + 128 <= qwen4_attn::POSITIONS
+                        && (0..127).all(|j| !kept.contains(&(row + j)))
+                    {
+                        let place = kept.iter().position(|&k| k == row + 127);
+                        let next = self
+                            .prefill_chunk(device, slot, &tokens[i..i + 128], place.is_some())
+                            .await?;
+                        if let Some(next) = next {
+                            tokens_out[place.expect("kept")] = next;
+                        }
+                        i += 128;
+                        continue;
+                    }
+                    let place = kept.iter().position(|&k| k == row);
+                    if let Some(next) = self.step(device, slot, tokens[i], place.is_some()).await? {
+                        tokens_out[place.expect("kept")] = next;
+                    }
+                    i += 1;
+                }
+            }
+            drop(slots);
+            let out: HbmTensor<i32, m![1], m![Calls]> = put(device, tokens_out).await?;
+            Rows::new(&out.into_buffer(), 0..kept.len())
+        }
+    }
+}

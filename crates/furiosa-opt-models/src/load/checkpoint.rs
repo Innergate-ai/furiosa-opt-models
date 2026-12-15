@@ -57,6 +57,22 @@ pub(super) struct Stored {
     bytes: Option<(Bytes, Range<usize>)>,
 }
 
+/// A tensor held past its checkpoint: dtype, shape and little-endian bytes.
+#[derive(Clone)]
+pub struct Held {
+    pub dtype: Dtype,
+    pub shape: Vec<usize>,
+    bytes: Bytes,
+    range: Range<usize>,
+}
+
+impl Held {
+    /// The tensor's bytes.
+    pub fn bytes(&self) -> &[u8] {
+        &(*self.bytes).as_ref()[self.range.clone()]
+    }
+}
+
 /// The bytes a stored tensor's range indexes: a mapped file or a buffer.
 type Bytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
@@ -193,6 +209,19 @@ impl Checkpoint {
     /// Tensor `name`'s header entry, its dtype and shape, read without its values.
     pub(crate) fn header(&self, name: &str) -> Option<(Dtype, &[usize])> {
         (self.tensors.get(name)).map(|stored| (stored.dtype, stored.shape.as_slice()))
+    }
+
+    /// Tensor `name`'s dtype, shape and bytes, held past the checkpoint (the mapping stays open):
+    /// what a model reads rows of on the host as it runs.
+    pub fn hold(&self, name: &str) -> Option<Held> {
+        let stored = self.tensors.get(name)?;
+        let (bytes, range) = stored.bytes.clone()?;
+        Some(Held {
+            dtype: stored.dtype,
+            shape: stored.shape.clone(),
+            bytes,
+            range,
+        })
     }
 
     /// The names of every tensor, in order.

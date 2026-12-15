@@ -98,3 +98,74 @@ class Bamba(torch.nn.Module, HasInnerState, IsHybrid, SupportsMambaPrefixCaching
     @override
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
         return MambaStateCopyFuncCalculator.mamba2_state_copy_func()
+
+
+class GatedDelta(BaseModel):
+    """The delta-net layout of a Qwen4 MoE text config: what vLLM sizes a layer's state by."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="ignore")
+
+    model_type: Literal["qwen4_moe_text"]
+    linear_num_key_heads: int
+    linear_num_value_heads: int
+    linear_key_head_dim: int
+    linear_value_head_dim: int
+    linear_conv_kernel_dim: int
+
+    def shape(self, ranks: int) -> tuple[tuple[int, ...], tuple[int, int, int]]:
+        """The convolution and recurrence state shapes of one of `ranks` tensor-parallel ranks."""
+        return MambaStateShapeCalculator.gated_delta_net_state_shape(
+            ranks,
+            self.linear_num_key_heads,
+            self.linear_num_value_heads,
+            self.linear_key_head_dim,
+            self.linear_value_head_dim,
+            self.linear_conv_kernel_dim,
+        )
+
+
+@final
+class Qwen4Moe(torch.nn.Module, HasInnerState, IsHybrid):
+    """vLLM's model class of a Qwen4 MoE checkpoint (gated delta-net layers between attention
+    layers): it gives vLLM the delta-net state layout; the engine runs the model."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        raise RuntimeError("this architecture requires the furiosa-opt-vllm model runner")
+
+    @override
+    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        raise RuntimeError("this architecture requires the furiosa-opt-vllm model runner")
+
+    def embed_input_ids(self, _input_ids: torch.Tensor) -> torch.Tensor:
+        raise RuntimeError("this architecture requires the furiosa-opt-vllm model runner")
+
+    def compute_logits(self, _hidden_states: torch.Tensor) -> torch.Tensor:
+        raise RuntimeError("this architecture requires the furiosa-opt-vllm model runner")
+
+    @classmethod
+    @override
+    def get_mamba_state_shape_from_config(
+        cls,
+        vllm_config: VllmConfig,
+    ) -> tuple[tuple[int, ...], tuple[int, int, int]]:
+        config = GatedDelta.model_validate(vllm_config.model_config.hf_text_config.to_dict())
+        return config.shape(vllm_config.parallel_config.tensor_parallel_size)
+
+    @classmethod
+    def get_mamba_state_dtype_from_config(
+        cls,
+        vllm_config: VllmConfig,
+    ) -> tuple[torch.dtype, torch.dtype]:
+        cache = vllm_config.cache_config
+        if any(
+            dtype not in ("auto", "float32")
+            for dtype in (cache.mamba_cache_dtype, cache.mamba_ssm_cache_dtype)
+        ):
+            raise ValueError("recurrent models require float32 state")
+        return torch.float32, torch.float32
+
+    @classmethod
+    @override
+    def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
+        return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()

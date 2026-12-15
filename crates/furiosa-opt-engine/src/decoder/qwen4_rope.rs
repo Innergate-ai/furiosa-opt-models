@@ -1,0 +1,268 @@
+//! Qwen4 attention's per-token prologue on the chip (innergate, 2026-12-12): the query and key
+//! heads' RMS norm `bf16(x / rms(x) * (1 + w))`, their rotary embedding over the first 64 of 256
+//! dimensions, `bf16(bf16(h * cos) -+ bf16(h' * sin))` with `h'` the value 32 dimensions away, the
+//! query scaled by 1/16 into the attention's FP32 query, the key and the value into the cache.
+//!
+//! A head lies in one slice, its 256 values in order; the rotary halves are 32-value tiles of it.
+//! The position's cos and sin (BF16 values in FP32, one row of 32 a head) and the causal bias come
+//! from one host write a token, which every attention layer reads.
+
+use super::qwen4_attn::{Query, Row as KvRow};
+use furiosa_opt_std::prelude::*;
+
+axes![Qh = 16, Kh = 2, Hd = 256, Rot = 32, Qg = 2];
+
+type Chip = m![1];
+type Cl = m![1 # 2];
+type Slices<H> = m![H # 256];
+type Heads<D, H> = DmTensor<D, Chip, Cl, Slices<H>, m![Hd]>;
+type Chunk<D, H> = DmTensor<D, Chip, Cl, Slices<H>, m![Hd % 32]>;
+type PerHead<H> = DmTensor<f32, Chip, Cl, Slices<H>, m![1 # 8]>;
+
+/// The query projection's rows: per head 256 query values, then 256 gate values.
+pub type QRows = HbmTensor<bf16, Chip, m![Qh, Qg, Hd]>;
+/// The key projection's rows.
+pub type KRows = HbmTensor<bf16, Chip, m![Kh, Hd]>;
+/// A norm's `1 + w` for every head, FP32.
+pub type NormRows<H> = HbmTensor<f32, Chip, m![H, Hd]>;
+/// The position's cos or sin for every head, FP32.
+pub type Angles<H> = HbmTensor<f32, Chip, m![H, Rot]>;
+
+const EPS: f32 = 1e-6;
+
+/// `bf16(x / sqrt(mean(x^2) + eps) * w1)` of each head.
+fn norm<H: AxisName>(device: &mut Device, x: &Heads<bf16, H>, w1: &NormRows<H>) -> Heads<bf16, H> {
+    let squares: PerHead<H> = device
+        .main
+        .begin(x.view())
+        .fetch::<m![Hd / 8], m![Hd % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hd / 8], m![Hd % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hd / 4], m![Hd % 4]>()
+        .vector_stash()
+        .vector_fp_binary_with_mode(
+            FpBinaryOp::MulF(FpMulAlu::Mul0),
+            BinaryArgMode::Mode10,
+            Stash,
+        )
+        .vector_intra_slice_reduce::<Hd, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+    let root: PerHead<H> = device
+        .main
+        .begin(squares.view())
+        .fetch::<m![1], m![1 # 8]>()
+        .collect::<m![1], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.003_906_25)
+        .vector_fp_binary(FpBinaryOp::AddF, EPS)
+        .vector_fp_unary(FpUnaryOp::Sqrt)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+    let root: VrfTensor<f32, Chip, Cl, Slices<H>, m![1 # 8]> = device
+        .sub
+        .begin(root.view())
+        .fetch::<m![1], m![1 # 8]>()
+        .collect::<m![1], m![1 # 8]>()
+        .to_vrf();
+    // `1 / root`, as the host scales by the reciprocal: ones (0 x + 1) divided by it.
+    let scale: PerHead<H> = device
+        .main
+        .begin(squares.view())
+        .fetch::<m![1], m![1 # 8]>()
+        .collect::<m![1], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0)
+        .vector_fp_binary(FpBinaryOp::AddF, 1.0)
+        .vector_fp_div(&root)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+    let scale: VrfTensor<f32, Chip, Cl, Slices<H>, m![1 # 8]> = device
+        .sub
+        .begin(scale.view())
+        .fetch::<m![1], m![1 # 8]>()
+        .collect::<m![1], m![1 # 8]>()
+        .to_vrf();
+    let w1: Heads<f32, H> = w1.to_dm(&mut device.tdma);
+    let w1: VrfTensor<f32, Chip, Cl, Slices<H>, m![Hd]> = device
+        .sub
+        .begin(w1.view())
+        .fetch::<m![Hd / 8], m![Hd % 8]>()
+        .collect::<m![Hd / 8], m![Hd % 8]>()
+        .to_vrf();
+    device
+        .main
+        .begin(x.view())
+        .fetch::<m![Hd / 8], m![Hd % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hd / 8], m![Hd % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hd / 4], m![Hd % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &scale)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &w1)
+        .vector_widen_concat::<m![Hd / 8], m![Hd % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Hd % 8 # 16]>()
+        .commit_trim::<m![Hd % 8]>()
+        .commit()
+}
+
+/// An angle table of each head's slice in VRF, as the rotary tiles' operand.
+fn angles<H: AxisName>(
+    device: &mut Device,
+    table: &Angles<H>,
+) -> VrfTensor<f32, Chip, Cl, Slices<H>, m![Hd % 32]> {
+    let table: DmTensor<f32, Chip, Cl, Slices<H>, m![Rot]> = table.to_dm(&mut device.tdma);
+    // SAFETY: a row of 32 angles is the 32 values of a rotary tile, in order.
+    let table: Chunk<f32, H> = unsafe { table.reshape() };
+    device
+        .sub
+        .begin(table.view())
+        .fetch::<m![Hd % 32 / 8], m![Hd % 8]>()
+        .collect::<m![Hd % 32 / 8], m![Hd % 8]>()
+        .to_vrf()
+}
+
+/// `bf16(tile j of h * angle)`.
+fn product<H: AxisName>(
+    device: &mut Device,
+    h: &Heads<bf16, H>,
+    j: usize,
+    angle: &VrfTensor<f32, Chip, Cl, Slices<H>, m![Hd % 32]>,
+) -> Chunk<bf16, H> {
+    device
+        .main
+        .begin(h.view().tile::<m![Hd / 32], 1, m![Hd % 32 # 256]>(j))
+        .fetch::<m![Hd % 32 / 8], m![Hd % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hd % 32 / 8], m![Hd % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hd % 32 / 4], m![Hd % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), angle)
+        .vector_widen_concat::<m![Hd % 32 / 8], m![Hd % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Hd % 8 # 16]>()
+        .commit_trim::<m![Hd % 8]>()
+        .commit()
+}
+
+/// `bf16(a + b)` (`bf16(a - b)` if `subtract`) into tile `j` of `out`.
+fn combine<H: AxisName>(
+    device: &mut Device,
+    a: &Chunk<bf16, H>,
+    b: &Chunk<bf16, H>,
+    subtract: bool,
+    out: &mut Heads<bf16, H>,
+    j: usize,
+) {
+    let b: VrfTensor<f32, Chip, Cl, Slices<H>, m![Hd % 32]> = device
+        .sub
+        .begin(b.view())
+        .fetch::<m![Hd % 32 / 8], m![Hd % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hd % 32 / 8], m![Hd % 8]>()
+        .to_vrf();
+    let op = if subtract {
+        FpBinaryOp::SubF
+    } else {
+        FpBinaryOp::AddF
+    };
+    device
+        .main
+        .begin(a.view())
+        .fetch::<m![Hd % 32 / 8], m![Hd % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hd % 32 / 8], m![Hd % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hd % 32 / 4], m![Hd % 4]>()
+        .vector_fp_binary(op, &b)
+        .vector_widen_concat::<m![Hd % 32 / 8], m![Hd % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Hd % 8 # 16]>()
+        .commit_trim::<m![Hd % 8]>()
+        .commit_view(
+            out.view_mut()
+                .tile::<m![Hd / 32], 1, m![Hd % 32 #{!} 256]>(j),
+        );
+}
+
+/// The normalized heads of `x` rotated by `cos` / `sin` over their first 64 dimensions.
+fn norm_rotate<H: AxisName>(
+    device: &mut Device,
+    x: &Heads<bf16, H>,
+    w1: &NormRows<H>,
+    cos: &Angles<H>,
+    sin: &Angles<H>,
+) -> Heads<bf16, H> {
+    let mut h = norm(device, x, w1);
+    let (cos, sin) = (angles(device, cos), angles(device, sin));
+    let a = product(device, &h, 0, &cos);
+    let b = product(device, &h, 1, &sin);
+    let c = product(device, &h, 1, &cos);
+    let d = product(device, &h, 0, &sin);
+    combine(device, &a, &b, true, &mut h, 0);
+    combine(device, &c, &d, false, &mut h, 1);
+    h
+}
+
+/// The attention prologue of one row: `query` (FP32, scaled by 1/16), and the key and value rows
+/// written into the cache rows `key` and `value` alias.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn prologue(
+    device: &mut Device,
+    q: &QRows,
+    k: &KRows,
+    v: &KvRow,
+    q_norm: &NormRows<Qh>,
+    k_norm: &NormRows<Kh>,
+    (q_cos, q_sin): (&Angles<Qh>, &Angles<Qh>),
+    (k_cos, k_sin): (&Angles<Kh>, &Angles<Kh>),
+    query: &mut Query,
+    key: &mut KvRow,
+    value: &mut KvRow,
+) {
+    v.view().to_hbm_view(&mut device.tdma, value.view_mut());
+    let qx: Heads<bf16, Qh> = q
+        .view()
+        .tile::<m![Qg], 1, m![Qh, Hd # 512]>(0)
+        .to_dm(&mut device.tdma);
+    let qh = norm_rotate(device, &qx, q_norm, q_cos, q_sin);
+    let scaled: Heads<f32, Qh> = device
+        .main
+        .begin(qh.view())
+        .fetch::<m![Hd / 8], m![Hd % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hd / 8], m![Hd % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hd / 4], m![Hd % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0625)
+        .vector_widen_concat::<m![Hd / 8], m![Hd % 8]>()
+        .vector_final()
+        .commit_trim::<m![Hd % 8]>()
+        .commit();
+    // SAFETY: the query's [2, 8, 256] is the 16 heads in order, head kv * 8 + g.
+    let q16: HbmTensorViewMut<'_, f32, Chip, m![Qh, Hd]> = unsafe { query.view_mut().reshape() };
+    scaled.view().to_hbm_view(&mut device.tdma, q16);
+    let kx: Heads<bf16, Kh> = k.to_dm(&mut device.tdma);
+    let kh = norm_rotate(device, &kx, k_norm, k_cos, k_sin);
+    // SAFETY: the cache row's [2, 256] is the two key heads in order.
+    let k2: HbmTensorViewMut<'_, bf16, Chip, m![Kh, Hd]> = unsafe { key.view_mut().reshape() };
+    kh.view().to_hbm_view(&mut device.tdma, k2);
+}

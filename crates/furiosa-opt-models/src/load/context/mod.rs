@@ -24,7 +24,21 @@ pub struct Context<'d> {
     strict: Option<Strict>,
     rules: Vec<Rule>,
     stack: Option<Stack>,
+    arena: Option<Arena>,
 }
+
+/// Large backings that new leaves take aliased ranges of, so that a checkpoint of many small
+/// tensors makes few device allocations: the runtime's allocator walks every live allocation on
+/// each new one, which a load of tens of thousands of leaves makes slow for every later launch.
+struct Arena {
+    chunk: usize,
+    backing: Option<HbmBuffer>,
+    size: usize,
+    used: usize,
+}
+
+/// Where an arena starts each leaf: the runtime's DRAM allocation alignment.
+const ARENA_ALIGNMENT: usize = 512;
 
 /// The layers a traversal reads at once: each HBM leaf fills its layer of one backing, by tree path.
 struct Stack {
@@ -66,7 +80,27 @@ impl<'d> Context<'d> {
             strict: None,
             rules: Vec::new(),
             stack: None,
+            arena: None,
         }
+    }
+
+    /// Places every later new leaf outside a stack in backings of at least `chunk` bytes per chip,
+    /// one range each (innergate: Qwen4 loads ~60k leaves).
+    pub fn arena(&mut self, chunk: usize) {
+        self.arena = Some(Arena {
+            chunk,
+            backing: None,
+            size: 0,
+            used: 0,
+        });
+    }
+
+    /// The arena's current backing, another owner of its bytes, and the bytes of it taken so far
+    /// (innergate: leaves loaded in order into one backing lie at known offsets of it).
+    pub fn arena_place(&self) -> Option<(HbmBuffer, usize)> {
+        let arena = self.arena.as_ref()?;
+        let backing = arena.backing.as_ref()?;
+        Some((backing.alias(..).ok()?, arena.used))
     }
 
     /// The checkpoint name of the current position.
@@ -367,6 +401,26 @@ impl<'d> Context<'d> {
         let device = self.device.as_deref_mut();
         let device = device.expect("an HBM leaf loads through a context with a device");
         let Some(stack) = &mut self.stack else {
+            if let Some(arena) = &mut self.arena {
+                let bytes = HbmTensor::<D, C, S>::size() / C::SIZE;
+                let len = bytes.next_multiple_of(ARENA_ALIGNMENT);
+                if arena.backing.is_none() || arena.used + len > arena.size {
+                    let size = arena.chunk.max(len);
+                    arena.backing = Some(HbmBuffer::alloc(device, size).map_err(failed)?);
+                    arena.size = size;
+                    arena.used = 0;
+                }
+                let at = arena.used;
+                arena.used += len;
+                let backing = arena.backing.as_ref().expect("allocated above");
+                let mut leaf: HbmTensor<D, C, S> = backing
+                    .alias(at..at + bytes)
+                    .and_then(HbmTensor::try_from)
+                    .map_err(failed)?;
+                let write = host.to_hbm::<C, S>(&mut device.pdma).output(&mut leaf).into_future();
+                futures_executor::block_on(task::unconstrained(write)).map_err(failed)?;
+                return Ok(leaf);
+            }
             let upload = host.to_hbm::<C, S>(&mut device.pdma).into_future();
             return futures_executor::block_on(task::unconstrained(upload)).map_err(failed);
         };

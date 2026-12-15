@@ -524,3 +524,5 @@ mod tests {
 }
 
 mod block;
+/// innergate: the one-row block projection in parts (quantize once, outputs left in DM).
+pub use block::{ActivationScales, InputRow, Loaded, ProjectedRow, QuantizedRow};

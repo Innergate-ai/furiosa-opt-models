@@ -1,0 +1,449 @@
+//! The Qwen4 MoE class a load of a Qwen4 MoE checkpoint returns, a `Decoder`:
+//! `ForConditionalGeneration`, whose calls return the greedy token of each kept row (text only).
+
+use super::super::tensor::Device;
+use super::super::{Context, Error, Shared};
+use super::{Checkpoint, Constructor, Decoder};
+use furiosa_opt_engine as engine;
+use furiosa_opt_std::prelude::bf16;
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyModule};
+use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
+use std::sync::PoisonError;
+
+/// Adds the Qwen4 MoE class to `module`.
+pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<ForConditionalGeneration>()?;
+    module.add_class::<Projections>()?;
+    module.add_class::<HyperConnections>()?;
+    module.add_class::<GatedDelta>()?;
+    module.add_class::<FullAttention>()?;
+    module.add_function(pyo3::wrap_pyfunction!(bench_transfers, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(trace_start, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(tail_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(gemv_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(mix_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(route_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(trace_stop, module)?)?;
+    Ok(())
+}
+
+/// The Qwen4 MoE classes by name, each as the constructor of its objects.
+pub(super) const CLASSES: &[(&str, Constructor)] = &[(
+    "ForConditionalGeneration",
+    Decoder::object::<ForConditionalGeneration>,
+)];
+
+/// HF `Qwen4MoeForConditionalGeneration`'s text model, loaded on a device: the hybrid decoder, then
+/// its greedy vocabulary head.
+#[gen_stub_pyclass]
+#[pyclass(frozen, extends = Decoder, module = "engine.qwen4_moe")]
+#[derive(Default)]
+pub(super) struct ForConditionalGeneration;
+
+/// Qwen4 MoE's weight-heavy projections in the HBM of one device, one BF16 row a call: a host
+/// program runs the rest of the model and calls these (innergate's stepping stone to the full
+/// decoder). Names are checkpoint names without `.weight`, as `names` lists them.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine.qwen4_moe")]
+pub(super) struct Projections {
+    inner: engine::decoder::qwen4_project::Projections,
+    context: Shared,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Projections {
+    /// Every served projection of `checkpoint`, read into the HBM of `device`.
+    #[new]
+    fn new(py: Python<'_>, checkpoint: &Checkpoint, device: &Device) -> Result<Self, Error> {
+        let context = device.0.clone();
+        let inner = py.detach(|| {
+            let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+            engine::decoder::qwen4_project::Projections::load(
+                &mut shared.device,
+                &checkpoint.0,
+                |layer| eprintln!("qwen4 projections: layer {layer} loaded"),
+            )
+        })?;
+        Ok(Self { inner, context })
+    }
+
+    /// The served names.
+    fn names(&self) -> Vec<String> {
+        self.inner.names().map(str::to_owned).collect()
+    }
+
+    /// The input and output widths of `name`, or None.
+    fn shape(&self, name: &str) -> Option<(usize, usize)> {
+        self.inner.shape(name)
+    }
+
+    /// Projection `name` of one row, `row` its BF16 inputs as little-endian bytes; returns the BF16
+    /// outputs as bytes.
+    fn project<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        row: &Bound<'py, PyBytes>,
+    ) -> Result<Bound<'py, PyBytes>, Error> {
+        let row = row.as_bytes();
+        if row.len() % 2 != 0 {
+            return Err(PyValueError::new_err("a BF16 row has an even byte count").into());
+        }
+        let input: Vec<bf16> = (row.chunks_exact(2))
+            .map(|pair| bf16::from_bits(u16::from_le_bytes([pair[0], pair[1]])))
+            .collect();
+        let output = py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            runtime.block_on(self.inner.project(device, name, input))
+        })?;
+        let bytes: Vec<u8> = (output.iter()).flat_map(|value| value.to_bits().to_le_bytes()).collect();
+        Ok(PyBytes::new(py, &bytes))
+    }
+}
+
+/// BF16 values from little-endian bytes.
+fn values(bytes: &[u8]) -> Result<Vec<bf16>, Error> {
+    if bytes.len() % 2 != 0 {
+        return Err(PyValueError::new_err("BF16 values have an even byte count").into());
+    }
+    Ok((bytes.chunks_exact(2))
+        .map(|pair| bf16::from_bits(u16::from_le_bytes([pair[0], pair[1]])))
+        .collect())
+}
+
+/// Little-endian bytes of BF16 values.
+fn bytes<'py>(py: Python<'py>, values: &[bf16]) -> Bound<'py, PyBytes> {
+    let bytes: Vec<u8> = (values.iter()).flat_map(|value| value.to_bits().to_le_bytes()).collect();
+    PyBytes::new(py, &bytes)
+}
+
+/// Qwen4 MoE's hyper-connection mixers in the HBM of one device, one BF16 row (4 x 2048) a call;
+/// the host supplies each mixer's weights (innergate's stepping stone to the full decoder).
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine.qwen4_moe")]
+pub(super) struct HyperConnections {
+    inner: std::sync::Mutex<engine::decoder::qwen4_hc::HyperConnections>,
+    context: Shared,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl HyperConnections {
+    /// No mixers yet, on `device`; `epsilon` is the norms' epsilon.
+    #[new]
+    fn new(py: Python<'_>, device: &Device, epsilon: f32) -> Result<Self, Error> {
+        let context = device.0.clone();
+        let inner = py.detach(|| {
+            let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            runtime.block_on(engine::decoder::qwen4_hc::HyperConnections::new(device, epsilon))
+        })?;
+        Ok(Self { inner: std::sync::Mutex::new(inner), context })
+    }
+
+    /// Adds mixer `name`: `offset` its norm weight (8192), `down` [256, 8192] divided by 4, `up`
+    /// [8192, 256], `inject` [256, 8192] divided by 4 and zero-padded, or None; BF16 bytes.
+    #[pyo3(signature = (name, offset, down, up, inject=None))]
+    fn add(
+        &self,
+        py: Python<'_>,
+        name: String,
+        offset: &Bound<'_, PyBytes>,
+        down: &Bound<'_, PyBytes>,
+        up: &Bound<'_, PyBytes>,
+        inject: Option<&Bound<'_, PyBytes>>,
+    ) -> Result<(), Error> {
+        let offset = values(offset.as_bytes())?;
+        let down = values(down.as_bytes())?;
+        let up = values(up.as_bytes())?;
+        let inject = inject.map(|inject| values(inject.as_bytes())).transpose()?;
+        py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.block_on(inner.add(device, name, offset, down, up, inject))
+        })?;
+        Ok(())
+    }
+
+    /// Mixer `name` of one row (BF16 bytes): the mixed row's bytes and, but for the final mixer,
+    /// the bytes of its 256 gates (the first 4 defined).
+    fn forward<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        row: &Bound<'py, PyBytes>,
+    ) -> Result<(Bound<'py, PyBytes>, Option<Bound<'py, PyBytes>>), Error> {
+        let input = values(row.as_bytes())?;
+        let (mixed, gates) = py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.block_on(inner.forward(device, name, input))
+        })?;
+        Ok((bytes(py, &mixed), gates.map(|gates| bytes(py, &gates))))
+    }
+
+    /// The normalized streams of mixer `name` for one row, as BF16 bytes.
+    fn normed<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        row: &Bound<'py, PyBytes>,
+    ) -> Result<Bound<'py, PyBytes>, Error> {
+        let input = values(row.as_bytes())?;
+        let normed = py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.block_on(inner.normed(device, name, input))
+        })?;
+        Ok(bytes(py, &normed))
+    }
+}
+
+/// F32 values from little-endian bytes.
+fn floats(bytes: &[u8]) -> Result<Vec<f32>, Error> {
+    if bytes.len() % 4 != 0 {
+        return Err(PyValueError::new_err("F32 values take 4 bytes each").into());
+    }
+    Ok((bytes.chunks_exact(4))
+        .map(|four| f32::from_le_bytes([four[0], four[1], four[2], four[3]]))
+        .collect())
+}
+
+fn float_bytes<'py>(py: Python<'py>, values: &[f32]) -> Bound<'py, PyBytes> {
+    let bytes: Vec<u8> = (values.iter()).flat_map(|value| value.to_le_bytes()).collect();
+    PyBytes::new(py, &bytes)
+}
+
+/// One Qwen4 MoE gated delta-net layer on a device, from its projected rows to o (before the gated
+/// norm), with one sequence's state (innergate's stepping stone). Weights are F32 bytes and rows BF16
+/// bytes, in the kernel's layouts.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine.qwen4_moe")]
+pub(super) struct GatedDelta {
+    inner: std::sync::Mutex<(engine::decoder::qwen4_gdn::GdnWeights, engine::decoder::qwen4_gdn::GdnSequence)>,
+    context: Shared,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl GatedDelta {
+    /// The layer: conv taps of q, k ([16, 8, 4, 16]) and v ([16, 2, 16, 4, 8]), gate constants
+    /// ([16, 2, 8]: shift, sign, factor); a fresh sequence.
+    #[new]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        py: Python<'_>,
+        device: &Device,
+        q_taps: &Bound<'_, PyBytes>,
+        k_taps: &Bound<'_, PyBytes>,
+        v_taps: &Bound<'_, PyBytes>,
+        shift: &Bound<'_, PyBytes>,
+        sign: &Bound<'_, PyBytes>,
+        factor: &Bound<'_, PyBytes>,
+    ) -> Result<Self, Error> {
+        let context = device.0.clone();
+        let args = [q_taps, k_taps, v_taps, shift, sign, factor].map(|b| floats(b.as_bytes()));
+        let [q_taps, k_taps, v_taps, shift, sign, factor] = args;
+        let (q_taps, k_taps, v_taps, shift, sign, factor) = (q_taps?, k_taps?, v_taps?, shift?, sign?, factor?);
+        let inner = py.detach(|| {
+            let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            runtime.block_on(async {
+                let weights = engine::decoder::qwen4_gdn::GdnWeights::new(
+                    device, q_taps, k_taps, v_taps, shift, sign, factor,
+                )
+                .await?;
+                let sequence = engine::decoder::qwen4_gdn::GdnSequence::new(device).await?;
+                std::io::Result::Ok((weights, sequence))
+            })
+        })?;
+        Ok(Self { inner: std::sync::Mutex::new(inner), context })
+    }
+
+    /// Starts a fresh sequence.
+    fn reset(&self, py: Python<'_>) -> Result<(), Error> {
+        py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.1 = runtime.block_on(engine::decoder::qwen4_gdn::GdnSequence::new(device))?;
+            std::io::Result::Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The recurrent state ([2, 16, 16, 128, 8] F32 bytes).
+    fn state<'py>(&self, py: Python<'py>) -> Result<Bound<'py, PyBytes>, Error> {
+        let values = py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.block_on(inner.1.state(device))
+        })?;
+        Ok(float_bytes(py, &values))
+    }
+
+    /// One token from its projected rows (BF16 bytes: q, k [16, 128], v [16, 2, 16, 8], a/b
+    /// [16, 2, 8]); returns o (BF16 bytes, v's order).
+    fn token<'py>(
+        &self,
+        py: Python<'py>,
+        q: &Bound<'py, PyBytes>,
+        k: &Bound<'py, PyBytes>,
+        v: &Bound<'py, PyBytes>,
+        ab: &Bound<'py, PyBytes>,
+    ) -> Result<Bound<'py, PyBytes>, Error> {
+        let (q, k, v, ab) = (values(q.as_bytes())?, values(k.as_bytes())?, values(v.as_bytes())?, values(ab.as_bytes())?);
+        let o = py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let (weights, sequence) = &mut *inner;
+            runtime.block_on(sequence.token(device, weights, q, k, v, ab))
+        })?;
+        Ok(bytes(py, &o))
+    }
+}
+
+/// Qwen4 MoE's full attention layers on a device for one sequence of up to 2048 positions: each
+/// call writes a position's key and value, then attends its query row (innergate's stepping stone).
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine.qwen4_moe")]
+pub(super) struct FullAttention {
+    inner: std::sync::Mutex<engine::decoder::qwen4_attn::AttnSequence>,
+    layers: usize,
+    context: Shared,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl FullAttention {
+    /// `layers` attention layers' zeroed caches.
+    #[new]
+    fn new(py: Python<'_>, device: &Device, layers: usize) -> Result<Self, Error> {
+        let context = device.0.clone();
+        let inner = py.detach(|| {
+            let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            runtime.block_on(engine::decoder::qwen4_attn::AttnSequence::new(device, layers))
+        })?;
+        Ok(Self { inner: std::sync::Mutex::new(inner), layers, context })
+    }
+
+    /// Starts a fresh sequence (zeroed caches).
+    fn reset(&self, py: Python<'_>) -> Result<(), Error> {
+        py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            *inner = runtime.block_on(engine::decoder::qwen4_attn::AttnSequence::new(device, self.layers))?;
+            std::io::Result::Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Layer `layer` at `position`: `q` F32 bytes [2 KV heads, 8 groups, 256], normed, rotated and
+    /// scaled by 1/16; `k`, `v` BF16 bytes [2, 256]. Returns F32 bytes [8 groups, 2, 256].
+    #[allow(clippy::too_many_arguments)]
+    fn token<'py>(
+        &self,
+        py: Python<'py>,
+        layer: usize,
+        position: usize,
+        q: &Bound<'py, PyBytes>,
+        k: &Bound<'py, PyBytes>,
+        v: &Bound<'py, PyBytes>,
+    ) -> Result<Bound<'py, PyBytes>, Error> {
+        let (q, k, v) = (floats(q.as_bytes())?, values(k.as_bytes())?, values(v.as_bytes())?);
+        let out = py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.block_on(inner.token(device, layer, position, q, k, v))
+        })?;
+        Ok(float_bytes(py, &out))
+    }
+}
+
+/// Host-transfer and launch micro-benchmarks: (name, mean microseconds) over `n` runs (innergate).
+#[pyo3::pyfunction]
+fn bench_transfers(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_bench::transfers(device, n))
+    })?)
+}
+
+/// The tail kernels against their host formulas: (name, share equal, count off) (innergate).
+#[pyo3::pyfunction]
+fn tail_check(py: Python<'_>, device: &Device) -> Result<Vec<(String, f64, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_tail::check(device))
+    })?)
+}
+
+/// The whole-row GEMV against fom's dense: agreement and microseconds a launch (innergate).
+#[pyo3::pyfunction]
+fn gemv_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_gemv::check(device, n))
+    })?)
+}
+
+/// The fused hyper-connection mix against fom's op chain (innergate).
+#[pyo3::pyfunction]
+fn mix_check(py: Python<'_>, device: &Device, rows: usize, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_mix::check(device, rows, n))
+    })?)
+}
+
+/// A projection whose weight is read at runtime byte offsets, against fom's (innergate).
+#[pyo3::pyfunction]
+fn route_check(py: Python<'_>, device: &Device) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_route::check(device))
+    })?)
+}
+
+static TRACE: std::sync::Mutex<Option<tracing_chrometrace::Trace<std::fs::File>>> = std::sync::Mutex::new(None);
+
+/// Records device spans (with `FURIOSA_OPT_PROFILE=info`) as a Chrome trace in `path` until
+/// `trace_stop`; call before the first launch of any function (innergate profiling).
+#[pyo3::pyfunction]
+fn trace_start(path: &str) -> Result<(), Error> {
+    use tracing_subscriber::prelude::*;
+    let file = std::fs::File::create(path)?;
+    let (layer, trace) = tracing_chrometrace::ChromeLayer::with_writer(file);
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    *TRACE.lock().unwrap_or_else(PoisonError::into_inner) = Some(trace);
+    Ok(())
+}
+
+/// Flushes and closes the trace `trace_start` opened.
+#[pyo3::pyfunction]
+fn trace_stop() {
+    TRACE.lock().unwrap_or_else(PoisonError::into_inner).take();
+}

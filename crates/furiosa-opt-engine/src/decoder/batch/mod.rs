@@ -77,6 +77,16 @@ impl<D: Scalar, Row: M> Rows<D, Row> {
     }
 }
 
+/// One request of a call as a sequence: its appended rows' token IDs, the call rows they fill, the
+/// positions already cached and its block IDs, a list for each cache group.
+#[derive(Clone)]
+pub struct Sequence {
+    pub tokens: Rows<i32, m![1]>,
+    pub rows: Range<usize>,
+    pub cached: usize,
+    pub blocks: Vec<Vec<u32>>,
+}
+
 /// The plan of one call: every request's appended rows, in request order, and the adapters `A`
 /// they run with.
 pub struct Batch<'a, A> {
@@ -89,6 +99,8 @@ pub struct Batch<'a, A> {
     appended: Vec<Vec<operands::Appended>>,
     /// The call rows the call returns, in order.
     kept: Vec<usize>,
+    /// Each request as a sequence, in request order: what a decoder that steps its own state reads.
+    sequences: Vec<Sequence>,
     /// The call's adapters bound to its slots and rows; none when no row runs with one.
     adapters: Option<Binding<'a, A>>,
 }
@@ -109,17 +121,18 @@ impl<'a, A> Batch<'a, A> {
             return Err(invalid("cache was allocated for another model"));
         }
         // A windowed group's table is indexed by position as a whole one is; the read drops the
-        // blocks below a row's window, so the host checks every group alike.
-        let blocks: Vec<usize> = (limits.cache.groups.iter())
-            .map(|group| match group {
+        // blocks below a row's window, so the host checks every group alike. A state group's
+        // sequence holds its first block whatever its length; the plans cover the paged groups.
+        let (paged, blocks): (Vec<usize>, Vec<usize>) = (limits.cache.groups.iter().enumerate())
+            .filter_map(|(at, group)| match group {
                 Group {
                     pool,
                     kind: Kind::Paged,
                     ..
-                } => Ok(limits.cache.pools[*pool].block),
-                _ => Err(unsupported("a call plans paged cache groups")),
+                } => Some((at, limits.cache.pools[*pool].block)),
+                _ => None,
             })
-            .collect::<io::Result<_>>()?;
+            .unzip();
         if blocks.is_empty() {
             return Err(unsupported("a call plans paged cache groups"));
         }
@@ -151,7 +164,7 @@ impl<'a, A> Batch<'a, A> {
             }
             let len = request.tokens.len();
             let end = request.cached.saturating_add(len);
-            if request.rows.len() != blocks.len() {
+            if request.rows.len() != limits.cache.groups.len() {
                 return Some(invalid("request holds a block list for each cache group"));
             }
             if len == 0 {
@@ -163,7 +176,21 @@ impl<'a, A> Batch<'a, A> {
             if end > POSITIONS {
                 return Some(invalid("position is not below 2^24"));
             }
-            for (ids, block) in request.rows.iter().zip(&blocks) {
+            for (at, group) in limits.cache.groups.iter().enumerate() {
+                if group.kind == Kind::Paged {
+                    continue;
+                }
+                match request.rows[at].first() {
+                    None => {
+                        return Some(invalid("request has fewer blocks than its positions need"));
+                    }
+                    Some(&id) if id as usize >= cache.blocks() => {
+                        return Some(invalid("block ID is outside the cache"));
+                    }
+                    Some(_) => {}
+                }
+            }
+            for (ids, block) in paged.iter().map(|&at| &request.rows[at]).zip(&blocks) {
                 let used = end.div_ceil(*block);
                 if used > ids.len() {
                     return Some(invalid("request has fewer blocks than its positions need"));
@@ -190,7 +217,7 @@ impl<'a, A> Batch<'a, A> {
         let distinct = blocks.iter().enumerate().all(|(group, &block)| {
             let mut written = HashSet::new();
             requests.iter().all(|request| {
-                let ids = &request.rows[group];
+                let ids = &request.rows[paged[group]];
                 (request.cached..request.cached + request.tokens.len())
                     .all(|p| written.insert(ids[p / block] as usize * block + p % block))
             })
@@ -215,7 +242,8 @@ impl<'a, A> Batch<'a, A> {
         let groups = blocks.iter().enumerate().map(|(group, &block)| {
             let mut segments: Vec<compact::Segment<'_>> = (requests.iter().zip(&spans))
                 .map(|(request, rows)| compact::Segment {
-                    blocks: &request.rows[group][..(request.cached + rows.len()).div_ceil(block)],
+                    blocks: &request.rows[paged[group]]
+                        [..(request.cached + rows.len()).div_ceil(block)],
                     cached: request.cached,
                     rows: rows.clone(),
                 })
@@ -234,9 +262,18 @@ impl<'a, A> Batch<'a, A> {
             ))
         });
         let (compact, appended) = groups.collect::<io::Result<Vec<_>>>()?.into_iter().unzip();
+        let sequences = (requests.iter().zip(&spans))
+            .map(|(request, rows)| Sequence {
+                tokens: request.tokens.clone(),
+                rows: rows.clone(),
+                cached: request.cached,
+                blocks: request.rows.clone(),
+            })
+            .collect();
         Ok(Self {
             compact,
             appended,
+            sequences,
             tokens: (requests.iter().zip(spans))
                 .map(|(request, rows)| (request.tokens.clone(), rows))
                 .collect(),
@@ -248,6 +285,11 @@ impl<'a, A> Batch<'a, A> {
     /// The call rows the call returns, in order.
     pub fn kept(&self) -> &[usize] {
         &self.kept
+    }
+
+    /// Each request as a sequence, in request order.
+    pub fn sequences(&self) -> &[Sequence] {
+        &self.sequences
     }
 
     /// The adapters the call runs, bound to its slots and rows; none when no row runs with one.

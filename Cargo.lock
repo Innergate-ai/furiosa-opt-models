@@ -605,6 +605,8 @@ dependencies = [
  "pyo3-stub-gen",
  "tokio",
  "tracing",
+ "tracing-chrometrace",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -3,7 +3,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, assert_never, cast
 
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 from vllm.v1.sample.logits_processor import build_logitsprocs
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
@@ -34,7 +35,8 @@ def describe(runner: Runner) -> dict[str, KVCacheSpec]:
     # PyTorch exposes its named dtypes through an untyped module lookup.
     dtype = cast("torch.dtype", getattr(torch, loaded.kv_cache))
     specs: dict[str, KVCacheSpec] = {}
-    for group in cache.groups:
+    names = named(cache)
+    for at, group in enumerate(cache.groups):
         pool = cache.pools[group.pool]
         match group.kind:
             case engine.decoder.Kind.Paged() if group.window is None:
@@ -44,14 +46,72 @@ def describe(runner: Runner) -> dict[str, KVCacheSpec]:
                     head_size=config.get_head_size(),
                     dtype=dtype,
                 )
+            case engine.decoder.Kind.State():
+                spec = state(runner)
             case _:
-                raise NotImplementedError("the plugin pages only full-history attention groups")
+                raise NotImplementedError(
+                    "the plugin pages full-history attention and recurrent state groups only"
+                )
         if spec.page_size_bytes != pool.bytes:
             raise ValueError(
                 f"the engine pages {pool.bytes} bytes a block, vLLM {spec.page_size_bytes}"
             )
-        specs |= {f"layers.{index}": spec for index in group.layers}
-    return specs
+        specs |= {name: spec for name in names[at]}
+    # vLLM groups a kind's layers in the order of their names, which this order is.
+    return dict(sorted(specs.items(), key=lambda item: int(item[0].removeprefix("layers."))))
+
+
+def slots(cache: engine.decoder.CacheSpec) -> int | None:
+    """Layers per slot when the cache is a uniform-page hybrid, as `CacheSpec::slots` in the engine
+    counts them: recurrent state groups beside others, every group as many layers of one page."""
+    groups = cache.groups
+    if len(groups) < 2 or not any(isinstance(g.kind, engine.decoder.Kind.State) for g in groups):
+        return None
+    count = len(groups[0].layers)
+    bytes_ = cache.pools[groups[0].pool].bytes
+    uniform = all(
+        len(group.layers) == count and cache.pools[group.pool].bytes == bytes_ for group in groups
+    )
+    return count if uniform else None
+
+
+def named(cache: engine.decoder.CacheSpec) -> list[list[str]]:
+    """The vLLM layer names of each group's cache layers.
+
+    vLLM splits the n groups of one kind of layer as `layers[i::n]`, so each group's layers get
+    the names whose order makes that split return the group: the k-th layer of the g-th group is
+    the (k * n + g)-th of their indices. With one group of a kind, each name is its index."""
+    names: list[list[str]] = [[] for _ in cache.groups]
+    kinds: dict[tuple[object, ...], list[int]] = {}
+    for at, group in enumerate(cache.groups):
+        kinds.setdefault((type(group.kind), group.pool, group.window), []).append(at)
+    for ats in kinds.values():
+        sizes = {len(cache.groups[at].layers) for at in ats}
+        if len(sizes) != 1:
+            raise NotImplementedError("the groups of one kind of layer differ in size")
+        indices = sorted(index for at in ats for index in cache.groups[at].layers)
+        for g, at in enumerate(ats):
+            names[at] = [f"layers.{index}" for index in indices[g :: len(ats)]]
+    return names
+
+
+def state(runner: Runner) -> MambaSpec:
+    """A recurrent layer's state as vLLM allocates it: one page a sequence, laid out as the model
+    class vLLM registered for the architecture gives it."""
+    from vllm.model_executor.models import ModelRegistry
+
+    config = runner.vllm_config
+    model, _ = ModelRegistry.resolve_model_cls(
+        config.model_config.architectures, model_config=config.model_config
+    )
+    cache = config.cache_config
+    return MambaSpec(
+        block_size=cache.mamba_block_size or config.model_config.max_model_len,
+        shapes=model.get_mamba_state_shape_from_config(config),
+        dtypes=model.get_mamba_state_dtype_from_config(config),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+        mamba_cache_mode=cache.mamba_cache_mode,
+    )
 
 
 def available(runner: Runner) -> int:
@@ -63,6 +123,9 @@ def available(runner: Runner) -> int:
         return 0
     config = runner.vllm_config.cache_config
     block_bytes = sum(layer.page_size_bytes for layer in spec.values())
+    if model.model is not None and (count := slots(model.model.cache)) is not None:
+        # vLLM's hybrid allocator, and the engine's cache, share a block's slots among groups.
+        block_bytes = count * next(iter(spec.values())).page_size_bytes
     device = model.device
     memory = device.available - runner.state.workspace
     if config.kv_cache_memory_bytes is not None:
@@ -121,10 +184,12 @@ def initialize(runner: Runner, config: KVCacheConfig) -> None:
                 raise RuntimeError(RELEASED)
             expected = describe(runner)
             # A request names its blocks group by group, as vLLM's block tables list them.
-            if [set(group.layer_names) for group in config.kv_cache_groups] != [
-                {f"layers.{index}" for index in group.layers} for group in loaded.cache.groups
-            ]:
-                raise ValueError("vLLM's cache groups differ from the loaded model's")
+            given = [set(group.layer_names) for group in config.kv_cache_groups]
+            wanted = [set(names) for names in named(loaded.cache)]
+            if given != wanted:
+                raise ValueError(
+                    f"vLLM's cache groups differ from the loaded model's: {given} != {wanted}"
+                )
             if config.num_blocks <= 0:
                 raise ValueError("the scheduler must allocate at least one cache block")
             if any(

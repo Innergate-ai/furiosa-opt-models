@@ -29,13 +29,15 @@ mod llama;
 pub(super) mod minimax_h3;
 mod mistral;
 mod qwen3;
+mod qwen4_moe;
 
 /// The submodule of each model type that loads, by family: its name, the function that adds its
 /// classes to it, and its decoder classes by name.
-pub(super) const FAMILIES: [Family; 3] = [
+pub(super) const FAMILIES: [Family; 4] = [
     ("llama", llama::register, llama::CLASSES),
     ("mistral", mistral::register, mistral::CLASSES),
     ("qwen3", qwen3::register, qwen3::CLASSES),
+    ("qwen4_moe", qwen4_moe::register, qwen4_moe::CLASSES),
 ];
 
 type Family = (

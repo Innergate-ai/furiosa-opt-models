@@ -174,32 +174,37 @@ type Halves<I> = Activations<
     m![{ Half<I> }, Group / 4],
 >;
 
-impl<I: AxisName, O: AxisName, Chips: M, K, V> Op<HbmTensorView<'_, bf16, Chips, m![I]>>
-    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, K, V>
+/// innergate (Qwen4 fused experts): a one-row FP8 block projection's output row, left in DM.
+pub type ProjectedRow<O, Chips> = DmTensor<bf16, Chips, Cluster, Reduced<O>, m![O % ({ Block<O> })]>;
+/// A row's E4M3 codes in the TRF, as every projection of `I` inputs to `O` outputs reads them.
+pub type QuantizedRow<I, O, Chips> = TrfTensor<f8e4m3, Chips, Cluster, Slices<I, O>, m![1], m![I % (I / 2)]>;
+/// A row's activation scales, one per 128-input group, in the VRF.
+pub type ActivationScales<I, O, Chips> = Register<I, O, Chips>;
+/// A BF16 row in DM as a projection quantizes it: each slice holds half the inputs.
+pub type InputRow<I, O, Chips> = Input<I, O, bf16, Chips>;
+
+impl<I: AxisName, O: AxisName, Chips: M, K, V> BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, K, V>
 where
     K: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
     V: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
 {
-    type Output = Vector<O, bf16, Chips>;
+    const SHAPE: () = assert!(
+        I::SIZE > 0
+            && O::SIZE > 0
+            && I::SIZE.is_multiple_of(2 * GROUP)
+            && O::SIZE.is_multiple_of(256)
+            // The activation and weight scales of a half share one slice's VRF.
+            && 2 * (I::SIZE / (2 * GROUP)) * 32 <= VRF
+    );
 
-    fn forward(
+    /// The BF16 row `input` (in DM, half the inputs a slice) quantized at run time: its scales
+    /// and codes, which every projection of the same `I` and `O` reads (innergate).
+    pub fn quantize_dm(
         &self,
         device: &mut Device,
-        input: HbmTensorView<'_, bf16, Chips, m![I]>,
-    ) -> Self::Output {
-        const {
-            assert!(
-                I::SIZE > 0
-                    && O::SIZE > 0
-                    && I::SIZE.is_multiple_of(2 * GROUP)
-                    && O::SIZE.is_multiple_of(256)
-                    // The activation and weight scales of a half share one slice's VRF.
-                    && 2 * (I::SIZE / (2 * GROUP)) * 32 <= VRF
-            );
-        }
-        let input: DmTensor<bf16, Chips, Cluster, m![64, 1 # 2, I / (I / 2)], m![I % (I / 2)]> =
-            input.to_dm(&mut device.tdma);
-        let input: Input<I, O, bf16, Chips> = unsafe { input.reshape() };
+        input: InputRow<I, O, Chips>,
+    ) -> (ActivationScales<I, O, Chips>, QuantizedRow<I, O, Chips>) {
+        let () = Self::SHAPE;
         let input: Grouped<I, O, bf16, Chips> = unsafe { input.reshape() };
         let scales: DmTensor<f32, Chips, Cluster, Slices<I, O>, m![{ Half<I> }, 1 # 8]> =
             Halves::<I>::scales(&mut device.main, input.view())
@@ -214,42 +219,79 @@ where
         let quantized: Grouped<I, O, f8e4m3, Chips> =
             Halves::<I>::quantized(&mut device.main, input.view(), &activation).commit();
         let quantized: Input<I, O, f8e4m3, Chips> = unsafe { quantized.reshape() };
-        let quantized: TrfTensor<f8e4m3, Chips, Cluster, Slices<I, O>, m![1], m![I % (I / 2)]> =
-            device
-                .sub
-                .begin(quantized.view())
-                .fetch::<m![I % (I / 2) / 32], m![I % 32]>()
-                .collect::<m![I % (I / 2) / 32], m![I % 32]>()
-                .to_trf();
+        let quantized: QuantizedRow<I, O, Chips> = device
+            .sub
+            .begin(quantized.view())
+            .fetch::<m![I % (I / 2) / 32], m![I % 32]>()
+            .collect::<m![I % (I / 2) / 32], m![I % 32]>()
+            .to_trf();
+        (activation, quantized)
+    }
+
+    /// The BF16 row `input` in HBM, quantized as [`Self::quantize_dm`] does (innergate).
+    pub fn quantize(
+        &self,
+        device: &mut Device,
+        input: HbmTensorView<'_, bf16, Chips, m![I]>,
+    ) -> (ActivationScales<I, O, Chips>, QuantizedRow<I, O, Chips>) {
+        let input: DmTensor<bf16, Chips, Cluster, m![64, 1 # 2, I / (I / 2)], m![I % (I / 2)]> =
+            input.to_dm(&mut device.tdma);
+        let input: InputRow<I, O, Chips> = unsafe { input.reshape() };
+        self.quantize_dm(device, input)
+    }
+
+    /// This weight's codes and scales in DM, as [`Self::project_loaded`] reads them (innergate).
+    pub fn load(&self, device: &mut Device) -> Loaded<I, O, Chips> {
+        let () = Self::SHAPE;
         let weight_scale = unsafe {
             self.scales().view().reshape::<Chips, m![
                 O / ({ Block<O> }), { Tiles<O> }, I / (I / 2), { Padded<I> }
             ]>()
         };
-        let weight_scale: DmTensor<
-            f32,
-            Chips,
-            Cluster,
-            Slices<I, O>,
-            m![{ Tiles<O> }, { Padded<I> }],
-        > = weight_scale.to_dm(&mut device.tdma);
+        Loaded {
+            codes: self.codes().view().to_dm(&mut device.tdma),
+            scales: weight_scale.to_dm(&mut device.tdma),
+        }
+    }
+
+    /// [`Self::load`] of a weight of this one's shape whose codes and scales lie at runtime byte
+    /// offsets of `buffer`, as this weight's own tensors lay them out (innergate, 2026-12-12).
+    pub fn load_at(&self, device: &mut Device, buffer: &HbmBuffer, codes: usize, scales: usize) -> Loaded<I, O, Chips> {
+        let () = Self::SHAPE;
+        let codes = HbmTensorView::<f8e4m3, Chips, m![O, I]>::new(buffer, codes);
+        let scales = HbmTensorView::<f32, Chips, Scales<I, O>>::new(buffer, scales);
+        // SAFETY: as in `load`.
+        let weight_scale = unsafe {
+            scales.reshape::<Chips, m![O / ({ Block<O> }), { Tiles<O> }, I / (I / 2), { Padded<I> }]>()
+        };
+        Loaded {
+            codes: codes.to_dm(&mut device.tdma),
+            scales: weight_scale.to_dm(&mut device.tdma),
+        }
+    }
+
+    /// This projection of a quantized row, its weight already `loaded`, rounded to BF16 and left
+    /// in DM (innergate).
+    pub fn project_loaded(
+        &self,
+        device: &mut Device,
+        loaded: &Loaded<I, O, Chips>,
+        activation: &ActivationScales<I, O, Chips>,
+        quantized: &QuantizedRow<I, O, Chips>,
+    ) -> ProjectedRow<O, Chips> {
+        let () = Self::SHAPE;
         let mut halves: DmTensor<f32, Chips, Cluster, Slices<I, O>, m![O % ({ Block<O> }), 1 # 8]> =
             DmTensor::new();
+        #[unroll]
         for tile in 0..(O::SIZE / 256) {
-            let weight: DmTensor<
-                f8e4m3,
-                Chips,
-                Cluster,
-                Slices<I, O>,
-                m![{ Elements<O> }, I % (I / 2)],
-            > = self.codes().view().tile::<
+            let weight = loaded.codes.view().tile::<
                 m![O % ({ Block<O> })],
                 4,
-                m![O / ({ Block<O> }), { Elements<O> } # ({ Block<O> }), I],
-            >(4 * tile).to_dm(&mut device.tdma);
+                m![{ Elements<O> } # ({ Block<O> }), I % (I / 2)],
+            >(4 * tile);
             let scale: Register<I, O, Chips> = device
                 .sub
-                .begin(weight_scale.view().tile::<Tiles<O>, 1, m![
+                .begin(loaded.scales.view().tile::<Tiles<O>, 1, m![
                     { Tiles<O> } = 1 # ({ Tiles<O> }), { Padded<I> }
                 ]>(tile))
                 .fetch::<Half<I>, m![1 # 8]>()
@@ -257,23 +299,51 @@ where
                 .to_vrf();
             // The two scale products sit in one vector chain with the block sum; the halves add up
             // after the loop, as a chain that also reduces across slices does not lower.
-            Tile::<I, O>::of(
-                &mut device.main,
-                weight.view(),
-                &quantized,
-                (&activation, &scale),
-            )
-            .commit_view(halves.view_mut().tile::<m![O % ({ Block<O> })], 4, m![
-                { Elements<O> } #{!} ({ Block<O> }), 1 # 8
-            ]>(4 * tile));
+            Tile::<I, O>::of(&mut device.main, weight, quantized, (activation, &scale))
+                .commit_view(halves.view_mut().tile::<m![O % ({ Block<O> })], 4, m![
+                    { Elements<O> } #{!} ({ Block<O> }), 1 # 8
+                ]>(4 * tile));
         }
-        let output: DmTensor<bf16, Chips, Cluster, Reduced<O>, m![O % ({ Block<O> })]> =
-            Totals::<O, m![O % ({ Block<O> })], m![1], Reduced<O>, m![O % ({ Block<O> }) / 4]>::of(
-                &mut device.main,
-                halves.view(),
-            )
-            .commit();
-        output.to_hbm(&mut device.tdma)
+        Totals::<O, m![O % ({ Block<O> })], m![1], Reduced<O>, m![O % ({ Block<O> }) / 4]>::of(
+            &mut device.main,
+            halves.view(),
+        )
+        .commit()
+    }
+
+    /// This projection of a quantized row, rounded to BF16 and left in DM (innergate).
+    pub fn project_dm(
+        &self,
+        device: &mut Device,
+        activation: &ActivationScales<I, O, Chips>,
+        quantized: &QuantizedRow<I, O, Chips>,
+    ) -> ProjectedRow<O, Chips> {
+        let loaded = self.load(device);
+        self.project_loaded(device, &loaded, activation, quantized)
+    }
+}
+
+/// A block-FP8 weight's codes and scales in DM (innergate).
+pub struct Loaded<I: AxisName, O: AxisName, Chips: M> {
+    codes: DmTensor<f8e4m3, Chips, Cluster, Slices<I, O>, m![O % ({ Block<O> }), I % (I / 2)]>,
+    scales: DmTensor<f32, Chips, Cluster, Slices<I, O>, m![{ Tiles<O> }, { Padded<I> }]>,
+}
+
+impl<I: AxisName, O: AxisName, Chips: M, K, V> Op<HbmTensorView<'_, bf16, Chips, m![I]>>
+    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, K, V>
+where
+    K: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
+    V: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
+{
+    type Output = Vector<O, bf16, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: HbmTensorView<'_, bf16, Chips, m![I]>,
+    ) -> Self::Output {
+        let (activation, quantized) = self.quantize(device, input);
+        self.project_dm(device, &activation, &quantized).to_hbm(&mut device.tdma)
     }
 }
 

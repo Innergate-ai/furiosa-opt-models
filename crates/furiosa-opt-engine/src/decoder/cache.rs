@@ -64,6 +64,22 @@ impl CacheSpec {
         model.limits(Tiling::default()).cache
     }
 
+    /// Layers per slot when the cache is vLLM's uniform-page hybrid: recurrent state groups beside
+    /// others, every group the same number of layers of one page size. vLLM then gives every group
+    /// the same `slots` tensors, block IDs unique across groups, so the k-th layer of each group
+    /// shares the k-th slot's storage. `None` for any other spec, whose layers each own theirs.
+    pub fn slots(&self) -> Option<usize> {
+        let first = self.groups.first()?;
+        let bytes = self.pools.get(first.pool)?.bytes;
+        let count = first.layers.len();
+        let hybrid = self.groups.len() > 1 && self.groups.iter().any(|g| g.kind == Kind::State);
+        let uniform = self.groups.iter().all(|group| {
+            group.layers.len() == count
+                && self.pools.get(group.pool).map(|pool| pool.bytes) == Some(bytes)
+        });
+        (hybrid && uniform).then_some(count)
+    }
+
     /// Bytes one layer of each group occupies for `blocks` blocks. Refuses no blocks, a
     /// group of no pool, a pool of empty blocks, and a page whose byte offset passes I32.
     fn sizes(&self, blocks: usize) -> io::Result<Vec<usize>> {
@@ -114,7 +130,32 @@ impl Cache {
     /// `j * page..(j + 1) * page`.
     pub fn new(device: &Device, spec: &CacheSpec, blocks: usize) -> io::Result<Self> {
         let mut layers = Vec::new();
-        for (group, size) in spec.groups.iter().zip(spec.sizes(blocks)?) {
+        let sizes = spec.sizes(blocks)?;
+        if let Some(count) = spec.slots() {
+            // One backing of constant-stride slots, as a paged group's table needs; every group's
+            // k-th layer is a view of slot k.
+            let size = sizes[0];
+            let bytes = size.checked_mul(count).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "paged cache size overflow")
+            })?;
+            let backing = HbmBuffer::alloc(device, bytes).map_err(io::Error::other)?;
+            for _ in &spec.groups {
+                for start in (0..bytes).step_by(size) {
+                    layers.push(
+                        backing
+                            .alias(start..start + size)
+                            .map_err(io::Error::other)?,
+                    );
+                }
+            }
+            return Ok(Self {
+                layers,
+                blocks,
+                spec: spec.clone(),
+                views: Mutex::new(Views::Empty),
+            });
+        }
+        for (group, size) in spec.groups.iter().zip(sizes) {
             let count = group.layers.len();
             if group.kind == Kind::Paged && count > 1 {
                 // A layer entry offsets an indexed DMA from a single, constant-stride block table.
@@ -244,6 +285,34 @@ mod tests {
             spec: paged(64, 0..0),
             views: Mutex::new(Views::Empty),
         }
+    }
+
+    /// A uniform-page hybrid shares slot k among every group's k-th layer, as vLLM allocates it.
+    #[test]
+    fn hybrid_groups_share_slots() -> io::Result<()> {
+        let mut spec = paged(64, 0..2);
+        spec.pools.push(Pool {
+            block: 16,
+            bytes: 64,
+        });
+        spec.groups.push(Group {
+            pool: 1,
+            layers: 2..4,
+            kind: Kind::State,
+            window: None,
+        });
+        assert_eq!(spec.slots(), Some(2));
+        let device = furiosa_opt_models::tests::open(furiosa_opt_std::prelude::Topology {
+            chips: 1,
+            pes: 8,
+        });
+        let cache = Cache::new(&device, &spec, 3)?;
+        let addresses: Vec<_> = cache.layers().iter().map(HbmBuffer::addr).collect();
+        assert_eq!((addresses[0], addresses[1]), (addresses[2], addresses[3]));
+        assert_eq!(addresses[0] + 192, addresses[1]);
+        spec.groups[1].layers = 2..3;
+        assert_eq!(spec.slots(), None);
+        Ok(())
     }
 
     /// Every layer of every group holds a page of its pool for each block, group by group.

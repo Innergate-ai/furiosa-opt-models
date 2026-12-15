@@ -11,6 +11,10 @@ readme = "README.md"
 [package.metadata.furiosa-opt]
 
 [dependencies]
+# innergate profiling: device spans of the Qwen4 engine as a Chrome trace (QWEN4_TRACE).
+tracing-chrometrace = "0.2"
+tracing-subscriber = { version = "0.3", features = ["registry"] }
+tracing = "0.1"
 bytemuck = { version = "1.25.2", features = ["extern_crate_alloc"] }
 futures-executor = "0.3"
 safetensors = "=0.4.5"

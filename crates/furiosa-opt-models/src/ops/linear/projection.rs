@@ -14,7 +14,7 @@ use std::marker::PhantomData;
 type Vector<W, Chips = Chip> = HbmTensor<bf16, Chips, m![W]>;
 
 #[derive(Clone, Debug)]
-pub(super) struct Rows<W>(PhantomData<W>);
+pub struct Rows<W>(PhantomData<W>);
 
 impl<W: AxisName> AxisName for Rows<W> {
     const NAME: Ident = Ident::new("Rows");
@@ -136,24 +136,39 @@ impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>>
             .to_trf();
         let mut output: DmTensor<bf16, Chip, Cluster, Reduced<O>, m![O % ({ Block<O> })]> =
             DmTensor::new();
-        for block in 0..(O::SIZE / 256) {
-            let index = 4 * block;
-            let tile = self.weight.tile::<OneRow<I, O>>(device, index);
-            Rounded::finish::<_, _, _, _, _, m![1], Elements<O>, _, _, _>(
-                Contraction::<I, O>::sums(device, &tile, &input)
-                    .vector_init()
-                    .vector_inter_slice_reduce::<Reduced<O>, m![{ Elements<O> }, 1]>(
-                        InterSliceReduceOpF32::Add,
-                    ),
-                output
-                    .view_mut()
-                    .tile::<m![O % ({ Block<O> })], 4, m![{ Elements<O> } #{!} ({ Block<O> })]>(
-                        index,
-                    ),
-            );
+        // innergate: unrolled when short, so the next tile's weights load during this one's sums.
+        if const { O::SIZE / 256 <= 32 } {
+            #[unroll]
+            for block in 0..(O::SIZE / 256) {
+                one_row_block(self, device, &input, &mut output, block);
+            }
+        } else {
+            for block in 0..(O::SIZE / 256) {
+                one_row_block(self, device, &input, &mut output, block);
+            }
         }
         output.to_hbm(&mut device.tdma)
     }
+}
+
+/// Output block `block` of a one-row projection: four rows of every slice's block.
+fn one_row_block<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>>(
+    affine: &Affine<W, ()>,
+    device: &mut Device,
+    input: &TrfTensor<bf16, Chip, Cluster, Slices<I, O>, m![1], m![1, I % (I / 2)]>,
+    output: &mut DmTensor<bf16, Chip, Cluster, Reduced<O>, m![O % ({ Block<O> })]>,
+    block: usize,
+) {
+    let index = 4 * block;
+    let tile = affine.weight.tile::<OneRow<I, O>>(device, index);
+    Rounded::finish::<_, _, _, _, _, m![1], Elements<O>, _, _, _>(
+        Contraction::<I, O>::sums(device, &tile, input)
+            .vector_init()
+            .vector_inter_slice_reduce::<Reduced<O>, m![{ Elements<O> }, 1]>(InterSliceReduceOpF32::Add),
+        output
+            .view_mut()
+            .tile::<m![O % ({ Block<O> })], 4, m![{ Elements<O> } #{!} ({ Block<O> })]>(index),
+    );
 }
 
 /// Every weight form projects a row through its view.

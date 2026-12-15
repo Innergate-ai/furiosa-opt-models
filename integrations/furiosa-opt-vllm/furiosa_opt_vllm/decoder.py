@@ -13,8 +13,10 @@
 
 from __future__ import annotations
 
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, ClassVar, Final
+from typing import TYPE_CHECKING, ClassVar, Final, TypeVar
 
 from vllm.platforms import current_platform
 
@@ -29,6 +31,36 @@ if TYPE_CHECKING:
 
 # Every PE of an RNGD chip.
 PES: Final = range(8)
+
+# A load builds the model's weight tree on the calling thread's stack; a large MoE tree (Qwen4 MoE's
+# 40 x 256 experts) overflows the 8 MiB main thread, which crashes without a message.
+LOAD_STACK: Final = 1 << 30
+
+T = TypeVar("T")
+
+
+def on_large_stack(call: Callable[[], T]) -> T:
+    """`call()` on a thread with a `LOAD_STACK` stack, its result or its exception."""
+    result: list[T] = []
+    error: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            result.append(call())
+        except BaseException as caught:  # noqa: BLE001 - re-raised on the caller's thread
+            error.append(caught)
+
+    previous = threading.stack_size(LOAD_STACK)
+    try:
+        thread = threading.Thread(target=run, name="furiosa-load")
+        thread.start()
+    finally:
+        threading.stack_size(previous)
+    thread.join()
+    if error:
+        raise error[0]
+    return result[0]
+
 
 RELEASED: Final = "no weights are on the device: wake them up, or reload them after a failed reload"
 
@@ -72,7 +104,7 @@ class Decoder:
 
     def loaded(self, checkpoint: engine.Checkpoint) -> Decoder:
         """This decoder with the weights of `checkpoint` loaded onto its device by its options."""
-        model = self.options.load(checkpoint, self.device)
+        model = on_large_stack(lambda: self.options.load(checkpoint, self.device))
         match model:
             case engine.Decoder(output=engine.decoder.Output.TOKENS | engine.decoder.Output.HIDDEN):
                 return replace(self, model=model)

@@ -1,0 +1,2527 @@
+//! Qwen4 prefill over a chunk of 128 rows (innergate, 2026-12-13): each weight loads once for all
+//! the chunk's rows. The ops are the decode chain's (`qwen4_hc`'s fom chain, `qwen4_tail`), over a
+//! rows axis; fom's row projection (`Linear` over `[Rows, In]`) does the products.
+//!
+//! - Hyper-connection read (`hc_rows`): unit RMS norm per stream, `u + u w` (the offset `w` held
+//!   once per row), `mean_streams(sigmoid(up(silu(down n))) n)` and the inject gates
+//!   `sigmoid(inject n)`; the elementwise steps hold one line (a row's stream) a slice, so every
+//!   DMA moves whole 4 KB lines (fom's row-wise norm moved 32-byte pieces: 740k of 1.35M cycles).
+
+use super::qwen4_arena::tensor;
+use super::qwen4_gdn::{GdnSequence, GdnWeights};
+use super::qwen4_hc::{Gates, Norm, Rank, Streams};
+use super::qwen4_project::{Dense, EXPERT_STRIDE, Experts, Half, Hidden, Narrow, Row, Wide};
+use super::qwen4_route::Picks;
+use super::qwen4_rows8::{Row8, expert8_body};
+use furiosa_opt_models::Op;
+use furiosa_opt_models::ops::index::gather::Gather;
+use furiosa_opt_models::ops::linear::Linear;
+use furiosa_opt_models::ops::pointwise::activation::{Sigmoid, Silu};
+use furiosa_opt_models::ops::pointwise::add::Add;
+use furiosa_opt_models::ops::pointwise::multiply::Multiply;
+use furiosa_opt_models::tensor::form::Weight;
+use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::{HbmBuffer, launch};
+use std::io;
+
+/// The rows of a prefill chunk, and its rows' streams as rows of one norm.
+axes![
+    Chunk = 128,
+    Lines = 512,
+    Part = 4,
+    Line128 = 128,
+    G64 = 64,
+    H32 = 32,
+    Dim = 128
+];
+
+type Chip = m![1];
+/// A chunk's rows of width `W`.
+pub type Rows<W> = HbmTensor<bf16, Chip, m![Chunk, W]>;
+/// A chunk's residual streams, `[Chunk, Streams]` as 512 lines.
+pub type StreamRows = HbmTensor<bf16, Chip, m![Lines, Hidden]>;
+
+/// `x . W^T` of every row, by fom's row projection.
+fn project<I: AxisName, O: AxisName>(
+    device: &mut Device,
+    weight: &Dense<I, O>,
+    x: &Rows<I>,
+) -> Rows<O> {
+    Linear::<I, O, Chip, &Dense<I, O>>::new(Weight::new(weight)).forward(device, x)
+}
+
+/// Line layout: a slice holds one stream of one row (2048 values, 4 KB contiguous), so a
+/// line's norm reduces in its slice and every DMA moves whole lines.
+type LCl = m![Lines / 256];
+type LSl = m![Lines % 256];
+type Line<D = bf16> = DmTensor<D, Chip, LCl, LSl, m![Hidden]>;
+
+fn lines_of(device: &mut Device, rows: &Rows<Wide>) -> Line {
+    // SAFETY: [128, 8192] is 512 lines of 2048 in order.
+    let lines: HbmTensorView<'_, bf16, Chip, m![Lines, Hidden]> = unsafe { rows.view().reshape() };
+    lines.to_dm(&mut device.tdma)
+}
+
+/// Half `h` of each line into the VRF in FP32.
+fn half_vrf<C: M, S: M>(
+    device: &mut Device,
+    line: &DmTensor<bf16, Chip, C, S, m![Hidden]>,
+    h: usize,
+) -> VrfTensor<f32, Chip, C, S, m![Hidden % 1024]> {
+    device
+        .sub
+        .begin(
+            line.view()
+                .tile::<m![Hidden / 1024], 1, m![Hidden % 1024 # 2048]>(h),
+        )
+        .fetch::<m![Hidden % 1024 / 8], m![Hidden % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hidden % 1024 / 8], m![Hidden % 8]>()
+        .to_vrf()
+}
+
+/// `bf16(a op b)` of half `h` of each line, `b` in the VRF, into half `h` of `out`.
+fn half_op<C: M, S: M>(
+    device: &mut Device,
+    a: &DmTensor<bf16, Chip, C, S, m![Hidden]>,
+    b: &VrfTensor<f32, Chip, C, S, m![Hidden % 1024]>,
+    op: FpBinaryOp,
+    out: &mut DmTensor<bf16, Chip, C, S, m![Hidden]>,
+    h: usize,
+) {
+    device
+        .main
+        .begin(
+            a.view()
+                .tile::<m![Hidden / 1024], 1, m![Hidden % 1024 # 2048]>(h),
+        )
+        .fetch::<m![Hidden % 1024 / 8], m![Hidden % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hidden % 1024 / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hidden % 1024 / 4], m![Hidden % 4]>()
+        .vector_fp_binary(op, b)
+        .vector_widen_concat::<m![Hidden % 1024 / 8], m![Hidden % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Hidden % 8 # 16]>()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit_view(
+            out.view_mut()
+                .tile::<m![Hidden / 1024], 1, m![Hidden % 1024 #{!} 2048]>(h),
+        );
+}
+
+/// The hyper-connection norm of each row's streams: `n = u + bf16(u w)`, `u = bf16(x / rms(x))`
+/// per stream, as `qwen4_hc::hc_norm2_body` (a line's squares summed in its slice, then / 2048).
+pub fn hc_norm_rows(device: &mut Device, offsets: &Rows<Wide>, input: &StreamRows) -> Rows<Wide> {
+    const EPS: f32 = 1e-6;
+    let x: Line = input.to_dm(&mut device.tdma);
+    let variance: DmTensor<f32, Chip, LCl, LSl, m![1 # 8]> = device
+        .main
+        .begin(x.view())
+        .fetch::<m![Hidden / 8], m![Hidden % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hidden / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hidden / 4], m![Hidden % 4]>()
+        .vector_stash()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
+        .vector_intra_slice_reduce::<Hidden, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+        .vector_fp_div(2048.0f32)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+    let inverse: VrfTensor<f32, Chip, LCl, LSl, m![1 # 8]> = device
+        .sub
+        .begin(variance.view())
+        .fetch::<m![1], m![1 # 8]>()
+        .collect::<m![1], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_binary(FpBinaryOp::AddF, EPS)
+        .vector_fp_unary(FpUnaryOp::Sqrt)
+        .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0f32)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .to_vrf();
+    let unit: Line = device
+        .main
+        .begin(x.view())
+        .fetch::<m![Hidden / 8], m![Hidden % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hidden / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hidden / 4], m![Hidden % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inverse)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 1.0f32)
+        .vector_widen_concat::<m![Hidden / 8], m![Hidden % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Hidden % 8 # 16]>()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit();
+    let off = lines_of(device, offsets);
+    let mut scaled: Line = DmTensor::new();
+    let mut sum: Line = DmTensor::new();
+    for h in 0..2 {
+        let o = half_vrf(device, &off, h);
+        half_op(
+            device,
+            &unit,
+            &o,
+            FpBinaryOp::MulF(FpMulAlu::Mul0),
+            &mut scaled,
+            h,
+        );
+    }
+    for h in 0..2 {
+        let sv = half_vrf(device, &scaled, h);
+        half_op(device, &unit, &sv, FpBinaryOp::AddF, &mut sum, h);
+    }
+    let out: StreamRows = sum.to_hbm(&mut device.tdma);
+    // SAFETY: 512 lines of 2048 are 128 rows of 8192 in order.
+    unsafe { out.reshape::<Chip, m![Chunk, Wide]>() }
+}
+
+/// `mean_streams(bf16(bf16(sigmoid(w)) n))` of each row: the 4 lines of a row are 4 neighbouring
+/// slices, summed by the inter-slice reduction (each product times 0.25, rounded once).
+fn mix_tail_rows(device: &mut Device, weights: &Rows<Wide>, normed: &Rows<Wide>) -> Rows<Hidden> {
+    let w = lines_of(device, weights);
+    let n = lines_of(device, normed);
+    let s: Line = device
+        .main
+        .begin(w.view())
+        .fetch::<m![Hidden / 8], m![Hidden % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hidden / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hidden / 4], m![Hidden % 4]>()
+        .vector_fp_unary(FpUnaryOp::Sigmoid)
+        .vector_widen_concat::<m![Hidden / 8], m![Hidden % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Hidden % 8 # 16]>()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit();
+    let mut product: Line = DmTensor::new();
+    for h in 0..2 {
+        let nv = half_vrf(device, &n, h);
+        half_op(
+            device,
+            &s,
+            &nv,
+            FpBinaryOp::MulF(FpMulAlu::Mul0),
+            &mut product,
+            h,
+        );
+    }
+    // The mean with a row a slice (its 4 streams, 16 KB): the quarters sum in the slice in stream
+    // order, as `qwen4_hc::stream_mean`.
+    type RCl = m![Chunk / 64];
+    type RSl = m![Chunk % 64 # 256];
+    let product: StreamRows = product.to_hbm(&mut device.tdma);
+    // SAFETY: 512 lines are 128 rows of 4 streams in order.
+    let product: HbmTensorView<'_, bf16, Chip, m![Chunk, Streams, Hidden]> =
+        unsafe { product.view().reshape() };
+    let product: DmTensor<bf16, Chip, RCl, RSl, m![Streams, Hidden]> =
+        product.to_dm(&mut device.tdma);
+    let mean: DmTensor<bf16, Chip, RCl, RSl, m![Hidden]> = device
+        .main
+        .begin(product.view())
+        .fetch::<m![Hidden / 8, Streams], m![Hidden % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hidden / 8, Streams], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hidden / 8, Streams, Hidden % 8 / 4], m![Hidden % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.25_f32)
+        .vector_intra_slice_reduce::<Streams, m![Hidden / 8, Hidden % 8 / 4], m![Hidden % 4]>(
+            IntraSliceReduceOpF32::Add,
+        )
+        .vector_widen_concat::<m![Hidden / 8], m![Hidden % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Hidden % 8 # 16]>()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit();
+    mean.to_hbm(&mut device.tdma)
+}
+
+/// The mixed rows `mean_streams(sigmoid(up(silu(down n))) n)` of the normalized rows `normed`.
+pub fn hc_mix_rows(
+    device: &mut Device,
+    down: &Dense<Wide, Rank>,
+    up: &Dense<Rank, Wide>,
+    mean: &Dense<Wide, Hidden>,
+    normed: &Rows<Wide>,
+) -> Rows<Hidden> {
+    let low = project(device, down, normed);
+    let low = Silu.forward(device, &low);
+    let weights = project(device, up, &low);
+    let _ = mean;
+    mix_tail_rows(device, &weights, normed)
+}
+
+/// `sigmoid(inject n)`, the first 4 of each row's 256 defined.
+pub fn hc_gates_rows(
+    device: &mut Device,
+    inject: &Dense<Wide, Gates>,
+    normed: &Rows<Wide>,
+) -> Rows<Gates> {
+    let gates = project(device, inject, normed);
+    Sigmoid.forward(device, &gates)
+}
+
+/// Check kernel: the norm, the mix and the gates of a chunk's streams.
+#[device(chip = 1)]
+pub fn hc_rows(
+    device: &mut Device,
+    norm: &Norm,
+    offsets: &Rows<Wide>,
+    down: &Dense<Wide, Rank>,
+    up: &Dense<Rank, Wide>,
+    mean: &Dense<Wide, Hidden>,
+    inject: &Dense<Wide, Gates>,
+    input: &StreamRows,
+    x: &mut Rows<Hidden>,
+    gates: &mut Rows<Gates>,
+) {
+    let _ = norm;
+    let normed = hc_norm_rows(device, offsets, input);
+    let mixed = hc_mix_rows(device, down, up, mean, &normed);
+    mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
+    let g = hc_gates_rows(device, inject, &normed);
+    g.view().to_hbm_view(&mut device.tdma, gates.view_mut());
+}
+
+/// The MoE half's chunk-wide front (innergate, 2026-12-13): the hyper-connection read, the router
+/// logits and the shared expert `down(bf16(bf16(silu(gate x)) up x))` of every row.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_front_rows(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    down: &Dense<Wide, Rank>,
+    up: &Dense<Rank, Wide>,
+    inject: &Dense<Wide, Gates>,
+    router: &Dense<Hidden, Experts>,
+    shared_gate: &Dense<Hidden, Narrow>,
+    shared_up: &Dense<Hidden, Narrow>,
+    shared_down: &Dense<Narrow, Hidden>,
+    input: &StreamRows,
+    x: &mut Rows<Hidden>,
+    gates: &mut Rows<Gates>,
+    logits: &mut Rows<Experts>,
+    shared: &mut Rows<Hidden>,
+) {
+    let normed = hc_norm_rows(device, offsets, input);
+    let mixed = hc_mix_rows_tail(device, down, up, &normed);
+    let g = hc_gates_rows(device, inject, &normed);
+    g.view().to_hbm_view(&mut device.tdma, gates.view_mut());
+    let l = project(device, router, &mixed);
+    l.view().to_hbm_view(&mut device.tdma, logits.view_mut());
+    let a = project(device, shared_gate, &mixed);
+    let b = project(device, shared_up, &mixed);
+    let a = Silu.forward(device, &a);
+    let h = Multiply.forward(device, (&a, &b));
+    let y = project(device, shared_down, &h);
+    y.view().to_hbm_view(&mut device.tdma, shared.view_mut());
+    mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
+}
+
+fn hc_mix_rows_tail(
+    device: &mut Device,
+    down: &Dense<Wide, Rank>,
+    up: &Dense<Rank, Wide>,
+    normed: &Rows<Wide>,
+) -> Rows<Hidden> {
+    let low = project(device, down, normed);
+    let low = Silu.forward(device, &low);
+    let weights = project(device, up, &low);
+    mix_tail_rows(device, &weights, normed)
+}
+
+/// Expert work items a launch: eight rows of one expert each.
+axes![Items = 16];
+/// Each item's expert, in the first word of an eight-byte pair.
+pub type ItemExperts = HbmTensor<i32, Chip, m![Items, 1 # 2]>;
+pub type ItemRows = HbmTensor<bf16, Chip, m![Items, Row8, Hidden]>;
+pub type ItemWeights = HbmTensor<f32, Chip, m![Items, Row8, 1 # 8]>;
+
+/// `bf16(w bf16(expert(x)))` of 16 items by `qwen4_rows8::expert8_body`.
+#[device(chip = 1)]
+pub fn experts_rows(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    table: &ItemExperts,
+    xs: &ItemRows,
+    ws: &ItemWeights,
+    out: &mut ItemRows,
+) {
+    for i in 0..16 {
+        let e: i32 = table
+            .view()
+            .tile::<m![Items], 1, m![Items = 1 # 16, 1 # 2]>(i)
+            .to_spm(&mut device.tdma);
+        let mut x: HbmTensor<bf16, Chip, m![Row8, Hidden]> = HbmTensor::new();
+        xs.view()
+            .tile::<m![Items], 1, m![Items = 1 # 16, Row8, Hidden]>(i)
+            .to_hbm_view(&mut device.tdma, x.view_mut());
+        let mut w: HbmTensor<f32, Chip, m![Row8, 1 # 8]> = HbmTensor::new();
+        ws.view()
+            .tile::<m![Items], 1, m![Items = 1 # 16, Row8, 1 # 8]>(i)
+            .to_hbm_view(&mut device.tdma, w.view_mut());
+        let terms = expert8_body(device, bank, e as usize * EXPERT_STRIDE, &x, &w);
+        let mut y: HbmTensor<bf16, Chip, m![Row8, Hidden]> = HbmTensor::new();
+        {
+            // SAFETY: the runs are the hidden rows in order.
+            let v: HbmTensorViewMut<
+                '_,
+                bf16,
+                Chip,
+                m![Row8, Hidden / 1024, Hidden / 128 % 8, Hidden % 128],
+            > = unsafe { y.view_mut().reshape() };
+            terms.view().to_hbm_view(&mut device.tdma, v);
+        }
+        y.view().to_hbm_view(
+            &mut device.tdma,
+            out.view_mut()
+                .tile::<m![Items], 1, m![Items = 1 #{!} 16, Row8, Hidden]>(i),
+        );
+    }
+}
+
+/// The chunk's weights of one MoE half.
+pub struct MoeParts<'a> {
+    pub offset: &'a Row<Wide>,
+    pub down: &'a Dense<Wide, Rank>,
+    pub up: &'a Dense<Rank, Wide>,
+    pub inject: &'a Dense<Wide, Gates>,
+    pub router: &'a Dense<Hidden, Experts>,
+    /// The shared expert's gate row, on the host.
+    pub gate_row: &'a [f32],
+    pub shared: (
+        &'a Dense<Hidden, Narrow>,
+        &'a Dense<Hidden, Narrow>,
+        &'a Dense<Narrow, Hidden>,
+    ),
+    pub bank: &'a HbmBuffer,
+}
+
+fn other(e: furiosa_opt_std::Error) -> io::Error {
+    io::Error::other(e.to_string())
+}
+
+pub async fn upload<A: M>(
+    device: &mut Device,
+    values: Vec<bf16>,
+) -> io::Result<HbmTensor<bf16, Chip, A>> {
+    let mut t: HbmTensor<bf16, Chip, A> = HbmTensor::alloc(device).map_err(other)?;
+    (HostTensor::<bf16, A>::from_vec(values).to_hbm::<Chip, A>(&mut device.pdma))
+        .output(&mut t)
+        .await
+        .map_err(other)?;
+    Ok(t)
+}
+
+async fn upload_f32<A: M>(
+    device: &mut Device,
+    values: Vec<f32>,
+) -> io::Result<HbmTensor<f32, Chip, A>> {
+    let mut t: HbmTensor<f32, Chip, A> = HbmTensor::alloc(device).map_err(other)?;
+    (HostTensor::<f32, A>::from_vec(values).to_hbm::<Chip, A>(&mut device.pdma))
+        .output(&mut t)
+        .await
+        .map_err(other)?;
+    Ok(t)
+}
+
+async fn upload_i32<A: M>(
+    device: &mut Device,
+    values: Vec<i32>,
+) -> io::Result<HbmTensor<i32, Chip, A>> {
+    let mut t: HbmTensor<i32, Chip, A> = HbmTensor::alloc(device).map_err(other)?;
+    (HostTensor::<i32, A>::from_vec(values).to_hbm::<Chip, A>(&mut device.pdma))
+        .output(&mut t)
+        .await
+        .map_err(other)?;
+    Ok(t)
+}
+
+pub async fn fetch<A: M>(
+    device: &mut Device,
+    t: HbmTensor<bf16, Chip, A>,
+) -> io::Result<Vec<bf16>> {
+    Ok(t.to_host::<A>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec())
+}
+
+fn round(v: f32) -> f32 {
+    bf16::from_f32(v).to_f32()
+}
+
+/// fom's routing of one row's BF16 logits: the top 8 (ties to the lower expert) and their
+/// probabilities renormalized over the 8.
+pub fn route_row(logits: &[bf16]) -> ([usize; 8], [f32; 8]) {
+    let l: Vec<f32> = logits.iter().map(|v| v.to_f32()).collect();
+    let mut order: Vec<usize> = (0..l.len()).collect();
+    order.sort_by(|&a, &b| l[b].partial_cmp(&l[a]).unwrap().then(a.cmp(&b)));
+    let max = l[order[0]];
+    let total: f32 = l.iter().map(|v| (v - max).exp()).sum();
+    let mut picks = [0; 8];
+    let mut p = [0f32; 8];
+    for k in 0..8 {
+        picks[k] = order[k];
+        p[k] = (l[order[k]] - max).exp() / total;
+    }
+    let s: f32 = p.iter().sum();
+    (picks, p.map(|v| v / s))
+}
+
+/// The MoE half over a chunk of 128 rows (innergate v0, host routing and combine): the streams
+/// `h` ([128, 4, 2048] BF16) in, the streams after the half out.
+pub async fn moe_half_rows(
+    device: &mut Device,
+    parts: &MoeParts<'_>,
+    h: Vec<bf16>,
+) -> io::Result<Vec<bf16>> {
+    let t0 = std::time::Instant::now();
+    let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+    let offset: Vec<bf16> = parts
+        .offset
+        .to_host::<m![Wide]>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec();
+    let offsets: Rows<Wide> = upload::<m![Chunk, Wide]>(device, offset.repeat(128)).await?;
+    let input: StreamRows = upload::<m![Lines, Hidden]>(device, h.clone()).await?;
+    let mut x: Rows<Hidden> = HbmTensor::alloc(device).map_err(other)?;
+    let mut gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
+    let mut logits: Rows<Experts> = HbmTensor::alloc(device).map_err(other)?;
+    let mut shared: Rows<Hidden> = HbmTensor::alloc(device).map_err(other)?;
+    let (sg, su, sd) = parts.shared;
+    launch(
+        moe_front_rows,
+        (
+            &mut *device,
+            &offsets,
+            parts.down,
+            parts.up,
+            parts.inject,
+            parts.router,
+            sg,
+            su,
+            sd,
+            &input,
+            &mut x,
+            &mut gates,
+            &mut logits,
+            &mut shared,
+        ),
+    )
+    .await
+    .map_err(other)?;
+    let front = ms(t0);
+    let x = fetch(device, x).await?;
+    let gates = fetch(device, gates).await?;
+    let logits = fetch(device, logits).await?;
+    let shared = fetch(device, shared).await?;
+    const H: usize = 2048;
+    // Routing, and each expert's (row, pick) pairs in row order.
+    let mut by_expert: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); 256];
+    for r in 0..128 {
+        let (picks, w) = route_row(&logits[r * 256..(r + 1) * 256]);
+        for k in 0..8 {
+            by_expert[picks[k]].push((r, k, w[k]));
+        }
+    }
+    let mut items: Vec<(usize, Vec<(usize, usize, f32)>)> = Vec::new();
+    for (e, rows) in by_expert.into_iter().enumerate() {
+        for c in rows.chunks(8) {
+            items.push((e, c.to_vec()));
+        }
+    }
+    let t1 = std::time::Instant::now();
+    let (mut launches, mut kernel) = (0, 0f64);
+    // terms[r][k]: row r's pick k, `bf16(w y)`.
+    let mut terms: Vec<Vec<bf16>> = vec![Vec::new(); 128 * 8];
+    for batch in items.chunks(16) {
+        let mut table = vec![0i32; 32];
+        let mut xs = vec![bf16::from_f32(0.0); 16 * 8 * H];
+        let mut ws = vec![0f32; 16 * 8 * 8];
+        for (i, (e, rows)) in batch.iter().enumerate() {
+            table[2 * i] = *e as i32;
+            for (j, &(r, _, w)) in rows.iter().enumerate() {
+                xs[(i * 8 + j) * H..(i * 8 + j + 1) * H].copy_from_slice(&x[r * H..(r + 1) * H]);
+                ws[(i * 8 + j) * 8] = w;
+            }
+        }
+        let table: ItemExperts = upload_i32::<m![Items, 1 # 2]>(device, table).await?;
+        let xs: ItemRows = upload::<m![Items, Row8, Hidden]>(device, xs).await?;
+        let ws: ItemWeights = upload_f32::<m![Items, Row8, 1 # 8]>(device, ws).await?;
+        let mut out: ItemRows = HbmTensor::alloc(device).map_err(other)?;
+        let tk = std::time::Instant::now();
+        launch(
+            experts_rows,
+            (&mut *device, parts.bank, &table, &xs, &ws, &mut out),
+        )
+        .await
+        .map_err(other)?;
+        kernel += ms(tk);
+        launches += 1;
+        let out = fetch(device, out).await?;
+        for (i, (_, rows)) in batch.iter().enumerate() {
+            for (j, &(r, k, _)) in rows.iter().enumerate() {
+                terms[r * 8 + k] = out[(i * 8 + j) * H..(i * 8 + j + 1) * H].to_vec();
+            }
+        }
+    }
+    let experts = ms(t1);
+    let t2 = std::time::Instant::now();
+    let mut result = h;
+    for r in 0..128 {
+        let xr = &x[r * H..(r + 1) * H];
+        let dot: f32 = xr
+            .iter()
+            .zip(parts.gate_row)
+            .map(|(a, b)| a.to_f32() * b)
+            .sum();
+        let sg = round(1.0 / (1.0 + (-round(dot)).exp()));
+        let mut y = vec![0f32; H];
+        for i in 0..H {
+            let mut acc = terms[r * 8][i].to_f32();
+            for k in 1..8 {
+                acc = round(acc + terms[r * 8 + k][i].to_f32());
+            }
+            let s = round(shared[r * H + i].to_f32() * sg);
+            y[i] = round(acc + s);
+        }
+        for s in 0..4 {
+            let g2 = 2.0 * gates[r * 256 + s].to_f32();
+            for i in 0..H {
+                let at = (r * 4 + s) * H + i;
+                result[at] = bf16::from_f32(result[at].to_f32() + round(y[i] * g2));
+            }
+        }
+    }
+    eprintln!(
+        "qwen4 prefill moe: front {front:.1} ms (incl. uploads), {} items in {launches} launches: \
+         {experts:.1} ms ({kernel:.1} in launches), combine {:.1} ms",
+        items.len(),
+        ms(t2)
+    );
+    Ok(result)
+}
+
+/// Per-token MoE-half inputs and outputs of the decode path, for `QWEN4_PREFILL_CHECK=<layer>`.
+#[allow(clippy::type_complexity)]
+pub static RECORD: std::sync::Mutex<
+    std::collections::BTreeMap<usize, Vec<(Vec<bf16>, Vec<bf16>)>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// How far the chunk's streams after the half are from the decode path's, and its time.
+pub fn report(layer: usize, ms: f64, rows: &[(Vec<bf16>, Vec<bf16>)], got: &[bf16], want: &[bf16]) {
+    let per = 4 * 2048;
+    let (mut differ, mut worst_row, mut worst) = (0usize, 0usize, 0f32);
+    let mut rel_sum = 0f64;
+    for r in 0..rows.len() {
+        let (mut num, mut den) = (0f64, 0f64);
+        for i in r * per..(r + 1) * per {
+            let (a, b) = (got[i].to_f32(), want[i].to_f32());
+            if a.to_bits() != b.to_bits() {
+                differ += 1;
+            }
+            // The update's error: the half's change compared with the decode path's.
+            let d = (a - b) as f64;
+            let u = (b - rows[r].0[i - r * per].to_f32()) as f64;
+            num += d * d;
+            den += u * u;
+        }
+        let rel = (num / den.max(1e-30)).sqrt() as f32;
+        rel_sum += rel as f64;
+        if rel > worst {
+            worst = rel;
+            worst_row = r;
+        }
+    }
+    eprintln!(
+        "qwen4 prefill check layer {layer}: {ms:.1} ms for 128 rows; {differ} of {} values differ; \
+         update error mean {:.4} worst {worst:.4} (row {worst_row})",
+        got.len(),
+        rel_sum / rows.len() as f64
+    );
+}
+
+/// Slices of a chunk's streams with a row's 4 streams side by side: a row's branch output loads
+/// into its 4 slices by one broadcast.
+type SCl = m![Chunk / 64];
+type SSl = m![Chunk % 64, Streams];
+type SLine = DmTensor<bf16, Chip, SCl, SSl, m![Hidden]>;
+
+/// `h_s = bf16(h_s + bf16(y 2 g_s))` of every row, as `qwen4_hc::inject_core`.
+pub fn inject_rows(device: &mut Device, h: &mut StreamRows, y: &Rows<Hidden>, gates: &Rows<Gates>) {
+    let hs: SLine = {
+        // SAFETY: the 512 lines are [Chunk, Streams] in order.
+        let v: HbmTensorView<'_, bf16, Chip, m![Chunk, Streams, Hidden]> =
+            unsafe { h.view().reshape() };
+        v.to_dm(&mut device.tdma)
+    };
+    let ys: SLine = y.to_dm(&mut device.tdma);
+    // SAFETY: 256 gates are 64 groups of 4 in order; the first group are the stream gates.
+    let gv: HbmTensorView<'_, bf16, Chip, m![Chunk, G64, Streams]> =
+        unsafe { gates.view().reshape() };
+    let mut g4: HbmTensor<bf16, Chip, m![Chunk, Streams]> = HbmTensor::new();
+    gv.tile::<m![G64], 1, m![Chunk, G64 = 1 # 64, Streams]>(0)
+        .to_hbm_view(&mut device.tdma, g4.view_mut());
+    let gd: DmTensor<bf16, Chip, SCl, SSl, m![1 # 8]> = g4.to_dm(&mut device.tdma);
+    let g2: VrfTensor<f32, Chip, SCl, SSl, m![1 # 8]> = device
+        .sub
+        .begin(gd.view())
+        .fetch::<m![1], m![1 # 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![1], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 2.0f32)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .to_vrf();
+    let t: SLine = device
+        .main
+        .begin(ys.view())
+        .fetch::<m![Hidden / 8], m![Hidden % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hidden / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hidden / 4], m![Hidden % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &g2)
+        .vector_widen_concat::<m![Hidden / 8], m![Hidden % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Hidden % 8 # 16]>()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit();
+    let mut sum: SLine = DmTensor::new();
+    for half in 0..2 {
+        let tv = half_vrf(device, &t, half);
+        half_op(device, &hs, &tv, FpBinaryOp::AddF, &mut sum, half);
+    }
+    // SAFETY: as above.
+    let out: HbmTensorViewMut<'_, bf16, Chip, m![Chunk, Streams, Hidden]> =
+        unsafe { h.view_mut().reshape() };
+    sum.view().to_hbm_view(&mut device.tdma, out);
+}
+
+/// Check kernel: `inject_rows`.
+#[device(chip = 1)]
+pub fn inject_rows_kernel(
+    device: &mut Device,
+    h: &mut StreamRows,
+    y: &Rows<Hidden>,
+    gates: &Rows<Gates>,
+) {
+    inject_rows(device, h, y, gates)
+}
+
+/// A gated norm's layout: a slice holds 8 heads (128 values each) of one row.
+type NCl = m![Chunk / 64];
+type NSl = m![Chunk % 64, H32 / 8];
+type NE = m![H32 % 8, Dim];
+type NDm<D = bf16> = DmTensor<D, Chip, NCl, NSl, NE>;
+
+/// `bf16(sigmoid(z) bf16(bf16(o / rms(o)) w))` per head of every row, as
+/// `qwen4_tail::gated_norm2_body`.
+pub fn gated_norm_rows(
+    device: &mut Device,
+    weight: &Row<Half>,
+    o: &Rows<Half>,
+    z: &Rows<Half>,
+) -> Rows<Half> {
+    type T = m![H32 % 8, Dim / 8];
+    type P = m![Dim % 8];
+    type Nw = m![H32 % 8, Dim / 4];
+    type Hf = m![Dim % 4];
+    const EPS: f32 = 1e-6;
+    // SAFETY: 4096 values are 32 heads of 128 in order.
+    let x: NDm = {
+        let v: HbmTensorView<'_, bf16, Chip, m![Chunk, H32, Dim]> = unsafe { o.view().reshape() };
+        v.to_dm(&mut device.tdma)
+    };
+    let zs: NDm = {
+        // SAFETY: as above.
+        let v: HbmTensorView<'_, bf16, Chip, m![Chunk, H32, Dim]> = unsafe { z.view().reshape() };
+        v.to_dm(&mut device.tdma)
+    };
+    let w: NDm = {
+        // SAFETY: as above; every row reads the same weights.
+        let v: HbmTensorView<'_, bf16, Chip, m![H32, Dim]> = unsafe { weight.view().reshape() };
+        v.to_dm(&mut device.tdma)
+    };
+    let variance: DmTensor<f32, Chip, NCl, NSl, m![H32 % 8, 1 # 8]> = device
+        .main
+        .begin(x.view())
+        .fetch::<T, P>()
+        .fetch_cast::<f32>()
+        .collect::<T, P>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<Nw, Hf>()
+        .vector_stash()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
+        .vector_intra_slice_reduce::<Dim, m![H32 % 8], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+        .vector_fp_div(128.0f32)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+    let inverse: VrfTensor<f32, Chip, NCl, NSl, m![H32 % 8, 1 # 8]> = device
+        .sub
+        .begin(variance.view())
+        .fetch::<m![H32 % 8], m![1 # 8]>()
+        .collect::<m![H32 % 8], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_binary(FpBinaryOp::AddF, EPS)
+        .vector_fp_unary(FpUnaryOp::Sqrt)
+        .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0f32)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .to_vrf();
+    let unit: NDm = device
+        .main
+        .begin(x.view())
+        .fetch::<T, P>()
+        .fetch_cast::<f32>()
+        .collect::<T, P>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<Nw, Hf>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inverse)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 1.0f32)
+        .vector_widen_concat::<T, P>()
+        .vector_final()
+        .cast::<bf16, m![Dim % 8 # 16]>()
+        .commit_trim::<P>()
+        .commit();
+    drop(inverse);
+    let scaled: NDm = {
+        let wv: VrfTensor<f32, Chip, NCl, NSl, NE> = device
+            .sub
+            .begin(w.view())
+            .fetch::<T, P>()
+            .fetch_cast::<f32>()
+            .collect::<T, P>()
+            .to_vrf();
+        device
+            .main
+            .begin(unit.view())
+            .fetch::<T, P>()
+            .fetch_cast::<f32>()
+            .collect::<T, P>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<Nw, Hf>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &wv)
+            .vector_widen_concat::<T, P>()
+            .vector_final()
+            .cast::<bf16, m![Dim % 8 # 16]>()
+            .commit_trim::<P>()
+            .commit()
+    };
+    let sv: VrfTensor<f32, Chip, NCl, NSl, NE> = device
+        .sub
+        .begin(scaled.view())
+        .fetch::<T, P>()
+        .fetch_cast::<f32>()
+        .collect::<T, P>()
+        .to_vrf();
+    let gated: NDm = device
+        .main
+        .begin(zs.view())
+        .fetch::<T, P>()
+        .fetch_cast::<f32>()
+        .collect::<T, P>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<Nw, Hf>()
+        .vector_fp_unary(FpUnaryOp::Sigmoid)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &sv)
+        .vector_widen_concat::<T, P>()
+        .vector_final()
+        .cast::<bf16, m![Dim % 8 # 16]>()
+        .commit_trim::<P>()
+        .commit();
+    let out: HbmTensor<bf16, Chip, m![Chunk, H32, Dim]> = gated.to_hbm(&mut device.tdma);
+    // SAFETY: as above.
+    unsafe { out.reshape::<Chip, m![Chunk, Half]>() }
+}
+
+/// A GDN layer's chunk front: the hyper-connection read, then `qkv`, `z`, `ab` of every row.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_front_rows(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wqkv, wz, wab): (
+        &Dense<Hidden, Wide>,
+        &Dense<Hidden, Half>,
+        &Dense<Hidden, Experts>,
+    ),
+    input: &StreamRows,
+    gates: &mut Rows<Gates>,
+    (qkv, z, ab): (&mut Rows<Wide>, &mut Rows<Half>, &mut Rows<Experts>),
+) {
+    let (down, up, inject) = mixer;
+    let normed = hc_norm_rows(device, offsets, input);
+    let x = hc_mix_rows_tail(device, down, up, &normed);
+    let g = hc_gates_rows(device, inject, &normed);
+    g.view().to_hbm_view(&mut device.tdma, gates.view_mut());
+    let o = project(device, wqkv, &x);
+    o.view().to_hbm_view(&mut device.tdma, qkv.view_mut());
+    let o = project(device, wz, &x);
+    o.view().to_hbm_view(&mut device.tdma, z.view_mut());
+    let o = project(device, wab, &x);
+    o.view().to_hbm_view(&mut device.tdma, ab.view_mut());
+}
+
+/// A GDN layer's chunk back: the gated norm, `out_proj`, the inject into the streams.
+#[device(chip = 1)]
+pub fn gdn_back_rows(
+    device: &mut Device,
+    weight: &Row<Half>,
+    (o, z): (&Rows<Half>, &Rows<Half>),
+    out: &Dense<Half, Hidden>,
+    gates: &Rows<Gates>,
+    h: &mut StreamRows,
+) {
+    let core = gated_norm_rows(device, weight, o, z);
+    let y = project(device, out, &core);
+    inject_rows(device, h, &y, gates);
+}
+
+/// A GDN layer's weights for a chunk.
+pub struct GdnParts<'a> {
+    pub offset: &'a Row<Wide>,
+    pub mixer: (
+        &'a Dense<Wide, Rank>,
+        &'a Dense<Rank, Wide>,
+        &'a Dense<Wide, Gates>,
+    ),
+    pub inputs: (
+        &'a Dense<Hidden, Wide>,
+        &'a Dense<Hidden, Half>,
+        &'a Dense<Hidden, Experts>,
+    ),
+    pub conv: &'a GdnWeights,
+    pub tiled: &'a Row<Half>,
+    pub out: &'a Dense<Half, Hidden>,
+}
+
+/// `offset` repeated for every row of a chunk.
+pub async fn row_offsets(device: &mut Device, offset: &Row<Wide>) -> io::Result<Rows<Wide>> {
+    let offset: Vec<bf16> = offset
+        .to_host::<m![Wide]>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec();
+    upload::<m![Chunk, Wide]>(device, offset.repeat(128)).await
+}
+
+fn buffer(device: &mut Device, bytes: usize) -> io::Result<HbmBuffer> {
+    HbmBuffer::alloc(device, bytes).map_err(other)
+}
+
+/// A GDN layer's mixer half over a chunk of 128 rows (innergate v0): the chunk front and back,
+/// and between them the recurrence a row a launch (`GdnSequence::submit_token` on row aliases).
+pub async fn gdn_half_rows(
+    device: &mut Device,
+    parts: &GdnParts<'_>,
+    seq: &mut GdnSequence,
+    h: Vec<bf16>,
+) -> io::Result<Vec<bf16>> {
+    let offsets = row_offsets(device, parts.offset).await?;
+    let mut input: StreamRows = upload::<m![Lines, Hidden]>(device, h).await?;
+    gdn_half(device, parts, seq, &offsets, &mut input).await?;
+    fetch(device, input).await
+}
+
+/// `gdn_half_rows` with the streams in place on the device.
+pub async fn gdn_half(
+    device: &mut Device,
+    parts: &GdnParts<'_>,
+    seq: &mut GdnSequence,
+    offsets: &Rows<Wide>,
+    input: &mut StreamRows,
+) -> io::Result<()> {
+    let t0 = std::time::Instant::now();
+    let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+    // The projected rows from row 3 of `ext`; rows 0-2 take the conv history (`submit_rows`).
+    let ext = buffer(device, 131 * 8192 * 2)?;
+    let qkv_b = ext.alias(3 * 16384..).map_err(other)?;
+    let (z_b, ab_b, o_b) = (
+        buffer(device, 128 * 4096 * 2)?,
+        buffer(device, 128 * 256 * 2)?,
+        buffer(device, 128 * 4096 * 2)?,
+    );
+    let mut gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
+    let mut qkv: Rows<Wide> = tensor(&qkv_b)?;
+    let mut z: Rows<Half> = tensor(&z_b)?;
+    let mut ab: Rows<Experts> = tensor(&ab_b)?;
+    let t = std::time::Instant::now();
+    launch(
+        gdn_front_rows,
+        (
+            &mut *device,
+            offsets,
+            parts.mixer,
+            parts.inputs,
+            &*input,
+            &mut gates,
+            (&mut qkv, &mut z, &mut ab),
+        ),
+    )
+    .await
+    .map_err(other)?;
+    let front = ms(t);
+    let t = std::time::Instant::now();
+    let mut work = Vec::new();
+    let alias =
+        |b: &HbmBuffer, r: usize, bytes: usize| b.alias(r * bytes..(r + 1) * bytes).map_err(other);
+    if std::env::var_os("QWEN4_GDN_PER_ROW").is_some() {
+        for r in 0..128 {
+            seq.submit_token(
+                device,
+                parts.conv,
+                &alias(&qkv_b, r, 8192 * 2)?,
+                &alias(&ab_b, r, 256 * 2)?,
+                &alias(&o_b, r, 4096 * 2)?,
+                &mut work,
+            )?;
+        }
+    } else {
+        seq.submit_rows(device, parts.conv, &ext, &ab_b, &o_b, &mut work)?;
+    }
+    for w in work {
+        w.await?;
+    }
+    let recur = ms(t);
+    let t = std::time::Instant::now();
+    let o: Rows<Half> = tensor(&o_b)?;
+    launch(
+        gdn_back_rows,
+        (
+            &mut *device,
+            parts.tiled,
+            (&o, &z),
+            parts.out,
+            &gates,
+            &mut *input,
+        ),
+    )
+    .await
+    .map_err(other)?;
+    let back = ms(t);
+    super::qwen4_profile::note(
+        "prefill.gdn",
+        format!(
+            "front {front:.1} recurrence {recur:.1} back {back:.1} total {:.1} ms",
+            ms(t0)
+        ),
+    );
+    Ok(())
+}
+
+/// An attention layer's chunk front: the hyper-connection read, then `q`, `k`, `v` of every row.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_front_rows(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wq, wk, wv): (
+        &Dense<Hidden, Wide>,
+        &Dense<Hidden, Narrow>,
+        &Dense<Hidden, Narrow>,
+    ),
+    input: &StreamRows,
+    gates: &mut Rows<Gates>,
+    (q, k, v): (&mut Rows<Wide>, &mut Rows<Narrow>, &mut Rows<Narrow>),
+) {
+    let (down, up, inject) = mixer;
+    let normed = hc_norm_rows(device, offsets, input);
+    let x = hc_mix_rows_tail(device, down, up, &normed);
+    let g = hc_gates_rows(device, inject, &normed);
+    g.view().to_hbm_view(&mut device.tdma, gates.view_mut());
+    let o = project(device, wq, &x);
+    o.view().to_hbm_view(&mut device.tdma, q.view_mut());
+    let o = project(device, wk, &x);
+    o.view().to_hbm_view(&mut device.tdma, k.view_mut());
+    let o = project(device, wv, &x);
+    o.view().to_hbm_view(&mut device.tdma, v.view_mut());
+}
+
+/// A mixer's chunk back from its gated core rows: the output projection and the inject.
+#[device(chip = 1)]
+pub fn out_inject_rows(
+    device: &mut Device,
+    core: &Rows<Half>,
+    out: &Dense<Half, Hidden>,
+    gates: &Rows<Gates>,
+    h: &mut StreamRows,
+) {
+    let y = project(device, out, core);
+    inject_rows(device, h, &y, gates);
+}
+
+/// An attention layer's weights for a chunk.
+pub struct AttnParts<'a> {
+    pub offset: &'a Row<Wide>,
+    pub mixer: (
+        &'a Dense<Wide, Rank>,
+        &'a Dense<Rank, Wide>,
+        &'a Dense<Wide, Gates>,
+    ),
+    pub inputs: (
+        &'a Dense<Hidden, Wide>,
+        &'a Dense<Hidden, Narrow>,
+        &'a Dense<Hidden, Narrow>,
+    ),
+    pub q_norm: &'a super::qwen4_rope::NormRows<super::qwen4_rope::Qh>,
+    pub k_norm: &'a super::qwen4_rope::NormRows<super::qwen4_rope::Kh>,
+    /// The rotary frequencies (32).
+    pub rotary: &'a [f32],
+    pub out: &'a Dense<Half, Hidden>,
+}
+
+/// An attention layer's mixer half over a chunk of 128 rows at positions `start..start + 128`
+/// (innergate v0): the chunk front and back, and between them a row's prologue, attention and
+/// gate a launch each (the decode kernels, on row aliases), its key and value into the cache.
+#[allow(clippy::too_many_arguments)]
+pub async fn attn_half_rows(
+    device: &mut Device,
+    parts: &AttnParts<'_>,
+    cache: &super::qwen4_attn::AttnSequence,
+    index: usize,
+    start: usize,
+    h: Vec<bf16>,
+) -> io::Result<Vec<bf16>> {
+    let offsets = row_offsets(device, parts.offset).await?;
+    let mut input: StreamRows = upload::<m![Lines, Hidden]>(device, h).await?;
+    attn_half(device, parts, cache, index, start, &offsets, &mut input).await?;
+    fetch(device, input).await
+}
+
+/// `attn_half_rows` with the streams in place on the device.
+#[allow(clippy::too_many_arguments)]
+pub async fn attn_half(
+    device: &mut Device,
+    parts: &AttnParts<'_>,
+    cache: &super::qwen4_attn::AttnSequence,
+    index: usize,
+    start: usize,
+    offsets: &Rows<Wide>,
+    input: &mut StreamRows,
+) -> io::Result<()> {
+    use super::qwen4_attn::{AttnSequence, POSITIONS};
+    use super::qwen4_rope::{Angles, Kh, Qh};
+    let t0 = std::time::Instant::now();
+    let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+    let (q_b, k_b, v_b, att_b, core_b) = (
+        buffer(device, 128 * 8192 * 2)?,
+        buffer(device, 128 * 512 * 2)?,
+        buffer(device, 128 * 512 * 2)?,
+        buffer(device, 128 * 4096 * 2)?,
+        buffer(device, 128 * 4096 * 2)?,
+    );
+    let per_row = std::env::var_os("QWEN4_ATTN_PER_ROW").is_some();
+    // Each row's staging (its query, then its causal bias) and rotary angles, in one transfer each.
+    const ANGLES: usize = 2 * (16 + 2) * 32 * 4;
+    let staged_b = buffer(device, 128 * AttnSequence::STAGED)?;
+    let angles_b = buffer(device, 128 * ANGLES)?;
+    {
+        let floats =
+            |v: &mut dyn Iterator<Item = f32>| v.flat_map(f32::to_le_bytes).collect::<Vec<u8>>();
+        let mut staged = vec![0u8; 128 * AttnSequence::STAGED];
+        let mut angles = Vec::with_capacity(128 * ANGLES);
+        for r in 0..128 {
+            let position = start + r;
+            if per_row {
+                let bias =
+                    floats(&mut (0..POSITIONS).map(|p| if p <= position { 0.0 } else { -1e30 }));
+                let at = r * AttnSequence::STAGED + 2 * 8 * 256 * 4;
+                staged[at..at + bias.len()].copy_from_slice(&bias);
+            }
+            let (cos, sin): (Vec<f32>, Vec<f32>) = (0..32)
+                .map(|i| {
+                    let angle = position as f32 * parts.rotary[i];
+                    (round(angle.cos()), round(angle.sin()))
+                })
+                .unzip();
+            for (table, heads) in [(&cos, 16), (&sin, 16), (&cos, 2), (&sin, 2)] {
+                angles.extend(floats(&mut (0..heads).flat_map(|_| table.iter().copied())));
+            }
+        }
+        let mut sp = staged_b.alias(..).map_err(other)?;
+        let mut ap = angles_b.alias(..).map_err(other)?;
+        let pairs = vec![
+            (staged.as_slice(), sp.slice_mut(0, ..).map_err(other)?),
+            (angles.as_slice(), ap.slice_mut(0, ..).map_err(other)?),
+        ];
+        device.pdma.to_hbm(pairs).await.map_err(other)?;
+    }
+    let mut gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
+    let (mut q, mut k, mut v): (Rows<Wide>, Rows<Narrow>, Rows<Narrow>) =
+        (tensor(&q_b)?, tensor(&k_b)?, tensor(&v_b)?);
+    let t = std::time::Instant::now();
+    launch(
+        attn_front_rows,
+        (
+            &mut *device,
+            offsets,
+            parts.mixer,
+            parts.inputs,
+            &*input,
+            &mut gates,
+            (&mut q, &mut k, &mut v),
+        ),
+    )
+    .await
+    .map_err(other)?;
+    let front = ms(t);
+    let t = std::time::Instant::now();
+    let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
+    let al = |b: &HbmBuffer, at: usize, bytes: usize| b.alias(at..at + bytes).map_err(other);
+    let queries_b = buffer(device, 128 * 16384)?;
+    for r in 0..128 {
+        let qr: super::qwen4_rope::QRows = tensor(&al(&q_b, r * 16384, 16384)?)?;
+        let kr: super::qwen4_rope::KRows = tensor(&al(&k_b, r * 1024, 1024)?)?;
+        let vr: super::qwen4_attn::Row = tensor(&al(&v_b, r * 1024, 1024)?)?;
+        let a = r * ANGLES;
+        let q_cos: Angles<Qh> = tensor(&al(&angles_b, a, 2048)?)?;
+        let q_sin: Angles<Qh> = tensor(&al(&angles_b, a + 2048, 2048)?)?;
+        let k_cos: Angles<Kh> = tensor(&al(&angles_b, a + 4096, 256)?)?;
+        let k_sin: Angles<Kh> = tensor(&al(&angles_b, a + 4352, 256)?)?;
+        let staged = al(&staged_b, r * AttnSequence::STAGED, AttnSequence::STAGED)?;
+        let mut query: super::qwen4_attn::Query = if per_row {
+            tensor(&staged.alias(..2 * 8 * 256 * 4).map_err(other)?)?
+        } else {
+            tensor(&al(&queries_b, r * 16384, 16384)?)?
+        };
+        let (mut key, mut value) = cache.cache_rows(index, start + r)?;
+        work.push(super::qwen4_arena::pending(
+            launch(
+                super::qwen4_rope::prologue,
+                (
+                    &mut *device,
+                    &qr,
+                    &kr,
+                    &vr,
+                    parts.q_norm,
+                    parts.k_norm,
+                    (&q_cos, &q_sin),
+                    (&k_cos, &k_sin),
+                    &mut query,
+                    &mut key,
+                    &mut value,
+                ),
+            )
+            .submit(),
+        ));
+        if !per_row {
+            continue;
+        }
+        let attended = al(&att_b, r * 8192, 8192)?;
+        cache.submit_attend(device, index, &staged, &attended, &mut work)?;
+        let att: super::qwen4_tail::QHeadRows = tensor(&attended)?;
+        let qg: super::qwen4_tail::QRows = tensor(&al(&q_b, r * 16384, 16384)?)?;
+        let mut core: super::qwen4_tail::QHeadRows = tensor(&al(&core_b, r * 8192, 8192)?)?;
+        work.push(super::qwen4_arena::pending(
+            launch(
+                super::qwen4_tail::gate_out,
+                (&mut *device, &att, &qg, &mut core),
+            )
+            .submit(),
+        ));
+    }
+    if !per_row {
+        use super::qwen4_chunk_attn as ca;
+        let mut bias = vec![bf16::from_f32(0.0); 128 * POSITIONS];
+        for r in 0..128 {
+            for p in start + r + 1..POSITIONS {
+                bias[r * POSITIONS + p] = bf16::from_f32(-1e30);
+            }
+        }
+        let bias: ca::ChunkBias = upload(device, bias).await?;
+        let mut eye = vec![bf16::from_f32(0.0); 256 * 256];
+        for i in 0..256 {
+            eye[i * 257] = bf16::from_f32(1.0);
+        }
+        let identity: ca::Identity = upload(device, eye).await?;
+        let zeros: ca::Zeros = upload_f32(device, vec![0f32; POSITIONS]).await?;
+        let zeros_d: ca::ZerosD = upload_f32(device, vec![0f32; 256]).await?;
+        let (keys, values) = cache.layer_cache(index)?;
+        let queries: ca::Queries = tensor(&queries_b)?;
+        let mut att: ca::ChunkAttended = tensor(&att_b)?;
+        work.push(super::qwen4_arena::pending(
+            launch(
+                ca::attn_chunk,
+                (
+                    &mut *device,
+                    &keys,
+                    &values,
+                    &queries,
+                    &bias,
+                    &identity,
+                    &zeros,
+                    &zeros_d,
+                    &mut att,
+                ),
+            )
+            .submit(),
+        ));
+        for r in 0..128 {
+            let att: super::qwen4_tail::QHeadRows = tensor(&al(&att_b, r * 8192, 8192)?)?;
+            let qg: super::qwen4_tail::QRows = tensor(&al(&q_b, r * 16384, 16384)?)?;
+            let mut core: super::qwen4_tail::QHeadRows = tensor(&al(&core_b, r * 8192, 8192)?)?;
+            work.push(super::qwen4_arena::pending(
+                launch(
+                    super::qwen4_tail::gate_out,
+                    (&mut *device, &att, &qg, &mut core),
+                )
+                .submit(),
+            ));
+        }
+    }
+    for w in work {
+        w.await?;
+    }
+    let rows_time = ms(t);
+    let t = std::time::Instant::now();
+    let core: Rows<Half> = tensor(&core_b)?;
+    launch(
+        out_inject_rows,
+        (&mut *device, &core, parts.out, &gates, &mut *input),
+    )
+    .await
+    .map_err(other)?;
+    let back = ms(t);
+    super::qwen4_profile::note(
+        "prefill.attn",
+        format!(
+            "front {front:.1} rows {rows_time:.1} back {back:.1} total {:.1} ms",
+            ms(t0)
+        ),
+    );
+    Ok(())
+}
+
+// ---- MoE half v1: routing tables from the host, everything else on the device ----
+
+/// The shared expert's gate row, padded to 16 output rows for the row projection.
+axes![G16 = 256, G8 = 8, TermRows = 4096, TermRowsB = 32768];
+pub type GateRows16 = Dense<Hidden, G16>;
+/// Each item's 8 source rows, byte offsets into the chunk's x rows.
+pub type ItemOffsets = HbmTensor<i32, Chip, m![Items, Row8]>;
+/// Every expert term of a chunk, item-major ([item, row of item, Hidden]).
+pub type Terms = HbmTensor<bf16, Chip, m![TermRows, Hidden]>;
+/// A batch's expert terms (`qwen4_batch`), 64 rows an item.
+pub type BTerms = HbmTensor<bf16, Chip, m![TermRowsB, Hidden]>;
+/// Each row's 8 terms in choice order: byte offsets into `Terms`, pick-major.
+pub type PickOffsets = HbmTensor<i32, Chip, m![Picks, Chunk]>;
+
+/// `moe_front_rows` with the shared gate's logits (`bf16(w . x)`, lane 0 of 16) too.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_front_rows2(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    router: &Dense<Hidden, Experts>,
+    gate16: &GateRows16,
+    (shared_gate, shared_up, shared_down): (
+        &Dense<Hidden, Narrow>,
+        &Dense<Hidden, Narrow>,
+        &Dense<Narrow, Hidden>,
+    ),
+    input: &StreamRows,
+    (x, gates, logits, shared, sgl): (
+        &mut Rows<Hidden>,
+        &mut Rows<Gates>,
+        &mut Rows<Experts>,
+        &mut Rows<Hidden>,
+        &mut Rows<G16>,
+    ),
+) {
+    let (down, up, inject) = mixer;
+    let normed = hc_norm_rows(device, offsets, input);
+    let mixed = hc_mix_rows_tail(device, down, up, &normed);
+    let g = hc_gates_rows(device, inject, &normed);
+    g.view().to_hbm_view(&mut device.tdma, gates.view_mut());
+    let l = project(device, router, &mixed);
+    l.view().to_hbm_view(&mut device.tdma, logits.view_mut());
+    let l = project(device, gate16, &mixed);
+    l.view().to_hbm_view(&mut device.tdma, sgl.view_mut());
+    let a = project(device, shared_gate, &mixed);
+    let b = project(device, shared_up, &mixed);
+    let a = Silu.forward(device, &a);
+    let hh = Multiply.forward(device, (&a, &b));
+    let y = project(device, shared_down, &hh);
+    y.view().to_hbm_view(&mut device.tdma, shared.view_mut());
+    mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
+}
+
+/// 16 items: each gathers its 8 rows of `x` by byte offset, `bf16(w bf16(expert(x)))` into `out`.
+#[device(chip = 1)]
+pub fn experts_rows2(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    table: &ItemExperts,
+    offsets: &ItemOffsets,
+    x: &Rows<Hidden>,
+    ws: &ItemWeights,
+    out: &mut ItemRows,
+) {
+    for i in 0..16 {
+        let e: i32 = table
+            .view()
+            .tile::<m![Items], 1, m![Items = 1 # 16, 1 # 2]>(i)
+            .to_spm(&mut device.tdma);
+        let mut idx: HbmTensor<i32, Chip, m![Row8]> = HbmTensor::new();
+        offsets
+            .view()
+            .tile::<m![Items], 1, m![Items = 1 # 16, Row8]>(i)
+            .to_hbm_view(&mut device.tdma, idx.view_mut());
+        let x8: HbmTensor<bf16, Chip, m![Row8, Hidden]> = Gather.forward(device, (x, &idx));
+        let mut w: HbmTensor<f32, Chip, m![Row8, 1 # 8]> = HbmTensor::new();
+        ws.view()
+            .tile::<m![Items], 1, m![Items = 1 # 16, Row8, 1 # 8]>(i)
+            .to_hbm_view(&mut device.tdma, w.view_mut());
+        let terms = expert8_body(device, bank, e as usize * EXPERT_STRIDE, &x8, &w);
+        let mut y: HbmTensor<bf16, Chip, m![Row8, Hidden]> = HbmTensor::new();
+        {
+            // SAFETY: the runs are the hidden rows in order.
+            let v: HbmTensorViewMut<
+                '_,
+                bf16,
+                Chip,
+                m![Row8, Hidden / 1024, Hidden / 128 % 8, Hidden % 128],
+            > = unsafe { y.view_mut().reshape() };
+            terms.view().to_hbm_view(&mut device.tdma, v);
+        }
+        y.view().to_hbm_view(
+            &mut device.tdma,
+            out.view_mut()
+                .tile::<m![Items], 1, m![Items = 1 #{!} 16, Row8, Hidden]>(i),
+        );
+    }
+}
+
+/// The combine's layout: a slice holds a quarter (512 features) of one row.
+type CCl = m![Chunk / 64];
+type CSl2 = m![Chunk % 64, Hidden / 512];
+type CDm<E = m![Hidden % 512]> = DmTensor<bf16, Chip, CCl, CSl2, E>;
+
+/// `bf16(a op b)` of every value, `b` through the VRF.
+fn combine_op(device: &mut Device, a: &CDm, b: &CDm, op: FpBinaryOp) -> CDm {
+    let bv: VrfTensor<f32, Chip, CCl, CSl2, m![Hidden % 512]> = device
+        .sub
+        .begin(b.view())
+        .fetch::<m![Hidden % 512 / 8], m![Hidden % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hidden % 512 / 8], m![Hidden % 8]>()
+        .to_vrf();
+    device
+        .main
+        .begin(a.view())
+        .fetch::<m![Hidden % 512 / 8], m![Hidden % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hidden % 512 / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hidden % 512 / 4], m![Hidden % 4]>()
+        .vector_fp_binary(op, &bv)
+        .vector_widen_concat::<m![Hidden % 512 / 8], m![Hidden % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Hidden % 8 # 16]>()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit()
+}
+
+/// The MoE half's end over a chunk: each row's 8 terms summed in choice order
+/// (`acc = bf16(acc + term)`), plus `bf16(shared bf16(sigmoid(logit)))`, then injected into the
+/// streams, as `qwen4_bank::moe_body_shared` and `qwen4_hc::inject_core`.
+#[device(chip = 1)]
+pub fn moe_combine_rows(
+    device: &mut Device,
+    terms: &Terms,
+    picks: &PickOffsets,
+    shared: &Rows<Hidden>,
+    sgl: &Rows<G16>,
+    gates: &Rows<Gates>,
+    h: &mut StreamRows,
+) {
+    let term = |device: &mut Device, k: usize| -> CDm {
+        let mut idx: HbmTensor<i32, Chip, m![Chunk]> = HbmTensor::new();
+        picks
+            .view()
+            .tile::<m![Picks], 1, m![Picks = 1 # 8, Chunk]>(k)
+            .to_hbm_view(&mut device.tdma, idx.view_mut());
+        let rows: Rows<Hidden> = Gather.forward(device, (terms, &idx));
+        rows.to_dm(&mut device.tdma)
+    };
+    let t0 = term(device, 0);
+    let t1 = term(device, 1);
+    let mut acc = combine_op(device, &t0, &t1, FpBinaryOp::AddF);
+    for k in 2..8 {
+        let t = term(device, k);
+        acc = combine_op(device, &acc, &t, FpBinaryOp::AddF);
+    }
+    // The shared gate: bf16(sigmoid(logit)), the logit in lane 0 of each row's 16.
+    let mut l8: HbmTensor<bf16, Chip, m![Chunk, G8]> = HbmTensor::new();
+    {
+        // SAFETY: 256 lanes are 32 groups of 8 in order.
+        let v: HbmTensorView<'_, bf16, Chip, m![Chunk, G16 / 8, G8]> =
+            unsafe { sgl.view().reshape() };
+        v.tile::<m![G16 / 8], 1, m![Chunk, G16 / 8 = 1 # 32, G8]>(0)
+            .to_hbm_view(&mut device.tdma, l8.view_mut());
+    }
+    let ld: CDm<m![G8]> = l8.to_dm(&mut device.tdma);
+    let sg: CDm<m![G8]> = device
+        .main
+        .begin(ld.view())
+        .fetch::<m![1], m![G8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![1], m![G8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![G8 / 4], m![G8 % 4]>()
+        .vector_fp_unary(FpUnaryOp::Sigmoid)
+        .vector_widen_concat::<m![1], m![G8]>()
+        .vector_final()
+        .cast::<bf16, m![G8 # 16]>()
+        .commit_trim::<m![G8]>()
+        .commit();
+    // SAFETY: lane 0 holds the gate; `[1 # 8]` reads it as the row's scalar.
+    let sg: CDm<m![1 # 8]> = unsafe { sg.reshape() };
+    let sgv: VrfTensor<f32, Chip, CCl, CSl2, m![1 # 8]> = device
+        .sub
+        .begin(sg.view())
+        .fetch::<m![1], m![1 # 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![1], m![1 # 8]>()
+        .to_vrf();
+    let sh: CDm = shared.to_dm(&mut device.tdma);
+    let s: CDm = device
+        .main
+        .begin(sh.view())
+        .fetch::<m![Hidden % 512 / 8], m![Hidden % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hidden % 512 / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hidden % 512 / 4], m![Hidden % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &sgv)
+        .vector_widen_concat::<m![Hidden % 512 / 8], m![Hidden % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Hidden % 8 # 16]>()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit();
+    drop(sgv);
+    let y = combine_op(device, &acc, &s, FpBinaryOp::AddF);
+    let y: Rows<Hidden> = y.to_hbm(&mut device.tdma);
+    inject_rows(device, h, &y, gates);
+}
+
+/// `moe_combine_rows` over a batch's terms (innergate batch prefill). The MoE half's end over a chunk: each row's 8 terms summed in choice order
+/// (`acc = bf16(acc + term)`), plus `bf16(shared bf16(sigmoid(logit)))`, then injected into the
+/// streams, as `qwen4_bank::moe_body_shared` and `qwen4_hc::inject_core`.
+#[device(chip = 1)]
+pub fn moe_combine_batch(
+    device: &mut Device,
+    terms: &BTerms,
+    picks: &PickOffsets,
+    shared: &Rows<Hidden>,
+    sgl: &Rows<G16>,
+    gates: &Rows<Gates>,
+    h: &mut StreamRows,
+) {
+    let term = |device: &mut Device, k: usize| -> CDm {
+        let mut idx: HbmTensor<i32, Chip, m![Chunk]> = HbmTensor::new();
+        picks
+            .view()
+            .tile::<m![Picks], 1, m![Picks = 1 # 8, Chunk]>(k)
+            .to_hbm_view(&mut device.tdma, idx.view_mut());
+        let rows: Rows<Hidden> = Gather.forward(device, (terms, &idx));
+        rows.to_dm(&mut device.tdma)
+    };
+    let t0 = term(device, 0);
+    let t1 = term(device, 1);
+    let mut acc = combine_op(device, &t0, &t1, FpBinaryOp::AddF);
+    for k in 2..8 {
+        let t = term(device, k);
+        acc = combine_op(device, &acc, &t, FpBinaryOp::AddF);
+    }
+    // The shared gate: bf16(sigmoid(logit)), the logit in lane 0 of each row's 16.
+    let mut l8: HbmTensor<bf16, Chip, m![Chunk, G8]> = HbmTensor::new();
+    {
+        // SAFETY: 256 lanes are 32 groups of 8 in order.
+        let v: HbmTensorView<'_, bf16, Chip, m![Chunk, G16 / 8, G8]> =
+            unsafe { sgl.view().reshape() };
+        v.tile::<m![G16 / 8], 1, m![Chunk, G16 / 8 = 1 # 32, G8]>(0)
+            .to_hbm_view(&mut device.tdma, l8.view_mut());
+    }
+    let ld: CDm<m![G8]> = l8.to_dm(&mut device.tdma);
+    let sg: CDm<m![G8]> = device
+        .main
+        .begin(ld.view())
+        .fetch::<m![1], m![G8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![1], m![G8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![G8 / 4], m![G8 % 4]>()
+        .vector_fp_unary(FpUnaryOp::Sigmoid)
+        .vector_widen_concat::<m![1], m![G8]>()
+        .vector_final()
+        .cast::<bf16, m![G8 # 16]>()
+        .commit_trim::<m![G8]>()
+        .commit();
+    // SAFETY: lane 0 holds the gate; `[1 # 8]` reads it as the row's scalar.
+    let sg: CDm<m![1 # 8]> = unsafe { sg.reshape() };
+    let sgv: VrfTensor<f32, Chip, CCl, CSl2, m![1 # 8]> = device
+        .sub
+        .begin(sg.view())
+        .fetch::<m![1], m![1 # 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![1], m![1 # 8]>()
+        .to_vrf();
+    let sh: CDm = shared.to_dm(&mut device.tdma);
+    let s: CDm = device
+        .main
+        .begin(sh.view())
+        .fetch::<m![Hidden % 512 / 8], m![Hidden % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hidden % 512 / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hidden % 512 / 4], m![Hidden % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &sgv)
+        .vector_widen_concat::<m![Hidden % 512 / 8], m![Hidden % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Hidden % 8 # 16]>()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit();
+    drop(sgv);
+    let y = combine_op(device, &acc, &s, FpBinaryOp::AddF);
+    let y: Rows<Hidden> = y.to_hbm(&mut device.tdma);
+    inject_rows(device, h, &y, gates);
+}
+
+/// A MoE layer's weights for a chunk (v1).
+pub struct MoeParts2<'a> {
+    pub offset: &'a Row<Wide>,
+    pub mixer: (
+        &'a Dense<Wide, Rank>,
+        &'a Dense<Rank, Wide>,
+        &'a Dense<Wide, Gates>,
+    ),
+    pub router: &'a Dense<Hidden, Experts>,
+    pub gate16: &'a GateRows16,
+    pub shared: (
+        &'a Dense<Hidden, Narrow>,
+        &'a Dense<Hidden, Narrow>,
+        &'a Dense<Narrow, Hidden>,
+    ),
+    pub bank: &'a HbmBuffer,
+    /// The bank's `qwen4_batch` scale tables (gate/up, down).
+    pub tables: Option<(&'a HbmBuffer, &'a HbmBuffer)>,
+}
+
+/// The shared gate row as `GateRows16` (row 0; rows 1-255 zero: fom's row projection needs 256 outputs).
+pub async fn gate_rows16(device: &mut Device, row: &Row<Hidden>) -> io::Result<GateRows16> {
+    let mut values = row
+        .to_host::<m![Hidden]>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec();
+    values.resize(256 * 2048, bf16::from_f32(0.0));
+    upload::<m![G16, Hidden]>(device, values).await
+}
+
+/// The MoE half over a chunk (v1): the streams `h` in place on the device; the host reads only
+/// the router logits and writes one routing table.
+pub async fn moe_half_rows2(
+    device: &mut Device,
+    parts: &MoeParts2<'_>,
+    offsets: &Rows<Wide>,
+    h: &mut StreamRows,
+) -> io::Result<()> {
+    let t0 = std::time::Instant::now();
+    let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+    let mut x: Rows<Hidden> = HbmTensor::alloc(device).map_err(other)?;
+    let mut gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
+    let mut logits: Rows<Experts> = HbmTensor::alloc(device).map_err(other)?;
+    let mut shared: Rows<Hidden> = HbmTensor::alloc(device).map_err(other)?;
+    let mut sgl: Rows<G16> = HbmTensor::alloc(device).map_err(other)?;
+    launch(
+        moe_front_rows2,
+        (
+            &mut *device,
+            offsets,
+            parts.mixer,
+            parts.router,
+            parts.gate16,
+            parts.shared,
+            &*h,
+            (&mut x, &mut gates, &mut logits, &mut shared, &mut sgl),
+        ),
+    )
+    .await
+    .map_err(other)?;
+    // v4 experts (default): the chunk's rows quantized once.
+    let v4 = std::env::var_os("QWEN4_EXPERTS_V3").is_none();
+    let (xc_b, xs_b) = (buffer(device, 128 * 2048)?, buffer(device, 128 * 512)?);
+    if v4 {
+        let mut xc: ChunkCodes = tensor(&xc_b)?;
+        let mut xs: ChunkScales = tensor(&xs_b)?;
+        launch(quantize_x_rows, (&mut *device, &x, &mut xc, &mut xs))
+            .await
+            .map_err(other)?;
+    }
+    let logits = fetch(device, logits).await?;
+    let front = ms(t0);
+    let t1 = std::time::Instant::now();
+    const ROW: usize = 2048 * 2;
+    let mut by_expert: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); 256];
+    for r in 0..128 {
+        let (picks, w) = route_row(&logits[r * 256..(r + 1) * 256]);
+        for k in 0..8 {
+            by_expert[picks[k]].push((r, k, w[k]));
+        }
+    }
+    let mut items: Vec<(usize, Vec<(usize, usize, f32)>)> = Vec::new();
+    for (e, rows) in by_expert.into_iter().enumerate() {
+        for c in rows.chunks(8) {
+            items.push((e, c.to_vec()));
+        }
+    }
+    let launches = items.len().div_ceil(16);
+    if launches * 16 * 8 > TermRows::SIZE {
+        return Err(io::Error::other("too many expert items for one chunk"));
+    }
+    let n = launches * 16;
+    let mut table = vec![0i32; n * 2];
+    let mut src = vec![0i32; n * 8];
+    let mut csrc = vec![0i32; n * 8];
+    let mut ssrc = vec![0i32; n * 8];
+    let mut ws = vec![0f32; n * 64];
+    let mut picks = vec![0i32; 8 * 128];
+    for (i, (e, rows)) in items.iter().enumerate() {
+        table[2 * i] = *e as i32;
+        for (j, &(r, k, w)) in rows.iter().enumerate() {
+            src[i * 8 + j] = (r * ROW) as i32;
+            csrc[i * 8 + j] = (r * 2048) as i32;
+            ssrc[i * 8 + j] = (r * 512) as i32;
+            ws[(i * 8 + j) * 8] = w;
+            picks[k * 128 + r] = ((i * 8 + j) * ROW) as i32;
+        }
+    }
+    let table_b = buffer(device, n * 8)?;
+    let src_b = buffer(device, n * 32)?;
+    let csrc_b = buffer(device, n * 32)?;
+    let ssrc_b = buffer(device, n * 32)?;
+    let ws_b = buffer(device, n * 256)?;
+    {
+        let bytes = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let (tb, sb, wb) = (
+            bytes(&table),
+            bytes(&src),
+            ws.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(),
+        );
+        let (mut tp, mut sp, mut wp) = (
+            table_b.alias(..).map_err(other)?,
+            src_b.alias(..).map_err(other)?,
+            ws_b.alias(..).map_err(other)?,
+        );
+        let pairs = vec![
+            (tb.as_slice(), tp.slice_mut(0, ..).map_err(other)?),
+            (sb.as_slice(), sp.slice_mut(0, ..).map_err(other)?),
+            (wb.as_slice(), wp.slice_mut(0, ..).map_err(other)?),
+        ];
+        device.pdma.to_hbm(pairs).await.map_err(other)?;
+        let (cb, sb2) = (bytes(&csrc), bytes(&ssrc));
+        let (mut cp, mut sp2) = (
+            csrc_b.alias(..).map_err(other)?,
+            ssrc_b.alias(..).map_err(other)?,
+        );
+        let pairs = vec![
+            (cb.as_slice(), cp.slice_mut(0, ..).map_err(other)?),
+            (sb2.as_slice(), sp2.slice_mut(0, ..).map_err(other)?),
+        ];
+        device.pdma.to_hbm(pairs).await.map_err(other)?;
+    }
+    let picks_host = picks.clone();
+    let routes: Vec<([usize; 8], [f32; 8])> = (0..128)
+        .map(|r| route_row(&logits[r * 256..(r + 1) * 256]))
+        .collect();
+    let picks: PickOffsets = upload_i32::<m![Picks, Chunk]>(device, picks).await?;
+    let terms_b = buffer(device, TermRows::SIZE * ROW)?;
+    let route = ms(t1);
+    let t2 = std::time::Instant::now();
+    let mut work = Vec::new();
+    for l in 0..launches {
+        let al =
+            |b: &HbmBuffer, per: usize| b.alias(l * 16 * per..(l + 1) * 16 * per).map_err(other);
+        let t: ItemExperts = tensor(&al(&table_b, 8)?)?;
+        let s: ItemOffsets = tensor(&al(&src_b, 32)?)?;
+        let w: ItemWeights = tensor(&al(&ws_b, 256)?)?;
+        let mut o: ItemRows = tensor(&al(&terms_b, 8 * ROW)?)?;
+        work.push(super::qwen4_arena::pending(if v4 {
+            let co: ItemOffsetsFlat = tensor(&al(&csrc_b, 32)?)?;
+            let so: ItemOffsetsFlat = tensor(&al(&ssrc_b, 32)?)?;
+            let xc: ChunkCodes = tensor(&xc_b)?;
+            let xr: ChunkScaleRows = tensor(&xs_b)?;
+            launch(
+                experts_rows6,
+                (
+                    &mut *device,
+                    parts.bank,
+                    &t,
+                    (&co, &so),
+                    (&xc, &xr),
+                    &w,
+                    &mut o,
+                ),
+            )
+            .submit()
+        } else if std::env::var_os("QWEN4_EXPERTS_SINGLE").is_some() {
+            launch(
+                experts_rows2,
+                (&mut *device, parts.bank, &t, &s, &x, &w, &mut o),
+            )
+            .submit()
+        } else {
+            launch(
+                experts_rows3,
+                (&mut *device, parts.bank, &t, &s, &x, &w, &mut o),
+            )
+            .submit()
+        }));
+    }
+    for w in work {
+        w.await?;
+    }
+    let experts = ms(t2);
+    if std::env::var_os("QWEN4_BATCH_CHECK").is_some() {
+        batch_check(device, parts, x, &terms_b, &picks_host, &routes).await?;
+    }
+    let t3 = std::time::Instant::now();
+    let terms: Terms = tensor(&terms_b)?;
+    launch(
+        moe_combine_rows,
+        (&mut *device, &terms, &picks, &shared, &sgl, &gates, &mut *h),
+    )
+    .await
+    .map_err(other)?;
+    super::qwen4_profile::note(
+        "prefill.moe",
+        format!(
+            "front {front:.1} route {route:.1} items {} launches {launches} experts {experts:.1} \
+             combine {:.1} ms",
+            items.len(),
+            ms(t3)
+        ),
+    );
+    Ok(())
+}
+
+/// `qwen4_batch::experts_item` against the rows path on the chunk's busiest expert (up to 64 rows):
+/// every term bit-compared (QWEN4_BATCH_CHECK).
+async fn batch_check(
+    device: &mut Device,
+    parts: &MoeParts2<'_>,
+    x: Rows<Hidden>,
+    terms_b: &HbmBuffer,
+    picks: &[i32],
+    routes: &[([usize; 8], [f32; 8])],
+) -> io::Result<()> {
+    use super::qwen4_batch as qb;
+    use super::qwen4_batch::{R as BR, Tok as BTok};
+    let Some(tables) = parts.tables else {
+        return Err(io::Error::other("no scale tables"));
+    };
+    let mut count = [0usize; 256];
+    for (p, _) in routes {
+        for &e in p {
+            count[e] += 1;
+        }
+    }
+    let e = (0..256)
+        .max_by_key(|&e| (count[e], std::cmp::Reverse(e)))
+        .unwrap();
+    let mut rows = Vec::new();
+    for (r, (p, w)) in routes.iter().enumerate() {
+        for k in 0..8 {
+            if p[k] == e && rows.len() < 64 {
+                rows.push((r, k, w[k]));
+            }
+        }
+    }
+    let xh = fetch(device, x).await?;
+    let mut pass = vec![bf16::from_f32(0.0); BTok::SIZE * Hidden::SIZE];
+    pass[..xh.len()].copy_from_slice(&xh);
+    let pass: qb::PassRows = upload::<m![BTok, Hidden]>(device, pass).await?;
+    let mut src = vec![0i32; 64];
+    let mut ws = vec![0f32; 64 * 8];
+    for (j, &(r, _, w)) in rows.iter().enumerate() {
+        src[j] = (r * 4096) as i32;
+        ws[j * 8] = w;
+    }
+    let src: qb::ItemSrc = upload_i32::<m![BR]>(device, src).await?;
+    let ws: qb::ItemW = upload_f32::<m![BR, 1 # 8]>(device, ws).await?;
+    let et: HbmTensor<i32, Chip, m![1 # 2]> =
+        upload_i32::<m![1 # 2]>(device, vec![e as i32, 0]).await?;
+    let mut partials: qb::Partials = HbmTensor::alloc(device).map_err(other)?;
+    let mut out: qb::ItemTerms = HbmTensor::alloc(device).map_err(other)?;
+    let t = std::time::Instant::now();
+    launch(
+        qb::experts_item,
+        (
+            &mut *device,
+            parts.bank,
+            tables,
+            &et,
+            &pass,
+            &src,
+            &ws,
+            &mut partials,
+            &mut out,
+        ),
+    )
+    .await
+    .map_err(other)?;
+    let dt = t.elapsed().as_secs_f64() * 1e3;
+    let got = fetch(device, out).await?;
+    let all: Terms = tensor(terms_b)?;
+    let want = fetch(device, all).await?;
+    let (mut differ, mut worst, mut far) = (0usize, 0f32, 0usize);
+    for (j, &(r, k, _)) in rows.iter().enumerate() {
+        let at = picks[k * 128 + r] as usize / 2;
+        for c in 0..2048 {
+            let (a, b) = (got[j * 2048 + c].to_f32(), want[at + c].to_f32());
+            if a.to_bits() != b.to_bits() {
+                differ += 1;
+                let d = (a - b).abs() / b.abs().max(1e-3);
+                worst = worst.max(d);
+                if d > 0.02 {
+                    far += 1;
+                }
+            }
+        }
+    }
+    eprintln!(
+        "qwen4 batch check: expert {e} rows {} launch {dt:.2} ms: {differ} of {} values differ,          {far} by over 2%, worst rel {worst:.4}",
+        rows.len(),
+        rows.len() * 2048
+    );
+    Ok(())
+}
+
+/// `moe_half_rows2` from host streams, for the check.
+pub async fn moe_half_rows2_host(
+    device: &mut Device,
+    parts: &MoeParts2<'_>,
+    h: Vec<bf16>,
+) -> io::Result<Vec<bf16>> {
+    let offsets = row_offsets(device, parts.offset).await?;
+    let mut input: StreamRows = upload::<m![Lines, Hidden]>(device, h).await?;
+    moe_half_rows2(device, parts, &offsets, &mut input).await?;
+    fetch(device, input).await
+}
+
+/// A chunk's time, under QWEN4_PREFILL_LOG.
+pub fn note_chunk(t0: std::time::Instant) {
+    note_rows(t0, 128);
+}
+
+/// `rows` prompt rows prefilled since `t0`.
+pub fn note_rows(t0: std::time::Instant, rows: usize) {
+    let ms = t0.elapsed().as_secs_f64() * 1e3;
+    super::qwen4_profile::note(
+        "prefill.chunk",
+        format!(
+            "{rows} rows in {ms:.1} ms ({:.0} tok/s)",
+            rows as f64 * 1e3 / ms
+        ),
+    );
+}
+
+/// `experts_rows2` two items at a time (`qwen4_rows8::expert8_pair`).
+#[device(chip = 1)]
+pub fn experts_rows3(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    table: &ItemExperts,
+    offsets: &ItemOffsets,
+    x: &Rows<Hidden>,
+    ws: &ItemWeights,
+    out: &mut ItemRows,
+) {
+    for pair in 0..8 {
+        let (ia, ib) = (2 * pair, 2 * pair + 1);
+        let ea: i32 = table
+            .view()
+            .tile::<m![Items], 1, m![Items = 1 # 16, 1 # 2]>(ia)
+            .to_spm(&mut device.tdma);
+        let eb: i32 = table
+            .view()
+            .tile::<m![Items], 1, m![Items = 1 # 16, 1 # 2]>(ib)
+            .to_spm(&mut device.tdma);
+        let gather = |device: &mut Device, i: usize| {
+            let mut idx: HbmTensor<i32, Chip, m![Row8]> = HbmTensor::new();
+            offsets
+                .view()
+                .tile::<m![Items], 1, m![Items = 1 # 16, Row8]>(i)
+                .to_hbm_view(&mut device.tdma, idx.view_mut());
+            let rows: HbmTensor<bf16, Chip, m![Row8, Hidden]> = Gather.forward(device, (x, &idx));
+            let mut w: HbmTensor<f32, Chip, m![Row8, 1 # 8]> = HbmTensor::new();
+            ws.view()
+                .tile::<m![Items], 1, m![Items = 1 # 16, Row8, 1 # 8]>(i)
+                .to_hbm_view(&mut device.tdma, w.view_mut());
+            (rows, w)
+        };
+        let (xa, wa) = gather(device, ia);
+        let (xb, wb) = gather(device, ib);
+        let (ta, tb) = super::qwen4_rows8::expert8_pair(
+            device,
+            bank,
+            (ea as usize * EXPERT_STRIDE, eb as usize * EXPERT_STRIDE),
+            (&xa, &xb),
+            (&wa, &wb),
+        );
+        let store =
+            |device: &mut Device, i: usize, terms: super::qwen4_rows8::Run8, out: &mut ItemRows| {
+                let mut y: HbmTensor<bf16, Chip, m![Row8, Hidden]> = HbmTensor::new();
+                {
+                    // SAFETY: the runs are the hidden rows in order.
+                    let v: HbmTensorViewMut<
+                        '_,
+                        bf16,
+                        Chip,
+                        m![Row8, Hidden / 1024, Hidden / 128 % 8, Hidden % 128],
+                    > = unsafe { y.view_mut().reshape() };
+                    terms.view().to_hbm_view(&mut device.tdma, v);
+                }
+                y.view().to_hbm_view(
+                    &mut device.tdma,
+                    out.view_mut()
+                        .tile::<m![Items], 1, m![Items = 1 #{!} 16, Row8, Hidden]>(i),
+                );
+            };
+        store(device, ia, ta, out);
+        store(device, ib, tb, out);
+    }
+}
+
+// ---- PLE: the n-gram key and value projections of a chunk's rows at once ----
+
+/// The PLE key (all streams) and value projections of 128 n-gram embedding rows.
+#[device(chip = 1)]
+pub fn ple_proj_rows(
+    device: &mut Device,
+    key_w: &Dense<Hidden, Wide>,
+    value_w: &Dense<Hidden, super::qwen4_project::Square>,
+    e: &Rows<Hidden>,
+    key: &mut Rows<Wide>,
+    value: &mut Rows<super::qwen4_project::Square>,
+) {
+    let k = project(device, key_w, e);
+    k.view().to_hbm_view(&mut device.tdma, key.view_mut());
+    let v = project(device, value_w, e);
+    v.view().to_hbm_view(&mut device.tdma, value.view_mut());
+}
+
+/// [`ple_proj_rows`] from and to the host.
+pub async fn ple_rows(
+    device: &mut Device,
+    key_w: &Dense<Hidden, Wide>,
+    value_w: &Dense<Hidden, super::qwen4_project::Square>,
+    embeddings: Vec<bf16>,
+) -> io::Result<(Vec<bf16>, Vec<bf16>)> {
+    let e: Rows<Hidden> = upload::<m![Chunk, Hidden]>(device, embeddings).await?;
+    let mut key: Rows<Wide> = HbmTensor::alloc(device).map_err(other)?;
+    let mut value: Rows<super::qwen4_project::Square> = HbmTensor::alloc(device).map_err(other)?;
+    launch(
+        ple_proj_rows,
+        (&mut *device, key_w, value_w, &e, &mut key, &mut value),
+    )
+    .await
+    .map_err(other)?;
+    Ok((fetch(device, key).await?, fetch(device, value).await?))
+}
+
+// ---- MoE experts v3: the chunk's rows quantized once a layer ----
+
+use super::qwen4_bank::Blk as BankBlk;
+use super::qwen4_bank::G128 as BankG128;
+axes![SW = 128];
+/// The chunk's x rows as FP8 codes.
+pub type ChunkCodes = HbmTensor<f8e4m3, Chip, m![Chunk, Hidden]>;
+/// The chunk's x rows' block scales, each in the first of 8 lanes (512 bytes a row).
+pub type ChunkScales = HbmTensor<f32, Chip, m![Chunk, BankBlk, 1 # 8]>;
+/// [`ChunkScales`] as flat rows of 128 values, for the gather.
+pub type ChunkScaleRows = HbmTensor<f32, Chip, m![Chunk, SW]>;
+
+/// Quantize the chunk's x rows once (`qwen4_rows8::quantize_chunk`).
+#[device(chip = 1)]
+pub fn quantize_x_rows(
+    device: &mut Device,
+    x: &Rows<Hidden>,
+    codes: &mut ChunkCodes,
+    scales: &mut ChunkScales,
+) {
+    super::qwen4_rows8::quantize_chunk(device, x, codes, scales);
+}
+
+/// `experts_rows3` from pre-quantized rows: `code_offs` / `scale_offs` each item's rows' byte
+/// offsets into `codes` (2048 a row) and `scales` (512 a row).
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn experts_rows4(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    table: &ItemExperts,
+    (code_offs, scale_offs): (&ItemOffsets, &ItemOffsets),
+    (codes, scale_rows): (&ChunkCodes, &ChunkScaleRows),
+    ws: &ItemWeights,
+    out: &mut ItemRows,
+) {
+    use super::qwen4_rows8::{Codes8, Scales8};
+    for pair in 0..8 {
+        let (ia, ib) = (2 * pair, 2 * pair + 1);
+        let ea: i32 = table
+            .view()
+            .tile::<m![Items], 1, m![Items = 1 # 16, 1 # 2]>(ia)
+            .to_spm(&mut device.tdma);
+        let eb: i32 = table
+            .view()
+            .tile::<m![Items], 1, m![Items = 1 # 16, 1 # 2]>(ib)
+            .to_spm(&mut device.tdma);
+        let gather = |device: &mut Device, i: usize| {
+            let mut ci: HbmTensor<i32, Chip, m![Row8]> = HbmTensor::new();
+            code_offs
+                .view()
+                .tile::<m![Items], 1, m![Items = 1 # 16, Row8]>(i)
+                .to_hbm_view(&mut device.tdma, ci.view_mut());
+            let mut si: HbmTensor<i32, Chip, m![Row8]> = HbmTensor::new();
+            scale_offs
+                .view()
+                .tile::<m![Items], 1, m![Items = 1 # 16, Row8]>(i)
+                .to_hbm_view(&mut device.tdma, si.view_mut());
+            let c: Codes8 = Gather.forward(device, (codes, &ci));
+            let s: HbmTensor<f32, Chip, m![Row8, SW]> = Gather.forward(device, (scale_rows, &si));
+            // SAFETY: 128 values are 16 scales of 8 lanes in order.
+            let s: Scales8 = unsafe { s.reshape::<Chip, m![Row8, BankBlk, 1 # 8]>() };
+            let mut w: HbmTensor<f32, Chip, m![Row8, 1 # 8]> = HbmTensor::new();
+            ws.view()
+                .tile::<m![Items], 1, m![Items = 1 # 16, Row8, 1 # 8]>(i)
+                .to_hbm_view(&mut device.tdma, w.view_mut());
+            (c, s, w)
+        };
+        let (ca, sa, wa) = gather(device, ia);
+        let (cb, sb, wb) = gather(device, ib);
+        let (ta, tb) = super::qwen4_rows8::expert8_pair_q(
+            device,
+            bank,
+            (ea as usize * EXPERT_STRIDE, eb as usize * EXPERT_STRIDE),
+            (&ca, &sa),
+            (&cb, &sb),
+            (&wa, &wb),
+        );
+        let store =
+            |device: &mut Device, i: usize, terms: super::qwen4_rows8::Run8, out: &mut ItemRows| {
+                let mut y: HbmTensor<bf16, Chip, m![Row8, Hidden]> = HbmTensor::new();
+                {
+                    // SAFETY: the runs are the hidden rows in order.
+                    let v: HbmTensorViewMut<
+                        '_,
+                        bf16,
+                        Chip,
+                        m![Row8, Hidden / 1024, Hidden / 128 % 8, Hidden % 128],
+                    > = unsafe { y.view_mut().reshape() };
+                    terms.view().to_hbm_view(&mut device.tdma, v);
+                }
+                y.view().to_hbm_view(
+                    &mut device.tdma,
+                    out.view_mut()
+                        .tile::<m![Items], 1, m![Items = 1 #{!} 16, Row8, Hidden]>(i),
+                );
+            };
+        store(device, ia, ta, out);
+        store(device, ib, tb, out);
+    }
+}
+
+/// `experts_rows4` with the next pair's loads overlapping this pair's down products.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn experts_rows5(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    table: &ItemExperts,
+    (code_offs, scale_offs): (&ItemOffsets, &ItemOffsets),
+    (codes, scale_rows): (&ChunkCodes, &ChunkScaleRows),
+    ws: &ItemWeights,
+    out: &mut ItemRows,
+) {
+    use super::qwen4_bank::{load_down, load_gate_up};
+    use super::qwen4_rows8::{Codes8, PairLoads, Scales8};
+    let load = |device: &mut Device, pair: usize| -> PairLoads {
+        let (ia, ib) = (2 * pair, 2 * pair + 1);
+        let ea: i32 = table
+            .view()
+            .tile::<m![Items], 1, m![Items = 1 # 16, 1 # 2]>(ia)
+            .to_spm(&mut device.tdma);
+        let eb: i32 = table
+            .view()
+            .tile::<m![Items], 1, m![Items = 1 # 16, 1 # 2]>(ib)
+            .to_spm(&mut device.tdma);
+        let rows = |device: &mut Device, i: usize| {
+            let mut ci: HbmTensor<i32, Chip, m![Row8]> = HbmTensor::new();
+            code_offs
+                .view()
+                .tile::<m![Items], 1, m![Items = 1 # 16, Row8]>(i)
+                .to_hbm_view(&mut device.tdma, ci.view_mut());
+            let mut si: HbmTensor<i32, Chip, m![Row8]> = HbmTensor::new();
+            scale_offs
+                .view()
+                .tile::<m![Items], 1, m![Items = 1 # 16, Row8]>(i)
+                .to_hbm_view(&mut device.tdma, si.view_mut());
+            let c: Codes8 = Gather.forward(device, (codes, &ci));
+            let s: HbmTensor<f32, Chip, m![Row8, SW]> = Gather.forward(device, (scale_rows, &si));
+            // SAFETY: 128 values are 16 scales of 8 lanes in order.
+            let s: Scales8 = unsafe { s.reshape::<Chip, m![Row8, BankBlk, 1 # 8]>() };
+            let mut w: HbmTensor<f32, Chip, m![Row8, 1 # 8]> = HbmTensor::new();
+            ws.view()
+                .tile::<m![Items], 1, m![Items = 1 # 16, Row8, 1 # 8]>(i)
+                .to_hbm_view(&mut device.tdma, w.view_mut());
+            (c, s, w)
+        };
+        let (ca, sa, wa) = rows(device, ia);
+        let (cb, sb, wb) = rows(device, ib);
+        let gua = load_gate_up(device, bank, ea as usize * EXPERT_STRIDE);
+        let gub = load_gate_up(device, bank, eb as usize * EXPERT_STRIDE);
+        let da = load_down(device, bank, ea as usize * EXPERT_STRIDE);
+        let db = load_down(device, bank, eb as usize * EXPERT_STRIDE);
+        PairLoads {
+            gua,
+            gub,
+            da,
+            db,
+            ca,
+            cb,
+            sa,
+            sb,
+            wa,
+            wb,
+        }
+    };
+    let store =
+        |device: &mut Device, i: usize, terms: super::qwen4_rows8::Run8, out: &mut ItemRows| {
+            let mut y: HbmTensor<bf16, Chip, m![Row8, Hidden]> = HbmTensor::new();
+            {
+                // SAFETY: the runs are the hidden rows in order.
+                let v: HbmTensorViewMut<
+                    '_,
+                    bf16,
+                    Chip,
+                    m![Row8, Hidden / 1024, Hidden / 128 % 8, Hidden % 128],
+                > = unsafe { y.view_mut().reshape() };
+                terms.view().to_hbm_view(&mut device.tdma, v);
+            }
+            y.view().to_hbm_view(
+                &mut device.tdma,
+                out.view_mut()
+                    .tile::<m![Items], 1, m![Items = 1 #{!} 16, Row8, Hidden]>(i),
+            );
+        };
+    let mut cur = load(device, 0);
+    for pair in 0..8 {
+        let (ta, tb, next) =
+            super::qwen4_rows8::expert8_pair_l(device, &cur, |device| load(device, (pair + 1) % 8));
+        store(device, 2 * pair, ta, out);
+        store(device, 2 * pair + 1, tb, out);
+        cur = next;
+    }
+}
+
+axes![IR = 128];
+/// All sixteen items' rows' byte offsets, flat.
+pub type ItemOffsetsFlat = HbmTensor<i32, Chip, m![IR]>;
+
+/// `experts_rows5` with the sixteen items' rows gathered once at the start.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn experts_rows6(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    table: &ItemExperts,
+    (code_offs, scale_offs): (&ItemOffsetsFlat, &ItemOffsetsFlat),
+    (codes, scale_rows): (&ChunkCodes, &ChunkScaleRows),
+    ws: &ItemWeights,
+    out: &mut ItemRows,
+) {
+    use super::qwen4_bank::{load_down, load_gate_up};
+    use super::qwen4_rows8::{Codes16, PairWeights, Scales16};
+    let c: HbmTensor<f8e4m3, Chip, m![IR, Hidden]> = Gather.forward(device, (codes, code_offs));
+    let s: HbmTensor<f32, Chip, m![IR, SW]> = Gather.forward(device, (scale_rows, scale_offs));
+    // SAFETY: 128 rows are 16 items of 8 in order; a row's 2048 inputs are 16 blocks of 128.
+    let c: Codes16 = unsafe { c.reshape::<Chip, m![Items, Row8, BankBlk, BankG128]>() };
+    // SAFETY: as above; 128 values are 16 scales of 8 lanes.
+    let s: Scales16 = unsafe { s.reshape::<Chip, m![Items, Row8, BankBlk, 1 # 8]>() };
+    let load = |device: &mut Device, pair: usize| -> PairWeights {
+        let ea: i32 = table
+            .view()
+            .tile::<m![Items], 1, m![Items = 1 # 16, 1 # 2]>(2 * pair)
+            .to_spm(&mut device.tdma);
+        let eb: i32 = table
+            .view()
+            .tile::<m![Items], 1, m![Items = 1 # 16, 1 # 2]>(2 * pair + 1)
+            .to_spm(&mut device.tdma);
+        let gua = load_gate_up(device, bank, ea as usize * EXPERT_STRIDE);
+        let gub = load_gate_up(device, bank, eb as usize * EXPERT_STRIDE);
+        let da = load_down(device, bank, ea as usize * EXPERT_STRIDE);
+        let db = load_down(device, bank, eb as usize * EXPERT_STRIDE);
+        PairWeights { gua, gub, da, db }
+    };
+    let store =
+        |device: &mut Device, i: usize, terms: super::qwen4_rows8::Run8, out: &mut ItemRows| {
+            let mut y: HbmTensor<bf16, Chip, m![Row8, Hidden]> = HbmTensor::new();
+            {
+                // SAFETY: the runs are the hidden rows in order.
+                let v: HbmTensorViewMut<
+                    '_,
+                    bf16,
+                    Chip,
+                    m![Row8, Hidden / 1024, Hidden / 128 % 8, Hidden % 128],
+                > = unsafe { y.view_mut().reshape() };
+                terms.view().to_hbm_view(&mut device.tdma, v);
+            }
+            y.view().to_hbm_view(
+                &mut device.tdma,
+                out.view_mut()
+                    .tile::<m![Items], 1, m![Items = 1 #{!} 16, Row8, Hidden]>(i),
+            );
+        };
+    let mut cur = load(device, 0);
+    for pair in 0..8 {
+        let (ta, tb, next) =
+            super::qwen4_rows8::expert8_pair_at(device, &cur, (&c, &s, ws), pair, |device| {
+                load(device, (pair + 1) % 8)
+            });
+        store(device, 2 * pair, ta, out);
+        store(device, 2 * pair + 1, tb, out);
+        cur = next;
+    }
+}
+
+/// `moe_half_batch`'s device buffers, made once a batch and reused by every layer.
+pub struct BatchScratch {
+    pass: HbmBuffer,
+    terms: HbmBuffer,
+    table: HbmBuffer,
+    src: HbmBuffer,
+    ws: HbmBuffer,
+    partials: Vec<HbmBuffer>,
+}
+
+impl BatchScratch {
+    pub fn new(device: &mut Device) -> io::Result<Self> {
+        use super::qwen4_batch as qb;
+        const ROW: usize = 2048 * 2;
+        let items = TermRowsB::SIZE / 64;
+        let mut partials = Vec::with_capacity(items / 8);
+        for _ in 0..items / 8 {
+            partials.push(buffer(device, 2 * 64 * ROW * 2)?);
+        }
+        Ok(Self {
+            pass: buffer(device, qb::Tok::SIZE * ROW)?,
+            terms: buffer(device, TermRowsB::SIZE * ROW)?,
+            table: buffer(device, items * 8)?,
+            src: buffer(device, items * 256)?,
+            ws: buffer(device, items * 64 * 32)?,
+            partials,
+        })
+    }
+}
+
+/// The MoE half over several chunks at once (innergate batch prefill, 2026-12-13): each chunk's
+/// front, one routing over all rows, every expert's rows (up to 64 an item) through
+/// `qwen4_batch::experts_batch`, then each chunk's combine.
+pub async fn moe_half_batch(
+    device: &mut Device,
+    parts: &MoeParts2<'_>,
+    offsets: &Rows<Wide>,
+    rows: &mut [StreamRows],
+    scratch: &BatchScratch,
+) -> io::Result<()> {
+    use super::qwen4_batch as qb;
+    const ROW: usize = 2048 * 2;
+    let t0 = std::time::Instant::now();
+    let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+    let chunks = rows.len();
+    if chunks * 128 > qb::Tok::SIZE {
+        return Err(io::Error::other("too many chunks for one batch"));
+    }
+    let Some(tables) = parts.tables else {
+        return Err(io::Error::other("no scale tables"));
+    };
+    let pass_b = &scratch.pass;
+    let mut fronts = Vec::with_capacity(chunks);
+    let mut logits_all = Vec::with_capacity(chunks * 128 * 256);
+    for (c, h) in rows.iter().enumerate() {
+        let mut x: Rows<Hidden> = tensor(
+            &pass_b
+                .alias(c * 128 * ROW..(c + 1) * 128 * ROW)
+                .map_err(other)?,
+        )?;
+        let mut gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
+        let mut logits: Rows<Experts> = HbmTensor::alloc(device).map_err(other)?;
+        let mut shared: Rows<Hidden> = HbmTensor::alloc(device).map_err(other)?;
+        let mut sgl: Rows<G16> = HbmTensor::alloc(device).map_err(other)?;
+        launch(
+            moe_front_rows2,
+            (
+                &mut *device,
+                offsets,
+                parts.mixer,
+                parts.router,
+                parts.gate16,
+                parts.shared,
+                h,
+                (&mut x, &mut gates, &mut logits, &mut shared, &mut sgl),
+            ),
+        )
+        .await
+        .map_err(other)?;
+        logits_all.extend(fetch(device, logits).await?);
+        fronts.push((gates, shared, sgl));
+    }
+    let front = ms(t0);
+    let t1 = std::time::Instant::now();
+    // Rows by expert, in row order; an expert's rows split into items of up to 64.
+    let mut by_expert: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); 256];
+    for g in 0..chunks * 128 {
+        let (picks, w) = route_row(&logits_all[g * 256..(g + 1) * 256]);
+        for k in 0..8 {
+            by_expert[picks[k]].push((g, k, w[k]));
+        }
+    }
+    let mut items: Vec<(usize, Vec<(usize, usize, f32)>)> = Vec::new();
+    for (e, list) in by_expert.into_iter().enumerate() {
+        for c in list.chunks(64) {
+            items.push((e, c.to_vec()));
+        }
+    }
+    let launches = items.len().div_ceil(8);
+    let n = launches * 8;
+    if n * 64 > TermRowsB::SIZE {
+        return Err(io::Error::other("too many expert items for one batch"));
+    }
+    let mut table = vec![0i32; n * 2];
+    let mut src = vec![0i32; n * 64];
+    let mut ws = vec![0f32; n * 64 * 8];
+    let mut picks = vec![0i32; chunks * 8 * 128];
+    for (i, (e, list)) in items.iter().enumerate() {
+        table[2 * i] = *e as i32;
+        for (j, &(g, k, w)) in list.iter().enumerate() {
+            src[i * 64 + j] = (g * ROW) as i32;
+            ws[(i * 64 + j) * 8] = w;
+            let (c, r) = (g / 128, g % 128);
+            picks[c * 1024 + k * 128 + r] = ((i * 64 + j) * ROW) as i32;
+        }
+    }
+    let bytes = |v: Vec<u8>| v;
+    let (table_b, src_b, ws_b) = (&scratch.table, &scratch.src, &scratch.ws);
+    {
+        let tb = bytes(table.iter().flat_map(|x| x.to_le_bytes()).collect());
+        let sb = bytes(src.iter().flat_map(|x| x.to_le_bytes()).collect());
+        let wb = bytes(ws.iter().flat_map(|x| x.to_le_bytes()).collect());
+        let (mut tp, mut sp, mut wp) = (
+            table_b.alias(..n * 8).map_err(other)?,
+            src_b.alias(..n * 256).map_err(other)?,
+            ws_b.alias(..n * 64 * 32).map_err(other)?,
+        );
+        let pairs = vec![
+            (tb.as_slice(), tp.slice_mut(0, ..).map_err(other)?),
+            (sb.as_slice(), sp.slice_mut(0, ..).map_err(other)?),
+            (wb.as_slice(), wp.slice_mut(0, ..).map_err(other)?),
+        ];
+        device.pdma.to_hbm(pairs).await.map_err(other)?;
+    }
+    let terms_b = &scratch.terms;
+    let route = ms(t1);
+    let t2 = std::time::Instant::now();
+    let pass: qb::PassRows = tensor(pass_b)?;
+    let mut work = Vec::new();
+    for (l, sc) in scratch.partials.iter().take(launches).enumerate() {
+        let al = |b: &HbmBuffer, per: usize| b.alias(l * 8 * per..(l + 1) * 8 * per).map_err(other);
+        let t: qb::BatchExperts = tensor(&al(table_b, 8)?)?;
+        let s: qb::BatchSrc = tensor(&al(src_b, 256)?)?;
+        let w: qb::BatchW = tensor(&al(ws_b, 64 * 32)?)?;
+        let mut o: qb::BatchTerms = tensor(&al(terms_b, 64 * ROW)?)?;
+        let mut p: qb::Partials = tensor(sc)?;
+        work.push(super::qwen4_arena::pending(
+            launch(
+                qb::experts_batch,
+                (
+                    &mut *device,
+                    parts.bank,
+                    tables,
+                    &t,
+                    &pass,
+                    &s,
+                    &w,
+                    &mut p,
+                    &mut o,
+                ),
+            )
+            .submit(),
+        ));
+    }
+    for w in work {
+        w.await?;
+    }
+    let experts = ms(t2);
+    let t3 = std::time::Instant::now();
+    let terms: BTerms = tensor(terms_b)?;
+    for (c, (gates, shared, sgl)) in fronts.iter().enumerate() {
+        let pc: PickOffsets =
+            upload_i32::<m![Picks, Chunk]>(device, picks[c * 1024..(c + 1) * 1024].to_vec())
+                .await?;
+        launch(
+            moe_combine_batch,
+            (&mut *device, &terms, &pc, shared, sgl, gates, &mut rows[c]),
+        )
+        .await
+        .map_err(other)?;
+    }
+    super::qwen4_profile::note(
+        "prefill.moe",
+        format!(
+            "batch {chunks} front {front:.1} route {route:.1} items {} launches {launches} \
+             experts {experts:.1} combine {:.1} ms",
+            items.len(),
+            ms(t3)
+        ),
+    );
+    Ok(())
+}

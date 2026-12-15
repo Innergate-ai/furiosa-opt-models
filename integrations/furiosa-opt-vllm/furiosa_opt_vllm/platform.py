@@ -51,9 +51,28 @@ class FuriosaPlatform(Platform):
     @classmethod
     @override
     def pre_register_and_update(cls, parser: FlexibleArgumentParser | None = None) -> None:
+        cls.register_models()
+
+    @classmethod
+    def register_models(cls) -> None:
+        """vLLM's classes of the recurrent checkpoints and Transformers' Qwen4 configs, in this process:
+        the CLI's process registers them before it parses, an engine core spawned from it again
+        before it sizes blocks, as a spawned process starts without them."""
         from vllm.model_executor.models import ModelRegistry
 
         ModelRegistry.register_model("BambaForCausalLM", "furiosa_opt_vllm.recurrent:Bamba")
+        ModelRegistry.register_model(
+            "Qwen4MoeForConditionalGeneration", "furiosa_opt_vllm.recurrent:Qwen4Moe"
+        )
+        from transformers import AutoConfig
+        from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+        if "qwen4_moe" not in CONFIG_MAPPING:
+            from furiosa_opt_vllm import qwen4_config
+
+            AutoConfig.register("qwen4_moe", qwen4_config.Qwen4MoeConfig)
+            AutoConfig.register("qwen4_moe_text", qwen4_config.Qwen4MoeTextConfig)
+            AutoConfig.register("qwen4_moe_vision", qwen4_config.Qwen4MoeVisionConfig)
 
     @classmethod
     @override
@@ -126,11 +145,12 @@ class FuriosaPlatform(Platform):
     def update_block_size_for_backend(cls, vllm_config: VllmConfig) -> None:
         if (
             vllm_config.model_config
-            and vllm_config.model_config.hf_text_config.model_type == "bamba"
+            and vllm_config.model_config.hf_text_config.model_type in ("bamba", "qwen4_moe_text")
         ):
             from vllm.v1.attention.backend import AttentionBackend
 
             # Indexed rows accept the base backend's unrestricted positive block size.
+            cls.register_models()
             cls._align_hybrid_block_size(vllm_config, AttentionBackend)
 
     @classmethod
@@ -210,7 +230,7 @@ class FuriosaPlatform(Platform):
 
 def recurrent_state(model: ModelConfig, cache: CacheConfig) -> None:
     """Refuse recurrent layouts the engine cannot read and pin its float32 state dtypes."""
-    if model.hf_text_config.model_type not in ("mamba", "mamba2", "bamba"):
+    if model.hf_text_config.model_type not in ("mamba", "mamba2", "bamba", "qwen4_moe_text"):
         return
     if model.hf_text_config.model_type in ("mamba2", "bamba"):
         from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first

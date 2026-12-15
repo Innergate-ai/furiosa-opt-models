@@ -20,9 +20,31 @@
 mod adapters;
 mod batch;
 mod cache;
+pub mod qwen4_arena;
+pub mod qwen4_attn;
+pub mod qwen4_bank;
+pub mod qwen4_batch;
+pub mod qwen4_bench;
+pub mod qwen4_chunk_attn;
+pub mod qwen4_engine;
+pub mod qwen4_fused;
+pub mod qwen4_gdn;
+pub mod qwen4_gemv;
+pub mod qwen4_gemv8;
+pub mod qwen4_hc;
+pub mod qwen4_head8;
+pub mod qwen4_mix;
+pub mod qwen4_moe;
+pub mod qwen4_prefill;
+pub mod qwen4_profile;
+pub mod qwen4_project;
+pub mod qwen4_rope;
+pub mod qwen4_route;
+pub mod qwen4_rows8;
+pub mod qwen4_tail;
 
 pub use adapters::{Adapter, Binding, Loader, SLOTS};
-pub use batch::{Batch, Rows, Staged, Table};
+pub use batch::{Batch, Rows, Sequence, Staged, Table};
 pub use cache::{Cache, CacheSpec, Group, Kind, Pool};
 
 use crate::{AsyncModule, Checkpoint, Load, LoadError, forward};

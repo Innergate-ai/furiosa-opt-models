@@ -341,6 +341,7 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Qwen3_5MoeForCausalLM", &[]),
     ("Qwen3_5MoeMTP", &[]),
     ("Qwen4ExpForCausalLM", &[]),
+    ("Qwen4MoeForCausalLM", &[]),
     ("Rnj1ForCausalLM", &[]),
     ("SDARForCausalLM", &[]),
     ("SDARMoeForCausalLM", &[]),
@@ -611,6 +612,11 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Qwen3_5ForConditionalGeneration", &[]),
     ("Qwen3_5MoeForConditionalGeneration", &[]),
     ("Qwen4ExpForConditionalGeneration", &[]),
+    // Text only; the vision tower and the MTP layer are not loaded.
+    (
+        "Qwen4MoeForConditionalGeneration",
+        &[Implementation::of::<crate::decoder::qwen4_engine::Qwen4>()],
+    ),
     ("RForConditionalGeneration", &[]),
     ("Sarashina2VisionForCausalLM", &[]),
     ("SkyworkR1VChatModel", &[]),
