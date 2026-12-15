@@ -2497,9 +2497,36 @@ pub async fn moe_half_batch(
     let front = ms(t0);
     let t1 = std::time::Instant::now();
     // Rows by expert, in row order; an expert's rows split into items of up to 64.
+    let n_threads = std::thread::available_parallelism()
+        .map_or(8, |n| n.get())
+        .clamp(1, 32);
+    let total_rows = chunks * 128;
+    let chunk_size = (total_rows + n_threads - 1) / n_threads;
+    let mut routes: Vec<([usize; 8], [f32; 8])> = Vec::with_capacity(total_rows);
+    let logits_all_ref = &logits_all;
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for t in 0..n_threads {
+            let start = t * chunk_size;
+            let end = ((t + 1) * chunk_size).min(total_rows);
+            if start >= end {
+                break;
+            }
+            handles.push(s.spawn(move || {
+                let mut local = Vec::with_capacity(end - start);
+                for g in start..end {
+                    local.push(route_row(&logits_all_ref[g * 256..(g + 1) * 256]));
+                }
+                local
+            }));
+        }
+        for h in handles {
+            routes.extend(h.join().unwrap());
+        }
+    });
     let mut by_expert: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); 256];
     for g in 0..chunks * 128 {
-        let (picks, w) = route_row(&logits_all[g * 256..(g + 1) * 256]);
+        let (picks, w) = routes[g];
         for k in 0..8 {
             by_expert[picks[k]].push((g, k, w[k]));
         }
