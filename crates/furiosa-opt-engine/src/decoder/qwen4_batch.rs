@@ -89,20 +89,36 @@ pub fn scale_tables(blocks: &[([f32; 64], [f32; 64], [f32; 64])]) -> (Vec<f32>, 
     (gu, dn)
 }
 
-/// One item: expert `e`'s terms for 64 rows of `x`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn item(
-    device: &mut Device,
-    bank: &HbmBuffer,
-    (gu_table, dn_table): (&HbmBuffer, &HbmBuffer),
-    e: usize,
-    x: &PassRows,
-    src: &ItemSrc,
-    wd: &DmTensor<f32, Chip, FCl, FSl, m![1 # 8]>,
-    partials: &mut Partials,
-) -> Terms {
-    let base = e * EXPERT_STRIDE;
-    // --- the rows, quantized in (block, row group) slices of both clusters ---
+type Xd = DmTensor<bf16, Chip, Cl, XSl, m![R % 4, G128]>;
+type GuWeights = DmTensor<f8e4m3, Chip, Cl, GSl, m![Proj, Narrow % 16, G128]>;
+type GuScaleDm = DmTensor<f32, Chip, Cl, GSl, m![Proj, 1 # 2]>;
+type DownWeights = DmTensor<f8e4m3, Chip, Cl, DSl, m![Hidden % 16, G128]>;
+type DownScaleDm = DmTensor<f32, Chip, Cl, DSl, m![1 # 2]>;
+type RoutingWeights = DmTensor<f32, Chip, FCl, FSl, m![1 # 8]>;
+
+struct ItemLoads {
+    xd: Xd,
+    w: GuWeights,
+    sw: GuScaleDm,
+    dw: DownWeights,
+    dsd: DownScaleDm,
+    wd: RoutingWeights,
+}
+
+impl ItemLoads {
+    fn new(wd: RoutingWeights) -> Self {
+        Self {
+            xd: DmTensor::new(),
+            w: DmTensor::new(),
+            sw: DmTensor::new(),
+            dw: DmTensor::new(),
+            dsd: DmTensor::new(),
+            wd,
+        }
+    }
+}
+
+fn load_rows(device: &mut Device, x: &PassRows, src: &ItemSrc, loads: &mut ItemLoads) {
     let picked: DmTensor<bf16, Chip, m![1 # 2], m![R # 256], m![Hidden]> = x
         .gather::<m![Tok], m![Hidden]>()
         .by_byte_offsets(src)
@@ -110,7 +126,95 @@ pub(crate) fn item(
     let rows: HbmTensor<bf16, Chip, m![R, Hidden]> = picked.to_hbm(&mut device.tdma);
     // SAFETY: 2048 inputs are 16 blocks of 128 in order.
     let rv: HbmTensorView<'_, bf16, Chip, m![R, Blk, G128]> = unsafe { rows.view().reshape() };
-    let xd: DmTensor<bf16, Chip, Cl, XSl, m![R % 4, G128]> = rv.to_dm(&mut device.tdma);
+    rv.to_dm_view(&mut device.tdma, loads.xd.view_mut());
+}
+
+fn load_gu(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    gu_table: &HbmBuffer,
+    e: usize,
+    loads: &mut ItemLoads,
+) {
+    let base = e * EXPERT_STRIDE;
+    let wv = HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, base);
+    wv.to_dm_view(&mut device.tdma, loads.w.view_mut());
+    let st = HbmTensorView::<f32, Chip, GuScales>::new(gu_table, e * GU_SCALES);
+    st.to_dm_view(&mut device.tdma, loads.sw.view_mut());
+}
+
+fn load_down(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    dn_table: &HbmBuffer,
+    e: usize,
+    loads: &mut ItemLoads,
+) {
+    let base = e * EXPERT_STRIDE;
+    let dv =
+        HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, base + 2 * PART_STRIDE);
+    let mut dw: DmTensor<
+        f8e4m3,
+        Chip,
+        m![NBlk / 2],
+        m![Hidden / 16, NBlk % 2],
+        m![Hidden % 16, G128],
+    > = DmTensor::new();
+    dv.to_dm_view(&mut device.tdma, dw.view_mut());
+    // SAFETY: a block of the down inputs is a block of h's features, in order.
+    loads.dw = unsafe { dw.reshape() };
+    let ds = HbmTensorView::<f32, Chip, DownScales>::new(dn_table, e * DOWN_SCALES);
+    ds.to_dm_view(&mut device.tdma, loads.dsd.view_mut());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_item(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    (gu_table, dn_table): (&HbmBuffer, &HbmBuffer),
+    e: usize,
+    x: &PassRows,
+    src: &ItemSrc,
+    wd: RoutingWeights,
+) -> ItemLoads {
+    let mut loads = ItemLoads::new(wd);
+    load_rows(device, x, src, &mut loads);
+    load_gu(device, bank, gu_table, e, &mut loads);
+    load_down(device, bank, dn_table, e, &mut loads);
+    loads
+}
+
+/// One item: expert `e`'s terms for 64 rows of `x`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn item(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    tables: (&HbmBuffer, &HbmBuffer),
+    e: usize,
+    x: &PassRows,
+    src: &ItemSrc,
+    wd: RoutingWeights,
+    partials: &mut Partials,
+) -> Terms {
+    let loads = load_item(device, bank, tables, e, x, src, wd);
+    item_loaded(device, &loads, partials, |_, _| {})
+}
+
+fn item_loaded(
+    device: &mut Device,
+    loads: &ItemLoads,
+    partials: &mut Partials,
+    mut prefetch: impl FnMut(&mut Device, usize),
+) -> Terms {
+    let ItemLoads {
+        xd,
+        w,
+        sw,
+        dw,
+        dsd,
+        wd,
+    } = loads;
+    // --- the rows, quantized in (block, row group) slices of both clusters ---
     let xscale: DmTensor<f32, Chip, Cl, XSl, m![R % 4, 1 # 8]> = device
         .main
         .begin(xd.view())
@@ -128,6 +232,7 @@ pub(crate) fn item(
         .vector_final()
         .commit_trim::<m![1 # 8]>()
         .commit();
+    prefetch(device, 0);
     let xsv: VrfTensor<f32, Chip, Cl, XSl, m![R % 4, 1 # 8]> = device
         .sub
         .begin(xscale.view())
@@ -168,9 +273,6 @@ pub(crate) fn item(
         .collect::<m![R % 4, R / 4], m![1 # 8]>()
         .to_vrf();
     // --- gate/up ---
-    let wv = HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, base);
-    let w: DmTensor<f8e4m3, Chip, Cl, GSl, m![Proj, Narrow % 16, G128]> =
-        wv.to_dm(&mut device.tdma);
     let wt: TrfTensor<f8e4m3, Chip, Cl, GSl, m![Narrow % 8], m![Proj, Narrow % 16 / 8, G128]> =
         device
             .sub
@@ -178,8 +280,6 @@ pub(crate) fn item(
             .fetch::<m![Narrow % 8, Proj, Narrow % 16 / 8, G128 / 32], m![G128 % 32]>()
             .collect::<m![Narrow % 8, Proj, Narrow % 16 / 8, G128 / 32], m![G128 % 32]>()
             .to_trf();
-    let st = HbmTensorView::<f32, Chip, GuScales>::new(gu_table, e * GU_SCALES);
-    let sw: DmTensor<f32, Chip, Cl, GSl, m![Proj, 1 # 2]> = st.to_dm(&mut device.tdma);
     let swv: VrfTensor<f32, Chip, Cl, GSl, m![Proj, 1 # 8]> = device
         .sub
         .begin(sw.view())
@@ -213,6 +313,7 @@ pub(crate) fn item(
         .vector_final()
         .commit_trim::<m![Narrow % 8]>()
         .commit();
+    prefetch(device, 1);
     // --- SwiGLU: h = bf16(bf16(silu(bf16 g)) bf16 u) ---
     type T = m![R % 4, R / 4 % 2];
     type P = m![Narrow % 8];
@@ -350,20 +451,12 @@ pub(crate) fn item(
         .commit_trim::<m![G128 % 8]>()
         .commit();
     // --- down: each cluster's half of the inputs ---
-    let dv =
-        HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, base + 2 * PART_STRIDE);
-    let dw: DmTensor<f8e4m3, Chip, m![NBlk / 2], m![Hidden / 16, NBlk % 2], m![Hidden % 16, G128]> =
-        dv.to_dm(&mut device.tdma);
-    // SAFETY: a block of the down inputs is a block of h's features, in order.
-    let dw: DmTensor<f8e4m3, Chip, Cl, DSl, m![Hidden % 16, G128]> = unsafe { dw.reshape() };
     let dt: TrfTensor<f8e4m3, Chip, Cl, DSl, m![Hidden % 8], m![Hidden % 16 / 8, G128]> = device
         .sub
         .begin(dw.view())
         .fetch::<m![Hidden % 8, Hidden % 16 / 8, G128 / 32], m![G128 % 32]>()
         .collect::<m![Hidden % 8, Hidden % 16 / 8, G128 / 32], m![G128 % 32]>()
         .to_trf();
-    let ds = HbmTensorView::<f32, Chip, DownScales>::new(dn_table, e * DOWN_SCALES);
-    let dsd: DmTensor<f32, Chip, Cl, DSl, m![1 # 2]> = ds.to_dm(&mut device.tdma);
     let dsv: VrfTensor<f32, Chip, Cl, DSl, m![1 # 8]> = device
         .sub
         .begin(dsd.view())
@@ -389,6 +482,7 @@ pub(crate) fn item(
         .vector_final()
         .commit_trim::<m![Hidden % 8]>()
         .commit();
+    prefetch(device, 2);
     // Each slice a row's 512 outputs, then both halves to HBM.
     let yt: DmTensor<f32, Chip, Cl, TSl, m![Hidden % 512]> = device
         .main
@@ -476,7 +570,7 @@ pub fn experts_item(
 ) {
     let e: i32 = e.view().to_spm(&mut device.tdma);
     let wd = ws.to_dm(&mut device.tdma);
-    let t = item(device, bank, tables, e as usize, x, src, &wd, partials);
+    let t = item(device, bank, tables, e as usize, x, src, wd, partials);
     t.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
 
@@ -486,7 +580,7 @@ pub type BatchSrc = HbmTensor<i32, Chip, m![Items8, R]>;
 pub type BatchW = HbmTensor<f32, Chip, m![Items8, R, 1 # 8]>;
 pub type BatchTerms = HbmTensor<bf16, Chip, m![Items8, R, Hidden]>;
 
-/// Eight items one after another.
+/// Eight items, with the next item's loads staged between the current item's compute chains.
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
 pub fn experts_batch(
@@ -500,7 +594,7 @@ pub fn experts_batch(
     partials: &mut Partials,
     out: &mut BatchTerms,
 ) {
-    for i in 0..8 {
+    let load = |device: &mut Device, i: usize| {
         let e: i32 = experts
             .view()
             .tile::<m![Items8], 1, m![Items8 = 1 # 8, 1 # 2]>(i)
@@ -509,15 +603,45 @@ pub fn experts_batch(
         src.view()
             .tile::<m![Items8], 1, m![Items8 = 1 # 8, R]>(i)
             .to_hbm_view(&mut device.tdma, s.view_mut());
-        let wd: DmTensor<f32, Chip, FCl, FSl, m![1 # 8]> = ws
+        let wd: RoutingWeights = ws
             .view()
             .tile::<m![Items8], 1, m![Items8 = 1 # 8, R, 1 # 8]>(i)
             .to_dm(&mut device.tdma);
-        let t = item(device, bank, tables, e as usize, x, &s, &wd, partials);
+        load_item(device, bank, tables, e as usize, x, &s, wd)
+    };
+    let store = |device: &mut Device, i: usize, t: Terms, out: &mut BatchTerms| {
         t.view().to_hbm_view(
             &mut device.tdma,
             out.view_mut()
                 .tile::<m![Items8], 1, m![Items8 = 1 #{!} 8, R, Hidden]>(i),
         );
+    };
+    let mut cur = load(device, 0);
+    #[unroll]
+    for i in 0..7 {
+        let e: i32 = experts
+            .view()
+            .tile::<m![Items8], 1, m![Items8 = 1 # 8, 1 # 2]>(i + 1)
+            .to_spm(&mut device.tdma);
+        let mut s: ItemSrc = HbmTensor::new();
+        src.view()
+            .tile::<m![Items8], 1, m![Items8 = 1 # 8, R]>(i + 1)
+            .to_hbm_view(&mut device.tdma, s.view_mut());
+        let mut next = ItemLoads::new(RoutingWeights::new());
+        ws.view()
+            .tile::<m![Items8], 1, m![Items8 = 1 # 8, R, 1 # 8]>(i + 1)
+            .to_dm_view(&mut device.tdma, next.wd.view_mut());
+        let e = e as usize;
+        let prefetch = |device: &mut Device, stage| match stage {
+            0 => load_rows(device, x, &s, &mut next),
+            1 => load_gu(device, bank, tables.0, e, &mut next),
+            2 => load_down(device, bank, tables.1, e, &mut next),
+            _ => unreachable!(),
+        };
+        let t = item_loaded(device, &cur, partials, prefetch);
+        store(device, i, t, out);
+        cur = next;
     }
+    let t = item_loaded(device, &cur, partials, |_, _| {});
+    store(device, 7, t, out);
 }
