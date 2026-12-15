@@ -910,10 +910,9 @@ impl Qwen4 {
         Ok(self.ple_tail(slot, &rows[0], &rows[1], h))
     }
 
-    /// The n-gram embedding of `token` after the slot's context, which it advances.
-    fn ngram_embedding(&self, slot: &mut Slot, token: i64) -> Vec<f32> {
+    /// The n-gram embedding of `token` after the context `[older, old]`.
+    fn ngram_row(&self, older: i64, old: i64, token: i64) -> Vec<f32> {
         let ple = &self.ple;
-        let [older, old] = slot.context;
         let shifted = [token, old, if old == EOS { EOS } else { older }];
         let mut embedding = Vec::with_capacity(HIDDEN);
         for head in 0..NGRAM_HEADS {
@@ -930,8 +929,15 @@ impl Qwen4 {
                     .map(|&b| r(e4m3(b) * ple.scale)),
             );
         }
-        slot.context = [old, token];
         embedding
+    }
+
+    /// The n-gram embedding of `token` after the slot's context, which it advances.
+    fn ngram_embedding(&self, slot: &mut Slot, token: i64) -> Vec<f32> {
+        let [older, old] = slot.context;
+        let e = self.ngram_row(older, old, token);
+        slot.context = [old, token];
+        e
     }
 
     /// The PLE injection of a row from its projected key and value rows; advances the conv history.
@@ -1711,9 +1717,44 @@ impl Qwen4 {
                     let t = Instant::now();
                     let all = pf::fetch(device, rows_in).await?;
                     let t_fetch = t.elapsed();
-                    let mut embeddings = Vec::with_capacity(128 * HIDDEN);
+                    let [mut older, mut old] = slot.context;
+                    let mut contexts = Vec::with_capacity(tokens.len());
                     for &token in tokens {
-                        embeddings.extend(to_bf16(&self.ngram_embedding(slot, token)));
+                        contexts.push((older, old));
+                        older = old;
+                        old = token;
+                    }
+                    slot.context = [older, old];
+
+                    let nrows = tokens.len();
+                    let threads = 16;
+                    let per = nrows.div_ceil(threads).max(1);
+                    let parts: Vec<Vec<bf16>> = std::thread::scope(|scope| {
+                        let handles: Vec<_> = (0..nrows)
+                            .step_by(per)
+                            .map(|first| {
+                                let end = (first + per).min(nrows);
+                                let local_contexts = &contexts[first..end];
+                                let local_tokens = &tokens[first..end];
+                                scope.spawn(move || {
+                                    local_contexts
+                                        .iter()
+                                        .zip(local_tokens)
+                                        .flat_map(|((older, old), token)| {
+                                            to_bf16(&self.ngram_row(*older, *old, *token))
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("ngram thread"))
+                            .collect()
+                    });
+                    let mut embeddings = Vec::with_capacity(128 * HIDDEN);
+                    for part in parts {
+                        embeddings.extend(part);
                     }
                     let t_embed = t.elapsed();
                     let at = format!("{P}.layers.{PLE_LAYER}.ple");
