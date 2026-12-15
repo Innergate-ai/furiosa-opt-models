@@ -1613,6 +1613,7 @@ impl Qwen4 {
                     start,
                     &offsets,
                     &mut rows,
+                    None,
                 )
                 .await?;
                 profile::record("prefill.attn", t);
@@ -1684,6 +1685,7 @@ impl Qwen4 {
                 "a batch is 1 to 16 chunks of 128 valid tokens",
             ));
         }
+        let consts = pf::AttnConsts::new(device).await?;
         let scratch = pf::BatchScratch::new(device)?;
         let start = slot.position;
         let mut all_rows: Vec<pf::StreamRows> = Vec::with_capacity(chunks);
@@ -1832,6 +1834,7 @@ impl Qwen4 {
                         start + c * 128,
                         &offsets,
                         rows,
+                        Some(&consts),
                     )
                     .await?;
                     profile::record("prefill.attn", t);

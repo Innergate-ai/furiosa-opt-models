@@ -1082,6 +1082,27 @@ pub fn out_inject_rows(
 }
 
 /// An attention layer's weights for a chunk.
+/// The chunk attention's constant operands, uploaded once and shared by every chunk and layer.
+pub struct AttnConsts {
+    identity: super::qwen4_chunk_attn::Identity,
+    zeros: super::qwen4_chunk_attn::Zeros,
+    zeros_d: super::qwen4_chunk_attn::ZerosD,
+}
+
+impl AttnConsts {
+    pub async fn new(device: &mut Device) -> io::Result<Self> {
+        let mut eye = vec![bf16::from_f32(0.0); 256 * 256];
+        for i in 0..256 {
+            eye[i * 257] = bf16::from_f32(1.0);
+        }
+        Ok(Self {
+            identity: upload(device, eye).await?,
+            zeros: upload_f32(device, vec![0f32; super::qwen4_attn::POSITIONS]).await?,
+            zeros_d: upload_f32(device, vec![0f32; 256]).await?,
+        })
+    }
+}
+
 pub struct AttnParts<'a> {
     pub offset: &'a Row<Wide>,
     pub mixer: (
@@ -1115,7 +1136,10 @@ pub async fn attn_half_rows(
 ) -> io::Result<Vec<bf16>> {
     let offsets = row_offsets(device, parts.offset).await?;
     let mut input: StreamRows = upload::<m![Lines, Hidden]>(device, h).await?;
-    attn_half(device, parts, cache, index, start, &offsets, &mut input).await?;
+    attn_half(
+        device, parts, cache, index, start, &offsets, &mut input, None,
+    )
+    .await?;
     fetch(device, input).await
 }
 
@@ -1129,6 +1153,7 @@ pub async fn attn_half(
     start: usize,
     offsets: &Rows<Wide>,
     input: &mut StreamRows,
+    consts: Option<&AttnConsts>,
 ) -> io::Result<()> {
     use super::qwen4_attn::{AttnSequence, POSITIONS};
     use super::qwen4_rope::{Angles, Kh, Qh};
@@ -1144,12 +1169,26 @@ pub async fn attn_half(
     let per_row = std::env::var_os("QWEN4_ATTN_PER_ROW").is_some();
     // Each row's staging (its query, then its causal bias) and rotary angles, in one transfer each.
     const ANGLES: usize = 2 * (16 + 2) * 32 * 4;
-    let staged_b = buffer(device, 128 * AttnSequence::STAGED)?;
+    let staged_b = buffer(
+        device,
+        if per_row {
+            128 * AttnSequence::STAGED
+        } else {
+            8
+        },
+    )?;
     let angles_b = buffer(device, 128 * ANGLES)?;
     {
         let floats =
             |v: &mut dyn Iterator<Item = f32>| v.flat_map(f32::to_le_bytes).collect::<Vec<u8>>();
-        let mut staged = vec![0u8; 128 * AttnSequence::STAGED];
+        let mut staged = vec![
+            0u8;
+            if per_row {
+                128 * AttnSequence::STAGED
+            } else {
+                8
+            }
+        ];
         let mut angles = Vec::with_capacity(128 * ANGLES);
         for r in 0..128 {
             let position = start + r;
@@ -1209,7 +1248,11 @@ pub async fn attn_half(
         let q_sin: Angles<Qh> = tensor(&al(&angles_b, a + 2048, 2048)?)?;
         let k_cos: Angles<Kh> = tensor(&al(&angles_b, a + 4096, 256)?)?;
         let k_sin: Angles<Kh> = tensor(&al(&angles_b, a + 4352, 256)?)?;
-        let staged = al(&staged_b, r * AttnSequence::STAGED, AttnSequence::STAGED)?;
+        let staged = if per_row {
+            al(&staged_b, r * AttnSequence::STAGED, AttnSequence::STAGED)?
+        } else {
+            staged_b.alias(..).map_err(other)?
+        };
         let mut query: super::qwen4_attn::Query = if per_row {
             tensor(&staged.alias(..2 * 8 * 256 * 4).map_err(other)?)?
         } else {
@@ -1251,25 +1294,38 @@ pub async fn attn_half(
             .submit(),
         ));
     }
+    let split = std::env::var_os("QWEN4_ATTN_SPLIT").is_some();
+    let mut stages = String::new();
+    let mut gate_t = std::time::Instant::now();
+    if split {
+        let ts = std::time::Instant::now();
+        for w in std::mem::take(&mut work) {
+            w.await?;
+        }
+        stages += &format!(" prologue {:.2}", ms(ts));
+    }
     if !per_row {
         use super::qwen4_chunk_attn as ca;
         let mut bias = vec![bf16::from_f32(0.0); 128 * POSITIONS];
+        let masked = bf16::from_f32(-1e30);
         for r in 0..128 {
-            for p in start + r + 1..POSITIONS {
-                bias[r * POSITIONS + p] = bf16::from_f32(-1e30);
-            }
+            let from = (start + r + 1).min(POSITIONS);
+            bias[r * POSITIONS + from..(r + 1) * POSITIONS].fill(masked);
         }
         let bias: ca::ChunkBias = upload(device, bias).await?;
-        let mut eye = vec![bf16::from_f32(0.0); 256 * 256];
-        for i in 0..256 {
-            eye[i * 257] = bf16::from_f32(1.0);
-        }
-        let identity: ca::Identity = upload(device, eye).await?;
-        let zeros: ca::Zeros = upload_f32(device, vec![0f32; POSITIONS]).await?;
-        let zeros_d: ca::ZerosD = upload_f32(device, vec![0f32; 256]).await?;
+        let local;
+        let consts = match consts {
+            Some(c) => c,
+            None => {
+                local = AttnConsts::new(device).await?;
+                &local
+            }
+        };
+        let (identity, zeros, zeros_d) = (&consts.identity, &consts.zeros, &consts.zeros_d);
         let (keys, values) = cache.layer_cache(index)?;
         let queries: ca::Queries = tensor(&queries_b)?;
         let mut att: ca::ChunkAttended = tensor(&att_b)?;
+        let ts = std::time::Instant::now();
         work.push(super::qwen4_arena::pending(
             launch(
                 ca::attn_chunk,
@@ -1279,29 +1335,52 @@ pub async fn attn_half(
                     &values,
                     &queries,
                     &bias,
-                    &identity,
-                    &zeros,
-                    &zeros_d,
+                    identity,
+                    zeros,
+                    zeros_d,
                     &mut att,
                 ),
             )
             .submit(),
         ));
-        for r in 0..128 {
-            let att: super::qwen4_tail::QHeadRows = tensor(&al(&att_b, r * 8192, 8192)?)?;
-            let qg: super::qwen4_tail::QRows = tensor(&al(&q_b, r * 16384, 16384)?)?;
-            let mut core: super::qwen4_tail::QHeadRows = tensor(&al(&core_b, r * 8192, 8192)?)?;
+        if split {
+            for w in std::mem::take(&mut work) {
+                w.await?;
+            }
+            stages += &format!(" attend {:.2}", ms(ts));
+        }
+        gate_t = std::time::Instant::now();
+        if std::env::var_os("QWEN4_GATE_PER_ROW").is_none() {
+            let att: super::qwen4_tail::ChunkHeadRows = tensor(&att_b)?;
+            let qg: super::qwen4_tail::ChunkQRows = tensor(&q_b)?;
+            let mut core: super::qwen4_tail::ChunkHeadRows = tensor(&core_b)?;
             work.push(super::qwen4_arena::pending(
                 launch(
-                    super::qwen4_tail::gate_out,
+                    super::qwen4_tail::gate_out_rows,
                     (&mut *device, &att, &qg, &mut core),
                 )
                 .submit(),
             ));
+        } else {
+            for r in 0..128 {
+                let att: super::qwen4_tail::QHeadRows = tensor(&al(&att_b, r * 8192, 8192)?)?;
+                let qg: super::qwen4_tail::QRows = tensor(&al(&q_b, r * 16384, 16384)?)?;
+                let mut core: super::qwen4_tail::QHeadRows = tensor(&al(&core_b, r * 8192, 8192)?)?;
+                work.push(super::qwen4_arena::pending(
+                    launch(
+                        super::qwen4_tail::gate_out,
+                        (&mut *device, &att, &qg, &mut core),
+                    )
+                    .submit(),
+                ));
+            }
         }
     }
     for w in work {
         w.await?;
+    }
+    if split && !per_row {
+        stages += &format!(" gate {:.2}", ms(gate_t));
     }
     let rows_time = ms(t);
     let t = std::time::Instant::now();
@@ -1316,7 +1395,7 @@ pub async fn attn_half(
     super::qwen4_profile::note(
         "prefill.attn",
         format!(
-            "front {front:.1} rows {rows_time:.1} back {back:.1} total {:.1} ms",
+            "front {front:.1} rows {rows_time:.1}{stages} back {back:.1} total {:.1} ms",
             ms(t0)
         ),
     );

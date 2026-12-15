@@ -8,6 +8,7 @@
 //! a scalar (a gate, a routing weight) is copied into every slice as an 8-lane packet.
 
 use super::qwen4_hc::{Gates, Streams};
+use super::qwen4_prefill::Chunk;
 use super::qwen4_project::{Half, Hidden, Row};
 use furiosa_opt_models::Op;
 use furiosa_opt_models::ops::normalization::{Epsilon, Rms};
@@ -153,6 +154,65 @@ pub fn gate_out_body(device: &mut Device, attended: &QHeadRows, q: &QRows, out: 
         .cast::<bf16, m![AttnDim % 8 # 16]>()
         .commit_trim::<m![AttnDim % 8]>()
         .commit();
+    gated.view().to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
+/// A chunk's attention heads' rows.
+pub type ChunkHeadRows = HbmTensor<bf16, Chip, m![Chunk, AttnHeads, AttnDim]>;
+/// A chunk's query projection rows ([`QRows`] each).
+pub type ChunkQRows = HbmTensor<bf16, Chip, m![Chunk, AttnHeads, GateHalf, AttnDim]>;
+
+/// [`gate_out`] over a chunk's 128 rows in one launch: the gates and attended rows in one
+/// transfer each, a vector pass a row, the outputs stored once. The same arithmetic.
+#[device(chip = 1)]
+pub fn gate_out_rows(
+    device: &mut Device,
+    attended: &ChunkHeadRows,
+    q: &ChunkQRows,
+    out: &mut ChunkHeadRows,
+) {
+    type T = m![Chunk, AttnDim % 16];
+    let gate: DmTensor<bf16, Chip, Cl, QSlices, T> = q
+        .view()
+        .tile::<m![GateHalf], 1, m![Chunk, AttnHeads, AttnDim # 512]>(1)
+        .to_dm(&mut device.tdma);
+    let att: DmTensor<bf16, Chip, Cl, QSlices, T> = attended.to_dm(&mut device.tdma);
+    let mut gated: DmTensor<bf16, Chip, Cl, QSlices, T> = DmTensor::new();
+    for r in 0..Chunk::SIZE {
+        let a: VrfTensor<f32, Chip, Cl, QSlices, m![AttnDim % 16]> = device
+            .sub
+            .begin(
+                att.view()
+                    .tile::<m![Chunk], 1, m![1 # 128, AttnDim % 16]>(r),
+            )
+            .fetch::<m![AttnDim % 16 / 8], m![AttnDim % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![AttnDim % 16 / 8], m![AttnDim % 8]>()
+            .to_vrf();
+        device
+            .main
+            .begin(
+                gate.view()
+                    .tile::<m![Chunk], 1, m![1 # 128, AttnDim % 16]>(r),
+            )
+            .fetch::<m![AttnDim % 16 / 8], m![AttnDim % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![AttnDim % 16 / 8], m![AttnDim % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![AttnDim % 16 / 8, AttnDim % 8 / 4], m![AttnDim % 4]>()
+            .vector_fp_unary(FpUnaryOp::Sigmoid)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &a)
+            .vector_widen_concat::<m![AttnDim % 16 / 8], m![AttnDim % 8]>()
+            .vector_final()
+            .cast::<bf16, m![AttnDim % 8 # 16]>()
+            .commit_trim::<m![AttnDim % 8]>()
+            .commit_view(
+                gated
+                    .view_mut()
+                    .tile::<m![Chunk], 1, m![1 #{!} 128, AttnDim % 16]>(r),
+            );
+    }
     gated.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
 
