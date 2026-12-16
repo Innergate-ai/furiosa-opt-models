@@ -1596,6 +1596,51 @@ fn prep_key_phase(
     unsafe { dm.reshape() }
 }
 
+/// [`prep_key_phase`] straight into window slot `slot` of `window` (innergate 2026-12-16): ext rows
+/// `shift + 64 group + 4 j + phase` for j in 0..16, the same rows, one DMA instead of a load and a DM copy.
+fn prep_key_window(
+    device: &mut Device,
+    ext: &furiosa_opt_std::runtime::HbmBuffer,
+    (shift, phase, group, part): (usize, usize, usize, usize),
+    window: &mut DmTensor<bf16, Chip, Cl, Sl, m![BRows, Tap, Kd]>,
+    slot: usize,
+) {
+    let rows = HbmTensorView::<bf16, Chip, m![BRows, PPhase, Qkv, Kh, Kd]>::new(
+        ext,
+        (shift + group * BRows::SIZE * PPhase::SIZE) * QKV_ROW,
+    );
+    rows.tile::<m![PPhase], 1, m![BRows, PPhase = 1 # PPhase, Qkv, Kh, Kd]>(phase)
+        .tile::<m![Qkv], 1, m![BRows, PPhase = 1 # PPhase, Qkv = 1 # Qkv, Kh, Kd]>(part)
+        .to_dm_view(
+            &mut device.tdma,
+            window
+                .view_mut()
+                .tile::<m![Tap], 1, m![BRows, 1 #{!} Tap, Kd]>(slot),
+        );
+}
+
+/// [`prep_value_phase`] straight into window slot `slot` of `window`, as [`prep_key_window`].
+fn prep_value_window(
+    device: &mut Device,
+    ext: &furiosa_opt_std::runtime::HbmBuffer,
+    (shift, phase, group): (usize, usize, usize),
+    window: &mut DmTensor<bf16, Chip, Cl, Sl, m![BRows, Tap, Vr]>,
+    slot: usize,
+) {
+    let rows = HbmTensorView::<bf16, Chip, m![BRows, PPhase, QkvHalf, Kh, Vg, Vc, Vr]>::new(
+        ext,
+        (shift + group * BRows::SIZE * PPhase::SIZE) * QKV_ROW,
+    );
+    rows.tile::<m![PPhase], 1, m![BRows, PPhase = 1 # PPhase, QkvHalf, Kh, Vg, Vc, Vr]>(phase)
+        .tile::<m![QkvHalf], 1, m![BRows, PPhase = 1 # PPhase, QkvHalf = 1 # QkvHalf, Kh, Vg, Vc, Vr]>(1)
+        .to_dm_view(
+            &mut device.tdma,
+            window
+                .view_mut()
+                .tile::<m![Tap], 1, m![BRows, 1 #{!} Tap, Vr]>(slot),
+        );
+}
+
 fn prep_value_phase(
     device: &mut Device,
     ext: &furiosa_opt_std::runtime::HbmBuffer,
@@ -1636,6 +1681,9 @@ fn prep_phase_output<'l, E: M>(
 /// All state-independent work for 128 rows. Gates use the original 32-row chain; eight 16-row
 /// batches keep a normalized key row set within the 8 KB VRF. Each phase's windows use the
 /// original ring-slot order and its rotated taps, preserving the reduction order of `gdn_rows`.
+///
+/// The windows load straight from `ext` into their slots (`QWEN4_GDN_PREP_REF` / [`gdn_prep_rows_ref`]: through a
+/// DM staging copy, as before).
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
 pub fn gdn_prep_rows(
@@ -1653,6 +1701,55 @@ pub fn gdn_prep_rows(
     v_out: &mut PreparedValueChunk,
     kq_out: &mut PreparedDotChunk,
     gates_out: &mut PreparedGateChunk,
+) {
+    gdn_prep_body(
+        device, ext, ab, q_taps, k_taps, v_taps, shift, sign, factor, q_out, k_out, v_out, kq_out,
+        gates_out, true,
+    );
+}
+
+/// [`gdn_prep_rows`] with each window slot staged through DM, the original loads.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_prep_rows_ref(
+    device: &mut Device,
+    ext: &furiosa_opt_std::runtime::HbmBuffer,
+    ab: &GateInputChunk,
+    q_taps: &KeyTaps,
+    k_taps: &KeyTaps,
+    v_taps: &ValueTaps,
+    shift: &GateConstants,
+    sign: &GateConstants,
+    factor: &GateConstants,
+    q_out: &mut PreparedKeyChunk,
+    k_out: &mut PreparedKeyChunk,
+    v_out: &mut PreparedValueChunk,
+    kq_out: &mut PreparedDotChunk,
+    gates_out: &mut PreparedGateChunk,
+) {
+    gdn_prep_body(
+        device, ext, ab, q_taps, k_taps, v_taps, shift, sign, factor, q_out, k_out, v_out, kq_out,
+        gates_out, false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gdn_prep_body(
+    device: &mut Device,
+    ext: &furiosa_opt_std::runtime::HbmBuffer,
+    ab: &GateInputChunk,
+    q_taps: &KeyTaps,
+    k_taps: &KeyTaps,
+    v_taps: &ValueTaps,
+    shift: &GateConstants,
+    sign: &GateConstants,
+    factor: &GateConstants,
+    q_out: &mut PreparedKeyChunk,
+    k_out: &mut PreparedKeyChunk,
+    v_out: &mut PreparedValueChunk,
+    kq_out: &mut PreparedDotChunk,
+    gates_out: &mut PreparedGateChunk,
+    direct: bool,
 ) {
     let qbase: Dm<m![Tap, Kd]> = q_taps.to_dm(&mut device.tdma);
     let kbase: Dm<m![Tap, Kd]> = k_taps.to_dm(&mut device.tdma);
@@ -1717,7 +1814,12 @@ pub fn gdn_prep_rows(
                 let mut kw: DmTensor<bf16, Chip, Cl, Sl, m![BRows, Tap, Kd]> = DmTensor::new();
                 let mut vw: DmTensor<bf16, Chip, Cl, Sl, m![BRows, Tap, Vr]> = DmTensor::new();
                 for slot in 0..4 {
-                    let shift = (slot + 4 - phase) % 4;
+                                        let shift = (slot + 4 - phase) % 4;
+                    if direct {
+                        prep_key_window(device, ext, (shift, phase, group, 0), &mut qw, slot);
+                        prep_key_window(device, ext, (shift, phase, group, 1), &mut kw, slot);
+                        prep_value_window(device, ext, (shift, phase, group), &mut vw, slot);
+                    } else {
                     prep_key_phase(device, ext, shift, phase, group, 0)
                         .view()
                         .to_dm_view(
@@ -1739,6 +1841,7 @@ pub fn gdn_prep_rows(
                             vw.view_mut()
                                 .tile::<m![Tap], 1, m![BRows, 1 #{!} Tap, Vr]>(slot),
                         );
+                    }
                 }
                 let qt = device
                     .sub
@@ -2118,27 +2221,28 @@ impl GdnSequence {
         let mut v_rows: PreparedValueChunk = tensor(&v_b)?;
         let mut kq_rows: PreparedDotChunk = tensor(&kq_b)?;
         let mut gate_rows: PreparedGateChunk = tensor(&gates_b)?;
+        let args = (
+            &mut *device,
+            ext,
+            &ab_rows,
+            &weights.q_taps,
+            &weights.k_taps,
+            &weights.v_taps,
+            &weights.shift,
+            &weights.sign,
+            &weights.factor,
+            &mut q_rows,
+            &mut k_rows,
+            &mut v_rows,
+            &mut kq_rows,
+            &mut gate_rows,
+        );
         work.push(pending(
-            launch(
-                gdn_prep_rows,
-                (
-                    &mut *device,
-                    ext,
-                    &ab_rows,
-                    &weights.q_taps,
-                    &weights.k_taps,
-                    &weights.v_taps,
-                    &weights.shift,
-                    &weights.sign,
-                    &weights.factor,
-                    &mut q_rows,
-                    &mut k_rows,
-                    &mut v_rows,
-                    &mut kq_rows,
-                    &mut gate_rows,
-                ),
-            )
-            .submit(),
+            if std::env::var_os("QWEN4_GDN_PREP_REF").is_some() {
+                launch(gdn_prep_rows_ref, args).submit()
+            } else {
+                launch(gdn_prep_rows, args).submit()
+            },
         ));
         for l in 0..4 {
             let group = |buffer: &HbmBuffer, bytes: usize| {
