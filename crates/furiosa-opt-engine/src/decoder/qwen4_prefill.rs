@@ -2508,33 +2508,47 @@ pub async fn moe_half_batch(
     let pass_b = &scratch.pass;
     let mut fronts = Vec::with_capacity(chunks);
     let mut logits_all = Vec::with_capacity(chunks * 128 * 256);
-    for (c, h) in rows.iter().enumerate() {
-        let mut x: Rows<Hidden> = tensor(
+    let mut xs: Vec<Rows<Hidden>> = Vec::with_capacity(chunks);
+    let mut logits_tensors: Vec<Rows<Experts>> = Vec::with_capacity(chunks);
+    for c in 0..chunks {
+        let x: Rows<Hidden> = tensor(
             &pass_b
                 .alias(c * 128 * ROW..(c + 1) * 128 * ROW)
                 .map_err(other)?,
         )?;
-        let mut gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
-        let mut logits: Rows<Experts> = HbmTensor::alloc(device).map_err(other)?;
-        let mut shared: Rows<Hidden> = HbmTensor::alloc(device).map_err(other)?;
-        let mut sgl: Rows<G16> = HbmTensor::alloc(device).map_err(other)?;
-        launch(
-            moe_front_rows2,
-            (
-                &mut *device,
-                offsets,
-                parts.mixer,
-                parts.router,
-                parts.gate16,
-                parts.shared,
-                h,
-                (&mut x, &mut gates, &mut logits, &mut shared, &mut sgl),
-            ),
-        )
-        .await
-        .map_err(other)?;
-        logits_all.extend(fetch(device, logits).await?);
+        let gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
+        let logits: Rows<Experts> = HbmTensor::alloc(device).map_err(other)?;
+        let shared: Rows<Hidden> = HbmTensor::alloc(device).map_err(other)?;
+        let sgl: Rows<G16> = HbmTensor::alloc(device).map_err(other)?;
+        xs.push(x);
         fronts.push((gates, shared, sgl));
+        logits_tensors.push(logits);
+    }
+    let mut work = Vec::new();
+    for (c, h) in rows.iter().enumerate() {
+        let (gates, shared, sgl) = &mut fronts[c];
+        work.push(super::qwen4_arena::pending(
+            launch(
+                moe_front_rows2,
+                (
+                    &mut *device,
+                    offsets,
+                    parts.mixer,
+                    parts.router,
+                    parts.gate16,
+                    parts.shared,
+                    h,
+                    (&mut xs[c], gates, &mut logits_tensors[c], shared, sgl),
+                ),
+            )
+            .submit(),
+        ));
+    }
+    for w in work {
+        w.await?;
+    }
+    for logits in logits_tensors {
+        logits_all.extend(fetch(device, logits).await?);
     }
     let front = ms(t0);
     let t1 = std::time::Instant::now();
@@ -2651,16 +2665,25 @@ pub async fn moe_half_batch(
     let experts = ms(t2);
     let t3 = std::time::Instant::now();
     let terms: BTerms = tensor(terms_b)?;
-    for (c, (gates, shared, sgl)) in fronts.iter().enumerate() {
+    let mut pick_offsets = Vec::with_capacity(chunks);
+    for c in 0..chunks {
         let pc: PickOffsets =
             upload_i32::<m![Picks, Chunk]>(device, picks[c * 1024..(c + 1) * 1024].to_vec())
                 .await?;
-        launch(
-            moe_combine_batch,
-            (&mut *device, &terms, &pc, shared, sgl, gates, &mut rows[c]),
-        )
-        .await
-        .map_err(other)?;
+        pick_offsets.push(pc);
+    }
+    let mut work = Vec::new();
+    for (c, ((gates, shared, sgl), pc)) in fronts.iter().zip(&pick_offsets).enumerate() {
+        work.push(super::qwen4_arena::pending(
+            launch(
+                moe_combine_batch,
+                (&mut *device, &terms, pc, shared, sgl, gates, &mut rows[c]),
+            )
+            .submit(),
+        ));
+    }
+    for w in work {
+        w.await?;
     }
     super::qwen4_profile::note(
         "prefill.moe",
