@@ -1966,7 +1966,7 @@ pub async fn attn_half_rows(
     let offsets = row_offsets(device, parts.offset).await?;
     let mut input: StreamRows = upload::<m![Lines, Hidden]>(device, h).await?;
     attn_half(
-        device, parts, cache, index, start, &offsets, &mut input, None,
+        device, parts, cache, index, start, &offsets, &mut input, None, None,
     )
     .await?;
     fetch(device, input).await
@@ -1983,7 +1983,25 @@ pub async fn attn_half(
     offsets: &Rows<Wide>,
     input: &mut StreamRows,
     consts: Option<&AttnConsts>,
+    defer: Option<&mut Vec<super::qwen4_arena::Pending>>,
 ) -> io::Result<()> {
+    // With `defer`, the default path awaits nothing: its launches go to `defer` (see `gdn_half`).
+    let defer = defer.filter(|_| {
+        start <= super::qwen4_attn::POSITIONS - 128
+            && consts.is_some_and(|c| c.biases.iter().any(|(at, _)| *at == start))
+            && [
+                "QWEN4_ATTN_PER_ROW",
+                "QWEN4_FRONTS_CHECK",
+                "QWEN4_PROLOGUE_PER_ROW",
+                "QWEN4_PROLOGUE_CHECK",
+                "QWEN4_ATTN_SPLIT",
+                "QWEN4_GATE_CHECK",
+                "QWEN4_GATE_PER_ROW",
+            ]
+            .iter()
+            .all(|v| std::env::var_os(v).is_none())
+    });
+    let mut front_work: Vec<super::qwen4_arena::Pending> = Vec::new();
     use super::qwen4_attn::{AttnSequence, POSITIONS};
     use super::qwen4_rope::{Angles, Kh, Qh};
     let t0 = std::time::Instant::now();
@@ -2086,7 +2104,7 @@ pub async fn attn_half(
     let (mut q, mut k, mut v): (Rows<Wide>, Rows<Narrow>, Rows<Narrow>) =
         (tensor(&q_b)?, tensor(&k_b)?, tensor(&v_b)?);
     let t = std::time::Instant::now();
-    launch(
+    let front_launch = launch(
         attn_front_rows,
         (
             &mut *device,
@@ -2097,9 +2115,12 @@ pub async fn attn_half(
             &mut gates,
             (&mut q, &mut k, &mut v),
         ),
-    )
-    .await
-    .map_err(other)?;
+    );
+    if defer.is_some() {
+        front_work.push(super::qwen4_arena::pending(front_launch.submit()));
+    } else {
+        front_launch.await.map_err(other)?;
+    }
     if std::env::var_os("QWEN4_FRONTS_CHECK").is_some() {
         let mut ref_gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
         let mut ref_q: Rows<Wide> = HbmTensor::alloc(device).map_err(other)?;
@@ -2387,8 +2408,14 @@ pub async fn attn_half(
             }
         }
     }
-    for w in work {
-        w.await?;
+    let mut defer = defer;
+    if let Some(defer) = defer.as_mut() {
+        defer.append(&mut front_work);
+        defer.append(&mut work);
+    } else {
+        for w in work {
+            w.await?;
+        }
     }
     if split && !per_row {
         stages += &format!(" gate {:.2}", ms(gate_t));
@@ -2396,12 +2423,15 @@ pub async fn attn_half(
     let rows_time = ms(t);
     let t = std::time::Instant::now();
     let core: Rows<Half> = tensor(&core_b)?;
-    launch(
+    let back_launch = launch(
         out_inject_rows,
         (&mut *device, &core, parts.out, &gates, &mut *input),
-    )
-    .await
-    .map_err(other)?;
+    );
+    if let Some(defer) = defer {
+        defer.push(super::qwen4_arena::pending(back_launch.submit()));
+    } else {
+        back_launch.await.map_err(other)?;
+    }
     let back = ms(t);
     super::qwen4_profile::note(
         "prefill.attn",

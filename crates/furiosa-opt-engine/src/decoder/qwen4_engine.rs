@@ -1620,6 +1620,7 @@ impl Qwen4 {
                     &offsets,
                     &mut rows,
                     None,
+                    None,
                 )
                 .await?;
                 profile::record("prefill.attn", t);
@@ -1962,6 +1963,11 @@ impl Qwen4 {
                 std::env::var_os("QWEN4_GDN_WAIT_CHUNK")
                     .is_none()
                     .then(Vec::new);
+            // The same for an attention layer's chunks (QWEN4_ATTN_WAIT_CHUNK=1: waits within each chunk).
+            let mut attn_defer: Option<Vec<qwen4_arena::Pending>> =
+                std::env::var_os("QWEN4_ATTN_WAIT_CHUNK")
+                    .is_none()
+                    .then(Vec::new);
             for (c, rows) in all_rows.iter_mut().enumerate() {
                 if is_attention(layer) {
                     let a = format!("{at}.self_attn");
@@ -1988,6 +1994,7 @@ impl Qwen4 {
                         &offsets,
                         rows,
                         Some(&consts),
+                        attn_defer.as_mut(),
                     )
                     .await?;
                     profile::record("prefill.attn", t);
@@ -2012,6 +2019,9 @@ impl Qwen4 {
                 }
             }
             for w in defer.take().unwrap_or_default() {
+                w.await?;
+            }
+            for w in attn_defer.take().unwrap_or_default() {
                 w.await?;
             }
             let t = Instant::now();
