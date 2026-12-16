@@ -1680,8 +1680,10 @@ pub fn moe_combine_batch(
             .view()
             .tile::<m![Picks], 1, m![Picks = 1 # 8, Chunk]>(k)
             .to_hbm_view(&mut device.tdma, idx.view_mut());
-        let rows: Rows<Hidden> = Gather.forward(device, (terms, &idx));
-        rows.to_dm(&mut device.tdma)
+        terms
+            .gather::<m![TermRowsB], m![Hidden]>()
+            .by_byte_offsets(&idx)
+            .to_dm(&mut device.tdma)
     };
     let t0 = term(device, 0);
     let t1 = term(device, 1);
