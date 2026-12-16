@@ -1691,9 +1691,9 @@ impl Qwen4 {
                 "a batch is 1 to 16 chunks of 128 valid tokens",
             ));
         }
-        let consts = pf::AttnConsts::new(device).await?;
-        let scratch = pf::BatchScratch::new(device)?;
         let start = slot.position;
+        let consts = pf::AttnConsts::with_biases(device, start, chunks).await?;
+        let scratch = pf::BatchScratch::new(device)?;
         let mut all_rows: Vec<pf::StreamRows> = Vec::with_capacity(chunks);
         for chunk in tokens.chunks(128) {
             let mut h: Vec<bf16> = Vec::with_capacity(128 * STREAMS * HIDDEN);

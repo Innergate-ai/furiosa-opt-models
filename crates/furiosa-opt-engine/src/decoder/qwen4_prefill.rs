@@ -1129,6 +1129,20 @@ pub struct AttnConsts {
     identity: super::qwen4_chunk_attn::Identity,
     zeros: super::qwen4_chunk_attn::Zeros,
     zeros_d: super::qwen4_chunk_attn::ZerosD,
+    /// Causal biases by chunk start, uploaded once a pass and shared by every attention layer.
+    biases: Vec<(usize, super::qwen4_chunk_attn::ChunkBias)>,
+}
+
+/// The causal bias of the 128 rows from `start`: 0 up to each row's own position, -1e30 after.
+fn chunk_bias(start: usize) -> Vec<bf16> {
+    use super::qwen4_attn::POSITIONS;
+    let mut bias = vec![bf16::from_f32(0.0); 128 * POSITIONS];
+    let masked = bf16::from_f32(-1e30);
+    for r in 0..128 {
+        let from = (start + r + 1).min(POSITIONS);
+        bias[r * POSITIONS + from..(r + 1) * POSITIONS].fill(masked);
+    }
+    bias
 }
 
 impl AttnConsts {
@@ -1141,7 +1155,18 @@ impl AttnConsts {
             identity: upload(device, eye).await?,
             zeros: upload_f32(device, vec![0f32; super::qwen4_attn::POSITIONS]).await?,
             zeros_d: upload_f32(device, vec![0f32; 256]).await?,
+            biases: Vec::new(),
         })
+    }
+
+    /// Also the biases of `chunks` chunks from `start`.
+    pub async fn with_biases(device: &mut Device, start: usize, chunks: usize) -> io::Result<Self> {
+        let mut c = Self::new(device).await?;
+        for i in 0..chunks {
+            let at = start + i * 128;
+            c.biases.push((at, upload(device, chunk_bias(at)).await?));
+        }
+        Ok(c)
     }
 }
 
@@ -1348,13 +1373,16 @@ pub async fn attn_half(
     }
     if !per_row {
         use super::qwen4_chunk_attn as ca;
-        let mut bias = vec![bf16::from_f32(0.0); 128 * POSITIONS];
-        let masked = bf16::from_f32(-1e30);
-        for r in 0..128 {
-            let from = (start + r + 1).min(POSITIONS);
-            bias[r * POSITIONS + from..(r + 1) * POSITIONS].fill(masked);
-        }
-        let bias: ca::ChunkBias = upload(device, bias).await?;
+        let cached =
+            consts.and_then(|c| c.biases.iter().find(|(at, _)| *at == start).map(|(_, b)| b));
+        let local_bias: ca::ChunkBias;
+        let bias = match cached {
+            Some(b) => b,
+            None => {
+                local_bias = upload(device, chunk_bias(start)).await?;
+                &local_bias
+            }
+        };
         let local;
         let consts = match consts {
             Some(c) => c,
