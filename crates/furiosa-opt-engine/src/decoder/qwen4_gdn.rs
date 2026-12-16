@@ -1040,6 +1040,30 @@ pub fn copy_value(device: &mut Device, src: &ValueRow, dst: &mut ValueRow) {
     src.view().to_hbm_view(&mut device.tdma, dst.view_mut());
 }
 
+/// Three history rows (q, k, v each) in one launch (innergate 2026-12-16): the nine copies of
+/// [`copy_key`] / [`copy_value`] a chunk makes into or out of the ring.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn copy_rows3(
+    device: &mut Device,
+    q: (&KeyRow, &KeyRow, &KeyRow),
+    k: (&KeyRow, &KeyRow, &KeyRow),
+    v: (&ValueRow, &ValueRow, &ValueRow),
+    dq: (&mut KeyRow, &mut KeyRow, &mut KeyRow),
+    dk: (&mut KeyRow, &mut KeyRow, &mut KeyRow),
+    dv: (&mut ValueRow, &mut ValueRow, &mut ValueRow),
+) {
+    q.0.view().to_hbm_view(&mut device.tdma, dq.0.view_mut());
+    k.0.view().to_hbm_view(&mut device.tdma, dk.0.view_mut());
+    v.0.view().to_hbm_view(&mut device.tdma, dv.0.view_mut());
+    q.1.view().to_hbm_view(&mut device.tdma, dq.1.view_mut());
+    k.1.view().to_hbm_view(&mut device.tdma, dk.1.view_mut());
+    v.1.view().to_hbm_view(&mut device.tdma, dv.1.view_mut());
+    q.2.view().to_hbm_view(&mut device.tdma, dq.2.view_mut());
+    k.2.view().to_hbm_view(&mut device.tdma, dk.2.view_mut());
+    v.2.view().to_hbm_view(&mut device.tdma, dv.2.view_mut());
+}
+
 // ---------------------------------------------------------------------------------------------
 // Many rows a launch (innergate prefill, 2026-12-13): `gdn_token`'s passes for 32 consecutive rows
 // with the state held in DM between them, the conv windows read from a buffer of projected rows
@@ -2070,18 +2094,52 @@ impl GdnSequence {
         };
         let at = self.seen % 4;
         let order = [(at + 1) % 4, (at + 2) % 4, (at + 3) % 4];
-        for (j, &slot) in order.iter().enumerate() {
-            let mut q: KeyRow = tensor(&part(j, 0, 4096)?)?;
-            let mut k: KeyRow = tensor(&part(j, 4096, 4096)?)?;
-            let mut v: ValueRow = tensor(&part(j, 8192, 8192)?)?;
+        if std::env::var_os("QWEN4_GDN_RING_EACH").is_some() {
+            for (j, &slot) in order.iter().enumerate() {
+                let mut q: KeyRow = tensor(&part(j, 0, 4096)?)?;
+                let mut k: KeyRow = tensor(&part(j, 4096, 4096)?)?;
+                let mut v: ValueRow = tensor(&part(j, 8192, 8192)?)?;
+                work.push(pending(
+                    launch(copy_key, (&mut *device, &self.q[slot], &mut q)).submit(),
+                ));
+                work.push(pending(
+                    launch(copy_key, (&mut *device, &self.k[slot], &mut k)).submit(),
+                ));
+                work.push(pending(
+                    launch(copy_value, (&mut *device, &self.v[slot], &mut v)).submit(),
+                ));
+            }
+        } else {
+            let [a, b, c] = order;
+            let (mut q0, mut q1, mut q2): (KeyRow, KeyRow, KeyRow) = (
+                tensor(&part(0, 0, 4096)?)?,
+                tensor(&part(1, 0, 4096)?)?,
+                tensor(&part(2, 0, 4096)?)?,
+            );
+            let (mut k0, mut k1, mut k2): (KeyRow, KeyRow, KeyRow) = (
+                tensor(&part(0, 4096, 4096)?)?,
+                tensor(&part(1, 4096, 4096)?)?,
+                tensor(&part(2, 4096, 4096)?)?,
+            );
+            let (mut v0, mut v1, mut v2): (ValueRow, ValueRow, ValueRow) = (
+                tensor(&part(0, 8192, 8192)?)?,
+                tensor(&part(1, 8192, 8192)?)?,
+                tensor(&part(2, 8192, 8192)?)?,
+            );
             work.push(pending(
-                launch(copy_key, (&mut *device, &self.q[slot], &mut q)).submit(),
-            ));
-            work.push(pending(
-                launch(copy_key, (&mut *device, &self.k[slot], &mut k)).submit(),
-            ));
-            work.push(pending(
-                launch(copy_value, (&mut *device, &self.v[slot], &mut v)).submit(),
+                launch(
+                    copy_rows3,
+                    (
+                        &mut *device,
+                        (&self.q[a], &self.q[b], &self.q[c]),
+                        (&self.k[a], &self.k[b], &self.k[c]),
+                        (&self.v[a], &self.v[b], &self.v[c]),
+                        (&mut q0, &mut q1, &mut q2),
+                        (&mut k0, &mut k1, &mut k2),
+                        (&mut v0, &mut v1, &mut v2),
+                    ),
+                )
+                .submit(),
             ));
         }
         for l in 0..4 {
@@ -2131,18 +2189,54 @@ impl GdnSequence {
                 .submit()
             }));
         }
-        for (j, &slot) in order.iter().enumerate() {
-            let q: KeyRow = tensor(&part(128 + j, 0, 4096)?)?;
-            let k: KeyRow = tensor(&part(128 + j, 4096, 4096)?)?;
-            let v: ValueRow = tensor(&part(128 + j, 8192, 8192)?)?;
+        if std::env::var_os("QWEN4_GDN_RING_EACH").is_some() {
+            for (j, &slot) in order.iter().enumerate() {
+                let q: KeyRow = tensor(&part(128 + j, 0, 4096)?)?;
+                let k: KeyRow = tensor(&part(128 + j, 4096, 4096)?)?;
+                let v: ValueRow = tensor(&part(128 + j, 8192, 8192)?)?;
+                work.push(pending(
+                    launch(copy_key, (&mut *device, &q, &mut self.q[slot])).submit(),
+                ));
+                work.push(pending(
+                    launch(copy_key, (&mut *device, &k, &mut self.k[slot])).submit(),
+                ));
+                work.push(pending(
+                    launch(copy_value, (&mut *device, &v, &mut self.v[slot])).submit(),
+                ));
+            }
+        } else {
+            let (q0, q1, q2): (KeyRow, KeyRow, KeyRow) = (
+                tensor(&part(128, 0, 4096)?)?,
+                tensor(&part(129, 0, 4096)?)?,
+                tensor(&part(130, 0, 4096)?)?,
+            );
+            let (k0, k1, k2): (KeyRow, KeyRow, KeyRow) = (
+                tensor(&part(128, 4096, 4096)?)?,
+                tensor(&part(129, 4096, 4096)?)?,
+                tensor(&part(130, 4096, 4096)?)?,
+            );
+            let (v0, v1, v2): (ValueRow, ValueRow, ValueRow) = (
+                tensor(&part(128, 8192, 8192)?)?,
+                tensor(&part(129, 8192, 8192)?)?,
+                tensor(&part(130, 8192, 8192)?)?,
+            );
+            let [dq0, dq1, dq2] = self.q.get_disjoint_mut(order).map_err(io::Error::other)?;
+            let [dk0, dk1, dk2] = self.k.get_disjoint_mut(order).map_err(io::Error::other)?;
+            let [dv0, dv1, dv2] = self.v.get_disjoint_mut(order).map_err(io::Error::other)?;
             work.push(pending(
-                launch(copy_key, (&mut *device, &q, &mut self.q[slot])).submit(),
-            ));
-            work.push(pending(
-                launch(copy_key, (&mut *device, &k, &mut self.k[slot])).submit(),
-            ));
-            work.push(pending(
-                launch(copy_value, (&mut *device, &v, &mut self.v[slot])).submit(),
+                launch(
+                    copy_rows3,
+                    (
+                        &mut *device,
+                        (&q0, &q1, &q2),
+                        (&k0, &k1, &k2),
+                        (&v0, &v1, &v2),
+                        (dq0, dq1, dq2),
+                        (dk0, dk1, dk2),
+                        (dv0, dv1, dv2),
+                    ),
+                )
+                .submit(),
             ));
         }
         self.seen += 128;
@@ -2195,18 +2289,52 @@ impl GdnSequence {
         };
         let at = self.seen % 4;
         let order = [(at + 1) % 4, (at + 2) % 4, (at + 3) % 4];
-        for (j, &slot) in order.iter().enumerate() {
-            let mut q: KeyRow = tensor(&part(j, 0, 4096)?)?;
-            let mut k: KeyRow = tensor(&part(j, 4096, 4096)?)?;
-            let mut v: ValueRow = tensor(&part(j, 8192, 8192)?)?;
+        if std::env::var_os("QWEN4_GDN_RING_EACH").is_some() {
+            for (j, &slot) in order.iter().enumerate() {
+                let mut q: KeyRow = tensor(&part(j, 0, 4096)?)?;
+                let mut k: KeyRow = tensor(&part(j, 4096, 4096)?)?;
+                let mut v: ValueRow = tensor(&part(j, 8192, 8192)?)?;
+                work.push(pending(
+                    launch(copy_key, (&mut *device, &self.q[slot], &mut q)).submit(),
+                ));
+                work.push(pending(
+                    launch(copy_key, (&mut *device, &self.k[slot], &mut k)).submit(),
+                ));
+                work.push(pending(
+                    launch(copy_value, (&mut *device, &self.v[slot], &mut v)).submit(),
+                ));
+            }
+        } else {
+            let [a, b, c] = order;
+            let (mut q0, mut q1, mut q2): (KeyRow, KeyRow, KeyRow) = (
+                tensor(&part(0, 0, 4096)?)?,
+                tensor(&part(1, 0, 4096)?)?,
+                tensor(&part(2, 0, 4096)?)?,
+            );
+            let (mut k0, mut k1, mut k2): (KeyRow, KeyRow, KeyRow) = (
+                tensor(&part(0, 4096, 4096)?)?,
+                tensor(&part(1, 4096, 4096)?)?,
+                tensor(&part(2, 4096, 4096)?)?,
+            );
+            let (mut v0, mut v1, mut v2): (ValueRow, ValueRow, ValueRow) = (
+                tensor(&part(0, 8192, 8192)?)?,
+                tensor(&part(1, 8192, 8192)?)?,
+                tensor(&part(2, 8192, 8192)?)?,
+            );
             work.push(pending(
-                launch(copy_key, (&mut *device, &self.q[slot], &mut q)).submit(),
-            ));
-            work.push(pending(
-                launch(copy_key, (&mut *device, &self.k[slot], &mut k)).submit(),
-            ));
-            work.push(pending(
-                launch(copy_value, (&mut *device, &self.v[slot], &mut v)).submit(),
+                launch(
+                    copy_rows3,
+                    (
+                        &mut *device,
+                        (&self.q[a], &self.q[b], &self.q[c]),
+                        (&self.k[a], &self.k[b], &self.k[c]),
+                        (&self.v[a], &self.v[b], &self.v[c]),
+                        (&mut q0, &mut q1, &mut q2),
+                        (&mut k0, &mut k1, &mut k2),
+                        (&mut v0, &mut v1, &mut v2),
+                    ),
+                )
+                .submit(),
             ));
         }
 
@@ -2293,18 +2421,54 @@ impl GdnSequence {
                 .submit()
             }));
         }
-        for (j, &slot) in order.iter().enumerate() {
-            let q: KeyRow = tensor(&part(128 + j, 0, 4096)?)?;
-            let k: KeyRow = tensor(&part(128 + j, 4096, 4096)?)?;
-            let v: ValueRow = tensor(&part(128 + j, 8192, 8192)?)?;
+        if std::env::var_os("QWEN4_GDN_RING_EACH").is_some() {
+            for (j, &slot) in order.iter().enumerate() {
+                let q: KeyRow = tensor(&part(128 + j, 0, 4096)?)?;
+                let k: KeyRow = tensor(&part(128 + j, 4096, 4096)?)?;
+                let v: ValueRow = tensor(&part(128 + j, 8192, 8192)?)?;
+                work.push(pending(
+                    launch(copy_key, (&mut *device, &q, &mut self.q[slot])).submit(),
+                ));
+                work.push(pending(
+                    launch(copy_key, (&mut *device, &k, &mut self.k[slot])).submit(),
+                ));
+                work.push(pending(
+                    launch(copy_value, (&mut *device, &v, &mut self.v[slot])).submit(),
+                ));
+            }
+        } else {
+            let (q0, q1, q2): (KeyRow, KeyRow, KeyRow) = (
+                tensor(&part(128, 0, 4096)?)?,
+                tensor(&part(129, 0, 4096)?)?,
+                tensor(&part(130, 0, 4096)?)?,
+            );
+            let (k0, k1, k2): (KeyRow, KeyRow, KeyRow) = (
+                tensor(&part(128, 4096, 4096)?)?,
+                tensor(&part(129, 4096, 4096)?)?,
+                tensor(&part(130, 4096, 4096)?)?,
+            );
+            let (v0, v1, v2): (ValueRow, ValueRow, ValueRow) = (
+                tensor(&part(128, 8192, 8192)?)?,
+                tensor(&part(129, 8192, 8192)?)?,
+                tensor(&part(130, 8192, 8192)?)?,
+            );
+            let [dq0, dq1, dq2] = self.q.get_disjoint_mut(order).map_err(io::Error::other)?;
+            let [dk0, dk1, dk2] = self.k.get_disjoint_mut(order).map_err(io::Error::other)?;
+            let [dv0, dv1, dv2] = self.v.get_disjoint_mut(order).map_err(io::Error::other)?;
             work.push(pending(
-                launch(copy_key, (&mut *device, &q, &mut self.q[slot])).submit(),
-            ));
-            work.push(pending(
-                launch(copy_key, (&mut *device, &k, &mut self.k[slot])).submit(),
-            ));
-            work.push(pending(
-                launch(copy_value, (&mut *device, &v, &mut self.v[slot])).submit(),
+                launch(
+                    copy_rows3,
+                    (
+                        &mut *device,
+                        (&q0, &q1, &q2),
+                        (&k0, &k1, &k2),
+                        (&v0, &v1, &v2),
+                        (dq0, dq1, dq2),
+                        (dk0, dk1, dk2),
+                        (dv0, dv1, dv2),
+                    ),
+                )
+                .submit(),
             ));
         }
         self.seen += 128;
