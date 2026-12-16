@@ -3533,6 +3533,8 @@ pub struct BatchScratch {
     table: HbmBuffer,
     src: HbmBuffer,
     ws: HbmBuffer,
+    /// Each chunk's pick offsets (`PickOffsets`, 1,024 i32 a chunk).
+    picks: HbmBuffer,
     partials: Vec<HbmBuffer>,
 }
 
@@ -3551,6 +3553,7 @@ impl BatchScratch {
             table: buffer(device, items * 8)?,
             src: buffer(device, items * 256)?,
             ws: buffer(device, items * 64 * 32)?,
+            picks: buffer(device, qb::Tok::SIZE.div_ceil(128) * 1024 * 4)?,
             partials,
         })
     }
@@ -3691,15 +3694,18 @@ pub async fn moe_half_batch(
             }
         }
     }
-        if std::env::var_os("QWEN4_LOGITS_PER_CHUNK").is_some() {
+    if std::env::var_os("QWEN4_LOGITS_PER_CHUNK").is_some() {
         for logits in logits_tensors {
             logits_all.extend(fetch(device, logits).await?);
         }
     } else {
         // All chunks' router logits in one transfer (row-major BF16, as `fetch` reads them).
-        let bufs: Vec<HbmBuffer> = logits_tensors.into_iter().map(|l| l.into_buffer()).collect();
+        let bufs: Vec<HbmBuffer> = logits_tensors
+            .into_iter()
+            .map(|l| l.into_buffer())
+            .collect();
         let reads: Vec<&HbmBuffer> = bufs.iter().collect();
-                for part in super::qwen4_arena::finish(device, Vec::new(), &reads).await? {
+        for part in super::qwen4_arena::finish(device, Vec::new(), &reads).await? {
             logits_all.extend_from_slice(&part[..Chunk::SIZE * Experts::SIZE]);
         }
     }
@@ -3766,20 +3772,27 @@ pub async fn moe_half_batch(
     }
     let bytes = |v: Vec<u8>| v;
     let (table_b, src_b, ws_b) = (&scratch.table, &scratch.src, &scratch.ws);
+    // The pick offsets go up with the tables unless QWEN4_MOE_PICKS_LATE=1 (one upload a chunk after the experts).
+    let picks_early = std::env::var_os("QWEN4_MOE_PICKS_LATE").is_none();
     {
         let tb = bytes(table.iter().flat_map(|x| x.to_le_bytes()).collect());
         let sb = bytes(src.iter().flat_map(|x| x.to_le_bytes()).collect());
         let wb = bytes(ws.iter().flat_map(|x| x.to_le_bytes()).collect());
-        let (mut tp, mut sp, mut wp) = (
+        let pb = bytes(picks.iter().flat_map(|x| x.to_le_bytes()).collect());
+        let (mut tp, mut sp, mut wp, mut pp) = (
             table_b.alias(..n * 8).map_err(other)?,
             src_b.alias(..n * 256).map_err(other)?,
             ws_b.alias(..n * 64 * 32).map_err(other)?,
+            scratch.picks.alias(..chunks * 1024 * 4).map_err(other)?,
         );
-        let pairs = vec![
+        let mut pairs = vec![
             (tb.as_slice(), tp.slice_mut(0, ..).map_err(other)?),
             (sb.as_slice(), sp.slice_mut(0, ..).map_err(other)?),
             (wb.as_slice(), wp.slice_mut(0, ..).map_err(other)?),
         ];
+        if picks_early {
+            pairs.push((pb.as_slice(), pp.slice_mut(0, ..).map_err(other)?));
+        }
         device.pdma.to_hbm(pairs).await.map_err(other)?;
     }
     let terms_b = &scratch.terms;
@@ -3812,20 +3825,28 @@ pub async fn moe_half_batch(
             .submit(),
         ));
     }
-    for w in work {
-        w.await?;
+    if !picks_early {
+        for w in std::mem::take(&mut work) {
+            w.await?;
+        }
     }
     let experts = ms(t2);
     let t3 = std::time::Instant::now();
     let terms: BTerms = tensor(terms_b)?;
     let mut pick_offsets = Vec::with_capacity(chunks);
     for c in 0..chunks {
-        let pc: PickOffsets =
-            upload_i32::<m![Picks, Chunk]>(device, picks[c * 1024..(c + 1) * 1024].to_vec())
-                .await?;
+        let pc: PickOffsets = if picks_early {
+            tensor(
+                &scratch
+                    .picks
+                    .alias(c * 1024 * 4..(c + 1) * 1024 * 4)
+                    .map_err(other)?,
+            )?
+        } else {
+            upload_i32::<m![Picks, Chunk]>(device, picks[c * 1024..(c + 1) * 1024].to_vec()).await?
+        };
         pick_offsets.push(pc);
     }
-    let mut work = Vec::new();
     for (c, ((gates, shared, sgl), pc)) in fronts.iter().zip(&pick_offsets).enumerate() {
         work.push(super::qwen4_arena::pending(
             launch(
