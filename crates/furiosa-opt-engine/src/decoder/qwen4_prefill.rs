@@ -8,7 +8,7 @@
 //!   DMA moves whole 4 KB lines (fom's row-wise norm moved 32-byte pieces: 740k of 1.35M cycles).
 
 use super::qwen4_arena::tensor;
-use super::qwen4_gdn::{GdnSequence, GdnWeights};
+use super::qwen4_gdn::{GdnSequence, GdnWeights, OutputChunkT, Vc, Vr};
 use super::qwen4_hc::{Gates, Norm, Rank, Streams};
 use super::qwen4_project::{Dense, EXPERT_STRIDE, Experts, Half, Hidden, Narrow, Row, Wide};
 use super::qwen4_route::Picks;
@@ -743,16 +743,43 @@ pub fn gated_norm_rows(
     o: &Rows<Half>,
     z: &Rows<Half>,
 ) -> Rows<Half> {
-    type T = m![H32 % 8, Dim / 8];
-    type P = m![Dim % 8];
-    type Nw = m![H32 % 8, Dim / 4];
-    type Hf = m![Dim % 4];
-    const EPS: f32 = 1e-6;
     // SAFETY: 4096 values are 32 heads of 128 in order.
     let x: NDm = {
         let v: HbmTensorView<'_, bf16, Chip, m![Chunk, H32, Dim]> = unsafe { o.view().reshape() };
         v.to_dm(&mut device.tdma)
     };
+    gated_norm_rows_core(device, weight, x, z)
+}
+
+/// [`gated_norm_rows`] with the recurrence's slice-major output.
+pub fn gated_norm_rows_t(
+    device: &mut Device,
+    weight: &Row<Half>,
+    o: &OutputChunkT,
+    z: &Rows<Half>,
+) -> Rows<Half> {
+    let x: NDm = {
+        // SAFETY: H32 is (Kh, Vg), and Dim is (Vc, Vr); the view retains memory order.
+        let v: HbmTensorView<'_, bf16, Chip, m![H32, Vc, Chunk, Vr]> =
+            unsafe { o.view().reshape() };
+        let x: DmTensor<bf16, Chip, NCl, NSl, m![H32 % 8, Vc, Vr]> = v.to_dm(&mut device.tdma);
+        // SAFETY: Vc, Vr are the 128 Dim values in order.
+        unsafe { x.reshape() }
+    };
+    gated_norm_rows_core(device, weight, x, z)
+}
+
+fn gated_norm_rows_core(
+    device: &mut Device,
+    weight: &Row<Half>,
+    x: NDm,
+    z: &Rows<Half>,
+) -> Rows<Half> {
+    type T = m![H32 % 8, Dim / 8];
+    type P = m![Dim % 8];
+    type Nw = m![H32 % 8, Dim / 4];
+    type Hf = m![Dim % 4];
+    const EPS: f32 = 1e-6;
     let zs: NDm = {
         // SAFETY: as above.
         let v: HbmTensorView<'_, bf16, Chip, m![Chunk, H32, Dim]> = unsafe { z.view().reshape() };
@@ -907,6 +934,21 @@ pub fn gdn_back_rows(
     inject_rows(device, h, &y, gates);
 }
 
+/// [`gdn_back_rows`] with the recurrence's slice-major output.
+#[device(chip = 1)]
+pub fn gdn_back_rows_t(
+    device: &mut Device,
+    weight: &Row<Half>,
+    (o, z): (&OutputChunkT, &Rows<Half>),
+    out: &Dense<Half, Hidden>,
+    gates: &Rows<Gates>,
+    h: &mut StreamRows,
+) {
+    let core = gated_norm_rows_t(device, weight, o, z);
+    let y = project(device, out, &core);
+    inject_rows(device, h, &y, gates);
+}
+
 /// A GDN layer's weights for a chunk.
 pub struct GdnParts<'a> {
     pub offset: &'a Row<Wide>,
@@ -937,6 +979,64 @@ pub async fn row_offsets(device: &mut Device, offset: &Row<Wide>) -> io::Result<
 
 fn buffer(device: &mut Device, bytes: usize) -> io::Result<HbmBuffer> {
     HbmBuffer::alloc(device, bytes).map_err(other)
+}
+
+async fn gdn_t_check(
+    device: &mut Device,
+    parts: &GdnParts<'_>,
+    seq: &mut GdnSequence,
+    ext: &HbmBuffer,
+    ab_b: &HbmBuffer,
+    o_b: &HbmBuffer,
+    split: bool,
+) -> io::Result<()> {
+    let before = seq.snapshot(device).await?;
+    let scratch_b = buffer(device, 128 * 4096 * 2)?;
+    let mut work = Vec::new();
+    if split {
+        seq.submit_rows_split(device, parts.conv, ext, ab_b, &scratch_b, &mut work)?;
+    } else {
+        seq.submit_rows(device, parts.conv, ext, ab_b, &scratch_b, &mut work)?;
+    }
+    for w in work {
+        w.await?;
+    }
+    let o_ref: Rows<Half> = tensor(&scratch_b)?;
+    let o_ref = fetch(device, o_ref).await?;
+
+    seq.restore(device, &before).await?;
+    let mut work = Vec::new();
+    if split {
+        seq.submit_rows_split_t(device, parts.conv, ext, ab_b, o_b, &mut work)?;
+    } else {
+        seq.submit_rows_t(device, parts.conv, ext, ab_b, o_b, &mut work)?;
+    }
+    for w in work {
+        w.await?;
+    }
+    let o_new: OutputChunkT = tensor(o_b)?;
+    let o_new = fetch(device, o_new).await?;
+    let mut row_major = vec![bf16::from_f32(0.0); o_ref.len()];
+    for r in 0..128 {
+        for kh in 0..16 {
+            for vg in 0..2 {
+                for vc in 0..16 {
+                    for vr in 0..8 {
+                        let from = ((((kh * 2 + vg) * 16 + vc) * 128 + r) * 8) + vr;
+                        let to = ((((r * 16 + kh) * 2 + vg) * 16 + vc) * 8) + vr;
+                        row_major[to] = o_new[from];
+                    }
+                }
+            }
+        }
+    }
+    let differ = o_ref
+        .iter()
+        .zip(&row_major)
+        .filter(|(x, y)| x.to_bits() != y.to_bits())
+        .count();
+    eprintln!("qwen4 gdn t check: {differ} of {} differ", o_ref.len());
+    Ok(())
 }
 
 /// A GDN layer's mixer half over a chunk of 128 rows (innergate v0): the chunk front and back,
@@ -995,7 +1095,13 @@ pub async fn gdn_half(
     let mut work = Vec::new();
     let alias =
         |b: &HbmBuffer, r: usize, bytes: usize| b.alias(r * bytes..(r + 1) * bytes).map_err(other);
-    if std::env::var_os("QWEN4_GDN_PER_ROW").is_some() {
+    let per_row = std::env::var_os("QWEN4_GDN_PER_ROW").is_some();
+    let t_check = !per_row && std::env::var_os("QWEN4_GDN_T_CHECK").is_some();
+    let split_check = !per_row && !t_check && std::env::var_os("QWEN4_GDN_SPLIT_CHECK").is_some();
+    let split = std::env::var_os("QWEN4_GDN_SPLIT").is_some();
+    let row_major = std::env::var_os("QWEN4_GDN_ROWMAJOR").is_some();
+    let transposed = !per_row && (t_check || (!split_check && !row_major));
+    if per_row {
         for r in 0..128 {
             seq.submit_token(
                 device,
@@ -1006,7 +1112,9 @@ pub async fn gdn_half(
                 &mut work,
             )?;
         }
-    } else if std::env::var_os("QWEN4_GDN_SPLIT_CHECK").is_some() {
+    } else if t_check {
+        gdn_t_check(device, parts, seq, &ext, &ab_b, &o_b, split).await?;
+    } else if split_check {
         // Both paths from the same state: outputs and final state compared bit for bit.
         let before = seq.snapshot(device).await?;
         let mut w1 = Vec::new();
@@ -1046,8 +1154,14 @@ pub async fn gdn_half(
             after_ref.state_bits().len(),
             after_ref.ring_equal(&after_new)
         );
-    } else if std::env::var_os("QWEN4_GDN_SPLIT").is_some() {
-        seq.submit_rows_split(device, parts.conv, &ext, &ab_b, &o_b, &mut work)?;
+    } else if split {
+        if transposed {
+            seq.submit_rows_split_t(device, parts.conv, &ext, &ab_b, &o_b, &mut work)?;
+        } else {
+            seq.submit_rows_split(device, parts.conv, &ext, &ab_b, &o_b, &mut work)?;
+        }
+    } else if transposed {
+        seq.submit_rows_t(device, parts.conv, &ext, &ab_b, &o_b, &mut work)?;
     } else {
         seq.submit_rows(device, parts.conv, &ext, &ab_b, &o_b, &mut work)?;
     }
@@ -1056,20 +1170,37 @@ pub async fn gdn_half(
     }
     let recur = ms(t);
     let t = std::time::Instant::now();
-    let o: Rows<Half> = tensor(&o_b)?;
-    launch(
-        gdn_back_rows,
-        (
-            &mut *device,
-            parts.tiled,
-            (&o, &z),
-            parts.out,
-            &gates,
-            &mut *input,
-        ),
-    )
-    .await
-    .map_err(other)?;
+    if transposed {
+        let o: OutputChunkT = tensor(&o_b)?;
+        launch(
+            gdn_back_rows_t,
+            (
+                &mut *device,
+                parts.tiled,
+                (&o, &z),
+                parts.out,
+                &gates,
+                &mut *input,
+            ),
+        )
+        .await
+        .map_err(other)?;
+    } else {
+        let o: Rows<Half> = tensor(&o_b)?;
+        launch(
+            gdn_back_rows,
+            (
+                &mut *device,
+                parts.tiled,
+                (&o, &z),
+                parts.out,
+                &gates,
+                &mut *input,
+            ),
+        )
+        .await
+        .map_err(other)?;
+    }
     let back = ms(t);
     super::qwen4_profile::note(
         "prefill.gdn",

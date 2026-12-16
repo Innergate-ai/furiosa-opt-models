@@ -687,6 +687,7 @@ pub struct GdnSequence {
     pub v: [ValueRow; 4],
     /// Tokens seen; the next token's rows go to slot `seen % 4`.
     pub seen: usize,
+    groups: [HbmScalar<usize>; 4],
 }
 
 /// A copy of a [`GdnSequence`]'s device state on the host (checks only).
@@ -834,14 +835,24 @@ impl GdnSequence {
                     .await?,
             );
         }
+        let state = arena
+            .put(device, vec![0.0f32; 2 * 16 * 16 * 128 * 8])
+            .await?;
+        let mut groups = Vec::new();
+        for group in 0..4 {
+            groups.push(
+                HbmScalar::from_host(group, &mut device.pdma)
+                    .await
+                    .map_err(io::Error::other)?,
+            );
+        }
         Ok(Self {
-            state: arena
-                .put(device, vec![0.0f32; 2 * 16 * 16 * 128 * 8])
-                .await?,
+            state,
             q: as_array(q),
             k: as_array(k),
             v: as_array(v),
             seen: 0,
+            groups: as_array(groups),
         })
     }
 
@@ -1035,13 +1046,26 @@ pub fn copy_value(device: &mut Device, src: &ValueRow, dst: &mut ValueRow) {
 // that starts with the 3 history rows.
 // ---------------------------------------------------------------------------------------------
 
-axes![GRows = 32];
+axes![GRows = 32, Chunk = 128];
 /// One projected row in the rows buffer: q [Kh, Kd], k [Kh, Kd], v [Kh, Vg, Vc, Vr], BF16.
 pub const QKV_ROW: usize = 16384;
 /// A launch's gate inputs, a row's `[Kh, Vg, Gab]` each.
 pub type GateRows = HbmTensor<bf16, Chip, m![GRows, Kh, Vg, Gab]>;
 /// A launch's outputs.
 pub type OutputRows = HbmTensor<bf16, Chip, m![GRows, Kh, Vg, Vc, Vr]>;
+/// A chunk's outputs, with each slice's rows contiguous.
+pub type OutputChunkT = HbmTensor<bf16, Chip, m![Kh, Vg, Vc, Chunk, Vr]>;
+
+fn output_chunk_group(
+    out: &mut OutputChunkT,
+    group: usize,
+) -> HbmTensorViewMut<'_, bf16, Chip, m![Kh, Vg, Vc, GRows #{!} Chunk, Vr]> {
+    let out = out
+        .view_mut()
+        .tile::<m![Chunk], 32, m![Kh, Vg, Vc, Chunk = 32 #{!} Chunk, Vr]>(group * GRows::SIZE);
+    // SAFETY: the tile has 32 rows; only the row axis's name changes.
+    unsafe { out.reshape() }
+}
 
 /// The gates of 32 rows at once (`gates` with the rows in time).
 fn gates_rows<R: AxisName>(
@@ -1137,9 +1161,8 @@ fn rounded_sum_into(
 /// `QKV_ROW` apart), its gate inputs row `r` of `ab`; `state` advances over all 32. The windows are a
 /// 4-slot ring in DM (one new row a step; the taps rotated to match), the gates of all 32 rows
 /// one pass, the outputs stored once.
-#[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
-pub fn gdn_rows(
+fn gdn_rows_body(
     device: &mut Device,
     state: &mut State,
     ext: &furiosa_opt_std::runtime::HbmBuffer,
@@ -1150,8 +1173,7 @@ pub fn gdn_rows(
     shift: &GateConstants,
     sign: &GateConstants,
     factor: &GateConstants,
-    out: &mut OutputRows,
-) {
+) -> DmTensor<bf16, Chip, Cl, Sl, m![GRows, Vr]> {
     type KTap = m![Kd / 16, 1 # 4, Kd % 16];
     type KTapW = m![Kd / 16, 1 #{!} 4, Kd % 16];
     // Taps by ring phase p: slot s multiplies tap (s - p) mod 4.
@@ -1283,7 +1305,54 @@ pub fn gdn_rows(
         step!(r4, 3, q3, k3, v3);
     }
     s.view().to_hbm_view(&mut device.tdma, state.view_mut());
+    outs
+}
+
+/// [`gdn_rows_body`] with row-major output.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_rows(
+    device: &mut Device,
+    state: &mut State,
+    ext: &furiosa_opt_std::runtime::HbmBuffer,
+    ab: &GateRows,
+    q_taps: &KeyTaps,
+    k_taps: &KeyTaps,
+    v_taps: &ValueTaps,
+    shift: &GateConstants,
+    sign: &GateConstants,
+    factor: &GateConstants,
+    out: &mut OutputRows,
+) {
+    let outs = gdn_rows_body(
+        device, state, ext, ab, q_taps, k_taps, v_taps, shift, sign, factor,
+    );
     outs.view().to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
+/// [`gdn_rows_body`] into rows `group * 32..group * 32 + 32` of slice-major output.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_rows_t(
+    device: &mut Device,
+    state: &mut State,
+    ext: &furiosa_opt_std::runtime::HbmBuffer,
+    ab: &GateRows,
+    q_taps: &KeyTaps,
+    k_taps: &KeyTaps,
+    v_taps: &ValueTaps,
+    shift: &GateConstants,
+    sign: &GateConstants,
+    factor: &GateConstants,
+    out: &mut OutputChunkT,
+    group: &HbmScalar<usize>,
+) {
+    let outs = gdn_rows_body(
+        device, state, ext, ab, q_taps, k_taps, v_taps, shift, sign, factor,
+    );
+    let group = group.to_spm(&mut device.tdma);
+    outs.view()
+        .to_hbm_view(&mut device.tdma, output_chunk_group(out, group));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1746,8 +1815,7 @@ pub fn gdn_prep_rows(
 
 /// The state recurrence of 32 prepared rows. All prepared inputs and outputs make one DMA each;
 /// the state remains in DM between rows, with the original recurrence's vector chains unchanged.
-#[device(chip = 1)]
-pub fn gdn_recur_rows(
+fn gdn_recur_rows_body(
     device: &mut Device,
     state: &mut State,
     query: &PreparedKeyRows,
@@ -1755,8 +1823,7 @@ pub fn gdn_recur_rows(
     value: &PreparedValueRows,
     kq: &PreparedDotRows,
     gates: &PreparedGateRows,
-    out: &mut OutputRows,
-) {
+) -> DmTensor<bf16, Chip, Cl, Sl, m![GRows, Vr]> {
     let queries: Dm<m![GRows, Kd]> = query.to_dm(&mut device.tdma);
     let keys: Dm<m![GRows, Kd]> = key.to_dm(&mut device.tdma);
     let values: Dm<m![GRows, Vr]> = value.to_dm(&mut device.tdma);
@@ -1814,7 +1881,42 @@ pub fn gdn_recur_rows(
         s = sum(device, &decayed, &rank_one);
     }
     s.view().to_hbm_view(&mut device.tdma, state.view_mut());
+    outs
+}
+
+/// [`gdn_recur_rows_body`] with row-major output.
+#[device(chip = 1)]
+pub fn gdn_recur_rows(
+    device: &mut Device,
+    state: &mut State,
+    query: &PreparedKeyRows,
+    key: &PreparedKeyRows,
+    value: &PreparedValueRows,
+    kq: &PreparedDotRows,
+    gates: &PreparedGateRows,
+    out: &mut OutputRows,
+) {
+    let outs = gdn_recur_rows_body(device, state, query, key, value, kq, gates);
     outs.view().to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
+/// [`gdn_recur_rows_body`] into rows `group * 32..group * 32 + 32` of slice-major output.
+#[device(chip = 1)]
+pub fn gdn_recur_rows_t(
+    device: &mut Device,
+    state: &mut State,
+    query: &PreparedKeyRows,
+    key: &PreparedKeyRows,
+    value: &PreparedValueRows,
+    kq: &PreparedDotRows,
+    gates: &PreparedGateRows,
+    out: &mut OutputChunkT,
+    group: &HbmScalar<usize>,
+) {
+    let outs = gdn_recur_rows_body(device, state, query, key, value, kq, gates);
+    let group = group.to_spm(&mut device.tdma);
+    outs.view()
+        .to_hbm_view(&mut device.tdma, output_chunk_group(out, group));
 }
 
 impl GdnSequence {
@@ -1830,6 +1932,32 @@ impl GdnSequence {
         ab: &furiosa_opt_std::runtime::HbmBuffer,
         out: &furiosa_opt_std::runtime::HbmBuffer,
         work: &mut Vec<super::qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        self.submit_rows_impl(device, weights, ext, ab, out, work, false)
+    }
+
+    /// [`Self::submit_rows`] with the chunk's output in slice-major order.
+    pub fn submit_rows_t(
+        &mut self,
+        device: &mut Device,
+        weights: &GdnWeights,
+        ext: &furiosa_opt_std::runtime::HbmBuffer,
+        ab: &furiosa_opt_std::runtime::HbmBuffer,
+        out: &furiosa_opt_std::runtime::HbmBuffer,
+        work: &mut Vec<super::qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        self.submit_rows_impl(device, weights, ext, ab, out, work, true)
+    }
+
+    fn submit_rows_impl(
+        &mut self,
+        device: &mut Device,
+        weights: &GdnWeights,
+        ext: &furiosa_opt_std::runtime::HbmBuffer,
+        ab: &furiosa_opt_std::runtime::HbmBuffer,
+        out: &furiosa_opt_std::runtime::HbmBuffer,
+        work: &mut Vec<super::qwen4_arena::Pending>,
+        transposed: bool,
     ) -> io::Result<()> {
         use super::qwen4_arena::{pending, tensor};
         let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
@@ -1856,11 +1984,31 @@ impl GdnSequence {
         for l in 0..4 {
             let rows = ext.alias(l * 32 * QKV_ROW..).map_err(other)?;
             let g: GateRows = tensor(&ab.alias(l * 32 * 512..(l + 1) * 32 * 512).map_err(other)?)?;
-            let mut o: OutputRows = tensor(
-                &out.alias(l * 32 * 8192..(l + 1) * 32 * 8192)
-                    .map_err(other)?,
-            )?;
-            work.push(pending(
+            work.push(pending(if transposed {
+                let mut o: OutputChunkT = tensor(out)?;
+                launch(
+                    gdn_rows_t,
+                    (
+                        &mut *device,
+                        &mut self.state,
+                        &rows,
+                        &g,
+                        &weights.q_taps,
+                        &weights.k_taps,
+                        &weights.v_taps,
+                        &weights.shift,
+                        &weights.sign,
+                        &weights.factor,
+                        &mut o,
+                        &self.groups[l],
+                    ),
+                )
+                .submit()
+            } else {
+                let mut o: OutputRows = tensor(
+                    &out.alias(l * 32 * 8192..(l + 1) * 32 * 8192)
+                        .map_err(other)?,
+                )?;
                 launch(
                     gdn_rows,
                     (
@@ -1877,8 +2025,8 @@ impl GdnSequence {
                         &mut o,
                     ),
                 )
-                .submit(),
-            ));
+                .submit()
+            }));
         }
         for (j, &slot) in order.iter().enumerate() {
             let q: KeyRow = tensor(&part(128 + j, 0, 4096)?)?;
@@ -1908,6 +2056,32 @@ impl GdnSequence {
         ab: &furiosa_opt_std::runtime::HbmBuffer,
         out: &furiosa_opt_std::runtime::HbmBuffer,
         work: &mut Vec<super::qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        self.submit_rows_split_impl(device, weights, ext, ab, out, work, false)
+    }
+
+    /// [`Self::submit_rows_split`] with the chunk's output in slice-major order.
+    pub fn submit_rows_split_t(
+        &mut self,
+        device: &mut Device,
+        weights: &GdnWeights,
+        ext: &furiosa_opt_std::runtime::HbmBuffer,
+        ab: &furiosa_opt_std::runtime::HbmBuffer,
+        out: &furiosa_opt_std::runtime::HbmBuffer,
+        work: &mut Vec<super::qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        self.submit_rows_split_impl(device, weights, ext, ab, out, work, true)
+    }
+
+    fn submit_rows_split_impl(
+        &mut self,
+        device: &mut Device,
+        weights: &GdnWeights,
+        ext: &furiosa_opt_std::runtime::HbmBuffer,
+        ab: &furiosa_opt_std::runtime::HbmBuffer,
+        out: &furiosa_opt_std::runtime::HbmBuffer,
+        work: &mut Vec<super::qwen4_arena::Pending>,
+        transposed: bool,
     ) -> io::Result<()> {
         use super::qwen4_arena::{pending, tensor};
         use furiosa_opt_std::runtime::HbmBuffer;
@@ -1977,11 +2151,28 @@ impl GdnSequence {
             let v: PreparedValueRows = tensor(&group(&v_b, PreparedValueChunk::size())?)?;
             let kq: PreparedDotRows = tensor(&group(&kq_b, PreparedDotChunk::size())?)?;
             let gates: PreparedGateRows = tensor(&group(&gates_b, PreparedGateChunk::size())?)?;
-            let mut o: OutputRows = tensor(
-                &out.alias(l * 32 * 8192..(l + 1) * 32 * 8192)
-                    .map_err(other)?,
-            )?;
-            work.push(pending(
+            work.push(pending(if transposed {
+                let mut o: OutputChunkT = tensor(out)?;
+                launch(
+                    gdn_recur_rows_t,
+                    (
+                        &mut *device,
+                        &mut self.state,
+                        &q,
+                        &k,
+                        &v,
+                        &kq,
+                        &gates,
+                        &mut o,
+                        &self.groups[l],
+                    ),
+                )
+                .submit()
+            } else {
+                let mut o: OutputRows = tensor(
+                    &out.alias(l * 32 * 8192..(l + 1) * 32 * 8192)
+                        .map_err(other)?,
+                )?;
                 launch(
                     gdn_recur_rows,
                     (
@@ -1995,8 +2186,8 @@ impl GdnSequence {
                         &mut o,
                     ),
                 )
-                .submit(),
-            ));
+                .submit()
+            }));
         }
         for (j, &slot) in order.iter().enumerate() {
             let q: KeyRow = tensor(&part(128 + j, 0, 4096)?)?;
