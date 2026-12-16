@@ -12,7 +12,7 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
 use std::io;
 
-axes![Kv = 2, Ps = 256, P8 = 8, D = 256, G = 8];
+axes![Kv = 2, Ps = 256, P8 = 8, D = 256, G = 8, ChunkRows = 128];
 
 type Chip = m![1];
 type Cl = m![Kv];
@@ -28,6 +28,8 @@ pub const POSITIONS: usize = 2048;
 pub type Cache = HbmTensor<bf16, Chip, m![Ps, P8, Kv, D]>;
 /// One position's key (or value) row.
 pub type Row = HbmTensor<bf16, Chip, m![Kv, D]>;
+/// A prefill chunk's 128 contiguous key (or value) rows.
+pub type CacheChunk = HbmTensor<bf16, Chip, m![ChunkRows, Kv, D]>;
 /// A row's queries by KV head and group, scaled by 1/16.
 pub type Query = HbmTensor<f32, Chip, m![Kv, G, D]>;
 /// 0 for a visible position, a large negative number for a hidden one.
@@ -389,6 +391,21 @@ impl AttnSequence {
             ));
         }
         let at = position * ROW..(position + 1) * ROW;
+        Ok((
+            alias(&self.keys[layer], at.clone())?,
+            alias(&self.values[layer], at)?,
+        ))
+    }
+
+    /// Layer `layer`'s 128 key and value cache rows from `start`.
+    pub fn cache_chunk(&self, layer: usize, start: usize) -> io::Result<(CacheChunk, CacheChunk)> {
+        if layer >= self.keys.len() || start > POSITIONS - ChunkRows::SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "layer or cache chunk out of range",
+            ));
+        }
+        let at = start * ROW..(start + ChunkRows::SIZE) * ROW;
         Ok((
             alias(&self.keys[layer], at.clone())?,
             alias(&self.values[layer], at)?,

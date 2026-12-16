@@ -1039,6 +1039,14 @@ async fn gdn_t_check(
     Ok(())
 }
 
+async fn read_buffer(device: &mut Device, buffer: &HbmBuffer) -> io::Result<Vec<u8>> {
+    Ok(buffer
+        .to_host(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .to_vec())
+}
+
 /// A GDN layer's mixer half over a chunk of 128 rows (innergate v0): the chunk front and back,
 /// and between them the recurrence a row a launch (`GdnSequence::submit_token` on row aliases).
 pub async fn gdn_half_rows(
@@ -1320,9 +1328,9 @@ pub struct AttnParts<'a> {
     pub out: &'a Dense<Half, Hidden>,
 }
 
-/// An attention layer's mixer half over a chunk of 128 rows at positions `start..start + 128`
-/// (innergate v0): the chunk front and back, and between them a row's prologue, attention and
-/// gate a launch each (the decode kernels, on row aliases), its key and value into the cache.
+/// An attention layer's mixer half over a chunk of 128 rows at positions `start..start + 128`:
+/// the chunk front and back, with the prologue, attention and gate between them. The prologue is
+/// one batched launch unless a row-wise fallback is selected; its keys and values enter the cache.
 #[allow(clippy::too_many_arguments)]
 pub async fn attn_half_rows(
     device: &mut Device,
@@ -1365,8 +1373,9 @@ pub async fn attn_half(
         buffer(device, 128 * 4096 * 2)?,
     );
     let per_row = std::env::var_os("QWEN4_ATTN_PER_ROW").is_some();
-    // Each row's staging (its query, then its causal bias) and rotary angles, in one transfer each.
-    const ANGLES: usize = 2 * (16 + 2) * 32 * 4;
+    // Each row's staging (its query, then its causal bias) and four contiguous rotary tables.
+    const Q_ANGLES: usize = 16 * 32 * 4;
+    const K_ANGLES: usize = 2 * 32 * 4;
     let staged_b = buffer(
         device,
         if per_row {
@@ -1375,7 +1384,12 @@ pub async fn attn_half(
             8
         },
     )?;
-    let angles_b = buffer(device, 128 * ANGLES)?;
+    let (q_cos_b, q_sin_b, k_cos_b, k_sin_b) = (
+        buffer(device, 128 * Q_ANGLES)?,
+        buffer(device, 128 * Q_ANGLES)?,
+        buffer(device, 128 * K_ANGLES)?,
+        buffer(device, 128 * K_ANGLES)?,
+    );
     {
         let floats =
             |v: &mut dyn Iterator<Item = f32>| v.flat_map(f32::to_le_bytes).collect::<Vec<u8>>();
@@ -1387,7 +1401,12 @@ pub async fn attn_half(
                 8
             }
         ];
-        let mut angles = Vec::with_capacity(128 * ANGLES);
+        let (mut q_cos, mut q_sin, mut k_cos, mut k_sin) = (
+            Vec::with_capacity(128 * Q_ANGLES),
+            Vec::with_capacity(128 * Q_ANGLES),
+            Vec::with_capacity(128 * K_ANGLES),
+            Vec::with_capacity(128 * K_ANGLES),
+        );
         for r in 0..128 {
             let position = start + r;
             if per_row {
@@ -1402,15 +1421,28 @@ pub async fn attn_half(
                     (round(angle.cos()), round(angle.sin()))
                 })
                 .unzip();
-            for (table, heads) in [(&cos, 16), (&sin, 16), (&cos, 2), (&sin, 2)] {
-                angles.extend(floats(&mut (0..heads).flat_map(|_| table.iter().copied())));
+            for (out, table, heads) in [
+                (&mut q_cos, &cos, 16),
+                (&mut q_sin, &sin, 16),
+                (&mut k_cos, &cos, 2),
+                (&mut k_sin, &sin, 2),
+            ] {
+                out.extend(floats(&mut (0..heads).flat_map(|_| table.iter().copied())));
             }
         }
-        let mut sp = staged_b.alias(..).map_err(other)?;
-        let mut ap = angles_b.alias(..).map_err(other)?;
+        let (mut sp, mut qcp, mut qsp, mut kcp, mut ksp) = (
+            staged_b.alias(..).map_err(other)?,
+            q_cos_b.alias(..).map_err(other)?,
+            q_sin_b.alias(..).map_err(other)?,
+            k_cos_b.alias(..).map_err(other)?,
+            k_sin_b.alias(..).map_err(other)?,
+        );
         let pairs = vec![
             (staged.as_slice(), sp.slice_mut(0, ..).map_err(other)?),
-            (angles.as_slice(), ap.slice_mut(0, ..).map_err(other)?),
+            (q_cos.as_slice(), qcp.slice_mut(0, ..).map_err(other)?),
+            (q_sin.as_slice(), qsp.slice_mut(0, ..).map_err(other)?),
+            (k_cos.as_slice(), kcp.slice_mut(0, ..).map_err(other)?),
+            (k_sin.as_slice(), ksp.slice_mut(0, ..).map_err(other)?),
         ];
         device.pdma.to_hbm(pairs).await.map_err(other)?;
     }
@@ -1437,34 +1469,106 @@ pub async fn attn_half(
     let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
     let al = |b: &HbmBuffer, at: usize, bytes: usize| b.alias(at..at + bytes).map_err(other);
     let queries_b = buffer(device, 128 * 16384)?;
-    for r in 0..128 {
-        let qr: super::qwen4_rope::QRows = tensor(&al(&q_b, r * 16384, 16384)?)?;
-        let kr: super::qwen4_rope::KRows = tensor(&al(&k_b, r * 1024, 1024)?)?;
-        let vr: super::qwen4_attn::Row = tensor(&al(&v_b, r * 1024, 1024)?)?;
-        let a = r * ANGLES;
-        let q_cos: Angles<Qh> = tensor(&al(&angles_b, a, 2048)?)?;
-        let q_sin: Angles<Qh> = tensor(&al(&angles_b, a + 2048, 2048)?)?;
-        let k_cos: Angles<Kh> = tensor(&al(&angles_b, a + 4096, 256)?)?;
-        let k_sin: Angles<Kh> = tensor(&al(&angles_b, a + 4352, 256)?)?;
-        let staged = if per_row {
-            al(&staged_b, r * AttnSequence::STAGED, AttnSequence::STAGED)?
-        } else {
-            staged_b.alias(..).map_err(other)?
-        };
-        let mut query: super::qwen4_attn::Query = if per_row {
-            tensor(&staged.alias(..2 * 8 * 256 * 4).map_err(other)?)?
-        } else {
-            tensor(&al(&queries_b, r * 16384, 16384)?)?
-        };
-        let (mut key, mut value) = cache.cache_rows(index, start + r)?;
+    let full_chunk = start <= POSITIONS - 128;
+    let batched = !per_row && full_chunk && std::env::var_os("QWEN4_PROLOGUE_PER_ROW").is_none();
+    let prologue_check = batched && std::env::var_os("QWEN4_PROLOGUE_CHECK").is_some();
+    let legacy = !batched || prologue_check;
+    let (ref_queries_b, ref_keys_b, ref_values_b) = if prologue_check {
+        (
+            Some(buffer(device, 128 * 16384)?),
+            Some(buffer(device, 128 * 1024)?),
+            Some(buffer(device, 128 * 1024)?),
+        )
+    } else {
+        (None, None, None)
+    };
+    if legacy {
+        for r in 0..128 {
+            let qr: super::qwen4_rope::QRows = tensor(&al(&q_b, r * 16384, 16384)?)?;
+            let kr: super::qwen4_rope::KRows = tensor(&al(&k_b, r * 1024, 1024)?)?;
+            let vr: super::qwen4_attn::Row = tensor(&al(&v_b, r * 1024, 1024)?)?;
+            let q_cos: Angles<Qh> = tensor(&al(&q_cos_b, r * Q_ANGLES, Q_ANGLES)?)?;
+            let q_sin: Angles<Qh> = tensor(&al(&q_sin_b, r * Q_ANGLES, Q_ANGLES)?)?;
+            let k_cos: Angles<Kh> = tensor(&al(&k_cos_b, r * K_ANGLES, K_ANGLES)?)?;
+            let k_sin: Angles<Kh> = tensor(&al(&k_sin_b, r * K_ANGLES, K_ANGLES)?)?;
+            let staged = if per_row {
+                al(&staged_b, r * AttnSequence::STAGED, AttnSequence::STAGED)?
+            } else {
+                staged_b.alias(..).map_err(other)?
+            };
+            let query_source = if prologue_check {
+                ref_queries_b.as_ref().unwrap()
+            } else {
+                &queries_b
+            };
+            let mut query: super::qwen4_attn::Query = if per_row {
+                tensor(&staged.alias(..2 * 8 * 256 * 4).map_err(other)?)?
+            } else {
+                tensor(&al(query_source, r * 16384, 16384)?)?
+            };
+            let (mut key, mut value) = if prologue_check {
+                (
+                    tensor(&al(ref_keys_b.as_ref().unwrap(), r * 1024, 1024)?)?,
+                    tensor(&al(ref_values_b.as_ref().unwrap(), r * 1024, 1024)?)?,
+                )
+            } else {
+                cache.cache_rows(index, start + r)?
+            };
+            work.push(super::qwen4_arena::pending(
+                launch(
+                    super::qwen4_rope::prologue,
+                    (
+                        &mut *device,
+                        &qr,
+                        &kr,
+                        &vr,
+                        parts.q_norm,
+                        parts.k_norm,
+                        (&q_cos, &q_sin),
+                        (&k_cos, &k_sin),
+                        &mut query,
+                        &mut key,
+                        &mut value,
+                    ),
+                )
+                .submit(),
+            ));
+            if !per_row {
+                continue;
+            }
+            let attended = al(&att_b, r * 8192, 8192)?;
+            cache.submit_attend(device, index, &staged, &attended, &mut work)?;
+            let att: super::qwen4_tail::QHeadRows = tensor(&attended)?;
+            let qg: super::qwen4_tail::QRows = tensor(&al(&q_b, r * 16384, 16384)?)?;
+            let mut core: super::qwen4_tail::QHeadRows = tensor(&al(&core_b, r * 8192, 8192)?)?;
+            work.push(super::qwen4_arena::pending(
+                launch(
+                    super::qwen4_tail::gate_out,
+                    (&mut *device, &att, &qg, &mut core),
+                )
+                .submit(),
+            ));
+        }
+    }
+    if batched {
+        let q: super::qwen4_rope::QChunk = tensor(&q_b)?;
+        let k: super::qwen4_rope::KChunk = tensor(&k_b)?;
+        let v: super::qwen4_attn::CacheChunk = tensor(&v_b)?;
+        let q_cos: super::qwen4_rope::AngleRows<Qh> = tensor(&q_cos_b)?;
+        let q_sin: super::qwen4_rope::AngleRows<Qh> = tensor(&q_sin_b)?;
+        let k_cos: super::qwen4_rope::AngleRows<Kh> = tensor(&k_cos_b)?;
+        let k_sin: super::qwen4_rope::AngleRows<Kh> = tensor(&k_sin_b)?;
+        let mut query: super::qwen4_rope::QueryChunk = tensor(&queries_b)?;
+        let (key, mut value) = cache.cache_chunk(index, start)?;
+        let mut key: super::qwen4_rope::KChunk = tensor(&key.into_buffer())?;
         work.push(super::qwen4_arena::pending(
             launch(
-                super::qwen4_rope::prologue,
+                super::qwen4_rope::prologue_rows,
                 (
                     &mut *device,
-                    &qr,
-                    &kr,
-                    &vr,
+                    &q,
+                    &k,
+                    &v,
                     parts.q_norm,
                     parts.k_norm,
                     (&q_cos, &q_sin),
@@ -1476,21 +1580,33 @@ pub async fn attn_half(
             )
             .submit(),
         ));
-        if !per_row {
-            continue;
+    }
+    if prologue_check {
+        for w in std::mem::take(&mut work) {
+            w.await?;
         }
-        let attended = al(&att_b, r * 8192, 8192)?;
-        cache.submit_attend(device, index, &staged, &attended, &mut work)?;
-        let att: super::qwen4_tail::QHeadRows = tensor(&attended)?;
-        let qg: super::qwen4_tail::QRows = tensor(&al(&q_b, r * 16384, 16384)?)?;
-        let mut core: super::qwen4_tail::QHeadRows = tensor(&al(&core_b, r * 8192, 8192)?)?;
-        work.push(super::qwen4_arena::pending(
-            launch(
-                super::qwen4_tail::gate_out,
-                (&mut *device, &att, &qg, &mut core),
-            )
-            .submit(),
-        ));
+        let (keys, values) = cache.cache_chunk(index, start)?;
+        let new_queries = read_buffer(device, &queries_b).await?;
+        let new_keys = read_buffer(device, &keys.into_buffer()).await?;
+        let new_values = read_buffer(device, &values.into_buffer()).await?;
+        let old_queries = read_buffer(device, ref_queries_b.as_ref().unwrap()).await?;
+        let old_keys = read_buffer(device, ref_keys_b.as_ref().unwrap()).await?;
+        let old_values = read_buffer(device, ref_values_b.as_ref().unwrap()).await?;
+        let different = |a: &[u8], b: &[u8], width: usize| {
+            a.chunks_exact(width)
+                .zip(b.chunks_exact(width))
+                .filter(|(x, y)| x != y)
+                .count()
+        };
+        let (qd, kd, vd) = (
+            different(&old_queries, &new_queries, 4),
+            different(&old_keys, &new_keys, 2),
+            different(&old_values, &new_values, 2),
+        );
+        eprintln!(
+            "qwen4 prologue check: queries {qd} of {} differ, keys {kd}, values {vd}",
+            new_queries.len() / 4
+        );
     }
     let split = std::env::var_os("QWEN4_ATTN_SPLIT").is_some();
     let mut stages = String::new();

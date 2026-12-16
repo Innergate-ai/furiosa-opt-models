@@ -1,4 +1,4 @@
-//! Qwen4 attention's per-token prologue on the chip (innergate, 2026-12-12): the query and key
+//! Qwen4 attention's per-token and 128-row prologues on the chip: the query and key
 //! heads' RMS norm `bf16(x / rms(x) * (1 + w))`, their rotary embedding over the first 64 of 256
 //! dimensions, `bf16(bf16(h * cos) -+ bf16(h' * sin))` with `h'` the value 32 dimensions away, the
 //! query scaled by 1/16 into the attention's FP32 query, the key and the value into the cache.
@@ -7,17 +7,30 @@
 //! The position's cos and sin (BF16 values in FP32, one row of 32 a head) and the causal bias come
 //! from one host write a token, which every attention layer reads.
 
-use super::qwen4_attn::{Query, Row as KvRow};
+use super::qwen4_attn::{CacheChunk, Query, Row as KvRow};
 use furiosa_opt_std::prelude::*;
 
-axes![Qh = 16, Kh = 2, Hd = 256, Rot = 32, Qg = 2];
+axes![
+    Qh = 16,
+    Kh = 2,
+    Hd = 256,
+    Rot = 32,
+    Qg = 2,
+    Rows = 128,
+    Group = 8,
+    Groups = 16
+];
 
 type Chip = m![1];
 type Cl = m![1 # 2];
 type Slices<H> = m![H # 256];
 type Heads<D, H> = DmTensor<D, Chip, Cl, Slices<H>, m![Hd]>;
+type HeadView<'a, D, H> = DmTensorView<'a, D, Chip, Cl, Slices<H>, m![Hd]>;
 type Chunk<D, H> = DmTensor<D, Chip, Cl, Slices<H>, m![Hd % 32]>;
 type PerHead<H> = DmTensor<f32, Chip, Cl, Slices<H>, m![1 # 8]>;
+type GroupHeads<D, H> = DmTensor<D, Chip, Cl, Slices<H>, m![Group, Hd]>;
+type GroupAngles<H> = DmTensor<f32, Chip, Cl, Slices<H>, m![Group, Rot]>;
+type AngleView<'a, H> = DmTensorView<'a, f32, Chip, Cl, Slices<H>, m![Rot]>;
 
 /// The query projection's rows: per head 256 query values, then 256 gate values.
 pub type QRows = HbmTensor<bf16, Chip, m![Qh, Qg, Hd]>;
@@ -27,14 +40,26 @@ pub type KRows = HbmTensor<bf16, Chip, m![Kh, Hd]>;
 pub type NormRows<H> = HbmTensor<f32, Chip, m![H, Hd]>;
 /// The position's cos or sin for every head, FP32.
 pub type Angles<H> = HbmTensor<f32, Chip, m![H, Rot]>;
+/// A chunk's query rows.
+pub type QChunk = HbmTensor<bf16, Chip, m![Rows, Qh, Qg, Hd]>;
+/// A chunk's key rows.
+pub type KChunk = HbmTensor<bf16, Chip, m![Rows, Kh, Hd]>;
+/// A chunk's scaled FP32 queries in head order.
+pub type QueryChunk = HbmTensor<f32, Chip, m![Rows, Qh, Hd]>;
+/// A chunk's cos or sin table for every row and head.
+pub type AngleRows<H> = HbmTensor<f32, Chip, m![Rows, H, Rot]>;
 
 const EPS: f32 = 1e-6;
 
 /// `bf16(x / sqrt(mean(x^2) + eps) * w1)` of each head.
-fn norm<H: AxisName>(device: &mut Device, x: &Heads<bf16, H>, w1: &NormRows<H>) -> Heads<bf16, H> {
+fn norm<H: AxisName>(
+    device: &mut Device,
+    x: HeadView<'_, bf16, H>,
+    w1: &NormRows<H>,
+) -> Heads<bf16, H> {
     let squares: PerHead<H> = device
         .main
-        .begin(x.view())
+        .begin(x.clone())
         .fetch::<m![Hd / 8], m![Hd % 8]>()
         .fetch_cast::<f32>()
         .collect::<m![Hd / 8], m![Hd % 8]>()
@@ -104,7 +129,7 @@ fn norm<H: AxisName>(device: &mut Device, x: &Heads<bf16, H>, w1: &NormRows<H>) 
         .to_vrf();
     device
         .main
-        .begin(x.view())
+        .begin(x)
         .fetch::<m![Hd / 8], m![Hd % 8]>()
         .fetch_cast::<f32>()
         .collect::<m![Hd / 8], m![Hd % 8]>()
@@ -121,19 +146,26 @@ fn norm<H: AxisName>(device: &mut Device, x: &Heads<bf16, H>, w1: &NormRows<H>) 
 }
 
 /// An angle table of each head's slice in VRF, as the rotary tiles' operand.
+fn angles_view<H: AxisName>(
+    device: &mut Device,
+    table: AngleView<'_, H>,
+) -> VrfTensor<f32, Chip, Cl, Slices<H>, m![Hd % 32]> {
+    // SAFETY: a row of 32 angles is the 32 values of a rotary tile, in order.
+    let table: DmTensorView<'_, f32, Chip, Cl, Slices<H>, m![Hd % 32]> = unsafe { table.reshape() };
+    device
+        .sub
+        .begin(table)
+        .fetch::<m![Hd % 32 / 8], m![Hd % 8]>()
+        .collect::<m![Hd % 32 / 8], m![Hd % 8]>()
+        .to_vrf()
+}
+
 fn angles<H: AxisName>(
     device: &mut Device,
     table: &Angles<H>,
 ) -> VrfTensor<f32, Chip, Cl, Slices<H>, m![Hd % 32]> {
     let table: DmTensor<f32, Chip, Cl, Slices<H>, m![Rot]> = table.to_dm(&mut device.tdma);
-    // SAFETY: a row of 32 angles is the 32 values of a rotary tile, in order.
-    let table: Chunk<f32, H> = unsafe { table.reshape() };
-    device
-        .sub
-        .begin(table.view())
-        .fetch::<m![Hd % 32 / 8], m![Hd % 8]>()
-        .collect::<m![Hd % 32 / 8], m![Hd % 8]>()
-        .to_vrf()
+    angles_view(device, table.view())
 }
 
 /// `bf16(tile j of h * angle)`.
@@ -201,6 +233,21 @@ fn combine<H: AxisName>(
         );
 }
 
+fn rotate<H: AxisName>(
+    device: &mut Device,
+    mut h: Heads<bf16, H>,
+    cos: VrfTensor<f32, Chip, Cl, Slices<H>, m![Hd % 32]>,
+    sin: VrfTensor<f32, Chip, Cl, Slices<H>, m![Hd % 32]>,
+) -> Heads<bf16, H> {
+    let a = product(device, &h, 0, &cos);
+    let b = product(device, &h, 1, &sin);
+    let c = product(device, &h, 1, &cos);
+    let d = product(device, &h, 0, &sin);
+    combine(device, &a, &b, true, &mut h, 0);
+    combine(device, &c, &d, false, &mut h, 1);
+    h
+}
+
 /// The normalized heads of `x` rotated by `cos` / `sin` over their first 64 dimensions.
 fn norm_rotate<H: AxisName>(
     device: &mut Device,
@@ -209,15 +256,21 @@ fn norm_rotate<H: AxisName>(
     cos: &Angles<H>,
     sin: &Angles<H>,
 ) -> Heads<bf16, H> {
-    let mut h = norm(device, x, w1);
+    let h = norm(device, x.view(), w1);
     let (cos, sin) = (angles(device, cos), angles(device, sin));
-    let a = product(device, &h, 0, &cos);
-    let b = product(device, &h, 1, &sin);
-    let c = product(device, &h, 1, &cos);
-    let d = product(device, &h, 0, &sin);
-    combine(device, &a, &b, true, &mut h, 0);
-    combine(device, &c, &d, false, &mut h, 1);
-    h
+    rotate(device, h, cos, sin)
+}
+
+fn norm_rotate_views<H: AxisName>(
+    device: &mut Device,
+    x: HeadView<'_, bf16, H>,
+    w1: &NormRows<H>,
+    cos: AngleView<'_, H>,
+    sin: AngleView<'_, H>,
+) -> Heads<bf16, H> {
+    let h = norm(device, x, w1);
+    let (cos, sin) = (angles_view(device, cos), angles_view(device, sin));
+    rotate(device, h, cos, sin)
 }
 
 /// The attention prologue of one row: `query` (FP32, scaled by 1/16), and the key and value rows
@@ -265,4 +318,125 @@ pub fn prologue(
     // SAFETY: the cache row's [2, 256] is the two key heads in order.
     let k2: HbmTensorViewMut<'_, bf16, Chip, m![Kh, Hd]> = unsafe { key.view_mut().reshape() };
     kh.view().to_hbm_view(&mut device.tdma, k2);
+}
+
+fn load_q_group(device: &mut Device, q: &QChunk, group: usize) -> GroupHeads<bf16, Qh> {
+    let dm: DmTensor<bf16, Chip, Cl, Slices<Qh>, m![Rows = 8, Hd]> = q
+        .view()
+        .tile::<m![Rows], 8, m![Rows = 8 # Rows, Qh, Qg, Hd]>(group * Group::SIZE)
+        .tile::<m![Qg], 1, m![Rows = 8 # Rows, Qh, Hd # 512]>(0)
+        .to_dm(&mut device.tdma);
+    // SAFETY: the eight selected rows retain their order in every head's slice.
+    unsafe { dm.reshape() }
+}
+
+fn load_k_group(device: &mut Device, k: &KChunk, group: usize) -> GroupHeads<bf16, Kh> {
+    let dm: DmTensor<bf16, Chip, Cl, Slices<Kh>, m![Rows = 8, Hd]> = k
+        .view()
+        .tile::<m![Rows], 8, m![Rows = 8 # Rows, Kh, Hd]>(group * Group::SIZE)
+        .to_dm(&mut device.tdma);
+    // SAFETY: as above.
+    unsafe { dm.reshape() }
+}
+
+fn load_angle_group<H: AxisName>(
+    device: &mut Device,
+    angles: &AngleRows<H>,
+    group: usize,
+) -> GroupAngles<H> {
+    let dm: DmTensor<f32, Chip, Cl, Slices<H>, m![Rows = 8, Rot]> = angles
+        .view()
+        .tile::<m![Rows], 8, m![Rows = 8 # Rows, H, Rot]>(group * Group::SIZE)
+        .to_dm(&mut device.tdma);
+    // SAFETY: the eight selected rows retain their order in every head's slice.
+    unsafe { dm.reshape() }
+}
+
+fn group_row<D: Scalar, H: AxisName>(rows: &GroupHeads<D, H>, row: usize) -> HeadView<'_, D, H> {
+    // SAFETY: the selected group's row is one complete row of heads.
+    unsafe {
+        rows.view()
+            .tile::<m![Group], 1, m![Group = 1 # Group, Hd]>(row)
+            .reshape()
+    }
+}
+
+fn group_angle<H: AxisName>(angles: &GroupAngles<H>, row: usize) -> AngleView<'_, H> {
+    // SAFETY: the selected group's row is one angle table for every head.
+    unsafe {
+        angles
+            .view()
+            .tile::<m![Group], 1, m![Group = 1 # Group, Rot]>(row)
+            .reshape()
+    }
+}
+
+/// The attention prologue of 128 rows in one launch, in eight-row DMA groups. Every row uses the
+/// same normalization, rotation, casts and query scaling as [`prologue`].
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn prologue_rows(
+    device: &mut Device,
+    q: &QChunk,
+    k: &KChunk,
+    v: &CacheChunk,
+    q_norm: &NormRows<Qh>,
+    k_norm: &NormRows<Kh>,
+    (q_cos, q_sin): (&AngleRows<Qh>, &AngleRows<Qh>),
+    (k_cos, k_sin): (&AngleRows<Kh>, &AngleRows<Kh>),
+    query: &mut QueryChunk,
+    key: &mut KChunk,
+    value: &mut CacheChunk,
+) {
+    v.view().to_hbm_view(&mut device.tdma, value.view_mut());
+    for group in 0..Groups::SIZE {
+        let qg = load_q_group(device, q, group);
+        let kg = load_k_group(device, k, group);
+        let q_cos = load_angle_group(device, q_cos, group);
+        let q_sin = load_angle_group(device, q_sin, group);
+        let k_cos = load_angle_group(device, k_cos, group);
+        let k_sin = load_angle_group(device, k_sin, group);
+        for r in 0..Group::SIZE {
+            let row = group * Group::SIZE + r;
+            let qh = norm_rotate_views(
+                device,
+                group_row(&qg, r),
+                q_norm,
+                group_angle(&q_cos, r),
+                group_angle(&q_sin, r),
+            );
+            let scaled: Heads<f32, Qh> = device
+                .main
+                .begin(qh.view())
+                .fetch::<m![Hd / 8], m![Hd % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![Hd / 8], m![Hd % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Hd / 4], m![Hd % 4]>()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0625)
+                .vector_widen_concat::<m![Hd / 8], m![Hd % 8]>()
+                .vector_final()
+                .commit_trim::<m![Hd % 8]>()
+                .commit();
+            scaled.view().to_hbm_view(
+                &mut device.tdma,
+                query
+                    .view_mut()
+                    .tile::<m![Rows], 1, m![Rows = 1 #{!} Rows, Qh, Hd]>(row),
+            );
+            let kh = norm_rotate_views(
+                device,
+                group_row(&kg, r),
+                k_norm,
+                group_angle(&k_cos, r),
+                group_angle(&k_sin, r),
+            );
+            kh.view().to_hbm_view(
+                &mut device.tdma,
+                key.view_mut()
+                    .tile::<m![Rows], 1, m![Rows = 1 #{!} Rows, Kh, Hd]>(row),
+            );
+        }
+    }
 }
