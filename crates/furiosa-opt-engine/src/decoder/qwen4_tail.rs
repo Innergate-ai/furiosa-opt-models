@@ -216,6 +216,60 @@ pub fn gate_out_rows(
     gated.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
 
+/// Rows on slices: the chunk's 128 rows over both clusters' first 64 slices, a whole row (16 heads of 256)
+/// in each slice's element.
+type RowCl = m![Chunk / 64];
+type RowSl = m![Chunk % 64 # 256];
+type RowHeads<D> = DmTensor<D, Chip, RowCl, RowSl, m![AttnHeads, AttnDim]>;
+
+/// [`gate_out_rows`] with the rows on slices (innergate 2026-12-16): the loads and the store move whole 8 KB rows
+/// (the head-sliced store wrote 32-byte runs, 316k of its 432k static cycles). A vector pass a head; the same
+/// arithmetic per value: `bf16(sigmoid(f32 gate) * f32 attended)`.
+#[device(chip = 1)]
+pub fn gate_out_rows2(
+    device: &mut Device,
+    attended: &ChunkHeadRows,
+    q: &ChunkQRows,
+    out: &mut ChunkHeadRows,
+) {
+    let gate: RowHeads<bf16> = q
+        .view()
+        .tile::<m![GateHalf], 1, m![Chunk, AttnHeads, AttnDim # 512]>(1)
+        .to_dm(&mut device.tdma);
+    let att: RowHeads<bf16> = attended.to_dm(&mut device.tdma);
+    let mut gated: RowHeads<bf16> = DmTensor::new();
+    for h in 0..AttnHeads::SIZE {
+        let a: VrfTensor<f32, Chip, RowCl, RowSl, m![AttnDim]> = device
+            .sub
+            .begin(att.view().tile::<m![AttnHeads], 1, m![1 # 16, AttnDim]>(h))
+            .fetch::<m![AttnDim / 8], m![AttnDim % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![AttnDim / 8], m![AttnDim % 8]>()
+            .to_vrf();
+        device
+            .main
+            .begin(gate.view().tile::<m![AttnHeads], 1, m![1 # 16, AttnDim]>(h))
+            .fetch::<m![AttnDim / 8], m![AttnDim % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![AttnDim / 8], m![AttnDim % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![AttnDim / 8, AttnDim % 8 / 4], m![AttnDim % 4]>()
+            .vector_fp_unary(FpUnaryOp::Sigmoid)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &a)
+            .vector_widen_concat::<m![AttnDim / 8], m![AttnDim % 8]>()
+            .vector_final()
+            .cast::<bf16, m![AttnDim % 8 # 16]>()
+            .commit_trim::<m![AttnDim % 8]>()
+            .commit_view(
+                gated
+                    .view_mut()
+                    .tile::<m![AttnHeads], 1, m![1 #{!} 16, AttnDim]>(h),
+            );
+    }
+    gated.view().to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
 /// `bf16(x * a * b)` of a hidden row, `a` and `b` FP32 scalars.
 fn scale_row(
     device: &mut Device,

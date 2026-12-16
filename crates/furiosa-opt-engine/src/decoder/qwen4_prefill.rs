@@ -1555,13 +1555,45 @@ pub async fn attn_half(
             let att: super::qwen4_tail::ChunkHeadRows = tensor(&att_b)?;
             let qg: super::qwen4_tail::ChunkQRows = tensor(&q_b)?;
             let mut core: super::qwen4_tail::ChunkHeadRows = tensor(&core_b)?;
-            work.push(super::qwen4_arena::pending(
+            if std::env::var_os("QWEN4_GATE_CHECK").is_some() {
+                // Both kernels on the same inputs; outputs compared bit for bit.
+                for w in std::mem::take(&mut work) {
+                    w.await?;
+                }
+                let mut old: super::qwen4_tail::ChunkHeadRows =
+                    HbmTensor::alloc(device).map_err(other)?;
                 launch(
                     super::qwen4_tail::gate_out_rows,
+                    (&mut *device, &att, &qg, &mut old),
+                )
+                .await
+                .map_err(other)?;
+                launch(
+                    super::qwen4_tail::gate_out_rows2,
                     (&mut *device, &att, &qg, &mut core),
                 )
-                .submit(),
-            ));
+                .await
+                .map_err(other)?;
+                let a: Vec<bf16> =
+                    fetch::<m![Chunk, Half]>(device, unsafe { old.view().alias() }).await?;
+                let b: Vec<bf16> =
+                    fetch::<m![Chunk, Half]>(device, unsafe { core.view().alias() }).await?;
+                let d = a
+                    .iter()
+                    .zip(&b)
+                    .filter(|(x, y)| x.to_bits() != y.to_bits())
+                    .count();
+                eprintln!("qwen4 gate check: {d} of {} differ", a.len());
+            } else {
+                let args = (&mut *device, &att, &qg, &mut core);
+                work.push(super::qwen4_arena::pending(
+                    if std::env::var_os("QWEN4_GATE_HEAD_SLICES").is_some() {
+                        launch(super::qwen4_tail::gate_out_rows, args).submit()
+                    } else {
+                        launch(super::qwen4_tail::gate_out_rows2, args).submit()
+                    },
+                ));
+            }
         } else {
             for r in 0..128 {
                 let att: super::qwen4_tail::QHeadRows = tensor(&al(&att_b, r * 8192, 8192)?)?;
