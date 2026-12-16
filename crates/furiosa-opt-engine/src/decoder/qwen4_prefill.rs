@@ -1006,6 +1006,48 @@ pub async fn gdn_half(
                 &mut work,
             )?;
         }
+    } else if std::env::var_os("QWEN4_GDN_SPLIT_CHECK").is_some() {
+        // Both paths from the same state: outputs and final state compared bit for bit.
+        let before = seq.snapshot(device).await?;
+        let mut w1 = Vec::new();
+        seq.submit_rows(device, parts.conv, &ext, &ab_b, &o_b, &mut w1)?;
+        for w in w1 {
+            w.await?;
+        }
+        let o_ref: Rows<Half> = tensor(&o_b)?;
+        let o_ref = fetch(device, o_ref).await?;
+        let after_ref = seq.snapshot(device).await?;
+        seq.restore(device, &before).await?;
+        let mut w2 = Vec::new();
+        seq.submit_rows_split(device, parts.conv, &ext, &ab_b, &o_b, &mut w2)?;
+        for w in w2 {
+            w.await?;
+        }
+        let o_new: Rows<Half> = tensor(&o_b)?;
+        let o_new = fetch(device, o_new).await?;
+        let after_new = seq.snapshot(device).await?;
+        let differ = |a: &[bf16], b: &[bf16]| {
+            a.iter()
+                .zip(b)
+                .filter(|(x, y)| x.to_bits() != y.to_bits())
+                .count()
+        };
+        let sdiff = after_ref
+            .state_bits()
+            .iter()
+            .zip(after_new.state_bits())
+            .filter(|(x, y)| **x != *y)
+            .count();
+        eprintln!(
+            "qwen4 gdn split check: outputs {} of {} differ, state {} of {} differ, ring equal {}",
+            differ(&o_ref, &o_new),
+            o_ref.len(),
+            sdiff,
+            after_ref.state_bits().len(),
+            after_ref.ring_equal(&after_new)
+        );
+    } else if std::env::var_os("QWEN4_GDN_SPLIT").is_some() {
+        seq.submit_rows_split(device, parts.conv, &ext, &ab_b, &o_b, &mut work)?;
     } else {
         seq.submit_rows(device, parts.conv, &ext, &ab_b, &o_b, &mut work)?;
     }

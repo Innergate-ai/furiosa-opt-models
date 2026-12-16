@@ -689,6 +689,85 @@ pub struct GdnSequence {
     pub seen: usize,
 }
 
+/// A copy of a [`GdnSequence`]'s device state on the host (checks only).
+pub struct GdnSnapshot {
+    state: Vec<f32>,
+    q: Vec<Vec<bf16>>,
+    k: Vec<Vec<bf16>>,
+    v: Vec<Vec<bf16>>,
+    seen: usize,
+}
+
+impl GdnSnapshot {
+    pub fn state_bits(&self) -> Vec<u32> {
+        self.state.iter().map(|x| x.to_bits()).collect()
+    }
+    pub fn ring_equal(&self, other: &Self) -> bool {
+        let bits =
+            |v: &Vec<Vec<bf16>>| -> Vec<u16> { v.iter().flatten().map(|x| x.to_bits()).collect() };
+        bits(&self.q) == bits(&other.q)
+            && bits(&self.k) == bits(&other.k)
+            && bits(&self.v) == bits(&other.v)
+            && self.seen == other.seen
+    }
+}
+
+impl GdnSequence {
+    /// The state, the conv ring and `seen`, copied to the host.
+    pub async fn snapshot(&self, device: &mut Device) -> io::Result<GdnSnapshot> {
+        let state = self
+            .state
+            .to_host::<m![Vg, Kh, Vc, Kd, Vr]>(&mut device.pdma)
+            .await
+            .map_err(io::Error::other)?
+            .into_vec();
+        let (mut q, mut k, mut v) = (Vec::new(), Vec::new(), Vec::new());
+        for slot in 0..4 {
+            q.push(
+                self.q[slot]
+                    .to_host::<m![Kh, Kd]>(&mut device.pdma)
+                    .await
+                    .map_err(io::Error::other)?
+                    .into_vec(),
+            );
+            k.push(
+                self.k[slot]
+                    .to_host::<m![Kh, Kd]>(&mut device.pdma)
+                    .await
+                    .map_err(io::Error::other)?
+                    .into_vec(),
+            );
+            v.push(
+                self.v[slot]
+                    .to_host::<m![Kh, Vg, Vc, Vr]>(&mut device.pdma)
+                    .await
+                    .map_err(io::Error::other)?
+                    .into_vec(),
+            );
+        }
+        Ok(GdnSnapshot {
+            state,
+            q,
+            k,
+            v,
+            seen: self.seen,
+        })
+    }
+
+    /// Puts a [`GdnSnapshot`] back.
+    #[allow(clippy::needless_pass_by_ref_mut)]
+    pub async fn restore(&mut self, device: &mut Device, snap: &GdnSnapshot) -> io::Result<()> {
+        self.state = put_as(device, snap.state.clone()).await?;
+        for slot in 0..4 {
+            self.q[slot] = put_as(device, snap.q[slot].clone()).await?;
+            self.k[slot] = put_as(device, snap.k[slot].clone()).await?;
+            self.v[slot] = put_as(device, snap.v[slot].clone()).await?;
+        }
+        self.seen = snap.seen;
+        Ok(())
+    }
+}
+
 async fn put_as<D: MaterializableScalar, A: M>(
     device: &mut Device,
     values: Vec<D>,
@@ -965,38 +1044,38 @@ pub type GateRows = HbmTensor<bf16, Chip, m![GRows, Kh, Vg, Gab]>;
 pub type OutputRows = HbmTensor<bf16, Chip, m![GRows, Kh, Vg, Vc, Vr]>;
 
 /// The gates of 32 rows at once (`gates` with the rows in time).
-fn gates_rows(
+fn gates_rows<R: AxisName>(
     device: &mut Device,
-    inputs: &DmTensor<bf16, Chip, Cl, Sl, m![GRows, Gab]>,
+    inputs: &DmTensor<bf16, Chip, Cl, Sl, m![R, Gab]>,
     c: &Vrf<m![Gab]>,
     s: &Vrf<m![Gab]>,
     m: &Vrf<m![Gab]>,
-) -> Dm<m![GRows, Gab]> {
-    let shifted: Dm<m![GRows, Gab]> = device
+) -> Dm<m![R, Gab]> {
+    let shifted: Dm<m![R, Gab]> = device
         .main
         .begin(inputs.view())
-        .fetch::<m![GRows], m![Gab]>()
+        .fetch::<m![R], m![Gab]>()
         .fetch_cast::<f32>()
-        .collect::<m![GRows], m![Gab]>()
+        .collect::<m![R], m![Gab]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![GRows, Gab / 4], m![Gab % 4]>()
+        .vector_narrow_split::<m![R, Gab / 4], m![Gab % 4]>()
         .vector_fp_binary(FpBinaryOp::AddF, c)
-        .vector_widen_concat::<m![GRows], m![Gab]>()
+        .vector_widen_concat::<m![R], m![Gab]>()
         .vector_final()
         .commit_trim::<m![Gab]>()
         .commit();
-    let lifted: Dm<m![GRows, Gab]> = device
+    let lifted: Dm<m![R, Gab]> = device
         .main
         .begin(shifted.view())
-        .fetch::<m![GRows], m![Gab]>()
-        .collect::<m![GRows], m![Gab]>()
+        .fetch::<m![R], m![Gab]>()
+        .collect::<m![R], m![Gab]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![GRows, Gab / 4], m![Gab % 4]>()
+        .vector_narrow_split::<m![R, Gab / 4], m![Gab % 4]>()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), s)
         .vector_fp_unary(FpUnaryOp::Exp)
-        .vector_widen_concat::<m![GRows], m![Gab]>()
+        .vector_widen_concat::<m![R], m![Gab]>()
         .vector_clip(ClipBinaryOpF32::Add, 1.0f32)
         .vector_final()
         .commit_trim::<m![Gab]>()
@@ -1004,15 +1083,15 @@ fn gates_rows(
     device
         .main
         .begin(lifted.view())
-        .fetch::<m![GRows], m![Gab]>()
-        .collect::<m![GRows], m![Gab]>()
+        .fetch::<m![R], m![Gab]>()
+        .collect::<m![R], m![Gab]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![GRows, Gab / 4], m![Gab % 4]>()
+        .vector_narrow_split::<m![R, Gab / 4], m![Gab % 4]>()
         .vector_fp_unary(FpUnaryOp::Log)
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), m)
         .vector_fp_unary(FpUnaryOp::Exp)
-        .vector_widen_concat::<m![GRows], m![Gab]>()
+        .vector_widen_concat::<m![R], m![Gab]>()
         .vector_final()
         .commit_trim::<m![Gab]>()
         .commit()
@@ -1207,6 +1286,537 @@ pub fn gdn_rows(
     outs.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
 
+// ---------------------------------------------------------------------------------------------
+// Split prefill: state-independent preparation over 16-row vector batches in one 128-row launch,
+// then the state recurrence alone over 32-row groups. Every vector chain below is the
+// corresponding chain above with the row axis added; the HBM round trip replaces DM residency only.
+// ---------------------------------------------------------------------------------------------
+
+axes![
+    PRows = 128,
+    BRows = 16,
+    PPhase = 4,
+    PGroups = 32,
+    Qkv = 4,
+    QkvHalf = 2
+];
+
+/// A chunk's normalized, scaled q or k rows, replicated for the two clusters.
+pub type PreparedKeyChunk = HbmTensor<f32, Chip, m![PRows, Vg, Kh, Kd]>;
+/// A chunk's activated values.
+pub type PreparedValueChunk = HbmTensor<f32, Chip, m![PRows, Kh, Vg, Vc, Vr]>;
+/// A chunk's k.q dots, each padded to eight lanes.
+pub type PreparedDotChunk = HbmTensor<f32, Chip, m![PRows, Vg, Kh, { One }]>;
+/// A chunk's gate pairs, still in the eight-lane gate layout.
+pub type PreparedGateChunk = HbmTensor<f32, Chip, m![PRows, Kh, Vg, Gab]>;
+/// A chunk's BF16 gate inputs.
+pub type GateInputChunk = HbmTensor<bf16, Chip, m![PRows, Kh, Vg, Gab]>;
+
+type PreparedKeyRows = HbmTensor<f32, Chip, m![GRows, Vg, Kh, Kd]>;
+type PreparedValueRows = HbmTensor<f32, Chip, m![GRows, Kh, Vg, Vc, Vr]>;
+type PreparedDotRows = HbmTensor<f32, Chip, m![GRows, Vg, Kh, { One }]>;
+type PreparedGateRows = HbmTensor<f32, Chip, m![GRows, Kh, Vg, Gab]>;
+
+fn key_conv_rows<R: AxisName>(
+    device: &mut Device,
+    window: &DmTensor<bf16, Chip, Cl, Sl, m![R, Tap, Kd]>,
+    taps: &Vrf<m![Tap, Kd]>,
+) -> Dm<m![R, Kd]> {
+    device
+        .main
+        .begin(window.view())
+        .fetch::<m![R, Kd / 16, Tap, Kd % 16 / 8], m![Kd % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![R, Kd / 16, Tap, Kd % 16 / 8], m![Kd % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![R, Kd / 16, Tap, Kd % 16 / 4], m![Kd % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), taps)
+        .vector_intra_slice_reduce::<Tap, m![R, Kd / 16, Kd % 16 / 4], m![Kd % 4]>(
+            IntraSliceReduceOpF32::Add,
+        )
+        .vector_widen_concat::<m![R, Kd / 8], m![Kd % 8]>()
+        .vector_final()
+        .commit_trim::<m![Kd % 8]>()
+        .commit()
+}
+
+fn value_conv_rows<R: AxisName>(
+    device: &mut Device,
+    window: &DmTensor<bf16, Chip, Cl, Sl, m![R, Tap, Vr]>,
+    taps: &Vrf<m![Tap, Vr]>,
+) -> Dm<m![R, Vr]> {
+    device
+        .main
+        .begin(window.view())
+        .fetch::<m![R], m![Tap, Vr]>()
+        .fetch_cast::<f32>()
+        .collect::<m![R, Tap], m![Vr]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![R, Tap, Vr / 4], m![Vr % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), taps)
+        .vector_intra_slice_reduce::<Tap, m![R, Vr / 4], m![Vr % 4]>(IntraSliceReduceOpF32::Add)
+        .vector_widen_concat::<m![R], m![Vr]>()
+        .vector_final()
+        .commit_trim::<m![Vr]>()
+        .commit()
+}
+
+fn key_silu_rows<R: AxisName>(device: &mut Device, x: &Dm<m![R, Kd]>) -> Dm<m![R, Kd]> {
+    device
+        .main
+        .begin(x.view())
+        .fetch::<m![R, Kd / 8], m![Kd % 8]>()
+        .collect::<m![R, Kd / 8], m![Kd % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![R, Kd / 4], m![Kd % 4]>()
+        .vector_stash()
+        .vector_fp_unary(FpUnaryOp::Sigmoid)
+        .vector_fp_binary_with_mode(
+            FpBinaryOp::MulF(FpMulAlu::Mul0),
+            BinaryArgMode::Mode10,
+            Stash,
+        )
+        .vector_widen_concat::<m![R, Kd / 8], m![Kd % 8]>()
+        .vector_final()
+        .commit_trim::<m![Kd % 8]>()
+        .commit()
+}
+
+fn value_silu_rows<R: AxisName>(device: &mut Device, x: &Dm<m![R, Vr]>) -> Dm<m![R, Vr]> {
+    device
+        .main
+        .begin(x.view())
+        .fetch::<m![R], m![Vr]>()
+        .collect::<m![R], m![Vr]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![R, Vr / 4], m![Vr % 4]>()
+        .vector_stash()
+        .vector_fp_unary(FpUnaryOp::Sigmoid)
+        .vector_fp_binary_with_mode(
+            FpBinaryOp::MulF(FpMulAlu::Mul0),
+            BinaryArgMode::Mode10,
+            Stash,
+        )
+        .vector_widen_concat::<m![R], m![Vr]>()
+        .vector_final()
+        .commit_trim::<m![Vr]>()
+        .commit()
+}
+
+fn vrf_key_rows<R: AxisName>(device: &mut Device, x: &Dm<m![R, Kd]>) -> Vrf<m![R, Kd]> {
+    device
+        .sub
+        .begin(x.view())
+        .fetch::<m![R, Kd / 8], m![Kd % 8]>()
+        .collect::<m![R, Kd / 8], m![Kd % 8]>()
+        .to_vrf()
+}
+
+fn key_dot_rows<R: AxisName>(
+    device: &mut Device,
+    x: &Dm<m![R, Kd]>,
+    y: &Vrf<m![R, Kd]>,
+) -> Dm<m![R, { One }]> {
+    device
+        .main
+        .begin(x.view())
+        .fetch::<m![R, Kd / 8], m![Kd % 8]>()
+        .collect::<m![R, Kd / 8], m![Kd % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![R, Kd / 4], m![Kd % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), y)
+        .vector_intra_slice_reduce::<Kd, m![R], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+        .vector_widen_pad::<One>()
+        .vector_final()
+        .commit_trim::<One>()
+        .commit()
+}
+
+fn inverse_norm_rows<R: AxisName>(
+    device: &mut Device,
+    x: &Dm<m![R, { One }]>,
+    scale: f32,
+) -> Dm<m![R, { One }]> {
+    device
+        .main
+        .begin(x.view())
+        .fetch::<m![R], One>()
+        .collect::<m![R], One>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_binary(FpBinaryOp::AddF, 1e-6f32)
+        .vector_fp_unary(FpUnaryOp::Sqrt)
+        .vector_fp_div_with_mode(BinaryArgMode::Mode10, scale)
+        .vector_widen_pad::<One>()
+        .vector_final()
+        .commit_trim::<One>()
+        .commit()
+}
+
+fn vrf_one_rows<R: AxisName>(device: &mut Device, x: &Dm<m![R, { One }]>) -> Vrf<m![R, { One }]> {
+    device
+        .sub
+        .begin(x.view())
+        .fetch::<m![R], One>()
+        .collect::<m![R], One>()
+        .to_vrf()
+}
+
+fn key_scale_rows<R: AxisName>(
+    device: &mut Device,
+    x: &Dm<m![R, Kd]>,
+    s: &Vrf<m![R, { One }]>,
+) -> Dm<m![R, Kd]> {
+    device
+        .main
+        .begin(x.view())
+        .fetch::<m![R, Kd / 8], m![Kd % 8]>()
+        .collect::<m![R, Kd / 8], m![Kd % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![R, Kd / 4], m![Kd % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), s)
+        .vector_widen_concat::<m![R, Kd / 8], m![Kd % 8]>()
+        .vector_final()
+        .commit_trim::<m![Kd % 8]>()
+        .commit()
+}
+
+fn l2_normalized_rows<R: AxisName>(
+    device: &mut Device,
+    x: &Dm<m![R, Kd]>,
+    scale: f32,
+) -> Dm<m![R, Kd]> {
+    let xv = vrf_key_rows(device, x);
+    let squares = key_dot_rows(device, x, &xv);
+    let inverse = inverse_norm_rows(device, &squares, scale);
+    let inverse = vrf_one_rows(device, &inverse);
+    key_scale_rows(device, x, &inverse)
+}
+
+fn prep_key_phase(
+    device: &mut Device,
+    ext: &furiosa_opt_std::runtime::HbmBuffer,
+    shift: usize,
+    phase: usize,
+    group: usize,
+    part: usize,
+) -> DmTensor<bf16, Chip, Cl, Sl, m![BRows, Kd]> {
+    let rows = HbmTensorView::<bf16, Chip, m![PRows, Qkv, Kh, Kd]>::new(ext, shift * QKV_ROW);
+    // SAFETY: 128 rows are 32 groups of four phases in row-major order.
+    let rows: HbmTensorView<'_, bf16, Chip, m![PGroups, PPhase, Qkv, Kh, Kd]> =
+        unsafe { rows.reshape() };
+    let dm: DmTensor<bf16, Chip, Cl, Sl, m![PGroups = 16, Kd]> = rows
+        .tile::<m![PPhase], 1, m![PGroups, PPhase = 1 # PPhase, Qkv, Kh, Kd]>(phase)
+        .tile::<m![PGroups], 16, m![PGroups = 16 # PGroups, PPhase = 1 # PPhase, Qkv, Kh, Kd]>(
+            group * BRows::SIZE,
+        )
+        .tile::<m![Qkv], 1, m![PGroups = 16 # PGroups, PPhase = 1 # PPhase, Qkv = 1 # Qkv, Kh, Kd]>(
+            part,
+        )
+        .to_dm(&mut device.tdma);
+    // SAFETY: the 16 selected phase rows retain their order.
+    unsafe { dm.reshape() }
+}
+
+fn prep_value_phase(
+    device: &mut Device,
+    ext: &furiosa_opt_std::runtime::HbmBuffer,
+    shift: usize,
+    phase: usize,
+    group: usize,
+) -> DmTensor<bf16, Chip, Cl, Sl, m![BRows, Vr]> {
+    let rows =
+        HbmTensorView::<bf16, Chip, m![PRows, QkvHalf, Kh, Vg, Vc, Vr]>::new(ext, shift * QKV_ROW);
+    // SAFETY: as above, with each row split into its q/k and value halves.
+    let rows: HbmTensorView<'_, bf16, Chip, m![PGroups, PPhase, QkvHalf, Kh, Vg, Vc, Vr]> =
+        unsafe { rows.reshape() };
+    let dm: DmTensor<bf16, Chip, Cl, Sl, m![PGroups = 16, Vr]> = rows
+        .tile::<m![PPhase], 1, m![PGroups, PPhase = 1 # PPhase, QkvHalf, Kh, Vg, Vc, Vr]>(phase)
+        .tile::<m![PGroups], 16, m![PGroups = 16 # PGroups, PPhase = 1 # PPhase, QkvHalf, Kh, Vg, Vc, Vr]>(
+            group * BRows::SIZE,
+        )
+        .tile::<m![QkvHalf], 1, m![PGroups = 16 # PGroups, PPhase = 1 # PPhase, QkvHalf = 1 # QkvHalf, Kh, Vg, Vc, Vr]>(1)
+        .to_dm(&mut device.tdma);
+    // SAFETY: as above.
+    unsafe { dm.reshape() }
+}
+
+fn prep_phase_output<'l, E: M>(
+    out: &'l mut HbmTensor<f32, Chip, m![PRows, { E }]>,
+    phase: usize,
+    group: usize,
+) -> HbmTensorViewMut<'l, f32, Chip, m![PGroups = 16 #{!} PGroups, PPhase = 1 #{!} PPhase, { E }]> {
+    // SAFETY: prepared rows have the same row-major order as the phase/group view.
+    let out: HbmTensorViewMut<'l, f32, Chip, m![PGroups, PPhase, { E }]> =
+        unsafe { out.view_mut().reshape() };
+    out.tile::<m![PPhase], 1, m![PGroups, PPhase = 1 #{!} PPhase, { E }]>(phase)
+        .tile::<m![PGroups], 16, m![PGroups = 16 #{!} PGroups, PPhase = 1 #{!} PPhase, { E }]>(
+            group * BRows::SIZE,
+        )
+}
+
+/// All state-independent work for 128 rows. Gates use the original 32-row chain; eight 16-row
+/// batches keep a normalized key row set within the 8 KB VRF. Each phase's windows use the
+/// original ring-slot order and its rotated taps, preserving the reduction order of `gdn_rows`.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_prep_rows(
+    device: &mut Device,
+    ext: &furiosa_opt_std::runtime::HbmBuffer,
+    ab: &GateInputChunk,
+    q_taps: &KeyTaps,
+    k_taps: &KeyTaps,
+    v_taps: &ValueTaps,
+    shift: &GateConstants,
+    sign: &GateConstants,
+    factor: &GateConstants,
+    q_out: &mut PreparedKeyChunk,
+    k_out: &mut PreparedKeyChunk,
+    v_out: &mut PreparedValueChunk,
+    kq_out: &mut PreparedDotChunk,
+    gates_out: &mut PreparedGateChunk,
+) {
+    let qbase: Dm<m![Tap, Kd]> = q_taps.to_dm(&mut device.tdma);
+    let kbase: Dm<m![Tap, Kd]> = k_taps.to_dm(&mut device.tdma);
+    let vbase: Dm<m![Tap, Vr]> = v_taps.to_dm(&mut device.tdma);
+    macro_rules! phase_taps {
+        ($p:expr) => {{
+            let mut q: Dm<m![Tap, Kd]> = DmTensor::new();
+            let mut k: Dm<m![Tap, Kd]> = DmTensor::new();
+            let mut v: Dm<m![Tap, Vr]> = DmTensor::new();
+            for slot in 0..4 {
+                let tap = (slot + 4 - $p) % 4;
+                qbase.view().tile::<m![Tap], 1, m![1 # Tap, Kd]>(tap).to_dm_view(
+                    &mut device.tdma,
+                    q.view_mut().tile::<m![Tap], 1, m![1 #{!} Tap, Kd]>(slot),
+                );
+                kbase.view().tile::<m![Tap], 1, m![1 # Tap, Kd]>(tap).to_dm_view(
+                    &mut device.tdma,
+                    k.view_mut().tile::<m![Tap], 1, m![1 #{!} Tap, Kd]>(slot),
+                );
+                vbase.view().tile::<m![Tap], 1, m![1 # Tap, Vr]>(tap).to_dm_view(
+                    &mut device.tdma,
+                    v.view_mut().tile::<m![Tap], 1, m![1 #{!} Tap, Vr]>(slot),
+                );
+            }
+            (q, k, v)
+        }};
+    }
+    let (q0, k0, v0) = phase_taps!(0);
+    let (q1, k1, v1) = phase_taps!(1);
+    let (q2, k2, v2) = phase_taps!(2);
+    let (q3, k3, v3) = phase_taps!(3);
+    let shift: Dm<m![Gab]> = shift.to_dm(&mut device.tdma);
+    let sign: Dm<m![Gab]> = sign.to_dm(&mut device.tdma);
+    let factor: Dm<m![Gab]> = factor.to_dm(&mut device.tdma);
+    let shift = vrf_pair(device, &shift);
+    let sign = vrf_pair(device, &sign);
+    let factor = vrf_pair(device, &factor);
+    for group in 0..4 {
+        let first = group * GRows::SIZE;
+        let inputs: DmTensor<bf16, Chip, Cl, Sl, m![PRows = 32, Gab]> = ab
+            .view()
+            .tile::<m![PRows], 32, m![PRows = 32 # PRows, Kh, Vg, Gab]>(first)
+            .to_dm(&mut device.tdma);
+        // SAFETY: the tile's 32 rows are contiguous and in order.
+        let inputs: DmTensor<bf16, Chip, Cl, Sl, m![GRows, Gab]> = unsafe { inputs.reshape() };
+        let pairs = gates_rows(device, &inputs, &shift, &sign, &factor);
+        // SAFETY: as above, matching the output tile's row label.
+        let pairs: Dm<m![PRows = 32, Gab]> = unsafe { pairs.reshape() };
+        pairs
+            .view()
+            .slice_tile::<m![Vc], 1, m![Kh, 1 # Vc]>(0)
+            .to_hbm_view(
+                &mut device.tdma,
+                gates_out
+                    .view_mut()
+                    .tile::<m![PRows], 32, m![PRows = 32 #{!} PRows, Kh, Vg, Gab]>(first),
+            );
+    }
+    macro_rules! prep_phase {
+        ($phase:expr, $qr:ident, $kr:ident, $vr:ident) => {{
+            let phase = $phase;
+            for group in 0..2 {
+                let mut qw: DmTensor<bf16, Chip, Cl, Sl, m![BRows, Tap, Kd]> = DmTensor::new();
+                let mut kw: DmTensor<bf16, Chip, Cl, Sl, m![BRows, Tap, Kd]> = DmTensor::new();
+                let mut vw: DmTensor<bf16, Chip, Cl, Sl, m![BRows, Tap, Vr]> = DmTensor::new();
+                for slot in 0..4 {
+                    let shift = (slot + 4 - phase) % 4;
+                    prep_key_phase(device, ext, shift, phase, group, 0)
+                        .view()
+                        .to_dm_view(
+                            &mut device.tdma,
+                            qw.view_mut()
+                                .tile::<m![Tap], 1, m![BRows, 1 #{!} Tap, Kd]>(slot),
+                        );
+                    prep_key_phase(device, ext, shift, phase, group, 1)
+                        .view()
+                        .to_dm_view(
+                            &mut device.tdma,
+                            kw.view_mut()
+                                .tile::<m![Tap], 1, m![BRows, 1 #{!} Tap, Kd]>(slot),
+                        );
+                    prep_value_phase(device, ext, shift, phase, group)
+                        .view()
+                        .to_dm_view(
+                            &mut device.tdma,
+                            vw.view_mut()
+                                .tile::<m![Tap], 1, m![BRows, 1 #{!} Tap, Vr]>(slot),
+                        );
+                }
+                let qt = device
+                    .sub
+                    .begin($qr.view())
+                    .fetch::<m![Tap, Kd / 8], m![Kd % 8]>()
+                    .collect::<m![Tap, Kd / 8], m![Kd % 8]>()
+                    .to_vrf();
+                let qc = key_conv_rows(device, &qw, &qt);
+                drop(qt);
+                let kt = device
+                    .sub
+                    .begin($kr.view())
+                    .fetch::<m![Tap, Kd / 8], m![Kd % 8]>()
+                    .collect::<m![Tap, Kd / 8], m![Kd % 8]>()
+                    .to_vrf();
+                let kc = key_conv_rows(device, &kw, &kt);
+                drop(kt);
+                let vt = device
+                    .sub
+                    .begin($vr.view())
+                    .fetch::<m![Tap], m![Vr]>()
+                    .collect::<m![Tap], m![Vr]>()
+                    .to_vrf();
+                let vc = value_conv_rows(device, &vw, &vt);
+                drop(vt);
+                let qa = key_silu_rows(device, &qc);
+                let ka = key_silu_rows(device, &kc);
+                let value = value_silu_rows(device, &vc);
+                let qn = l2_normalized_rows(device, &qa, 0.088_388_35);
+                let kn = l2_normalized_rows(device, &ka, 1.0);
+                let k = vrf_key_rows(device, &kn);
+                let kq = key_dot_rows(device, &qn, &k);
+
+                // SAFETY: each relabel changes only the row axis's name, retaining order and size.
+                let qn: Dm<m![PGroups = 16, Kd]> = unsafe { qn.reshape() };
+                let kn: Dm<m![PGroups = 16, Kd]> = unsafe { kn.reshape() };
+                let value: Dm<m![PGroups = 16, Vr]> = unsafe { value.reshape() };
+                let kq: Dm<m![PGroups = 16, { One }]> = unsafe { kq.reshape() };
+                qn.view()
+                    .slice_tile::<m![Vc], 1, m![Kh, 1 # Vc]>(0)
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        prep_phase_output(q_out, phase, group),
+                    );
+                kn.view()
+                    .slice_tile::<m![Vc], 1, m![Kh, 1 # Vc]>(0)
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        prep_phase_output(k_out, phase, group),
+                    );
+                let mut value_runs: DmTensor<f32, Chip, Cl, m![Kh, PGroups = 16], m![Vc, Vr]> =
+                    DmTensor::new();
+                value
+                    .view()
+                    .to_dm_view(&mut device.tdma, value_runs.view_mut());
+                value_runs.view().to_hbm_view(
+                    &mut device.tdma,
+                    prep_phase_output(v_out, phase, group),
+                );
+                kq.view()
+                    .slice_tile::<m![Vc], 1, m![Kh, 1 # Vc]>(0)
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        prep_phase_output(kq_out, phase, group),
+                    );
+            }
+        }};
+    }
+    prep_phase!(0, q0, k0, v0);
+    prep_phase!(1, q1, k1, v1);
+    prep_phase!(2, q2, k2, v2);
+    prep_phase!(3, q3, k3, v3);
+}
+
+/// The state recurrence of 32 prepared rows. All prepared inputs and outputs make one DMA each;
+/// the state remains in DM between rows, with the original recurrence's vector chains unchanged.
+#[device(chip = 1)]
+pub fn gdn_recur_rows(
+    device: &mut Device,
+    state: &mut State,
+    query: &PreparedKeyRows,
+    key: &PreparedKeyRows,
+    value: &PreparedValueRows,
+    kq: &PreparedDotRows,
+    gates: &PreparedGateRows,
+    out: &mut OutputRows,
+) {
+    let queries: Dm<m![GRows, Kd]> = query.to_dm(&mut device.tdma);
+    let keys: Dm<m![GRows, Kd]> = key.to_dm(&mut device.tdma);
+    let values: Dm<m![GRows, Vr]> = value.to_dm(&mut device.tdma);
+    let dots: Dm<m![GRows, { One }]> = kq.to_dm(&mut device.tdma);
+    let pairs: Dm<m![GRows, Gab]> = gates.to_dm(&mut device.tdma);
+    // SAFETY: [32, 8] is 256 values in order.
+    let pairs: Dm<m![GAll]> = unsafe { pairs.reshape() };
+    let mut outs: DmTensor<bf16, Chip, Cl, Sl, m![GRows, Vr]> = DmTensor::new();
+    let mut s: Dm<m![Kd, Vr]> = state.to_dm(&mut device.tdma);
+    for r in 0..GRows::SIZE {
+        let q = device
+            .sub
+            .begin(queries.view().tile::<m![GRows], 1, m![1 # GRows, Kd]>(r))
+            .fetch::<m![Kd / 8], m![Kd % 8]>()
+            .collect::<m![Kd / 8], m![Kd % 8]>()
+            .to_vrf();
+        let k = device
+            .sub
+            .begin(keys.view().tile::<m![GRows], 1, m![1 # GRows, Kd]>(r))
+            .fetch::<m![Kd / 8], m![Kd % 8]>()
+            .collect::<m![Kd / 8], m![Kd % 8]>()
+            .to_vrf();
+        let kq = device
+            .sub
+            .begin(dots.view().tile::<m![GRows], 1, m![1 # GRows, { One }]>(r))
+            .fetch::<m![1], One>()
+            .collect::<m![1], One>()
+            .to_vrf();
+        let g = row_slot(device, &pairs, r, 0);
+        let b = row_slot(device, &pairs, r, 1);
+        let sk = state_dot(device, &s, &k);
+        let sq = state_dot(device, &s, &q);
+        let gsk = channels_one(device, &sk, FpBinaryOp::MulF(FpMulAlu::Mul0), &g);
+        let gsk = vrf_channels(device, &gsk);
+        let residual = device
+            .main
+            .begin(values.view().tile::<m![GRows], 1, m![1 # GRows, Vr]>(r))
+            .fetch::<m![1], m![Vr]>()
+            .collect::<m![1], m![Vr]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Vr / 4], m![Vr % 4]>()
+            .vector_fp_binary(FpBinaryOp::SubF, &gsk)
+            .vector_widen_concat::<m![1], m![Vr]>()
+            .vector_final()
+            .commit_trim::<m![Vr]>()
+            .commit();
+        let delta = channels_one(device, &residual, FpBinaryOp::MulF(FpMulAlu::Mul0), &b);
+        let gsq = channels_one(device, &sq, FpBinaryOp::MulF(FpMulAlu::Mul0), &g);
+        let dkq = channels_one(device, &delta, FpBinaryOp::MulF(FpMulAlu::Mul0), &kq);
+        let dkq = vrf_channels(device, &dkq);
+        rounded_sum_into(device, &gsq, &dkq, &mut outs, r);
+        let decayed = state_scale(device, &s, &g);
+        let rank_one = outer(device, &delta, &k);
+        s = sum(device, &decayed, &rank_one);
+    }
+    s.view().to_hbm_view(&mut device.tdma, state.view_mut());
+    outs.view().to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
 impl GdnSequence {
     /// 128 rows (innergate prefill): `ext` holds 3 + 128 projected rows of `QKV_ROW` bytes, the
     /// chunk's from row 3; this fills rows 0-2 from the conv ring, submits `gdn_rows` four times
@@ -1264,6 +1874,124 @@ impl GdnSequence {
                         &weights.shift,
                         &weights.sign,
                         &weights.factor,
+                        &mut o,
+                    ),
+                )
+                .submit(),
+            ));
+        }
+        for (j, &slot) in order.iter().enumerate() {
+            let q: KeyRow = tensor(&part(128 + j, 0, 4096)?)?;
+            let k: KeyRow = tensor(&part(128 + j, 4096, 4096)?)?;
+            let v: ValueRow = tensor(&part(128 + j, 8192, 8192)?)?;
+            work.push(pending(
+                launch(copy_key, (&mut *device, &q, &mut self.q[slot])).submit(),
+            ));
+            work.push(pending(
+                launch(copy_key, (&mut *device, &k, &mut self.k[slot])).submit(),
+            ));
+            work.push(pending(
+                launch(copy_value, (&mut *device, &v, &mut self.v[slot])).submit(),
+            ));
+        }
+        self.seen += 128;
+        Ok(())
+    }
+
+    /// [`Self::submit_rows`] through one preparation launch and four recurrence launches. The
+    /// preparation buffers live in the submitted work; the conv ring updates are identical.
+    pub fn submit_rows_split(
+        &mut self,
+        device: &mut Device,
+        weights: &GdnWeights,
+        ext: &furiosa_opt_std::runtime::HbmBuffer,
+        ab: &furiosa_opt_std::runtime::HbmBuffer,
+        out: &furiosa_opt_std::runtime::HbmBuffer,
+        work: &mut Vec<super::qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        use super::qwen4_arena::{pending, tensor};
+        use furiosa_opt_std::runtime::HbmBuffer;
+        let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+        let part = |row: usize, at: usize, bytes: usize| {
+            ext.alias(row * QKV_ROW + at..row * QKV_ROW + at + bytes)
+                .map_err(other)
+        };
+        let at = self.seen % 4;
+        let order = [(at + 1) % 4, (at + 2) % 4, (at + 3) % 4];
+        for (j, &slot) in order.iter().enumerate() {
+            let mut q: KeyRow = tensor(&part(j, 0, 4096)?)?;
+            let mut k: KeyRow = tensor(&part(j, 4096, 4096)?)?;
+            let mut v: ValueRow = tensor(&part(j, 8192, 8192)?)?;
+            work.push(pending(
+                launch(copy_key, (&mut *device, &self.q[slot], &mut q)).submit(),
+            ));
+            work.push(pending(
+                launch(copy_key, (&mut *device, &self.k[slot], &mut k)).submit(),
+            ));
+            work.push(pending(
+                launch(copy_value, (&mut *device, &self.v[slot], &mut v)).submit(),
+            ));
+        }
+
+        let q_b = HbmBuffer::alloc(device, PreparedKeyChunk::size()).map_err(other)?;
+        let k_b = HbmBuffer::alloc(device, PreparedKeyChunk::size()).map_err(other)?;
+        let v_b = HbmBuffer::alloc(device, PreparedValueChunk::size()).map_err(other)?;
+        let kq_b = HbmBuffer::alloc(device, PreparedDotChunk::size()).map_err(other)?;
+        let gates_b = HbmBuffer::alloc(device, PreparedGateChunk::size()).map_err(other)?;
+        let ab_rows: GateInputChunk = tensor(ab)?;
+        let mut q_rows: PreparedKeyChunk = tensor(&q_b)?;
+        let mut k_rows: PreparedKeyChunk = tensor(&k_b)?;
+        let mut v_rows: PreparedValueChunk = tensor(&v_b)?;
+        let mut kq_rows: PreparedDotChunk = tensor(&kq_b)?;
+        let mut gate_rows: PreparedGateChunk = tensor(&gates_b)?;
+        work.push(pending(
+            launch(
+                gdn_prep_rows,
+                (
+                    &mut *device,
+                    ext,
+                    &ab_rows,
+                    &weights.q_taps,
+                    &weights.k_taps,
+                    &weights.v_taps,
+                    &weights.shift,
+                    &weights.sign,
+                    &weights.factor,
+                    &mut q_rows,
+                    &mut k_rows,
+                    &mut v_rows,
+                    &mut kq_rows,
+                    &mut gate_rows,
+                ),
+            )
+            .submit(),
+        ));
+        for l in 0..4 {
+            let group = |buffer: &HbmBuffer, bytes: usize| {
+                buffer
+                    .alias(l * bytes / 4..(l + 1) * bytes / 4)
+                    .map_err(other)
+            };
+            let q: PreparedKeyRows = tensor(&group(&q_b, PreparedKeyChunk::size())?)?;
+            let k: PreparedKeyRows = tensor(&group(&k_b, PreparedKeyChunk::size())?)?;
+            let v: PreparedValueRows = tensor(&group(&v_b, PreparedValueChunk::size())?)?;
+            let kq: PreparedDotRows = tensor(&group(&kq_b, PreparedDotChunk::size())?)?;
+            let gates: PreparedGateRows = tensor(&group(&gates_b, PreparedGateChunk::size())?)?;
+            let mut o: OutputRows = tensor(
+                &out.alias(l * 32 * 8192..(l + 1) * 32 * 8192)
+                    .map_err(other)?,
+            )?;
+            work.push(pending(
+                launch(
+                    gdn_recur_rows,
+                    (
+                        &mut *device,
+                        &mut self.state,
+                        &q,
+                        &k,
+                        &v,
+                        &kq,
+                        &gates,
                         &mut o,
                     ),
                 )
