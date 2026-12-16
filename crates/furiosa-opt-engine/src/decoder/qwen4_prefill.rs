@@ -3305,6 +3305,134 @@ pub async fn ple_batch(
         .collect())
 }
 
+/// Runs PLE without downloading the stream rows or projections; returns the new nine-row history.
+pub async fn ple_device(
+    device: &mut Device,
+    weights: &super::qwen4_ple::PleWeights,
+    key_w: &Dense<Hidden, Wide>,
+    value_w: &Dense<Hidden, super::qwen4_project::Square>,
+    embeddings: &[Vec<bf16>],
+    rows: &mut [StreamRows],
+    history_init: &[Vec<f32>],
+) -> io::Result<Vec<Vec<f32>>> {
+    let n = embeddings.len();
+    let row_bytes = Wide::SIZE * 2;
+    if n == 0
+        || n > 16
+        || rows.len() != n
+        || history_init.len() != 9
+        || history_init.iter().any(|row| row.len() != Wide::SIZE)
+        || embeddings
+            .iter()
+            .any(|e| e.len() != Chunk::SIZE * Hidden::SIZE)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PLE device expects 1 to 16 chunks and nine history rows",
+        ));
+    }
+    let ebufs = (0..n)
+        .map(|_| buffer(device, Chunk::SIZE * Hidden::SIZE * 2))
+        .collect::<io::Result<Vec<_>>>()?;
+    let history = buffer(device, (9 + n * Chunk::SIZE) * row_bytes)?;
+    {
+        let mut sources: Vec<Vec<u8>> = embeddings
+            .iter()
+            .map(|e| e.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect())
+            .collect();
+        sources.push(
+            history_init
+                .iter()
+                .flatten()
+                .flat_map(|v| bf16::from_f32(*v).to_bits().to_le_bytes())
+                .collect(),
+        );
+        let mut targets = ebufs
+            .iter()
+            .map(|b| b.alias(..).map_err(other))
+            .collect::<io::Result<Vec<_>>>()?;
+        targets.push(history.alias(..9 * row_bytes).map_err(other)?);
+        let pairs = sources
+            .iter()
+            .zip(targets.iter_mut())
+            .map(|(source, target)| {
+                Ok((source.as_slice(), target.slice_mut(0, ..).map_err(other)?))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        device.pdma.to_hbm(pairs).await.map_err(other)?;
+    }
+    let owned = rows
+        .iter_mut()
+        .map(|row| -> io::Result<HbmBuffer> {
+            Ok(std::mem::replace(row, HbmTensor::alloc(device).map_err(other)?).into_buffer())
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut work = Vec::with_capacity(3 * n);
+    let mut scratch = Vec::with_capacity(n);
+    for (c, (e_b, h_b)) in ebufs.iter().zip(&owned).enumerate() {
+        let key_b = buffer(device, Chunk::SIZE * Wide::SIZE * 2)?;
+        let value_b = buffer(device, Chunk::SIZE * super::qwen4_project::Square::SIZE * 2)?;
+        let gated_b = buffer(device, Chunk::SIZE * Wide::SIZE * 2)?;
+        let e: Rows<Hidden> = tensor(e_b)?;
+        let mut key: Rows<Wide> = tensor(&key_b)?;
+        let mut value: Rows<super::qwen4_project::Square> = tensor(&value_b)?;
+        work.push(super::qwen4_arena::pending(
+            launch(
+                ple_proj_rows,
+                (&mut *device, key_w, value_w, &e, &mut key, &mut value),
+            )
+            .submit(),
+        ));
+        let h: StreamRows = tensor(h_b)?;
+        let mut gated: Rows<Wide> = tensor(&gated_b)?;
+        let mut history_out = history
+            .alias((9 + c * Chunk::SIZE) * row_bytes..(9 + (c + 1) * Chunk::SIZE) * row_bytes)
+            .map_err(other)?;
+        work.push(super::qwen4_arena::pending(
+            launch(
+                super::qwen4_ple::ple_gate_rows,
+                (
+                    &mut *device,
+                    &weights.norm_key,
+                    &weights.norm_query,
+                    &weights.norm_conv,
+                    &key,
+                    &value,
+                    &h,
+                    &mut history_out,
+                    &mut gated,
+                ),
+            )
+            .submit(),
+        ));
+        let history_in = history
+            .alias(c * Chunk::SIZE * row_bytes..(9 + (c + 1) * Chunk::SIZE) * row_bytes)
+            .map_err(other)?;
+        let gated: Rows<Wide> = tensor(&gated_b)?;
+        let mut h: StreamRows = tensor(h_b)?;
+        work.push(super::qwen4_arena::pending(
+            launch(
+                super::qwen4_ple::ple_conv_rows,
+                (&mut *device, &weights.conv, &history_in, &gated, &mut h),
+            )
+            .submit(),
+        ));
+        scratch.push((key_b, value_b, gated_b));
+    }
+    let tail = history
+        .alias(n * Chunk::SIZE * row_bytes..(n * Chunk::SIZE + 9) * row_bytes)
+        .map_err(other)?;
+    let got = super::qwen4_arena::finish(device, work, &[&tail]).await?;
+    for (row, buffer) in rows.iter_mut().zip(owned.iter()) {
+        *row = tensor(buffer)?;
+    }
+    drop(scratch);
+    Ok(got[0]
+        .chunks_exact(Wide::SIZE)
+        .map(|row| row.iter().map(|v| v.to_f32()).collect())
+        .collect())
+}
+
 /// Uploads each chunk's stream rows in one transfer.
 pub async fn upload_rows(
     device: &mut Device,

@@ -35,6 +35,7 @@ pub mod qwen4_hc;
 pub mod qwen4_head8;
 pub mod qwen4_mix;
 pub mod qwen4_moe;
+pub mod qwen4_ple;
 pub mod qwen4_prefill;
 pub mod qwen4_profile;
 pub mod qwen4_project;

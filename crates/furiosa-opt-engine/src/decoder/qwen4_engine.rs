@@ -209,6 +209,7 @@ struct PleHost {
     norm_key: Vec<f32>,
     norm_query: Vec<f32>,
     norm_conv: Vec<f32>,
+    device: super::qwen4_ple::PleWeights,
 }
 
 /// A sequence's state on the chip and host.
@@ -537,6 +538,18 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
                 "the n-gram table is E4M3 shards of equal rows of 128",
             ));
         }
+        let conv = floats(checkpoint, &format!("{at}.conv1d.weight"))?;
+        let norm_key = floats(checkpoint, &format!("{at}.norm_key.weight"))?;
+        let norm_query = floats(checkpoint, &format!("{at}.norm_query.weight"))?;
+        let norm_conv = floats(checkpoint, &format!("{at}.norm_conv.weight"))?;
+        let device_weights = block_on(super::qwen4_ple::PleWeights::new(
+            device,
+            &norm_key,
+            &norm_query,
+            &norm_conv,
+            &conv,
+        ))
+        .map_err(fail)?;
         let ple = PleHost {
             multipliers: integers(checkpoint, &format!("{table}.layer_multipliers"))?,
             sizes: integers(checkpoint, &format!("{table}.ngram_heads_vocab_sizes"))?,
@@ -544,10 +557,11 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
             scale: floats(checkpoint, &format!("{table}.ngram_embedding.weight_scale"))?[0],
             shards,
             shard_rows,
-            conv: floats(checkpoint, &format!("{at}.conv1d.weight"))?,
-            norm_key: floats(checkpoint, &format!("{at}.norm_key.weight"))?,
-            norm_query: floats(checkpoint, &format!("{at}.norm_query.weight"))?,
-            norm_conv: floats(checkpoint, &format!("{at}.norm_conv.weight"))?,
+            conv,
+            norm_key,
+            norm_query,
+            norm_conv,
+            device: device_weights,
         };
         if ple.multipliers.len() != NGRAM
             || ple.sizes.len() != NGRAM_HEADS
@@ -1767,65 +1781,150 @@ impl Qwen4 {
                     flat.chunks(128 * HIDDEN).map(|c| c.to_vec()).collect();
                 let t_embed = t.elapsed();
                 let at = format!("{P}.layers.{PLE_LAYER}.ple");
-                let rows_in: Vec<pf::StreamRows> = std::mem::take(&mut all_rows);
-                let got = pf::ple_batch(
-                    device,
-                    p.wide(&format!("{at}.key_proj"))?,
-                    p.square(&format!("{at}.value_proj"))?,
-                    &embeddings,
-                    rows_in,
-                )
-                .await?;
-                let t_io = t.elapsed();
-                let (mut hs, mut ks, mut vs) = (Vec::new(), Vec::new(), Vec::new());
-                for (h, k, v) in got {
-                    hs.extend(h);
-                    ks.extend(k);
-                    vs.extend(v);
-                }
-                let conv_before = slot.conv.clone();
-                let out = self.ple_tails(slot, &ks, &vs, &hs);
-                let t_tail = t.elapsed();
-                if std::env::var_os("QWEN4_PLE_BATCH_CHECK").is_some() {
-                    // Chunk by chunk from the same history, as the per-chunk path runs it.
-                    let conv_batch = std::mem::replace(&mut slot.conv, conv_before);
-                    let mut serial = Vec::with_capacity(out.len());
-                    for c in 0..embeddings.len() {
-                        let (hr, kr, vr) = (
-                            &hs[c * 128 * WIDE..(c + 1) * 128 * WIDE],
-                            &ks[c * 128 * WIDE..(c + 1) * 128 * WIDE],
-                            &vs[c * 128 * HIDDEN..(c + 1) * 128 * HIDDEN],
-                        );
-                        serial.extend(self.ple_tails(slot, kr, vr, hr));
-                    }
-                    let differ = out
-                        .iter()
-                        .zip(&serial)
-                        .filter(|(a, b)| a.to_bits() != b.to_bits())
-                        .count();
-                    eprintln!(
-                        "qwen4 ple batch check: {differ} of {} differ, conv equal {}",
-                        out.len(),
-                        slot.conv == conv_batch
+                let device_selected =
+                    std::env::var_os("QWEN4_PLE_DEVICE").is_some_and(|value| value == "1");
+                let device_check = std::env::var_os("QWEN4_PLE_DEVICE_CHECK").is_some();
+                if device_selected && !device_check {
+                    slot.conv = pf::ple_device(
+                        device,
+                        &self.ple.device,
+                        p.wide(&format!("{at}.key_proj"))?,
+                        p.square(&format!("{at}.value_proj"))?,
+                        &embeddings,
+                        &mut all_rows,
+                        &slot.conv,
+                    )
+                    .await?;
+                    profile::note(
+                        "prefill.ple.batch",
+                        format!(
+                            "device tail {:.1} ms ({} chunks)",
+                            t.elapsed().as_secs_f64() * 1e3,
+                            chunks
+                        ),
                     );
-                    slot.conv = conv_batch;
+                    profile::record("prefill.ple", t);
+                } else {
+                    let mut device_rows = if device_check {
+                        let mut cloned = Vec::with_capacity(all_rows.len());
+                        for row in &mut all_rows {
+                            let buffer = std::mem::replace(
+                                row,
+                                HbmTensor::alloc(device).map_err(io::Error::other)?,
+                            )
+                            .into_buffer();
+                            let copy: pf::StreamRows = qwen4_arena::tensor(&buffer)?;
+                            *row = qwen4_arena::tensor(&buffer)?;
+                            cloned.push(copy);
+                        }
+                        Some(cloned)
+                    } else {
+                        None
+                    };
+                    let rows_in: Vec<pf::StreamRows> = std::mem::take(&mut all_rows);
+                    let got = pf::ple_batch(
+                        device,
+                        p.wide(&format!("{at}.key_proj"))?,
+                        p.square(&format!("{at}.value_proj"))?,
+                        &embeddings,
+                        rows_in,
+                    )
+                    .await?;
+                    let t_io = t.elapsed();
+                    let (mut hs, mut ks, mut vs) = (Vec::new(), Vec::new(), Vec::new());
+                    for (h, k, v) in got {
+                        hs.extend(h);
+                        ks.extend(k);
+                        vs.extend(v);
+                    }
+                    let conv_before = slot.conv.clone();
+                    let out = self.ple_tails(slot, &ks, &vs, &hs);
+                    let t_tail = t.elapsed();
+                    if std::env::var_os("QWEN4_PLE_BATCH_CHECK").is_some() {
+                        // Chunk by chunk from the same history, as the per-chunk path runs it.
+                        let conv_batch = std::mem::replace(&mut slot.conv, conv_before.clone());
+                        let mut serial = Vec::with_capacity(out.len());
+                        for c in 0..embeddings.len() {
+                            let (hr, kr, vr) = (
+                                &hs[c * 128 * WIDE..(c + 1) * 128 * WIDE],
+                                &ks[c * 128 * WIDE..(c + 1) * 128 * WIDE],
+                                &vs[c * 128 * HIDDEN..(c + 1) * 128 * HIDDEN],
+                            );
+                            serial.extend(self.ple_tails(slot, kr, vr, hr));
+                        }
+                        let differ = out
+                            .iter()
+                            .zip(&serial)
+                            .filter(|(a, b)| a.to_bits() != b.to_bits())
+                            .count();
+                        eprintln!(
+                            "qwen4 ple batch check: {differ} of {} differ, conv equal {}",
+                            out.len(),
+                            slot.conv == conv_batch
+                        );
+                        slot.conv = conv_batch;
+                    }
+                    if device_check {
+                        let mut device_rows = device_rows.take().expect("device rows");
+                        let device_conv = pf::ple_device(
+                            device,
+                            &self.ple.device,
+                            p.wide(&format!("{at}.key_proj"))?,
+                            p.square(&format!("{at}.value_proj"))?,
+                            &embeddings,
+                            &mut device_rows,
+                            &conv_before,
+                        )
+                        .await?;
+                        let mut device_out = Vec::with_capacity(out.len());
+                        for row in &mut device_rows {
+                            let row = std::mem::replace(
+                                row,
+                                HbmTensor::alloc(device).map_err(io::Error::other)?,
+                            );
+                            device_out.extend(pf::fetch(device, row).await?);
+                        }
+                        let mut differ = 0usize;
+                        let mut max_abs = 0.0f32;
+                        for (host, device) in out.iter().zip(&device_out) {
+                            differ += usize::from(host.to_bits() != device.to_bits());
+                            max_abs = max_abs.max((host.to_f32() - device.to_f32()).abs());
+                        }
+                        let conv_differ = slot
+                            .conv
+                            .iter()
+                            .flatten()
+                            .zip(device_conv.iter().flatten())
+                            .filter(|(host, device)| host.to_bits() != device.to_bits())
+                            .count();
+                        eprintln!(
+                            "qwen4 ple device check: {differ} of {} differ, max abs {max_abs}, conv differ {conv_differ}",
+                            out.len()
+                        );
+                        if device_selected {
+                            slot.conv = device_conv;
+                            all_rows = device_rows;
+                        }
+                    }
+                    if !device_selected {
+                        let chunks_out: Vec<Vec<bf16>> =
+                            out.chunks(128 * WIDE).map(|c| c.to_vec()).collect();
+                        all_rows = pf::upload_rows(device, chunks_out).await?;
+                    }
+                    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+                    profile::note(
+                        "prefill.ple.batch",
+                        format!(
+                            "embed {:.1} transfers+proj {:.1} tail {:.1} upload {:.1} ms ({} chunks)",
+                            ms(t_embed),
+                            ms(t_io - t_embed),
+                            ms(t_tail - t_io),
+                            ms(t.elapsed() - t_tail),
+                            embeddings.len()
+                        ),
+                    );
+                    profile::record("prefill.ple", t);
                 }
-                let chunks_out: Vec<Vec<bf16>> =
-                    out.chunks(128 * WIDE).map(|c| c.to_vec()).collect();
-                all_rows = pf::upload_rows(device, chunks_out).await?;
-                let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
-                profile::note(
-                    "prefill.ple.batch",
-                    format!(
-                        "embed {:.1} transfers+proj {:.1} tail {:.1} upload {:.1} ms ({} chunks)",
-                        ms(t_embed),
-                        ms(t_io - t_embed),
-                        ms(t_tail - t_io),
-                        ms(t.elapsed() - t_tail),
-                        embeddings.len()
-                    ),
-                );
-                profile::record("prefill.ple", t);
             } else if layer == PLE_LAYER {
                 for (c, rows) in all_rows.iter_mut().enumerate() {
                     let tokens = &tokens[c * 128..(c + 1) * 128];
