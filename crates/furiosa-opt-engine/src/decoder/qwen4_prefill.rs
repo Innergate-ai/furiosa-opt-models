@@ -3634,12 +3634,16 @@ impl BatchScratch {
 /// The MoE half over several chunks at once (innergate batch prefill, 2026-12-13): each chunk's
 /// front, one routing over all rows, every expert's rows (up to 64 an item) through
 /// `qwen4_batch::experts_batch`, then each chunk's combine.
+/// `before`: earlier work still pending (the mixer's chunks), awaited once the fronts are submitted. With
+/// `carry`, the combines are left pending there for the caller to await before it reads `rows` on the host.
 pub async fn moe_half_batch(
     device: &mut Device,
     parts: &MoeParts2<'_>,
     offsets: &Rows<Wide>,
     rows: &mut [StreamRows],
     scratch: &BatchScratch,
+    before: Vec<super::qwen4_arena::Pending>,
+    carry: Option<&mut Vec<super::qwen4_arena::Pending>>,
 ) -> io::Result<()> {
     use super::qwen4_batch as qb;
     const ROW: usize = 2048 * 2;
@@ -3690,6 +3694,9 @@ pub async fn moe_half_batch(
             )
             .submit(),
         ));
+    }
+    for w in before {
+        w.await?;
     }
     for w in work {
         w.await?;
@@ -3945,8 +3952,12 @@ pub async fn moe_half_batch(
             .submit(),
         ));
     }
-    for w in work {
-        w.await?;
+    if let Some(carry) = carry {
+        carry.append(&mut work);
+    } else {
+        for w in work {
+            w.await?;
+        }
     }
     super::qwen4_profile::note(
         "prefill.moe",

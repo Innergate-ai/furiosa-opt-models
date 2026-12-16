@@ -1699,6 +1699,7 @@ impl Qwen4 {
         }
         let scratch = pf::BatchScratch::new(device)?;
         let mut all_rows: Vec<pf::StreamRows> = Vec::with_capacity(chunks);
+        let mut first_rows = Vec::with_capacity(chunks);
         for chunk in tokens.chunks(128) {
             let mut h: Vec<bf16> = Vec::with_capacity(128 * STREAMS * HIDDEN);
             for &token in chunk {
@@ -1707,10 +1708,21 @@ impl Qwen4 {
                     h.extend_from_slice(&embedding);
                 }
             }
-            all_rows.push(pf::upload::<m![PfLines, Hidden]>(device, h).await?);
+            first_rows.push(h);
         }
+        // Every chunk's rows in one transfer.
+        all_rows.extend(pf::upload_rows(device, first_rows).await?);
         let p = &self.projections;
+        // The last MoE half's combines, pending until the next host read (QWEN4_MOE_WAIT=1: awaited in the half).
+        let carry_moe = std::env::var_os("QWEN4_MOE_WAIT").is_none()
+            && std::env::var_os("QWEN4_BATCH_MOE_CHECK").is_none();
+        let mut carry: Vec<qwen4_arena::Pending> = Vec::new();
         for layer in 0..LAYERS {
+            if layer == PLE_LAYER {
+                for w in std::mem::take(&mut carry) {
+                    w.await?;
+                }
+            }
             if layer == PLE_LAYER && std::env::var_os("QWEN4_PLE_PER_CHUNK").is_none() {
                 // All chunks at once: the same values as chunk by chunk (n-gram rows and tails are
                 // row-wise; the dilated conv reads the normalized rows before it, across chunks too).
@@ -2018,12 +2030,10 @@ impl Qwen4 {
                     profile::record("prefill.gdn", t);
                 }
             }
-            for w in defer.take().unwrap_or_default() {
-                w.await?;
-            }
-            for w in attn_defer.take().unwrap_or_default() {
-                w.await?;
-            }
+            // Awaited by the MoE half once its fronts are queued behind them.
+            let mut mixer_work = std::mem::take(&mut carry);
+            mixer_work.extend(defer.take().unwrap_or_default());
+            mixer_work.extend(attn_defer.take().unwrap_or_default());
             let t = Instant::now();
             let mixer = format!("{at}.mlp_hyper_connection");
             let (_, offset, down, up, inject) = self.hyper.parts(&mixer)?;
@@ -2043,6 +2053,9 @@ impl Qwen4 {
             let check = std::env::var_os("QWEN4_BATCH_MOE_CHECK").is_some();
             let mut before = Vec::new();
             if check {
+                for w in std::mem::take(&mut mixer_work) {
+                    w.await?;
+                }
                 for r in all_rows.iter_mut() {
                     let taken =
                         std::mem::replace(r, HbmTensor::alloc(device).map_err(io::Error::other)?);
@@ -2051,7 +2064,16 @@ impl Qwen4 {
                     before.push(host);
                 }
             }
-            pf::moe_half_batch(device, &parts, &offsets, &mut all_rows, &scratch).await?;
+            pf::moe_half_batch(
+                device,
+                &parts,
+                &offsets,
+                &mut all_rows,
+                &scratch,
+                mixer_work,
+                carry_moe.then_some(&mut carry),
+            )
+            .await?;
             if check {
                 for (c, host) in before.into_iter().enumerate() {
                     let taken = std::mem::replace(
@@ -2081,6 +2103,9 @@ impl Qwen4 {
                 }
             }
             profile::record("prefill.moe", t);
+        }
+        for w in carry {
+            w.await?;
         }
         slot.position += chunks * 128;
         pf::note_rows(t0, chunks * 128);
