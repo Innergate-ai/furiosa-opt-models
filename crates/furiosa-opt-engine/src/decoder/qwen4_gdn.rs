@@ -1366,6 +1366,7 @@ axes![
     BRows = 16,
     PPhase = 4,
     PGroups = 32,
+    PGroup4 = 4,
     Qkv = 4,
     QkvHalf = 2
 ];
@@ -1376,15 +1377,16 @@ pub type PreparedKeyChunk = HbmTensor<f32, Chip, m![PRows, Vg, Kh, Kd]>;
 pub type PreparedValueChunk = HbmTensor<f32, Chip, m![PRows, Kh, Vg, Vc, Vr]>;
 /// A chunk's k.q dots, each padded to eight lanes.
 pub type PreparedDotChunk = HbmTensor<f32, Chip, m![PRows, Vg, Kh, { One }]>;
-/// A chunk's gate pairs, still in the eight-lane gate layout.
-pub type PreparedGateChunk = HbmTensor<f32, Chip, m![PRows, Kh, Vg, Gab]>;
-/// A chunk's BF16 gate inputs.
-pub type GateInputChunk = HbmTensor<bf16, Chip, m![PRows, Kh, Vg, Gab]>;
+/// A chunk's gate pairs, still in the eight-lane gate layout, by 32-row group and then slice-major
+/// (`[Kh, Vg, row, Gab]`): a slice stores and loads its 32 rows as one 1 KB run.
+pub type PreparedGateChunk = HbmTensor<f32, Chip, m![PGroup4, Kh, Vg, GRows, Gab]>;
+/// A chunk's BF16 gate inputs, as `gdn_front_rows_t` writes them: `[Kh, Vg, row, Gab]`.
+pub type GateInputChunk = HbmTensor<bf16, Chip, m![Kh, Vg, PRows, Gab]>;
 
 type PreparedKeyRows = HbmTensor<f32, Chip, m![GRows, Vg, Kh, Kd]>;
 type PreparedValueRows = HbmTensor<f32, Chip, m![GRows, Kh, Vg, Vc, Vr]>;
 type PreparedDotRows = HbmTensor<f32, Chip, m![GRows, Vg, Kh, { One }]>;
-type PreparedGateRows = HbmTensor<f32, Chip, m![GRows, Kh, Vg, Gab]>;
+type PreparedGateRows = HbmTensor<f32, Chip, m![Kh, Vg, GRows, Gab]>;
 
 fn key_conv_rows<R: AxisName>(
     device: &mut Device,
@@ -1692,13 +1694,11 @@ pub fn gdn_prep_rows(
         let first = group * GRows::SIZE;
         let inputs: DmTensor<bf16, Chip, Cl, Sl, m![PRows = 32, Gab]> = ab
             .view()
-            .tile::<m![PRows], 32, m![PRows = 32 # PRows, Kh, Vg, Gab]>(first)
+            .tile::<m![PRows], 32, m![Kh, Vg, PRows = 32 # PRows, Gab]>(first)
             .to_dm(&mut device.tdma);
-        // SAFETY: the tile's 32 rows are contiguous and in order.
+        // SAFETY: the tile's 32 rows are in order.
         let inputs: DmTensor<bf16, Chip, Cl, Sl, m![GRows, Gab]> = unsafe { inputs.reshape() };
         let pairs = gates_rows(device, &inputs, &shift, &sign, &factor);
-        // SAFETY: as above, matching the output tile's row label.
-        let pairs: Dm<m![PRows = 32, Gab]> = unsafe { pairs.reshape() };
         pairs
             .view()
             .slice_tile::<m![Vc], 1, m![Kh, 1 # Vc]>(0)
@@ -1706,7 +1706,7 @@ pub fn gdn_prep_rows(
                 &mut device.tdma,
                 gates_out
                     .view_mut()
-                    .tile::<m![PRows], 32, m![PRows = 32 #{!} PRows, Kh, Vg, Gab]>(first),
+                    .tile::<m![PGroup4], 1, m![PGroup4 = 1 #{!} 4, Kh, Vg, GRows, Gab]>(group),
             );
     }
     macro_rules! prep_phase {

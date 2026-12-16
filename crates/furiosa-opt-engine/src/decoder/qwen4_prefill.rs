@@ -1255,6 +1255,42 @@ pub fn gdn_front_rows(
     store_panel_rows(device, &o, ab.view_mut());
 }
 
+/// [`gdn_front_rows`] with `ab` as a panel, `[Kh, Vg, row, Gab]` (innergate 2026-12-16): the split path's prep
+/// then loads each (Kh, Vg) slice's 32 rows of gate inputs as one 512-byte run (row-major they were 16-byte runs
+/// copied to 16 slices, 4 x 100k cycles). The same arithmetic; only the `ab` store differs.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_front_rows_t(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wqkv, wz, wab): (
+        &Dense<Hidden, Wide>,
+        &Dense<Hidden, Half>,
+        &Dense<Hidden, Experts>,
+    ),
+    input: &StreamRows,
+    gates: &mut Rows<Gates>,
+    (qkv, z, ab): (
+        &mut Rows<Wide>,
+        &mut Rows<Half>,
+        &mut Panel<Experts, FrontKeptOutputs<Hidden, Experts>>,
+    ),
+) {
+    let (down, up, inject) = mixer;
+    let normed = hc_norm_rows(device, offsets, input);
+    let (low, injected) = project_two_rows(device, (down, inject), &normed);
+    let low = Silu.forward(device, &low);
+    let weights = project_panel_rows(device, up, &low);
+    let mixed = mix_tail_rows(device, &weights, &normed);
+    let mixed_panel: Panel<Hidden, Rank> = rows_panel(device, &mixed);
+    let g = Sigmoid.forward(device, &injected);
+    store_panel_rows(device, &g, gates.view_mut());
+    project_panel_into(device, wqkv, &mixed_panel, qkv);
+    project_panel_into(device, wz, &mixed_panel, z);
+    project_panel_into(device, wab, &mixed_panel, ab);
+}
+
 /// The original HBM-round-tripping front, retained for `QWEN4_FRONTS_CHECK`.
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
@@ -1469,22 +1505,51 @@ pub async fn gdn_half(
     let mut qkv: Rows<Wide> = tensor(&qkv_b)?;
     let mut z: Rows<Half> = tensor(&z_b)?;
     let mut ab: Rows<Experts> = tensor(&ab_b)?;
+    let per_row = std::env::var_os("QWEN4_GDN_PER_ROW").is_some();
+    let t_check = !per_row && std::env::var_os("QWEN4_GDN_T_CHECK").is_some();
+    let split_check = !per_row && !t_check && std::env::var_os("QWEN4_GDN_SPLIT_CHECK").is_some();
+    let split = std::env::var_os("QWEN4_GDN_SPLIT").is_some();
+    let row_major = std::env::var_os("QWEN4_GDN_ROWMAJOR").is_some();
+    let transposed = !per_row && (t_check || (!split_check && !row_major));
+    // The split path's prep reads `ab` as a [Kh, Vg, row, Gab] panel; the others read it row-major.
+    let split_only = !per_row && split && !t_check && !split_check;
+    let panel_ab = split_check || (split && !per_row);
+    let abt_b = buffer(device, 128 * 256 * 2)?;
     let t = std::time::Instant::now();
-    launch(
-        gdn_front_rows,
-        (
-            &mut *device,
-            offsets,
-            parts.mixer,
-            parts.inputs,
-            &*input,
-            &mut gates,
-            (&mut qkv, &mut z, &mut ab),
-        ),
-    )
-    .await
-    .map_err(other)?;
-    if std::env::var_os("QWEN4_FRONTS_CHECK").is_some() {
+    if !split_only {
+        launch(
+            gdn_front_rows,
+            (
+                &mut *device,
+                offsets,
+                parts.mixer,
+                parts.inputs,
+                &*input,
+                &mut gates,
+                (&mut qkv, &mut z, &mut ab),
+            ),
+        )
+        .await
+        .map_err(other)?;
+    }
+    if panel_ab {
+        let mut abt: Panel<Experts, FrontKeptOutputs<Hidden, Experts>> = tensor(&abt_b)?;
+        launch(
+            gdn_front_rows_t,
+            (
+                &mut *device,
+                offsets,
+                parts.mixer,
+                parts.inputs,
+                &*input,
+                &mut gates,
+                (&mut qkv, &mut z, &mut abt),
+            ),
+        )
+        .await
+        .map_err(other)?;
+    }
+    if std::env::var_os("QWEN4_FRONTS_CHECK").is_some() && !split_only {
         let mut ref_gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
         let mut ref_qkv: Rows<Wide> = HbmTensor::alloc(device).map_err(other)?;
         let mut ref_z: Rows<Half> = HbmTensor::alloc(device).map_err(other)?;
@@ -1513,12 +1578,6 @@ pub async fn gdn_half(
     let mut work = Vec::new();
     let alias =
         |b: &HbmBuffer, r: usize, bytes: usize| b.alias(r * bytes..(r + 1) * bytes).map_err(other);
-    let per_row = std::env::var_os("QWEN4_GDN_PER_ROW").is_some();
-    let t_check = !per_row && std::env::var_os("QWEN4_GDN_T_CHECK").is_some();
-    let split_check = !per_row && !t_check && std::env::var_os("QWEN4_GDN_SPLIT_CHECK").is_some();
-    let split = std::env::var_os("QWEN4_GDN_SPLIT").is_some();
-    let row_major = std::env::var_os("QWEN4_GDN_ROWMAJOR").is_some();
-    let transposed = !per_row && (t_check || (!split_check && !row_major));
     if per_row {
         for r in 0..128 {
             seq.submit_token(
@@ -1531,7 +1590,8 @@ pub async fn gdn_half(
             )?;
         }
     } else if t_check {
-        gdn_t_check(device, parts, seq, &ext, &ab_b, &o_b, split).await?;
+        let ab_in = if split { &abt_b } else { &ab_b };
+        gdn_t_check(device, parts, seq, &ext, ab_in, &o_b, split).await?;
     } else if split_check {
         // Both paths from the same state: outputs and final state compared bit for bit.
         let before = seq.snapshot(device).await?;
@@ -1545,7 +1605,7 @@ pub async fn gdn_half(
         let after_ref = seq.snapshot(device).await?;
         seq.restore(device, &before).await?;
         let mut w2 = Vec::new();
-        seq.submit_rows_split(device, parts.conv, &ext, &ab_b, &o_b, &mut w2)?;
+        seq.submit_rows_split(device, parts.conv, &ext, &abt_b, &o_b, &mut w2)?;
         for w in w2 {
             w.await?;
         }
@@ -1574,9 +1634,9 @@ pub async fn gdn_half(
         );
     } else if split {
         if transposed {
-            seq.submit_rows_split_t(device, parts.conv, &ext, &ab_b, &o_b, &mut work)?;
+            seq.submit_rows_split_t(device, parts.conv, &ext, &abt_b, &o_b, &mut work)?;
         } else {
-            seq.submit_rows_split(device, parts.conv, &ext, &ab_b, &o_b, &mut work)?;
+            seq.submit_rows_split(device, parts.conv, &ext, &abt_b, &o_b, &mut work)?;
         }
     } else if transposed {
         seq.submit_rows_t(device, parts.conv, &ext, &ab_b, &o_b, &mut work)?;
