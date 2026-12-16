@@ -1508,7 +1508,7 @@ pub async fn gdn_half(
     let per_row = std::env::var_os("QWEN4_GDN_PER_ROW").is_some();
     let t_check = !per_row && std::env::var_os("QWEN4_GDN_T_CHECK").is_some();
     let split_check = !per_row && !t_check && std::env::var_os("QWEN4_GDN_SPLIT_CHECK").is_some();
-        // The split path (prep + recurrence) is the default; QWEN4_GDN_UNSPLIT=1 runs gdn_rows_t.
+    // The split path (prep + recurrence) is the default; QWEN4_GDN_UNSPLIT=1 runs gdn_rows_t.
     let split = std::env::var_os("QWEN4_GDN_UNSPLIT").is_none();
     let row_major = std::env::var_os("QWEN4_GDN_ROWMAJOR").is_some();
     let transposed = !per_row && (t_check || (!split_check && !row_major));
@@ -3074,6 +3074,99 @@ pub async fn ple_rows(
     .await
     .map_err(other)?;
     Ok((fetch(device, key).await?, fetch(device, value).await?))
+}
+
+/// [`ple_rows`] for every chunk of a batch at once (innergate 2026-12-16): the embeddings go up in one transfer,
+/// the projections are all submitted, then the chunks' stream rows, keys and values come down in one transfer.
+/// Returns, per chunk, (stream rows, keys, values); `rows` are consumed (their buffers are read).
+pub async fn ple_batch(
+    device: &mut Device,
+    key_w: &Dense<Hidden, Wide>,
+    value_w: &Dense<Hidden, super::qwen4_project::Square>,
+    embeddings: &[Vec<bf16>],
+    rows: Vec<StreamRows>,
+) -> io::Result<Vec<(Vec<bf16>, Vec<bf16>, Vec<bf16>)>> {
+    let n = embeddings.len();
+    let ebufs = (0..n)
+        .map(|_| buffer(device, Chunk::SIZE * Hidden::SIZE * 2))
+        .collect::<io::Result<Vec<_>>>()?;
+    {
+        let bytes: Vec<Vec<u8>> = embeddings
+            .iter()
+            .map(|e| e.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect())
+            .collect();
+        let mut slices = ebufs
+            .iter()
+            .map(|b| b.alias(..).map_err(other))
+            .collect::<io::Result<Vec<_>>>()?;
+        let pairs = bytes
+            .iter()
+            .zip(slices.iter_mut())
+            .map(|(b, s)| Ok((b.as_slice(), s.slice_mut(0, ..).map_err(other)?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        device.pdma.to_hbm(pairs).await.map_err(other)?;
+    }
+    let mut work = Vec::with_capacity(n);
+    let mut kbufs = Vec::with_capacity(n);
+    let mut vbufs = Vec::with_capacity(n);
+    for e_b in &ebufs {
+        let k_b = buffer(device, Chunk::SIZE * Wide::SIZE * 2)?;
+        let v_b = buffer(device, Chunk::SIZE * super::qwen4_project::Square::SIZE * 2)?;
+        let e: Rows<Hidden> = tensor(e_b)?;
+        let mut key: Rows<Wide> = tensor(&k_b)?;
+        let mut value: Rows<super::qwen4_project::Square> = tensor(&v_b)?;
+        work.push(super::qwen4_arena::pending(
+            launch(
+                ple_proj_rows,
+                (&mut *device, key_w, value_w, &e, &mut key, &mut value),
+            )
+            .submit(),
+        ));
+        kbufs.push(k_b);
+        vbufs.push(v_b);
+    }
+    let hbufs: Vec<HbmBuffer> = rows.into_iter().map(|r| r.into_buffer()).collect();
+    let reads: Vec<&HbmBuffer> = hbufs.iter().chain(&kbufs).chain(&vbufs).collect();
+    let mut got = super::qwen4_arena::finish(device, work, &reads)
+        .await?
+        .into_iter();
+    let hs: Vec<Vec<bf16>> = got.by_ref().take(n).collect();
+    let ks: Vec<Vec<bf16>> = got.by_ref().take(n).collect();
+    let vs: Vec<Vec<bf16>> = got.collect();
+    Ok(hs
+        .into_iter()
+        .zip(ks)
+        .zip(vs)
+        .map(|((h, k), v)| (h, k, v))
+        .collect())
+}
+
+/// Uploads each chunk's stream rows in one transfer.
+pub async fn upload_rows(
+    device: &mut Device,
+    chunks: Vec<Vec<bf16>>,
+) -> io::Result<Vec<StreamRows>> {
+    let bufs = chunks
+        .iter()
+        .map(|_| buffer(device, Lines::SIZE * Hidden::SIZE * 2))
+        .collect::<io::Result<Vec<_>>>()?;
+    {
+        let bytes: Vec<Vec<u8>> = chunks
+            .iter()
+            .map(|e| e.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect())
+            .collect();
+        let mut slices = bufs
+            .iter()
+            .map(|b| b.alias(..).map_err(other))
+            .collect::<io::Result<Vec<_>>>()?;
+        let pairs = bytes
+            .iter()
+            .zip(slices.iter_mut())
+            .map(|(b, s)| Ok((b.as_slice(), s.slice_mut(0, ..).map_err(other)?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        device.pdma.to_hbm(pairs).await.map_err(other)?;
+    }
+    bufs.iter().map(tensor).collect()
 }
 
 // ---- MoE experts v3: the chunk's rows quantized once a layer ----
