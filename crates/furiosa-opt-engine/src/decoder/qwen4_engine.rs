@@ -1692,7 +1692,10 @@ impl Qwen4 {
             ));
         }
         let start = slot.position;
-        let consts = pf::AttnConsts::with_biases(device, start, chunks).await?;
+        let mut consts = pf::AttnConsts::with_biases(device, start, chunks).await?;
+        if std::env::var_os("QWEN4_ANGLES_PER_LAYER").is_none() {
+            consts.add_angles(device, &self.rotary).await?;
+        }
         let scratch = pf::BatchScratch::new(device)?;
         let mut all_rows: Vec<pf::StreamRows> = Vec::with_capacity(chunks);
         for chunk in tokens.chunks(128) {

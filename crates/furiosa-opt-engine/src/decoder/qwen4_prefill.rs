@@ -1772,6 +1772,35 @@ pub struct AttnConsts {
     zeros_d: super::qwen4_chunk_attn::ZerosD,
     /// Causal biases by chunk start, uploaded once a pass and shared by every attention layer.
     biases: Vec<(usize, super::qwen4_chunk_attn::ChunkBias)>,
+    /// Rotary tables (q cos, q sin, k cos, k sin) by chunk start, the same for every attention layer.
+    angles: Vec<(usize, [HbmBuffer; 4])>,
+}
+
+/// The rotary tables of the 128 rows from `start`, as `attn_half` lays them out: per row, every
+/// head's 32 cos (or sin) values, FP32 rounded through BF16.
+fn chunk_angles(start: usize, rotary: &[f32]) -> [Vec<u8>; 4] {
+    let floats =
+        |v: &mut dyn Iterator<Item = f32>| v.flat_map(f32::to_le_bytes).collect::<Vec<u8>>();
+    let (mut q_cos, mut q_sin, mut k_cos, mut k_sin) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for r in 0..128 {
+        let position = start + r;
+        let (cos, sin): (Vec<f32>, Vec<f32>) = (0..32)
+            .map(|i| {
+                let angle = position as f32 * rotary[i];
+                (round(angle.cos()), round(angle.sin()))
+            })
+            .unzip();
+        for (out, table, heads) in [
+            (&mut q_cos, &cos, 16),
+            (&mut q_sin, &sin, 16),
+            (&mut k_cos, &cos, 2),
+            (&mut k_sin, &sin, 2),
+        ] {
+            out.extend(floats(&mut (0..heads).flat_map(|_| table.iter().copied())));
+        }
+    }
+    [q_cos, q_sin, k_cos, k_sin]
 }
 
 /// The causal bias of the 128 rows from `start`: 0 up to each row's own position, -1e30 after.
@@ -1797,7 +1826,40 @@ impl AttnConsts {
             zeros: upload_f32(device, vec![0f32; super::qwen4_attn::POSITIONS]).await?,
             zeros_d: upload_f32(device, vec![0f32; 256]).await?,
             biases: Vec::new(),
+            angles: Vec::new(),
         })
+    }
+
+    /// Also the rotary tables of every chunk with a bias, in one transfer.
+    pub async fn add_angles(&mut self, device: &mut Device, rotary: &[f32]) -> io::Result<()> {
+        let starts: Vec<usize> = self.biases.iter().map(|(at, _)| *at).collect();
+        let tables: Vec<[Vec<u8>; 4]> = starts.iter().map(|&at| chunk_angles(at, rotary)).collect();
+        let mut bufs = Vec::with_capacity(starts.len());
+        for t in &tables {
+            bufs.push([
+                buffer(device, t[0].len())?,
+                buffer(device, t[1].len())?,
+                buffer(device, t[2].len())?,
+                buffer(device, t[3].len())?,
+            ]);
+        }
+        {
+            let mut slices = Vec::new();
+            for b in &bufs {
+                for x in b {
+                    slices.push(x.alias(..).map_err(other)?);
+                }
+            }
+            let pairs = tables
+                .iter()
+                .flat_map(|t| t.iter())
+                .zip(slices.iter_mut())
+                .map(|(b, s)| Ok((b.as_slice(), s.slice_mut(0, ..).map_err(other)?)))
+                .collect::<io::Result<Vec<_>>>()?;
+            device.pdma.to_hbm(pairs).await.map_err(other)?;
+        }
+        self.angles = starts.into_iter().zip(bufs).collect();
+        Ok(())
     }
 
     /// Also the biases of `chunks` chunks from `start`.
@@ -1886,13 +1948,26 @@ pub async fn attn_half(
             8
         },
     )?;
-    let (q_cos_b, q_sin_b, k_cos_b, k_sin_b) = (
-        buffer(device, 128 * Q_ANGLES)?,
-        buffer(device, 128 * Q_ANGLES)?,
-        buffer(device, 128 * K_ANGLES)?,
-        buffer(device, 128 * K_ANGLES)?,
-    );
-    {
+    let cached_angles = if per_row {
+        None
+    } else {
+        consts.and_then(|c| c.angles.iter().find(|(at, _)| *at == start).map(|(_, b)| b))
+    };
+    let (q_cos_b, q_sin_b, k_cos_b, k_sin_b) = match cached_angles {
+        Some([a, b, c, d]) => (
+            a.alias(..).map_err(other)?,
+            b.alias(..).map_err(other)?,
+            c.alias(..).map_err(other)?,
+            d.alias(..).map_err(other)?,
+        ),
+        None => (
+            buffer(device, 128 * Q_ANGLES)?,
+            buffer(device, 128 * Q_ANGLES)?,
+            buffer(device, 128 * K_ANGLES)?,
+            buffer(device, 128 * K_ANGLES)?,
+        ),
+    };
+    if cached_angles.is_none() {
         let floats =
             |v: &mut dyn Iterator<Item = f32>| v.flat_map(f32::to_le_bytes).collect::<Vec<u8>>();
         let mut staged = vec![
