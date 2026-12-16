@@ -255,7 +255,8 @@ fn stream_gates(device: &mut Device, key: &Line, query: &Line) -> Scalar {
         );
         drop(kv);
     }
-    let g: Scalar = device
+        // The host rounds the dot product to BF16 before the division: g = bf16(bf16(dot) / sqrt(2048)).
+    let dot: Scalar = device
         .main
         .begin(product.view())
         .fetch::<m![Hidden / 8], m![Hidden % 8]>()
@@ -265,6 +266,20 @@ fn stream_gates(device: &mut Device, key: &Line, query: &Line) -> Scalar {
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_narrow_split::<m![Hidden / 4], m![Hidden % 4]>()
         .vector_intra_slice_reduce::<Hidden, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+        .vector_widen_pad::<One>()
+        .vector_final()
+        .cast::<bf16, m![1 # 16]>()
+        .commit_trim::<One>()
+        .commit();
+    let g: Scalar = device
+        .main
+        .begin(dot.view())
+        .fetch::<m![1], One>()
+        .fetch_cast::<f32>()
+        .collect::<m![1], One>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
         .vector_fp_div(45.254_834f32)
         .vector_widen_pad::<One>()
         .vector_final()
