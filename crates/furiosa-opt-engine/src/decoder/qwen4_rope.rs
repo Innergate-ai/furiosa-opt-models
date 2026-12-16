@@ -25,12 +25,10 @@ type Chip = m![1];
 type Cl = m![1 # 2];
 type Slices<H> = m![H # 256];
 type Heads<D, H> = DmTensor<D, Chip, Cl, Slices<H>, m![Hd]>;
-type HeadView<'a, D, H> = DmTensorView<'a, D, Chip, Cl, Slices<H>, m![Hd]>;
 type Chunk<D, H> = DmTensor<D, Chip, Cl, Slices<H>, m![Hd % 32]>;
 type PerHead<H> = DmTensor<f32, Chip, Cl, Slices<H>, m![1 # 8]>;
 type GroupHeads<D, H> = DmTensor<D, Chip, Cl, Slices<H>, m![Group, Hd]>;
 type GroupAngles<H> = DmTensor<f32, Chip, Cl, Slices<H>, m![Group, Rot]>;
-type AngleView<'a, H> = DmTensorView<'a, f32, Chip, Cl, Slices<H>, m![Rot]>;
 
 /// The query projection's rows: per head 256 query values, then 256 gate values.
 pub type QRows = HbmTensor<bf16, Chip, m![Qh, Qg, Hd]>;
@@ -52,9 +50,9 @@ pub type AngleRows<H> = HbmTensor<f32, Chip, m![Rows, H, Rot]>;
 const EPS: f32 = 1e-6;
 
 /// `bf16(x / sqrt(mean(x^2) + eps) * w1)` of each head.
-fn norm<H: AxisName>(
+fn norm<H: AxisName, E: M>(
     device: &mut Device,
-    x: HeadView<'_, bf16, H>,
+    x: DmTensorView<'_, bf16, Chip, Cl, Slices<H>, E>,
     w1: &NormRows<H>,
 ) -> Heads<bf16, H> {
     let squares: PerHead<H> = device
@@ -146,18 +144,18 @@ fn norm<H: AxisName>(
 }
 
 /// An angle table of each head's slice in VRF, as the rotary tiles' operand.
-fn angles_view<H: AxisName>(
+fn angles_view<H: AxisName, E: M>(
     device: &mut Device,
-    table: AngleView<'_, H>,
+    table: DmTensorView<'_, f32, Chip, Cl, Slices<H>, E>,
 ) -> VrfTensor<f32, Chip, Cl, Slices<H>, m![Hd % 32]> {
-    // SAFETY: a row of 32 angles is the 32 values of a rotary tile, in order.
-    let table: DmTensorView<'_, f32, Chip, Cl, Slices<H>, m![Hd % 32]> = unsafe { table.reshape() };
-    device
+    let table: VrfTensor<f32, Chip, Cl, Slices<H>, m![Rot]> = device
         .sub
         .begin(table)
-        .fetch::<m![Hd % 32 / 8], m![Hd % 8]>()
-        .collect::<m![Hd % 32 / 8], m![Hd % 8]>()
-        .to_vrf()
+        .fetch::<m![Rot / 8], m![Rot % 8]>()
+        .collect::<m![Rot / 8], m![Rot % 8]>()
+        .to_vrf();
+    // SAFETY: both element mappings describe the same 32-angle register.
+    unsafe { table.reshape() }
 }
 
 fn angles<H: AxisName>(
@@ -261,12 +259,12 @@ fn norm_rotate<H: AxisName>(
     rotate(device, h, cos, sin)
 }
 
-fn norm_rotate_views<H: AxisName>(
+fn norm_rotate_views<H: AxisName, E: M, A: M>(
     device: &mut Device,
-    x: HeadView<'_, bf16, H>,
+    x: DmTensorView<'_, bf16, Chip, Cl, Slices<H>, E>,
     w1: &NormRows<H>,
-    cos: AngleView<'_, H>,
-    sin: AngleView<'_, H>,
+    cos: DmTensorView<'_, f32, Chip, Cl, Slices<H>, A>,
+    sin: DmTensorView<'_, f32, Chip, Cl, Slices<H>, A>,
 ) -> Heads<bf16, H> {
     let h = norm(device, x, w1);
     let (cos, sin) = (angles_view(device, cos), angles_view(device, sin));
@@ -352,23 +350,18 @@ fn load_angle_group<H: AxisName>(
     unsafe { dm.reshape() }
 }
 
-fn group_row<D: Scalar, H: AxisName>(rows: &GroupHeads<D, H>, row: usize) -> HeadView<'_, D, H> {
-    // SAFETY: the selected group's row is one complete row of heads.
-    unsafe {
-        rows.view()
-            .tile::<m![Group], 1, m![Group = 1 # Group, Hd]>(row)
-            .reshape()
-    }
+fn group_row<D: Scalar, H: AxisName>(
+    rows: &GroupHeads<D, H>,
+    row: usize,
+) -> DmTensorView<'_, D, Chip, Cl, Slices<H>, m![1 # Group, Hd]> {
+    rows.view().tile::<m![Group], 1, m![1 # Group, Hd]>(row)
 }
 
-fn group_angle<H: AxisName>(angles: &GroupAngles<H>, row: usize) -> AngleView<'_, H> {
-    // SAFETY: the selected group's row is one angle table for every head.
-    unsafe {
-        angles
-            .view()
-            .tile::<m![Group], 1, m![Group = 1 # Group, Rot]>(row)
-            .reshape()
-    }
+fn group_angle<H: AxisName>(
+    angles: &GroupAngles<H>,
+    row: usize,
+) -> DmTensorView<'_, f32, Chip, Cl, Slices<H>, m![1 # Group, Rot]> {
+    angles.view().tile::<m![Group], 1, m![1 # Group, Rot]>(row)
 }
 
 /// The attention prologue of 128 rows in one launch, in eight-row DMA groups. Every row uses the
