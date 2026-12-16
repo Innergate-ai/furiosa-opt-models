@@ -2026,24 +2026,26 @@ pub async fn attn_half(
         let mut query: super::qwen4_rope::QueryChunk = tensor(&queries_b)?;
         let (key, mut value) = cache.cache_chunk(index, start)?;
         let mut key: super::qwen4_rope::KChunk = tensor(&key.into_buffer())?;
+        let args = (
+            &mut *device,
+            &q,
+            &k,
+            &v,
+            parts.q_norm,
+            parts.k_norm,
+            (&q_cos, &q_sin),
+            (&k_cos, &k_sin),
+            &mut query,
+            &mut key,
+            &mut value,
+        );
+        // Rows on slices by default; QWEN4_PROLOGUE_GROUPS=1 keeps the row-at-a-time kernel.
         work.push(super::qwen4_arena::pending(
-            launch(
-                super::qwen4_rope::prologue_rows,
-                (
-                    &mut *device,
-                    &q,
-                    &k,
-                    &v,
-                    parts.q_norm,
-                    parts.k_norm,
-                    (&q_cos, &q_sin),
-                    (&k_cos, &k_sin),
-                    &mut query,
-                    &mut key,
-                    &mut value,
-                ),
-            )
-            .submit(),
+            if std::env::var_os("QWEN4_PROLOGUE_GROUPS").is_some() {
+                launch(super::qwen4_rope::prologue_rows, args).submit()
+            } else {
+                launch(super::qwen4_rope::prologue_rows2, args).submit()
+            },
         ));
     }
     if prologue_check {
