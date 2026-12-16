@@ -3691,8 +3691,17 @@ pub async fn moe_half_batch(
             }
         }
     }
-    for logits in logits_tensors {
-        logits_all.extend(fetch(device, logits).await?);
+        if std::env::var_os("QWEN4_LOGITS_PER_CHUNK").is_some() {
+        for logits in logits_tensors {
+            logits_all.extend(fetch(device, logits).await?);
+        }
+    } else {
+        // All chunks' router logits in one transfer (row-major BF16, as `fetch` reads them).
+        let bufs: Vec<HbmBuffer> = logits_tensors.into_iter().map(|l| l.into_buffer()).collect();
+        let reads: Vec<&HbmBuffer> = bufs.iter().collect();
+                for part in super::qwen4_arena::finish(device, Vec::new(), &reads).await? {
+            logits_all.extend_from_slice(&part[..Chunk::SIZE * Experts::SIZE]);
+        }
     }
     let front = ms(t0);
     let t1 = std::time::Instant::now();
