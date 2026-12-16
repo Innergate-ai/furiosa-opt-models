@@ -1639,7 +1639,7 @@ impl Qwen4 {
                     out: p.from_half(&format!("{l}.out_proj"))?,
                 };
                 let seq = &mut slot.deltas[layer - layer / 4];
-                pf::gdn_half(device, &parts, seq, &offsets, &mut rows).await?;
+                pf::gdn_half(device, &parts, seq, &offsets, &mut rows, None).await?;
                 profile::record("prefill.gdn", t);
             }
             let t = Instant::now();
@@ -1956,6 +1956,12 @@ impl Qwen4 {
             let (_, offset, down, up, inject) = self.hyper.parts(&mixer)?;
             let inject = inject.ok_or_else(|| io::Error::other("no inject"))?;
             let offsets = self.prefill_offsets(device, &mixer, offset).await?;
+            // GDN chunks queue behind each other and are awaited once after the last (QWEN4_GDN_WAIT_CHUNK=1:
+            // one wait a chunk).
+            let mut defer: Option<Vec<qwen4_arena::Pending>> =
+                std::env::var_os("QWEN4_GDN_WAIT_CHUNK")
+                    .is_none()
+                    .then(Vec::new);
             for (c, rows) in all_rows.iter_mut().enumerate() {
                 if is_attention(layer) {
                     let a = format!("{at}.self_attn");
@@ -2001,9 +2007,12 @@ impl Qwen4 {
                         out: p.from_half(&format!("{l}.out_proj"))?,
                     };
                     let seq = &mut slot.deltas[layer - layer / 4];
-                    pf::gdn_half(device, &parts, seq, &offsets, rows).await?;
+                    pf::gdn_half(device, &parts, seq, &offsets, rows, defer.as_mut()).await?;
                     profile::record("prefill.gdn", t);
                 }
+            }
+            for w in defer.take().unwrap_or_default() {
+                w.await?;
             }
             let t = Instant::now();
             let mixer = format!("{at}.mlp_hyper_connection");

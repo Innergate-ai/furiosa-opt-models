@@ -1514,17 +1514,20 @@ pub async fn gdn_half_rows(
 ) -> io::Result<Vec<bf16>> {
     let offsets = row_offsets(device, parts.offset).await?;
     let mut input: StreamRows = upload::<m![Lines, Hidden]>(device, h).await?;
-    gdn_half(device, parts, seq, &offsets, &mut input).await?;
+    gdn_half(device, parts, seq, &offsets, &mut input, None).await?;
     fetch(device, input).await
 }
 
 /// `gdn_half_rows` with the streams in place on the device.
+/// With `defer`, the default path's submitted work goes there instead of being awaited (the caller awaits it
+/// before reading anything on the host; buffers live as long as the pending work).
 pub async fn gdn_half(
     device: &mut Device,
     parts: &GdnParts<'_>,
     seq: &mut GdnSequence,
     offsets: &Rows<Wide>,
     input: &mut StreamRows,
+    defer: Option<&mut Vec<super::qwen4_arena::Pending>>,
 ) -> io::Result<()> {
     let t0 = std::time::Instant::now();
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
@@ -1710,8 +1713,12 @@ pub async fn gdn_half(
         );
         if chained {
             chain.push(super::qwen4_arena::pending(back.submit()));
-            for w in std::mem::take(&mut chain) {
-                w.await?;
+            if let Some(defer) = defer {
+                defer.append(&mut chain);
+            } else {
+                for w in std::mem::take(&mut chain) {
+                    w.await?;
+                }
             }
         } else {
             back.await.map_err(other)?;
