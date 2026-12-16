@@ -801,6 +801,41 @@ fn round(v: f32) -> f32 {
 
 /// fom's routing of one row's BF16 logits: the top 8 (ties to the lower expert) and their
 /// probabilities renormalized over the 8.
+/// [`route_row`] without allocation or a full sort: the 8 largest logits (ties to the lower expert), in the
+/// order the sort gives, and the same softmax sums in the same order.
+pub fn route_row_top8(logits: &[bf16]) -> ([usize; 8], [f32; 8]) {
+    let mut top = [(f32::NEG_INFINITY, usize::MAX); 8];
+    let mut filled = 0;
+    for (i, v) in logits.iter().enumerate() {
+        let x = v.to_f32();
+        // Insert if (x, i) ranks above the last kept: larger value, or equal and lower index (never, as i grows).
+        if filled < 8 || x > top[7].0 {
+            let mut at = filled.min(7);
+            while at > 0 && x > top[at - 1].0 {
+                at -= 1;
+            }
+            let end = filled.min(7);
+            let mut j = end;
+            while j > at {
+                top[j] = top[j - 1];
+                j -= 1;
+            }
+            top[at] = (x, i);
+            filled = (filled + 1).min(8);
+        }
+    }
+    let max = top[0].0;
+    let total: f32 = logits.iter().map(|v| (v.to_f32() - max).exp()).sum();
+    let mut picks = [0; 8];
+    let mut p = [0f32; 8];
+    for k in 0..8 {
+        picks[k] = top[k].1;
+        p[k] = (top[k].0 - max).exp() / total;
+    }
+    let s: f32 = p.iter().sum();
+    (picks, p.map(|v| v / s))
+}
+
 pub fn route_row(logits: &[bf16]) -> ([usize; 8], [f32; 8]) {
     let l: Vec<f32> = logits.iter().map(|v| v.to_f32()).collect();
     let mut order: Vec<usize> = (0..l.len()).collect();
@@ -3719,6 +3754,18 @@ pub async fn moe_half_batch(
     let chunk_size = (total_rows + n_threads - 1) / n_threads;
     let mut routes: Vec<([usize; 8], [f32; 8])> = Vec::with_capacity(total_rows);
     let logits_all_ref = &logits_all;
+    let sorted_routes = std::env::var_os("QWEN4_ROUTE_SORT").is_some();
+    if std::env::var_os("QWEN4_ROUTE_CHECK").is_some() {
+        let differ = (0..total_rows)
+            .filter(|&g| {
+                let row = &logits_all[g * 256..(g + 1) * 256];
+                let (a, wa) = route_row(row);
+                let (b, wb) = route_row_top8(row);
+                a != b || wa.iter().zip(&wb).any(|(x, y)| x.to_bits() != y.to_bits())
+            })
+            .count();
+        eprintln!("qwen4 route check: {differ} of {total_rows} rows differ");
+    }
     std::thread::scope(|s| {
         let mut handles = Vec::new();
         for t in 0..n_threads {
@@ -3730,7 +3777,12 @@ pub async fn moe_half_batch(
             handles.push(s.spawn(move || {
                 let mut local = Vec::with_capacity(end - start);
                 for g in start..end {
-                    local.push(route_row(&logits_all_ref[g * 256..(g + 1) * 256]));
+                    let row = &logits_all_ref[g * 256..(g + 1) * 256];
+                    local.push(if sorted_routes {
+                        route_row(row)
+                    } else {
+                        route_row_top8(row)
+                    });
                 }
                 local
             }));
