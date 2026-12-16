@@ -252,12 +252,10 @@ fn project_landed_into<I: AxisName, O: AxisName, LE: M, E: M>(
     contract_landed_into(device, &slab, landed, output);
 }
 
-fn project_panel_into<I: AxisName, O: AxisName, H: AxisName, E: M>(
+fn land_panel<I: AxisName, O: AxisName, H: AxisName>(
     device: &mut Device,
-    weight: &Dense<I, O>,
     input: &Panel<I, H>,
-    output: &mut HbmTensor<bf16, Chip, E>,
-) {
+) -> FIn<I, O, H> {
     let mut landed: FIn<I, O, H> = DmTensor::new();
     // SAFETY: the front has exactly one panel and one 128-row block.
     let blocked: HbmTensorView<
@@ -269,6 +267,16 @@ fn project_panel_into<I: AxisName, O: AxisName, H: AxisName, E: M>(
     blocked
         .tile::<m![1], 1, m![I / ({ Symbol<H> }), 1 = 1 # 1, Chunk, I % ({ Symbol<H> })]>(0)
         .to_dm_view(&mut device.tdma, landed.view_mut());
+    landed
+}
+
+fn project_panel_into<I: AxisName, O: AxisName, H: AxisName, E: M>(
+    device: &mut Device,
+    weight: &Dense<I, O>,
+    input: &Panel<I, H>,
+    output: &mut HbmTensor<bf16, Chip, E>,
+) {
+    let landed = land_panel(device, input);
     project_landed_into(device, weight, &landed, output);
 }
 
@@ -1234,6 +1242,37 @@ pub fn gdn_front_rows(
 ) {
     let (down, up, inject) = mixer;
     let normed = hc_norm_rows(device, offsets, input);
+    let (low, injected) = project_two_rows(device, (down, inject), &normed);
+    let low = Silu.forward(device, &low);
+    let weights = project_panel_rows(device, up, &low);
+    let mixed = mix_tail_rows(device, &weights, &normed);
+    let mixed_panel: Panel<Hidden, Rank> = rows_panel(device, &mixed);
+    let g = Sigmoid.forward(device, &injected);
+    store_panel_rows(device, &g, gates.view_mut());
+    project_panel_into(device, wqkv, &mixed_panel, qkv);
+    project_panel_into(device, wz, &mixed_panel, z);
+    let o = project_panel(device, wab, &mixed_panel);
+    store_panel_rows(device, &o, ab.view_mut());
+}
+
+/// The original HBM-round-tripping front, retained for `QWEN4_FRONTS_CHECK`.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_front_rows_ref(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wqkv, wz, wab): (
+        &Dense<Hidden, Wide>,
+        &Dense<Hidden, Half>,
+        &Dense<Hidden, Experts>,
+    ),
+    input: &StreamRows,
+    gates: &mut Rows<Gates>,
+    (qkv, z, ab): (&mut Rows<Wide>, &mut Rows<Half>, &mut Rows<Experts>),
+) {
+    let (down, up, inject) = mixer;
+    let normed = hc_norm_rows(device, offsets, input);
     let x = hc_mix_rows_tail(device, down, up, &normed);
     let g = hc_gates_rows(device, inject, &normed);
     g.view().to_hbm_view(&mut device.tdma, gates.view_mut());
@@ -1373,6 +1412,27 @@ async fn read_buffer(device: &mut Device, buffer: &HbmBuffer) -> io::Result<Vec<
         .to_vec())
 }
 
+async fn fronts_check<W: AxisName>(
+    device: &mut Device,
+    kernel: &str,
+    output: &str,
+    got: &Rows<W>,
+    want: Rows<W>,
+) -> io::Result<()> {
+    let got = fetch::<m![Chunk, W]>(device, unsafe { got.view().alias() }).await?;
+    let want = fetch(device, want).await?;
+    let differ = got
+        .iter()
+        .zip(&want)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    eprintln!(
+        "qwen4 fronts check: {kernel} {output}: {differ} of {} differ",
+        want.len()
+    );
+    Ok(())
+}
+
 /// A GDN layer's mixer half over a chunk of 128 rows (innergate v0): the chunk front and back,
 /// and between them the recurrence a row a launch (`GdnSequence::submit_token` on row aliases).
 pub async fn gdn_half_rows(
@@ -1424,6 +1484,30 @@ pub async fn gdn_half(
     )
     .await
     .map_err(other)?;
+    if std::env::var_os("QWEN4_FRONTS_CHECK").is_some() {
+        let mut ref_gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
+        let mut ref_qkv: Rows<Wide> = HbmTensor::alloc(device).map_err(other)?;
+        let mut ref_z: Rows<Half> = HbmTensor::alloc(device).map_err(other)?;
+        let mut ref_ab: Rows<Experts> = HbmTensor::alloc(device).map_err(other)?;
+        launch(
+            gdn_front_rows_ref,
+            (
+                &mut *device,
+                offsets,
+                parts.mixer,
+                parts.inputs,
+                &*input,
+                &mut ref_gates,
+                (&mut ref_qkv, &mut ref_z, &mut ref_ab),
+            ),
+        )
+        .await
+        .map_err(other)?;
+        fronts_check(device, "gdn_front_rows", "gates", &gates, ref_gates).await?;
+        fronts_check(device, "gdn_front_rows", "qkv", &qkv, ref_qkv).await?;
+        fronts_check(device, "gdn_front_rows", "z", &z, ref_z).await?;
+        fronts_check(device, "gdn_front_rows", "ab", &ab, ref_ab).await?;
+    }
     let front = ms(t);
     let t = std::time::Instant::now();
     let mut work = Vec::new();
@@ -1550,6 +1634,37 @@ pub async fn gdn_half(
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
 pub fn attn_front_rows(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wq, wk, wv): (
+        &Dense<Hidden, Wide>,
+        &Dense<Hidden, Narrow>,
+        &Dense<Hidden, Narrow>,
+    ),
+    input: &StreamRows,
+    gates: &mut Rows<Gates>,
+    (q, k, v): (&mut Rows<Wide>, &mut Rows<Narrow>, &mut Rows<Narrow>),
+) {
+    let (down, up, inject) = mixer;
+    let normed = hc_norm_rows(device, offsets, input);
+    let (low, injected) = project_two_rows(device, (down, inject), &normed);
+    let low = Silu.forward(device, &low);
+    let weights = project_panel_rows(device, up, &low);
+    let mixed = mix_tail_rows(device, &weights, &normed);
+    let mixed_panel: Panel<Hidden, Rank> = rows_panel(device, &mixed);
+    let g = Sigmoid.forward(device, &injected);
+    store_panel_rows(device, &g, gates.view_mut());
+    project_panel_into(device, wq, &mixed_panel, q);
+    let kv = project_pair(device, (wk, wv), &mixed_panel);
+    store_panel_rows(device, &panel_first(&kv), k.view_mut());
+    store_panel_rows(device, &panel_second(&kv), v.view_mut());
+}
+
+/// The original HBM-round-tripping front, retained for `QWEN4_FRONTS_CHECK`.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_front_rows_ref(
     device: &mut Device,
     offsets: &Rows<Wide>,
     mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
@@ -1790,6 +1905,30 @@ pub async fn attn_half(
     )
     .await
     .map_err(other)?;
+    if std::env::var_os("QWEN4_FRONTS_CHECK").is_some() {
+        let mut ref_gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
+        let mut ref_q: Rows<Wide> = HbmTensor::alloc(device).map_err(other)?;
+        let mut ref_k: Rows<Narrow> = HbmTensor::alloc(device).map_err(other)?;
+        let mut ref_v: Rows<Narrow> = HbmTensor::alloc(device).map_err(other)?;
+        launch(
+            attn_front_rows_ref,
+            (
+                &mut *device,
+                offsets,
+                parts.mixer,
+                parts.inputs,
+                &*input,
+                &mut ref_gates,
+                (&mut ref_q, &mut ref_k, &mut ref_v),
+            ),
+        )
+        .await
+        .map_err(other)?;
+        fronts_check(device, "attn_front_rows", "gates", &gates, ref_gates).await?;
+        fronts_check(device, "attn_front_rows", "q", &q, ref_q).await?;
+        fronts_check(device, "attn_front_rows", "k", &k, ref_k).await?;
+        fronts_check(device, "attn_front_rows", "v", &v, ref_v).await?;
+    }
     let front = ms(t);
     let t = std::time::Instant::now();
     let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
