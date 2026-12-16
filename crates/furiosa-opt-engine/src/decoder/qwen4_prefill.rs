@@ -1516,6 +1516,10 @@ pub async fn gdn_half(
     let split_only = !per_row && split && !t_check && !split_check;
     let panel_ab = split_check || (split && !per_row);
     let abt_b = buffer(device, 128 * 256 * 2)?;
+    // The default path submits front, recurrence and back in order and waits once (the device runs one
+    // queue in order); QWEN4_GDN_AWAIT_EACH=1 waits after each stage, as before.
+    let chained = split_only && transposed && std::env::var_os("QWEN4_GDN_AWAIT_EACH").is_none();
+    let mut chain: Vec<super::qwen4_arena::Pending> = Vec::new();
     let t = std::time::Instant::now();
     if !split_only {
         launch(
@@ -1535,7 +1539,7 @@ pub async fn gdn_half(
     }
     if panel_ab {
         let mut abt: Panel<Experts, FrontKeptOutputs<Hidden, Experts>> = tensor(&abt_b)?;
-        launch(
+        let front = launch(
             gdn_front_rows_t,
             (
                 &mut *device,
@@ -1546,9 +1550,12 @@ pub async fn gdn_half(
                 &mut gates,
                 (&mut qkv, &mut z, &mut abt),
             ),
-        )
-        .await
-        .map_err(other)?;
+        );
+        if chained {
+            chain.push(super::qwen4_arena::pending(front.submit()));
+        } else {
+            front.await.map_err(other)?;
+        }
     }
     if std::env::var_os("QWEN4_FRONTS_CHECK").is_some() && !split_only {
         let mut ref_gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
@@ -1644,14 +1651,18 @@ pub async fn gdn_half(
     } else {
         seq.submit_rows(device, parts.conv, &ext, &ab_b, &o_b, &mut work)?;
     }
-    for w in work {
-        w.await?;
+    if chained {
+        chain.extend(work);
+    } else {
+        for w in work {
+            w.await?;
+        }
     }
     let recur = ms(t);
     let t = std::time::Instant::now();
     if transposed {
         let o: OutputChunkT = tensor(&o_b)?;
-        launch(
+        let back = launch(
             gdn_back_rows_t,
             (
                 &mut *device,
@@ -1661,9 +1672,15 @@ pub async fn gdn_half(
                 &gates,
                 &mut *input,
             ),
-        )
-        .await
-        .map_err(other)?;
+        );
+        if chained {
+            chain.push(super::qwen4_arena::pending(back.submit()));
+            for w in std::mem::take(&mut chain) {
+                w.await?;
+            }
+        } else {
+            back.await.map_err(other)?;
+        }
     } else {
         let o: Rows<Half> = tensor(&o_b)?;
         launch(
