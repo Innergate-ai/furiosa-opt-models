@@ -1508,7 +1508,8 @@ pub async fn gdn_half(
     let per_row = std::env::var_os("QWEN4_GDN_PER_ROW").is_some();
     let t_check = !per_row && std::env::var_os("QWEN4_GDN_T_CHECK").is_some();
     let split_check = !per_row && !t_check && std::env::var_os("QWEN4_GDN_SPLIT_CHECK").is_some();
-    let split = std::env::var_os("QWEN4_GDN_SPLIT").is_some();
+        // The split path (prep + recurrence) is the default; QWEN4_GDN_UNSPLIT=1 runs gdn_rows_t.
+    let split = std::env::var_os("QWEN4_GDN_UNSPLIT").is_none();
     let row_major = std::env::var_os("QWEN4_GDN_ROWMAJOR").is_some();
     let transposed = !per_row && (t_check || (!split_check && !row_major));
     // The split path's prep reads `ab` as a [Kh, Vg, row, Gab] panel; the others read it row-major.
