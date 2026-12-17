@@ -22,6 +22,7 @@ mod batch;
 mod cache;
 pub mod qwen4_arena;
 pub mod qwen4_attn;
+pub mod qwen4_kvattn_decode;
 pub mod qwen4_kvpool;
 pub mod qwen4_kvcommit;
 pub mod qwen4_bank;
