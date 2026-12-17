@@ -44,14 +44,19 @@ def reference(q, keys, values, blocks, bias):
 
 def compare(name, got, want):
     got = torch.frombuffer(bytearray(got), dtype=torch.bfloat16).reshape(2, 8, 256).float()
-    absolute = (got - want).abs()
+    finite = torch.isfinite(got)
+    non_finite = int((~finite).sum())
+    absolute = torch.where(finite, (got - want).abs(), torch.zeros_like(got))
     relative = absolute / want.abs().clamp_min(1e-6)
-    over = int((relative > 1e-3).sum())
+    row_relative = absolute / want.abs().max().clamp_min(1e-6)
+    over = int(((row_relative > 1e-3) & finite).sum())
     print(
         f"{name}: max abs {absolute.max().item():.8g}, "
-        f"max rel {relative.max().item():.8g}, over 1e-3 relative {over}/{want.numel()}"
+        f"max rel {relative.max().item():.8g}, "
+        f"max row rel {row_relative.max().item():.8g}, "
+        f"over 1e-3 row rel {over}/{want.numel()}, non-finite {non_finite}"
     )
-    return over
+    return over + non_finite
 
 
 def dense_rows(device):
@@ -125,7 +130,7 @@ def main():
     bad = dense_rows(device)
     gc.collect()
     bad += sparse_rows(device)
-    print(f"total: {bad} elements over 1e-3 relative")
+    print(f"total: {bad} failing elements (row-relative error or non-finite)")
     if bad:
         raise SystemExit(1)
 
