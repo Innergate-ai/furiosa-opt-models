@@ -20,6 +20,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<GatedDelta>()?;
     module.add_class::<FullAttention>()?;
     module.add_class::<KvPool>()?;
+    module.add_class::<IndexScores>()?;
     module.add_class::<KvAttention>()?;
     module.add_class::<KvDecodeAttention>()?;
     module.add_function(pyo3::wrap_pyfunction!(bench_transfers, module)?)?;
@@ -528,6 +529,65 @@ impl KvPool {
             runtime.block_on(inner.read_back(device, layer, slot, from, to))
         })?;
         Ok((float_bytes(py, &keys), float_bytes(py, &values)))
+    }
+}
+
+/// Qwen4 QSA indexer scores over 1,024-block tiles of one layer's BF16 block-key pool.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine.qwen4_moe")]
+pub(super) struct IndexScores {
+    inner: std::sync::Mutex<engine::decoder::qwen4_index_score::IndexScores>,
+    context: Shared,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl IndexScores {
+    /// Allocates a block-key pool of `pages` 1 KiB pages on `device`.
+    #[new]
+    fn new(py: Python<'_>, device: &Device, pages: usize) -> Result<Self, Error> {
+        let context = device.0.clone();
+        let inner = py.detach(|| {
+            let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            runtime.block_on(engine::decoder::qwen4_index_score::IndexScores::new(
+                device, pages,
+            ))
+        })?;
+        Ok(Self {
+            inner: std::sync::Mutex::new(inner),
+            context,
+        })
+    }
+
+    /// Replaces the complete raw BF16 pool in `[pages, 4, 128]` order.
+    fn upload(&self, py: Python<'_>, block_keys: &Bound<'_, PyBytes>) -> Result<(), Error> {
+        let block_keys = block_keys.as_bytes().to_vec();
+        py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.block_on(inner.upload(device, &block_keys))
+        })?;
+        Ok(())
+    }
+
+    /// Scores one tile for `q` FP32 bytes `[R, 4, 128]`, R 1 or 128, at 256 I32 page byte offsets;
+    /// returns FP32 `[R, 1024]` bytes.
+    fn run<'py>(
+        &self,
+        py: Python<'py>,
+        q: &Bound<'_, PyBytes>,
+        page_offsets: Vec<i32>,
+    ) -> Result<Bound<'py, PyBytes>, Error> {
+        let q = floats(q.as_bytes())?;
+        let out = py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.block_on(inner.run(device, q, page_offsets))
+        })?;
+        Ok(float_bytes(py, &out))
     }
 }
 
