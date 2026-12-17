@@ -3973,8 +3973,29 @@ pub async fn moe_half_batch(
     for w in before {
         w.await?;
     }
-    for w in work {
-        w.await?;
+    // Each chunk's logits read as soon as its router is done and routed on a host thread while the later
+    // chunks' routers run (QWEN4_LOGITS_ONE_READ=1: all chunks after the last, in one transfer).
+    let pipelined = std::env::var_os("QWEN4_LOGITS_ONE_READ").is_none()
+        && std::env::var_os("QWEN4_LOGITS_PER_CHUNK").is_none()
+        && std::env::var_os("QWEN4_FRONT_CHECK").is_none()
+        && std::env::var_os("QWEN4_ROUTE_CHECK").is_none()
+        && std::env::var_os("QWEN4_ROUTE_SORT").is_none();
+    let mut route_threads = Vec::new();
+    if pipelined {
+        for (w, logits) in work.into_iter().zip(std::mem::take(&mut logits_tensors)) {
+            w.await?;
+            let chunk_logits = fetch(device, logits).await?;
+            route_threads.push(std::thread::spawn(move || {
+                chunk_logits
+                    .chunks(Experts::SIZE)
+                    .map(route_row_top8)
+                    .collect::<Vec<_>>()
+            }));
+        }
+    } else {
+        for w in work {
+            w.await?;
+        }
     }
     let t_wait = ms(t0);
     if std::env::var_os("QWEN4_FRONT_CHECK").is_some() {
@@ -4052,7 +4073,8 @@ pub async fn moe_half_batch(
             }
         }
     }
-    if std::env::var_os("QWEN4_LOGITS_PER_CHUNK").is_some() {
+    if pipelined {
+    } else if std::env::var_os("QWEN4_LOGITS_PER_CHUNK").is_some() {
         for logits in logits_tensors {
             logits_all.extend(fetch(device, logits).await?);
         }
@@ -4092,31 +4114,40 @@ pub async fn moe_half_batch(
             .count();
         eprintln!("qwen4 route check: {differ} of {total_rows} rows differ");
     }
-    std::thread::scope(|s| {
-        let mut handles = Vec::new();
-        for t in 0..n_threads {
-            let start = t * chunk_size;
-            let end = ((t + 1) * chunk_size).min(total_rows);
-            if start >= end {
-                break;
-            }
-            handles.push(s.spawn(move || {
-                let mut local = Vec::with_capacity(end - start);
-                for g in start..end {
-                    let row = &logits_all_ref[g * 256..(g + 1) * 256];
-                    local.push(if sorted_routes {
-                        route_row(row)
-                    } else {
-                        route_row_top8(row)
-                    });
+    if pipelined {
+        for h in route_threads {
+            routes.extend(
+                h.join()
+                    .map_err(|_| io::Error::other("routing thread panicked"))?,
+            );
+        }
+    } else {
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for t in 0..n_threads {
+                let start = t * chunk_size;
+                let end = ((t + 1) * chunk_size).min(total_rows);
+                if start >= end {
+                    break;
                 }
-                local
-            }));
-        }
-        for h in handles {
-            routes.extend(h.join().unwrap());
-        }
-    });
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::with_capacity(end - start);
+                    for g in start..end {
+                        let row = &logits_all_ref[g * 256..(g + 1) * 256];
+                        local.push(if sorted_routes {
+                            route_row(row)
+                        } else {
+                            route_row_top8(row)
+                        });
+                    }
+                    local
+                }));
+            }
+            for h in handles {
+                routes.extend(h.join().unwrap());
+            }
+        });
+    }
     let t_topk = ms(t1);
     let mut by_expert: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); 256];
     for g in 0..chunks * 128 {
