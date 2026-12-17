@@ -3963,6 +3963,7 @@ pub async fn moe_half_batch(
             routes.extend(h.join().unwrap());
         }
     });
+    let t_topk = ms(t1);
     let mut by_expert: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); 256];
     for g in 0..chunks * 128 {
         let (picks, w) = routes[g];
@@ -3995,6 +3996,7 @@ pub async fn moe_half_batch(
         }
     }
     let bytes = |v: Vec<u8>| v;
+    let t_tables = ms(t1);
     let (table_b, src_b, ws_b) = (&scratch.table, &scratch.src, &scratch.ws);
     // The pick offsets go up with the tables unless QWEN4_MOE_PICKS_LATE=1 (one upload a chunk after the experts).
     let picks_early = std::env::var_os("QWEN4_MOE_PICKS_LATE").is_none();
@@ -4090,8 +4092,10 @@ pub async fn moe_half_batch(
     super::qwen4_profile::note(
         "prefill.moe",
         format!(
-            "batch {chunks} front {front:.1} route {route:.1} items {} launches {launches} \
-             experts {experts:.1} combine {:.1} ms",
+            "batch {chunks} front {front:.1} route {route:.1} (top-k {t_topk:.2} tables {:.2} upload {:.2}) items {} \
+             launches {launches} experts {experts:.1} combine {:.1} ms",
+            t_tables - t_topk,
+            route - t_tables,
             items.len(),
             ms(t3)
         ),
