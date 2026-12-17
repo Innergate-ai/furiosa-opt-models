@@ -1958,8 +1958,23 @@ fn gdn_recur_rows_body(
     let pairs: Dm<m![GRows, Gab]> = gates.to_dm(&mut device.tdma);
     // SAFETY: [32, 8] is 256 values in order.
     let pairs: Dm<m![GAll]> = unsafe { pairs.reshape() };
+    let s: Dm<m![Kd, Vr]> = state.to_dm(&mut device.tdma);
+    let (s, outs) = recur_rows(device, s, &queries, &keys, &values, &dots, &pairs);
+    s.view().to_hbm_view(&mut device.tdma, state.view_mut());
+    outs
+}
+
+/// 32 rows of the recurrence from state `s`: the rows' outputs and the state after them.
+fn recur_rows(
+    device: &mut Device,
+    mut s: Dm<m![Kd, Vr]>,
+    queries: &Dm<m![GRows, Kd]>,
+    keys: &Dm<m![GRows, Kd]>,
+    values: &Dm<m![GRows, Vr]>,
+    dots: &Dm<m![GRows, { One }]>,
+    pairs: &Dm<m![GAll]>,
+) -> (Dm<m![Kd, Vr]>, DmTensor<bf16, Chip, Cl, Sl, m![GRows, Vr]>) {
     let mut outs: DmTensor<bf16, Chip, Cl, Sl, m![GRows, Vr]> = DmTensor::new();
-    let mut s: Dm<m![Kd, Vr]> = state.to_dm(&mut device.tdma);
     for r in 0..GRows::SIZE {
         let q = device
             .sub
@@ -2007,8 +2022,7 @@ fn gdn_recur_rows_body(
         let rank_one = outer(device, &delta, &k);
         s = sum(device, &decayed, &rank_one);
     }
-    s.view().to_hbm_view(&mut device.tdma, state.view_mut());
-    outs
+    (s, outs)
 }
 
 /// [`gdn_recur_rows_body`] with row-major output.
@@ -2044,6 +2058,88 @@ pub fn gdn_recur_rows_t(
     let group = group.to_spm(&mut device.tdma);
     outs.view()
         .to_hbm_view(&mut device.tdma, output_chunk_group(out, group));
+}
+
+/// The chunk's 128 rows in one launch (innergate 2026-12-17): the state loaded and stored once instead of once
+/// per 32 rows, and each group's inputs free to load while the group before it computes. The same arithmetic in
+/// the same order as four [`gdn_recur_rows_t`] launches.
+#[device(chip = 1)]
+pub fn gdn_recur_chunk_t(
+    device: &mut Device,
+    state: &mut State,
+    query: &PreparedKeyChunk,
+    key: &PreparedKeyChunk,
+    value: &PreparedValueChunk,
+    kq: &PreparedDotChunk,
+    gates: &PreparedGateChunk,
+    out: &mut OutputChunkT,
+) {
+    type Inputs = (
+        Dm<m![GRows, Kd]>,
+        Dm<m![GRows, Kd]>,
+        Dm<m![GRows, Vr]>,
+        Dm<m![GRows, { One }]>,
+        Dm<m![GAll]>,
+    );
+    let load = |device: &mut Device, group: usize| -> Inputs {
+        let at = group * GRows::SIZE;
+        // SAFETY: each tile is 32 rows; only the row axis's name changes.
+        let qv: HbmTensorView<'_, f32, Chip, m![GRows # PRows, Vg, Kh, Kd]> = unsafe {
+            query
+                .view()
+                .tile::<m![PRows], 32, m![PRows = 32 # PRows, Vg, Kh, Kd]>(at)
+                .reshape()
+        };
+        let kv: HbmTensorView<'_, f32, Chip, m![GRows # PRows, Vg, Kh, Kd]> = unsafe {
+            key.view()
+                .tile::<m![PRows], 32, m![PRows = 32 # PRows, Vg, Kh, Kd]>(at)
+                .reshape()
+        };
+        let vv: HbmTensorView<'_, f32, Chip, m![GRows # PRows, Kh, Vg, Vc, Vr]> = unsafe {
+            value
+                .view()
+                .tile::<m![PRows], 32, m![PRows = 32 # PRows, Kh, Vg, Vc, Vr]>(at)
+                .reshape()
+        };
+        let dv: HbmTensorView<'_, f32, Chip, m![GRows # PRows, Vg, Kh, { One }]> = unsafe {
+            kq.view()
+                .tile::<m![PRows], 32, m![PRows = 32 # PRows, Vg, Kh, { One }]>(at)
+                .reshape()
+        };
+        let gv: HbmTensorView<'_, f32, Chip, m![Kh, Vg, GRows, Gab]> = unsafe {
+            gates
+                .view()
+                .tile::<m![PGroup4], 1, m![PGroup4 = 1 # 4, Kh, Vg, GRows, Gab]>(group)
+                .reshape()
+        };
+        let pairs: Dm<m![GRows, Gab]> = gv.to_dm(&mut device.tdma);
+        (
+            qv.to_dm(&mut device.tdma),
+            kv.to_dm(&mut device.tdma),
+            vv.to_dm(&mut device.tdma),
+            dv.to_dm(&mut device.tdma),
+            // SAFETY: [32, 8] is 256 values in order.
+            unsafe { pairs.reshape() },
+        )
+    };
+    let mut s: Dm<m![Kd, Vr]> = state.to_dm(&mut device.tdma);
+    let mut cur = load(device, 0);
+    #[unroll]
+    for group in 0..3 {
+        // The next group's inputs load while this group computes.
+        let next = load(device, group + 1);
+        let (queries, keys, values, dots, pairs) = &cur;
+        let (after, outs) = recur_rows(device, s, queries, keys, values, dots, pairs);
+        s = after;
+        outs.view()
+            .to_hbm_view(&mut device.tdma, output_chunk_group(out, group));
+        cur = next;
+    }
+    let (queries, keys, values, dots, pairs) = &cur;
+    let (after, outs) = recur_rows(device, s, queries, keys, values, dots, pairs);
+    outs.view()
+        .to_hbm_view(&mut device.tdma, output_chunk_group(out, 3));
+    after.view().to_hbm_view(&mut device.tdma, state.view_mut());
 }
 
 impl GdnSequence {
@@ -2372,7 +2468,32 @@ impl GdnSequence {
                 launch(gdn_prep_rows, args).submit()
             },
         ));
-        for l in 0..4 {
+        let one_launch = transposed && std::env::var_os("QWEN4_GDN_RECUR_GROUPS").is_none();
+        if one_launch {
+            let q: PreparedKeyChunk = tensor(&q_b)?;
+            let k: PreparedKeyChunk = tensor(&k_b)?;
+            let v: PreparedValueChunk = tensor(&v_b)?;
+            let kq: PreparedDotChunk = tensor(&kq_b)?;
+            let gates: PreparedGateChunk = tensor(&gates_b)?;
+            let mut o: OutputChunkT = tensor(out)?;
+            work.push(pending(
+                launch(
+                    gdn_recur_chunk_t,
+                    (
+                        &mut *device,
+                        &mut self.state,
+                        &q,
+                        &k,
+                        &v,
+                        &kq,
+                        &gates,
+                        &mut o,
+                    ),
+                )
+                .submit(),
+            ));
+        }
+        for l in 0..if one_launch { 0 } else { 4 } {
             let group = |buffer: &HbmBuffer, bytes: usize| {
                 buffer
                     .alias(l * bytes / 4..(l + 1) * bytes / 4)
