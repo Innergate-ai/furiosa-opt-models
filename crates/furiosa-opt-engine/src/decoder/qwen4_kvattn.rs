@@ -18,8 +18,6 @@ axes![
     P4 = 4,
     P8 = 8,
     P16 = 16,
-    PageBlocks = 4,
-    MaxBlocks = 1048576,
     Entries = 513,
     Windows = 4,
     TableWindows = 5,
@@ -40,9 +38,6 @@ type ScalarVrf = VrfTensor<f32, Chip, Cl, Slices, One>;
 type ReducedScalar = VrfTensor<f32, Chip, Cl, ReducedSlices, One>;
 type ReducedAcc = VrfTensor<f32, Chip, Cl, ReducedSlices, m![D]>;
 
-/// One layer's key (or value) pool. `P` is its page count; the physical layout is
-/// `[P, 16 tokens, Kv 2, D 256]` FP8 E4M3.
-pub type Pool<P> = HbmTensor<f8e4m3, Chip, m![P, PageBlocks, P4, Kv, D]>;
 /// `R` rows of normed, rotated queries, scaled by 1/16.
 pub type Query<R> = HbmTensor<f32, Chip, m![R, Kv, G, D]>;
 /// Each row's 513 block byte offsets in five padded 128-entry storage windows.
@@ -52,6 +47,7 @@ pub type Bias<R> = HbmTensor<f32, Chip, m![R, TableWindows, Window, Kv, P4]>;
 /// The attended FP32 rows, group-major within each row.
 pub type Attended<R> = HbmTensor<f32, Chip, m![R, G, Kv, D]>;
 
+type Payload = m![P4, Kv, D];
 type Gathered = HbmTensor<f8e4m3, Chip, m![Window, P4, Kv, D]>;
 type GatherTile = DmTensor<
     f8e4m3,
@@ -160,10 +156,10 @@ fn biases<S: M>(
     (ordinary, hidden)
 }
 
-fn load_window<A: M, I: M, R: AxisName>(
+fn load_window<R: AxisName>(
     device: &mut Device,
-    keys: &HbmTensorView<'_, f8e4m3, Chip, A>,
-    values: &HbmTensorView<'_, f8e4m3, Chip, A>,
+    keys: &HbmBuffer,
+    values: &HbmBuffer,
     query: &Query<R>,
     table: &Table<R>,
     bias: &Bias<R>,
@@ -176,16 +172,12 @@ fn load_window<A: M, I: M, R: AxisName>(
         .tile::<m![R], 1, m![R = 1 # R, TableWindows, Window]>(row)
         .tile::<m![TableWindows], 1, m![R = 1 # R, TableWindows = 1 # TableWindows, Window]>(window)
         .to_hbm_view(&mut device.tdma, offsets.view_mut());
-    let gathered: GatherTile = keys
-        .clone()
-        .gather::<I, m![P4, Kv, D]>()
+    let gathered: GatherTile = HbmTensorView::<f8e4m3, Chip, Payload>::gather_buffer(keys)
         .by_byte_offsets(&offsets)
         .to_dm(&mut device.tdma);
     let gathered: Gathered = gathered.to_hbm(&mut device.tdma);
     let keys = gathered.to_dm(&mut device.tdma);
-    let gathered: GatherTile = values
-        .clone()
-        .gather::<I, m![P4, Kv, D]>()
+    let gathered: GatherTile = HbmTensorView::<f8e4m3, Chip, Payload>::gather_buffer(values)
         .by_byte_offsets(&offsets)
         .to_dm(&mut device.tdma);
     let gathered: Gathered = gathered.to_hbm(&mut device.tdma);
@@ -209,10 +201,10 @@ fn load_window<A: M, I: M, R: AxisName>(
     }
 }
 
-fn load_tail<A: M, I: M, R: AxisName>(
+fn load_tail<R: AxisName>(
     device: &mut Device,
-    keys: &HbmTensorView<'_, f8e4m3, Chip, A>,
-    values: &HbmTensorView<'_, f8e4m3, Chip, A>,
+    keys: &HbmBuffer,
+    values: &HbmBuffer,
     query: &Query<R>,
     table: &Table<R>,
     bias: &Bias<R>,
@@ -235,16 +227,12 @@ fn load_tail<A: M, I: M, R: AxisName>(
             &mut device.tdma,
             offsets.view_mut().tile::<m![Window], 1, m![1 #{!} Window]>(0),
         );
-    let gathered: GatherTile = keys
-        .clone()
-        .gather::<I, m![P4, Kv, D]>()
+    let gathered: GatherTile = HbmTensorView::<f8e4m3, Chip, Payload>::gather_buffer(keys)
         .by_byte_offsets(&offsets)
         .to_dm(&mut device.tdma);
     let gathered: Gathered = gathered.to_hbm(&mut device.tdma);
     let keys = gathered.to_dm(&mut device.tdma);
-    let gathered: GatherTile = values
-        .clone()
-        .gather::<I, m![P4, Kv, D]>()
+    let gathered: GatherTile = HbmTensorView::<f8e4m3, Chip, Payload>::gather_buffer(values)
         .by_byte_offsets(&offsets)
         .to_dm(&mut device.tdma);
     let gathered: Gathered = gathered.to_hbm(&mut device.tdma);
@@ -751,10 +739,10 @@ fn write_row<R: AttentionRow>(
     write_group(device, &states[7], out, row, 7);
 }
 
-fn body<A: M, I: M, R: AttentionRow>(
+fn body<R: AttentionRow>(
     device: &mut Device,
-    keys: HbmTensorView<'_, f8e4m3, Chip, A>,
-    values: HbmTensorView<'_, f8e4m3, Chip, A>,
+    keys: &HbmBuffer,
+    values: &HbmBuffer,
     query: &Query<R>,
     table: &Table<R>,
     bias: &Bias<R>,
@@ -763,19 +751,18 @@ fn body<A: M, I: M, R: AttentionRow>(
         assert!(Entries::SIZE == ENTRIES);
         assert!(P4::SIZE == QSA_BLOCK);
         assert!(P4::SIZE * Kv::SIZE * D::SIZE == BLOCK_BYTES);
-        assert!(MaxBlocks::SIZE == MAX_PAGES * PageBlocks::SIZE);
         assert!(Windows::SIZE * Window::SIZE + 1 == ENTRIES);
     }
     let mut out = Attended::new();
     for row in 0..R::SIZE {
-        let mut a = load_window::<A, I, R>(device, &keys, &values, query, table, bias, row, 0);
-        let mut b = load_window::<A, I, R>(device, &keys, &values, query, table, bias, row, 1);
+        let mut a = load_window::<R>(device, &keys, &values, query, table, bias, row, 0);
+        let mut b = load_window::<R>(device, &keys, &values, query, table, bias, row, 1);
         let mut states = first_states(device, &a);
-        a = load_window::<A, I, R>(device, &keys, &values, query, table, bias, row, 2);
+        a = load_window::<R>(device, &keys, &values, query, table, bias, row, 2);
         states = next_states(device, &b, states);
-        b = load_window::<A, I, R>(device, &keys, &values, query, table, bias, row, 3);
+        b = load_window::<R>(device, &keys, &values, query, table, bias, row, 3);
         states = next_states(device, &a, states);
-        let tail = load_tail::<A, I, R>(device, &keys, &values, query, table, bias, row);
+        let tail = load_tail::<R>(device, &keys, &values, query, table, bias, row);
         states = next_states(device, &b, states);
         states = next_states(device, &tail, states);
         write_row(device, &states, &mut out, row);
@@ -783,32 +770,7 @@ fn body<A: M, I: M, R: AttentionRow>(
     out
 }
 
-/// Attention of `R` rows over pools whose page count is the type parameter `P`.
-#[device(chip = 1)]
-pub fn attend<R: AttentionRow, P: AxisName>(
-    device: &mut Device,
-    keys: &Pool<P>,
-    values: &Pool<P>,
-    query: &Query<R>,
-    table: &Table<R>,
-    bias: &Bias<R>,
-) -> Attended<R> {
-    const {
-        assert!(P::SIZE > 0 && P::SIZE <= MAX_PAGES);
-        assert!(P::SIZE * PAGE_BYTES <= i32::MAX as usize + 1);
-    }
-    body::<m![P, PageBlocks, P4, Kv, D], m![P, PageBlocks], R>(
-        device,
-        keys.view(),
-        values.view(),
-        query,
-        table,
-        bias,
-    )
-}
-
-/// The single-row launch over runtime-sized pool buffers. The fixed maximal block mapping describes
-/// gather addressing; the table's readable offsets stay within each smaller actual allocation.
+/// The single-row launch over runtime-sized pool buffers.
 #[device(chip = 1)]
 pub fn attend1(
     device: &mut Device,
@@ -818,13 +780,10 @@ pub fn attend1(
     table: &Table<R1>,
     bias: &Bias<R1>,
 ) -> Attended<R1> {
-    let keys = HbmTensorView::<f8e4m3, Chip, m![MaxBlocks, P4, Kv, D]>::new(keys, 0);
-    let values = HbmTensorView::<f8e4m3, Chip, m![MaxBlocks, P4, Kv, D]>::new(values, 0);
-    body::<m![MaxBlocks, P4, Kv, D], m![MaxBlocks], R1>(device, keys, values, query, table, bias)
+    body::<R1>(device, keys, values, query, table, bias)
 }
 
-/// The 128-row launch over runtime-sized pool buffers. The fixed maximal block mapping describes
-/// gather addressing; the table's readable offsets stay within each smaller actual allocation.
+/// The 128-row launch over runtime-sized pool buffers.
 #[device(chip = 1)]
 pub fn attend128(
     device: &mut Device,
@@ -834,9 +793,7 @@ pub fn attend128(
     table: &Table<R128>,
     bias: &Bias<R128>,
 ) -> Attended<R128> {
-    let keys = HbmTensorView::<f8e4m3, Chip, m![MaxBlocks, P4, Kv, D]>::new(keys, 0);
-    let values = HbmTensorView::<f8e4m3, Chip, m![MaxBlocks, P4, Kv, D]>::new(values, 0);
-    body::<m![MaxBlocks, P4, Kv, D], m![MaxBlocks], R128>(device, keys, values, query, table, bias)
+    body::<R128>(device, keys, values, query, table, bias)
 }
 
 /// The 16-row launch over runtime-sized pool buffers.
@@ -849,9 +806,7 @@ pub fn attend16(
     table: &Table<R16>,
     bias: &Bias<R16>,
 ) -> Attended<R16> {
-    let keys = HbmTensorView::<f8e4m3, Chip, m![MaxBlocks, P4, Kv, D]>::new(keys, 0);
-    let values = HbmTensorView::<f8e4m3, Chip, m![MaxBlocks, P4, Kv, D]>::new(values, 0);
-    body::<m![MaxBlocks, P4, Kv, D], m![MaxBlocks], R16>(device, keys, values, query, table, bias)
+    body::<R16>(device, keys, values, query, table, bias)
 }
 
 /// Exact FP8 E4M3FN decoding, including signed zero, subnormals and NaN.
@@ -870,7 +825,7 @@ fn e4m3(bits: u8) -> f32 {
     }
 }
 
-/// Host oracle for [`attend`]. `q` is `[R, 2, 8, 256]`, `table` is `[R, 513]`, `bias` is
+/// Host oracle for the attention kernels. `q` is `[R, 2, 8, 256]`, `table` is `[R, 513]`, `bias` is
 /// `[R, 513, 4]`, and the returned rows are `[R, 8, 2, 256]`; pool bytes are token-major with both
 /// KV heads per token. All products and sums are FP32.
 pub fn reference(q: &[f32], keys_bytes: &[u8], values_bytes: &[u8], table: &[i32], bias: &[f32]) -> Vec<f32> {
