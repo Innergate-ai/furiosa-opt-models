@@ -66,7 +66,10 @@ impl PagePool {
             ));
         }
         // Popped from the back: low page ids first.
-        Ok(Self { free: (0..pages as u32).rev().collect(), pages })
+        Ok(Self {
+            free: (0..pages as u32).rev().collect(),
+            pages,
+        })
     }
 
     /// Pages in the pool.
@@ -99,7 +102,9 @@ impl PageTable {
 
     /// Takes pages from `pool` until positions `0..positions` are held. On failure nothing is taken.
     pub fn reserve(&mut self, pool: &mut PagePool, positions: usize) -> io::Result<()> {
-        let need = positions.div_ceil(PAGE_TOKENS).saturating_sub(self.pages.len());
+        let need = positions
+            .div_ceil(PAGE_TOKENS)
+            .saturating_sub(self.pages.len());
         if need > pool.free.len() {
             return Err(io::Error::new(
                 io::ErrorKind::OutOfMemory,
@@ -148,7 +153,10 @@ impl PageTable {
 pub fn dense_entries(table: &PageTable, position: usize) -> [i32; ENTRIES] {
     let complete = (position + 1) / QSA_BLOCK;
     let tail = position / QSA_BLOCK;
-    assert!(complete <= PICKED, "position {position} is past the dense bound");
+    assert!(
+        complete <= PICKED,
+        "position {position} is past the dense bound"
+    );
     let filler = table.block_offset(0);
     let mut entries = [filler; ENTRIES];
     for (block, entry) in entries.iter_mut().enumerate().take(complete) {
@@ -180,7 +188,10 @@ pub fn sparse_entries(
     position: usize,
 ) -> [i32; ENTRIES] {
     let complete = (position + 1) / QSA_BLOCK;
-    assert!(complete > PICKED, "position {position} is below the sparse bound");
+    assert!(
+        complete > PICKED,
+        "position {position} is below the sparse bound"
+    );
     assert!(picked.iter().all(|&block| block < complete));
     let mut entries = [table.block_offset(0); ENTRIES];
     for (entry, &block) in entries.iter_mut().zip(picked) {
@@ -289,7 +300,10 @@ mod tests {
         assert_eq!(t.token_offset(0), (2 * PAGE_BYTES) as i32);
         assert_eq!(t.token_offset(17), (PAGE_BYTES + TOKEN_BYTES) as i32);
         assert_eq!(t.block_offset(5), (PAGE_BYTES + BLOCK_BYTES) as i32);
-        assert_eq!(t.block_key_offset(6), (PAGE_KEY_BYTES + 2 * BLOCK_KEY_BYTES) as i32);
+        assert_eq!(
+            t.block_key_offset(6),
+            (PAGE_KEY_BYTES + 2 * BLOCK_KEY_BYTES) as i32
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@
 
 use super::qwen4_attn::{Cache, CacheChunk, ChunkRows, D, Kv, Row};
 use super::qwen4_kvpool::{
-    ATTN_LAYERS, PAGE_BYTES, PAGE_BLOCKS, PAGE_KEY_BYTES, PAGE_TOKENS, PagePool, PageTable,
+    ATTN_LAYERS, PAGE_BLOCKS, PAGE_BYTES, PAGE_KEY_BYTES, PAGE_TOKENS, PagePool, PageTable,
     QSA_BLOCK, TOKEN_BYTES, fp8_e4m3_bits,
 };
 use furiosa_opt_models::Op;
@@ -252,6 +252,14 @@ impl KvPool {
             .get_mut(slot)
             .ok_or_else(|| invalid("slot out of range"))?
             .reserve(pages, positions)
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    format!(
+                        "Qwen4 KV pool full: slot {slot} cannot reserve through position {positions}: {error}"
+                    ),
+                )
+            })
     }
 
     /// Returns every page `slot` holds to the shared free list.
@@ -540,12 +548,15 @@ impl KvPool {
         if blocks == 0 {
             return Ok(Vec::new());
         }
-        let offsets: Vec<i32> = (0..blocks).map(|block| table.block_key_offset(block)).collect();
+        let offsets: Vec<i32> = (0..blocks)
+            .map(|block| table.block_key_offset(block))
+            .collect();
         let aliases = offsets
             .iter()
             .map(|&offset| {
                 let at = offset as usize;
-                pool.alias(at..at + BLOCK_KEY_BYTES).map_err(io::Error::other)
+                pool.alias(at..at + BLOCK_KEY_BYTES)
+                    .map_err(io::Error::other)
             })
             .collect::<io::Result<Vec<_>>>()?;
         let mut host = vec![0u8; blocks * BLOCK_KEY_BYTES];

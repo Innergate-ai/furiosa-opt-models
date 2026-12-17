@@ -24,7 +24,7 @@ use super::qwen4_indexer::{self, IndexSlot, IndexerWeights};
 use super::qwen4_kvattn_decode;
 use super::qwen4_kvcommit::KvPool;
 use super::qwen4_kvpool;
-use super::qwen4_moe::cache;
+use super::qwen4_moe::{BLOCK as CACHE_BLOCK, cache_with_blocks};
 use super::qwen4_prefill::Lines as PfLines;
 use super::qwen4_profile as profile;
 use super::qwen4_project::{self, Projections};
@@ -107,21 +107,41 @@ fn other(error: impl std::fmt::Display) -> io::Error {
 }
 
 /// Physical pages in the shared pool, including its sink page.
-fn kv_pages() -> io::Result<usize> {
-    const DEFAULT: usize = SLOTS * qwen4_attn::POSITIONS / qwen4_kvpool::PAGE_TOKENS + 1;
-    let Some(value) = std::env::var_os("QWEN4_KV_PAGES") else {
-        return Ok(DEFAULT);
-    };
-    value
-        .into_string()
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "QWEN4_KV_PAGES is not a positive page count",
-            )
-        })
+fn kv_pages(device: &Device) -> io::Result<usize> {
+    const MARGIN: usize = 512 << 20;
+    if let Some(value) = std::env::var_os("QWEN4_KV_PAGES") {
+        return value
+            .into_string()
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|&pages| pages > 0)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "QWEN4_KV_PAGES is not a positive page count",
+                )
+            });
+    }
+    let available = device.memory().usage().available;
+    let bytes = available.checked_sub(MARGIN).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!("Qwen4 KV pool needs a 512 MiB reserve; only {available} HBM bytes are free"),
+        )
+    })?;
+    let pages = (bytes / qwen4_kvpool::PAGE_COST).min(qwen4_kvpool::MAX_PAGES);
+    if pages < 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!("Qwen4 KV pool needs two pages after its reserve; {bytes} HBM bytes remain"),
+        ));
+    }
+    eprintln!(
+        "qwen4: KV pool {pages} pages, {} tokens, {} MiB of {available} free HBM bytes (512 MiB reserve)",
+        (pages - 1) * qwen4_kvpool::PAGE_TOKENS,
+        pages * qwen4_kvpool::PAGE_COST / (1 << 20),
+    );
+    Ok(pages)
 }
 
 fn invalid(name: &str, reason: impl Into<String>) -> LoadError {
@@ -317,6 +337,8 @@ struct Slot {
     deltas: Vec<GdnSequence>,
     /// QSA state in attention-layer order (checkpoint layers 3, 7, .., 39).
     index: Vec<IndexSlot>,
+    /// Decode rows through this slot, for `QWEN4_INDEX_CHECK`'s 64-row cadence.
+    index_decode: usize,
     /// The last two tokens, oldest first.
     context: [i64; 2],
     /// The PLE convolution's input rows at t-3, t-6, t-9 and those between: the last 9, oldest first.
@@ -377,6 +399,8 @@ pub struct Qwen4 {
     shared_gates: Vec<Vec<f32>>,
     ple: PleHost,
     rotary: Vec<f32>,
+    positions: usize,
+    cache_blocks: usize,
     zeros: Zeros,
     slots: tokio::sync::Mutex<Slots>,
     scratch: Scratch,
@@ -427,10 +451,11 @@ struct Scratch {
     index_projected: HbmBuffer,
     index_angles: HbmBuffer,
     index_control: HbmBuffer,
+    qsa: super::qwen4_index_score::ScoreScratch,
 }
 
 impl Scratch {
-    fn new(device: &mut Device) -> io::Result<Self> {
+    async fn new(device: &mut Device, positions: usize) -> io::Result<Self> {
         let mut arena = qwen4_arena::Arena::new(device, 2 << 20)?;
         Ok(Self {
             hc: HcScratch::new(&mut arena)?,
@@ -462,6 +487,7 @@ impl Scratch {
             index_projected: arena.take(IndexPadded::SIZE * 2)?,
             index_angles: arena.take(2 * (4 + 1) * 32 * 4)?,
             index_control: arena.take(2 * 4)?,
+            qsa: super::qwen4_index_score::ScoreScratch::new(device, positions).await?,
         })
     }
 }
@@ -746,13 +772,13 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
                 position: 0,
                 deltas: sequences,
                 index,
+                index_decode: 0,
                 context: [EOS; 2],
                 conv: vec![vec![0.0; WIDE]; (CONV_TAPS - 1) * NGRAM],
             });
         }
-        let pages = kv_pages().map_err(fail)?;
-        let pool = block_on(KvPool::new(device, pages, SLOTS)).map_err(fail)?;
-        let scratch = Scratch::new(device).map_err(fail)?;
+        let positions = qwen4_attn::max_positions().map_err(fail)?;
+        let scratch = block_on(Scratch::new(device, positions)).map_err(fail)?;
         let greedy =
             qwen4_project::Greedy::load(&mut Context::new(&mut *device), &Checkpoint::default())?;
         let router =
@@ -877,6 +903,9 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
         ))
         .map_err(fail)?;
         let tail_norm = qwen4_tail::Norm::new((), epsilon);
+        let pages = kv_pages(device).map_err(fail)?;
+        let cache_blocks = (pages - 1) * qwen4_kvpool::PAGE_TOKENS / CACHE_BLOCK;
+        let pool = block_on(KvPool::new(device, pages, SLOTS)).map_err(fail)?;
         eprintln!("qwen4: {SLOTS} sequence slots on the chip");
         // Every checkpoint name not read through the context: the load reads what it serves.
         context.ignore("");
@@ -897,6 +926,8 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
             shared_gates,
             ple,
             rotary,
+            positions,
+            cache_blocks,
             zeros,
             slots: tokio::sync::Mutex::new(Slots {
                 slots,
@@ -1074,6 +1105,7 @@ impl Qwen4 {
             .map_err(other)?;
         }
         slot.position = 0;
+        slot.index_decode = 0;
         slot.context = [EOS; 2];
         slot.conv = vec![vec![0.0; WIDE]; (CONV_TAPS - 1) * NGRAM];
         Ok(())
@@ -1395,6 +1427,8 @@ impl Qwen4 {
             pool.submit_commit_row(device, index, slot_index, slot.position, &key, &value)
                 .await?,
         );
+        self.sparse_position(device, pool, slot_index, slot, layer, work)
+            .await?;
         self.submit_attention(device, pool, index, work)?;
         let attended: qwen4_tail::QHeadRows = qwen4_arena::tensor(&s.attended)?;
         let rows: qwen4_tail::QRows = qwen4_arena::tensor(&s.q)?;
@@ -1423,15 +1457,21 @@ impl Qwen4 {
             values.flat_map(f32::to_le_bytes).collect::<Vec<u8>>()
         };
         let listed = (position + 1) / qwen4_kvpool::QSA_BLOCK;
-        let entries = qwen4_kvpool::dense_entries(pool.table(slot)?, position);
-        let table = qwen4_kvattn_decode::decode_table(&entries)
-            .into_iter()
-            .flat_map(i32::to_le_bytes)
-            .collect::<Vec<_>>();
-        let bias = qwen4_kvattn_decode::decode_bias(&qwen4_kvpool::dense_bias(position, listed))
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect::<Vec<_>>();
+        let (table, bias) = if listed <= qwen4_kvpool::PICKED {
+            let entries = qwen4_kvpool::dense_entries(pool.table(slot)?, position);
+            let table = qwen4_kvattn_decode::decode_table(&entries)
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let bias =
+                qwen4_kvattn_decode::decode_bias(&qwen4_kvpool::dense_bias(position, listed))
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect::<Vec<_>>();
+            (table, bias)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let (cos, sin): (Vec<f32>, Vec<f32>) = (0..32)
             .map(|i| {
                 let angle = position as f32 * self.rotary[i];
@@ -1450,16 +1490,13 @@ impl Qwen4 {
             })
             .unzip();
         let mut index_angles = Vec::with_capacity(2 * 5 * 32 * 4);
-        for (table, heads) in [
-            (&cos, 4),
-            (&sin, 4),
-            (&block_cos, 1),
-            (&block_sin, 1),
-        ] {
+        for (table, heads) in [(&cos, 4), (&sin, 4), (&block_cos, 1), (&block_sin, 1)] {
             index_angles.extend(floats(&mut (0..heads).flat_map(|_| table.iter().copied())));
         }
-        let block_key_offset = if position % qwen4_kvpool::QSA_BLOCK == qwen4_kvpool::QSA_BLOCK - 1 {
-            pool.table(slot)?.block_key_offset(position / qwen4_kvpool::QSA_BLOCK)
+        let block_key_offset = if position % qwen4_kvpool::QSA_BLOCK == qwen4_kvpool::QSA_BLOCK - 1
+        {
+            pool.table(slot)?
+                .block_key_offset(position / qwen4_kvpool::QSA_BLOCK)
         } else {
             pool.block_key_sink_offset()
         };
@@ -1479,12 +1516,15 @@ impl Qwen4 {
             s.index_angles.alias(..).map_err(other)?,
             s.index_control.alias(..).map_err(other)?,
         );
-        let pairs = vec![
-            (
+        let mut pairs = Vec::with_capacity(5);
+        if listed <= qwen4_kvpool::PICKED {
+            pairs.push((
                 table.as_slice(),
                 table_place.slice_mut(0, ..).map_err(other)?,
-            ),
-            (bias.as_slice(), bias_place.slice_mut(0, ..).map_err(other)?),
+            ));
+            pairs.push((bias.as_slice(), bias_place.slice_mut(0, ..).map_err(other)?));
+        }
+        pairs.extend([
             (
                 angles.as_slice(),
                 angle_place.slice_mut(0, ..).map_err(other)?,
@@ -1497,8 +1537,83 @@ impl Qwen4 {
                 control.as_slice(),
                 control_place.slice_mut(0, ..).map_err(other)?,
             ),
-        ];
+        ]);
         device.pdma.to_hbm(pairs).await.map_err(other)
+    }
+
+    /// Scores and selects a sparse row's blocks, then writes its pooled attention table and bias.
+    async fn sparse_position(
+        &self,
+        device: &mut Device,
+        pool: &KvPool,
+        slot_index: usize,
+        slot: &Slot,
+        layer: usize,
+        work: &mut Vec<qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        let complete = (slot.position + 1) / qwen4_kvpool::QSA_BLOCK;
+        if complete <= qwen4_kvpool::PICKED {
+            return Ok(());
+        }
+        qwen4_arena::finish(device, std::mem::take(work), &[]).await?;
+        let mut scoring = Vec::new();
+        self.scratch
+            .qsa
+            .score1(
+                device,
+                pool,
+                slot_index,
+                layer / 4,
+                &slot.index[layer / 4].query,
+                complete,
+                &mut scoring,
+            )
+            .await?;
+        let check = layer == 3
+            && std::env::var_os("QWEN4_QSA_CHECK").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let selected = self
+            .scratch
+            .qsa
+            .select1(device, scoring, complete, check)
+            .await?;
+        if check {
+            let query = slot.index[0].query.alias(..4 * 128 * 4).map_err(other)?;
+            let query = qwen4_indexer::read_f32(device, &query).await?;
+            let keys = pool
+                .read_block_keys(device, 0, slot_index, complete)
+                .await?;
+            super::qwen4_index_score::qsa_check(
+                &format!("decode {}", slot.position),
+                &query,
+                &keys,
+                &selected,
+            );
+        }
+        let entries =
+            qwen4_kvpool::sparse_entries(pool.table(slot_index)?, &selected.picked, slot.position);
+        let table = qwen4_kvattn_decode::decode_table(&entries)
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let bias = qwen4_kvattn_decode::decode_bias(&qwen4_kvpool::sparse_bias(slot.position))
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let (mut table_place, mut bias_place) = (
+            self.scratch.decode_table.alias(..).map_err(other)?,
+            self.scratch.decode_bias.alias(..).map_err(other)?,
+        );
+        device
+            .pdma
+            .to_hbm(vec![
+                (
+                    table.as_slice(),
+                    table_place.slice_mut(0, ..).map_err(other)?,
+                ),
+                (bias.as_slice(), bias_place.slice_mut(0, ..).map_err(other)?),
+            ])
+            .await
+            .map_err(other)
     }
 
     /// Projects the attention input into the QSA indexer's four queries and raw key, then prepares
@@ -1519,18 +1634,13 @@ impl Qwen4 {
         work.push(pending(
             launch(
                 qwen4_project::index,
-                (
-                    &mut *device,
-                    &self.attentions[&layer].index_weight,
-                    &x,
-                ),
+                (&mut *device, &self.attentions[&layer].index_weight, &x),
             )
             .output(&mut projected)
             .submit(),
         ));
-        let at = |buffer: &HbmBuffer, range: std::ops::Range<usize>| {
-            buffer.alias(range).map_err(other)
-        };
+        let at =
+            |buffer: &HbmBuffer, range: std::ops::Range<usize>| buffer.alias(range).map_err(other);
         let q: qwen4_indexer::QueryRow = tensor(&at(&s.index_projected, 0..1024)?)?;
         let raw_k: qwen4_indexer::RawKeyRow = tensor(&at(&s.index_projected, 1024..1280)?)?;
         let q_cos: qwen4_indexer::Angles<qwen4_indexer::Ih> =
@@ -1542,8 +1652,7 @@ impl Qwen4 {
         let k_sin: qwen4_indexer::Angles<qwen4_indexer::Kh> =
             tensor(&at(&s.index_angles, 1152..1280)?)?;
         let ring_slot: qwen4_indexer::RingSlot = tensor(&at(&s.index_control, 0..4)?)?;
-        let block_key_offset: qwen4_indexer::BlockKeyOffset =
-            tensor(&at(&s.index_control, 4..8)?)?;
+        let block_key_offset: qwen4_indexer::BlockKeyOffset = tensor(&at(&s.index_control, 4..8)?)?;
         let state = &mut slot.index[layer / 4];
         let mut ring: qwen4_indexer::RawKeyRing = tensor(&state.ring)?;
         let mut query: qwen4_indexer::IndexQuery = tensor(&at(&state.query, 0..4 * 128 * 4)?)?;
@@ -1572,24 +1681,22 @@ impl Qwen4 {
             .submit(),
         ));
         if layer == 3
-            && std::env::var_os("QWEN4_INDEX_CHECK").as_deref()
-                == Some(std::ffi::OsStr::new("1"))
+            && std::env::var_os("QWEN4_INDEX_CHECK").as_deref() == Some(std::ffi::OsStr::new("1"))
         {
             let position = slot.position;
+            let decode = slot.index_decode;
+            slot.index_decode += 1;
             qwen4_arena::finish(device, std::mem::take(work), &[]).await?;
             let input = qwen4_indexer::read_bf16(device, &s.hc.x).await?;
             let projected = s.index_projected.alias(..1280).map_err(other)?;
             let projected = qwen4_indexer::read_bf16(device, &projected).await?;
             let (q_norm, k_norm) = self.attentions[&layer].index.download(device).await?;
-            let expected = slot.index[0].check.row(
-                position,
-                &projected,
-                &q_norm,
-                &k_norm,
-                &self.rotary,
-            )?;
-            if position % 64 == 0 {
-                let context = format!("decode {position}");
+            let expected =
+                slot.index[0]
+                    .check
+                    .row(position, &projected, &q_norm, &k_norm, &self.rotary)?;
+            if decode % 64 == 0 {
+                let context = format!("decode {decode} (position {position})");
                 // SAFETY: the alias keeps the padded weight's mapping and lives through the transfer.
                 let weight: qwen4_project::Dense<Hidden, IndexPadded> =
                     unsafe { self.attentions[&layer].index_weight.view().alias() };
@@ -1599,13 +1706,7 @@ impl Qwen4 {
                     .map_err(other)?
                     .into_vec();
                 weight.truncate(640 * HIDDEN);
-                qwen4_indexer::check_projection(
-                    &context,
-                    &input,
-                    &weight,
-                    &projected,
-                    640,
-                );
+                qwen4_indexer::check_projection(&context, &input, &weight, &projected, 640);
                 let query = slot.index[0].query.alias(..4 * 128 * 4).map_err(other)?;
                 let query = qwen4_indexer::read_f32(device, &query).await?;
                 qwen4_indexer::check_queries(&context, &query, &expected);
@@ -1670,6 +1771,8 @@ impl Qwen4 {
             pool.submit_commit_row(device, index, slot_index, slot.position, &key, &value)
                 .await?,
         );
+        self.sparse_position(device, pool, slot_index, slot, layer, work)
+            .await?;
         self.submit_attention(device, pool, index, work)?;
         if !gate {
             return Ok(());
@@ -1712,6 +1815,8 @@ impl Qwen4 {
             pool.submit_commit_row(device, index, slot_index, slot.position, &key, &value)
                 .await?,
         ];
+        self.sparse_position(device, pool, slot_index, slot, layer, &mut work)
+            .await?;
         self.submit_attention(device, pool, index, &mut work)?;
         let attended = qwen4_arena::finish(device, work, &[&self.scratch.attended])
             .await?
@@ -1956,7 +2061,8 @@ impl Qwen4 {
         }
         pool.reserve(slot_index, slot.position + 128)?;
         let start = slot.position;
-        let consts = pf::AttnConsts::with_biases(device, pool, slot_index, start, 1, &self.rotary).await?;
+        let consts =
+            pf::AttnConsts::with_biases(device, pool, slot_index, start, 1, &self.rotary).await?;
         let mut h: Vec<bf16> = Vec::with_capacity(128 * STREAMS * HIDDEN);
         for &token in tokens {
             let embedding = to_bf16(&bf16_row(&self.embed, token as usize, HIDDEN));
@@ -2063,6 +2169,7 @@ impl Qwen4 {
                     layer / 4,
                     start,
                     &mut slot.index[layer / 4],
+                    &self.scratch.qsa,
                     &offsets,
                     &mut rows,
                     Some(&consts),
@@ -2156,7 +2263,8 @@ impl Qwen4 {
         });
 
         let mut consts =
-            pf::AttnConsts::with_biases(device, pool, slot_index, start, chunks, &self.rotary).await?;
+            pf::AttnConsts::with_biases(device, pool, slot_index, start, chunks, &self.rotary)
+                .await?;
         if std::env::var_os("QWEN4_ANGLES_PER_LAYER").is_none() {
             consts.add_angles(device, &self.rotary).await?;
         }
@@ -2538,6 +2646,7 @@ impl Qwen4 {
                         layer / 4,
                         start + c * 128,
                         &mut slot.index[layer / 4],
+                        &self.scratch.qsa,
                         &offsets,
                         rows,
                         Some(&consts),
@@ -2762,6 +2871,7 @@ impl Qwen4 {
                 slot_index,
                 layer / 4,
                 0,
+                &self.scratch.qsa,
                 rows.iter().flat_map(|r| r.0.clone()).collect(),
             )
             .await?;
@@ -2842,7 +2952,7 @@ impl Qwen4 {
         token: i64,
         keep: bool,
     ) -> io::Result<Option<i32>> {
-        if token < 0 || token as usize >= VOCABULARY || slot.position >= qwen4_attn::POSITIONS {
+        if token < 0 || token as usize >= VOCABULARY || slot.position >= self.positions {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "token or position out of range",
@@ -3763,10 +3873,10 @@ impl Decoder for Qwen4 {
 
     fn limits(&self, _: Tiling) -> Limits {
         Limits {
-            window: qwen4_attn::POSITIONS,
+            window: self.positions,
             rows: Calls::SIZE,
             prompt_slots: None,
-            cache: cache(),
+            cache: cache_with_blocks(self.cache_blocks),
             adapters: 0,
         }
     }
@@ -3849,7 +3959,7 @@ impl Decoder for Qwen4 {
                         .unwrap_or(0);
                     let n = ((tokens.len() - i) / 128)
                         .min(batch)
-                        .min(qwen4_attn::POSITIONS.saturating_sub(slot.position) / 128);
+                        .min(self.positions.saturating_sub(slot.position) / 128);
                     if n >= 2 && (0..n * 128 - 1).all(|j| !kept.contains(&(row + j))) {
                         let place = kept.iter().position(|&k| k == row + n * 128 - 1);
                         let next = self
@@ -3871,7 +3981,7 @@ impl Decoder for Qwen4 {
                     // QWEN4_PREFILL: 128 prompt tokens at once when no row but the last is kept.
                     if std::env::var_os("QWEN4_PREFILL").is_some()
                         && i + 128 <= tokens.len()
-                        && slot.position + 128 <= qwen4_attn::POSITIONS
+                        && slot.position + 128 <= self.positions
                         && (0..127).all(|j| !kept.contains(&(row + j)))
                     {
                         let place = kept.iter().position(|&k| k == row + 127);

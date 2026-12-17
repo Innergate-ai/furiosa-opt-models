@@ -314,6 +314,12 @@ impl CacheSpec {
     fn groups(&self) -> Vec<Group> {
         self.inner.groups.iter().cloned().map(Group).collect()
     }
+
+    /// Fixed blocks of decoder-owned storage, or None for cache-allocated storage.
+    #[getter]
+    fn blocks(&self) -> Option<usize> {
+        self.inner.blocks
+    }
 }
 
 /// A block format.

@@ -22,8 +22,28 @@ type Dm<E> = DmTensor<f32, Chip, Cl, Sl, E>;
 type Vrf<E> = VrfTensor<f32, Chip, Cl, Sl, E>;
 type Reduced<E> = DmTensor<f32, Chip, Cl, m![1 # 256], E>;
 
-/// Positions a sequence's cache holds.
+/// Positions the dense chunk-attention window holds.
 pub const POSITIONS: usize = 2048;
+/// The model's default `max_position_embeddings`.
+pub const MAX_POSITIONS: usize = 1_048_576;
+
+/// The served context window, overridden by `QWEN4_MAX_POSITIONS`.
+pub fn max_positions() -> io::Result<usize> {
+    let Some(value) = std::env::var_os("QWEN4_MAX_POSITIONS") else {
+        return Ok(MAX_POSITIONS);
+    };
+    value
+        .into_string()
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|&positions| positions > 0)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "QWEN4_MAX_POSITIONS is not a positive position count",
+            )
+        })
+}
 /// One layer's keys (or values) of a sequence: position-major, both KV heads a position.
 pub type Cache = HbmTensor<bf16, Chip, m![Ps, P8, Kv, D]>;
 /// One position's key (or value) row.

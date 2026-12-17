@@ -1777,7 +1777,16 @@ pub fn attn_front_rows(
     index: &mut Rows<IndexPadded>,
 ) {
     attn_front_rows_body(
-        device, offsets, mixer, (wq, wk, wv), windex, input, gates, (q, k, v), index, None,
+        device,
+        offsets,
+        mixer,
+        (wq, wk, wv),
+        windex,
+        input,
+        gates,
+        (q, k, v),
+        index,
+        None,
     );
 }
 
@@ -1838,7 +1847,9 @@ fn attn_front_rows_body(
     let weights = project_panel_rows(device, up, &low);
     let mixed = mix_tail_rows(device, &weights, &normed);
     if let Some(output) = index_input.as_deref_mut() {
-        mixed.view().to_hbm_view(&mut device.tdma, output.view_mut());
+        mixed
+            .view()
+            .to_hbm_view(&mut device.tdma, output.view_mut());
     }
     let mixed_panel: Panel<Hidden, Rank> = rows_panel(device, &mixed);
     let g = Sigmoid.forward(device, &injected);
@@ -2012,10 +2023,8 @@ impl AttnConsts {
     /// Uploads every chunk's indexer angle tables once, for all attention layers to share.
     async fn add_index_angles(&mut self, device: &mut Device, rotary: &[f32]) -> io::Result<()> {
         let starts: Vec<usize> = self.biases.iter().map(|(at, _)| *at).collect();
-        let tables: Vec<[Vec<f32>; 6]> = starts
-            .iter()
-            .map(|&at| index_angles(at, rotary))
-            .collect();
+        let tables: Vec<[Vec<f32>; 6]> =
+            starts.iter().map(|&at| index_angles(at, rotary)).collect();
         let mut bufs: Vec<[HbmBuffer; 6]> = Vec::with_capacity(starts.len());
         for table in &tables {
             let mut buffers = Vec::with_capacity(6);
@@ -2039,7 +2048,9 @@ impl AttnConsts {
             let pairs = bytes
                 .iter()
                 .zip(slices.iter_mut())
-                .map(|(bytes, slice)| Ok((bytes.as_slice(), slice.slice_mut(0, ..).map_err(other)?)))
+                .map(|(bytes, slice)| {
+                    Ok((bytes.as_slice(), slice.slice_mut(0, ..).map_err(other)?))
+                })
                 .collect::<io::Result<Vec<_>>>()?;
             device.pdma.to_hbm(pairs).await.map_err(other)?;
         }
@@ -2086,17 +2097,22 @@ impl AttnConsts {
             for row in 0..128 {
                 let position = at + row;
                 let listed = (position + 1) / kp::QSA_BLOCK;
-                let entries = kp::dense_entries(page_table, position);
-                tables.extend(
-                    kd::decode_table(&entries)
-                        .into_iter()
-                        .flat_map(i32::to_le_bytes),
-                );
-                biases.extend(
-                    kd::decode_bias(&kp::dense_bias(position, listed))
-                        .into_iter()
-                        .flat_map(f32::to_le_bytes),
-                );
+                if listed <= kp::PICKED {
+                    let entries = kp::dense_entries(page_table, position);
+                    tables.extend(
+                        kd::decode_table(&entries)
+                            .into_iter()
+                            .flat_map(i32::to_le_bytes),
+                    );
+                    biases.extend(
+                        kd::decode_bias(&kp::dense_bias(position, listed))
+                            .into_iter()
+                            .flat_map(f32::to_le_bytes),
+                    );
+                } else {
+                    tables.resize(tables.len() + kd::Table::size(), 0);
+                    biases.resize(biases.len() + kd::Bias::size(), 0);
+                }
             }
             let (table, bias) = (buffer(device, tables.len())?, buffer(device, biases.len())?);
             let (mut table_place, mut bias_place) = (
@@ -2245,14 +2261,19 @@ async fn submit_index_chunk(
         .map(|row| {
             let position = start + row;
             if position % 4 == 3 {
-                pool.table(slot).map(|table| table.block_key_offset(position / 4))
+                pool.table(slot)
+                    .map(|table| table.block_key_offset(position / 4))
             } else {
                 Ok(pool.block_key_sink_offset())
             }
         })
         .collect::<io::Result<_>>()?;
-    let ring_slots = upload_i32::<m![Chunk]>(device, positions).await?.into_buffer();
-    let key_offsets = upload_i32::<m![Chunk]>(device, offsets).await?.into_buffer();
+    let ring_slots = upload_i32::<m![Chunk]>(device, positions)
+        .await?
+        .into_buffer();
+    let key_offsets = upload_i32::<m![Chunk]>(device, offsets)
+        .await?
+        .into_buffer();
     // SAFETY: the row launches hold read-only aliases of the live projection allocation.
     let projected: ix::ProjectedRows = unsafe { projected.view().alias() };
     let projected = projected.into_buffer();
@@ -2350,6 +2371,7 @@ pub async fn attn_half_rows(
     slot: usize,
     index: usize,
     start: usize,
+    qsa: &super::qwen4_index_score::ScoreScratch,
     h: Vec<bf16>,
 ) -> io::Result<Vec<bf16>> {
     let offsets = row_offsets(device, parts.offset).await?;
@@ -2363,6 +2385,7 @@ pub async fn attn_half_rows(
         index,
         start,
         &mut index_state,
+        qsa,
         &offsets,
         &mut input,
         None,
@@ -2382,6 +2405,7 @@ pub async fn attn_half(
     index: usize,
     start: usize,
     index_state: &mut super::qwen4_indexer::IndexSlot,
+    qsa: &super::qwen4_index_score::ScoreScratch,
     offsets: &Rows<Wide>,
     input: &mut StreamRows,
     consts: Option<&AttnConsts>,
@@ -2418,7 +2442,8 @@ pub async fn attn_half(
         buffer(device, 128 * 4096 * 2)?,
         buffer(device, 128 * 4096 * 2)?,
     );
-    let index_check = index == 0 && std::env::var_os("QWEN4_INDEX_CHECK").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let index_check = index == 0
+        && std::env::var_os("QWEN4_INDEX_CHECK").as_deref() == Some(std::ffi::OsStr::new("1"));
     let index_b = buffer(device, 128 * IndexPadded::SIZE * 2)?;
     let index_input_b = index_check
         .then(|| buffer(device, 128 * Hidden::SIZE * 2))
@@ -2428,12 +2453,14 @@ pub async fn attn_half(
         None => None,
     };
     let mut index_projected: Rows<IndexPadded> = tensor(&index_b)?;
-    let per_row = std::env::var_os("QWEN4_ATTN_PER_ROW").is_some();
+    let full_chunk = start <= POSITIONS - 128;
+    let per_row = std::env::var_os("QWEN4_ATTN_PER_ROW").is_some() || !full_chunk;
     let local_consts;
     let consts = match consts {
         Some(c) => c,
         None => {
-            local_consts = AttnConsts::with_biases(device, pool, slot, start, 1, parts.rotary).await?;
+            local_consts =
+                AttnConsts::with_biases(device, pool, slot, start, 1, parts.rotary).await?;
             &local_consts
         }
     };
@@ -2619,8 +2646,40 @@ pub async fn attn_half(
         )
         .await?;
     }
+    if !full_chunk {
+        let complete = (start + 128) / super::qwen4_kvpool::QSA_BLOCK;
+        qsa.score128(
+            device,
+            pool,
+            slot,
+            index,
+            &index_state.query,
+            complete,
+            &mut work,
+        )
+        .await?;
+        let check = index == 0
+            && std::env::var_os("QWEN4_QSA_CHECK").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let selected = qsa
+            .select128(device, pool, slot, start, std::mem::take(&mut work), check)
+            .await?;
+        if selected.scores.is_some() {
+            let at = 127 * 4 * 128 * 4;
+            let query = index_state
+                .query
+                .alias(at..at + 4 * 128 * 4)
+                .map_err(other)?;
+            let query = super::qwen4_indexer::read_f32(device, &query).await?;
+            let keys = pool.read_block_keys(device, 0, slot, complete).await?;
+            super::qwen4_index_score::qsa_check(
+                &format!("prefill {}", start + 127),
+                &query,
+                &keys,
+                &selected,
+            );
+        }
+    }
     let queries_b = buffer(device, 128 * 16384)?;
-    let full_chunk = start <= POSITIONS - 128;
     let batched = !per_row && full_chunk && std::env::var_os("QWEN4_PROLOGUE_PER_ROW").is_none();
     let prologue_check = batched && std::env::var_os("QWEN4_PROLOGUE_CHECK").is_some();
     let legacy = !batched || prologue_check;
@@ -2688,22 +2747,27 @@ pub async fn attn_half(
             if !per_row {
                 continue;
             }
-            let (tables, biases) = consts
-                .decode
-                .iter()
-                .find(|(at, _, _)| *at == start)
-                .map(|(_, tables, biases)| (tables, biases))
-                .ok_or_else(|| io::Error::other("per-row attention has no decode operands"))?;
-            let table: super::qwen4_kvattn_decode::Table = tensor(&al(
-                tables,
-                r * super::qwen4_kvattn_decode::Table::size(),
-                super::qwen4_kvattn_decode::Table::size(),
-            )?)?;
-            let bias: super::qwen4_kvattn_decode::Bias = tensor(&al(
-                biases,
-                r * super::qwen4_kvattn_decode::Bias::size(),
-                super::qwen4_kvattn_decode::Bias::size(),
-            )?)?;
+            let (table, bias) = if !full_chunk {
+                (qsa.table(r)?, qsa.bias(r)?)
+            } else {
+                let (tables, biases) = consts
+                    .decode
+                    .iter()
+                    .find(|(at, _, _)| *at == start)
+                    .map(|(_, tables, biases)| (tables, biases))
+                    .ok_or_else(|| io::Error::other("per-row attention has no decode operands"))?;
+                let table: super::qwen4_kvattn_decode::Table = tensor(&al(
+                    tables,
+                    r * super::qwen4_kvattn_decode::Table::size(),
+                    super::qwen4_kvattn_decode::Table::size(),
+                )?)?;
+                let bias: super::qwen4_kvattn_decode::Bias = tensor(&al(
+                    biases,
+                    r * super::qwen4_kvattn_decode::Bias::size(),
+                    super::qwen4_kvattn_decode::Bias::size(),
+                )?)?;
+                (table, bias)
+            };
             let attended = al(&att_b, r * 8192, 8192)?;
             let mut out: super::qwen4_attn::AttendedRows = tensor(&attended)?;
             work.push(super::qwen4_arena::pending(

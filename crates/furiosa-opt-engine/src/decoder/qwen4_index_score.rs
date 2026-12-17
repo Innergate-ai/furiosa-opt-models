@@ -46,6 +46,10 @@ pub type Scores<R> = HbmTensor<f32, Chip, m![R, Blocks]>;
 pub type Scores1 = HbmTensor<f32, Chip, m![TilePages, PageBlocks, 1 # 8]>;
 
 const BLOCK_SCALE: f32 = 11.3137085;
+/// Complete QSA blocks one score tile covers.
+pub const TILE_BLOCKS: usize = Blocks::SIZE;
+/// Block-key pages one score tile covers.
+pub const TILE_PAGES: usize = TilePages::SIZE;
 
 fn gather(device: &mut Device, pool: &HbmBuffer, offsets: &PageOffsets) -> Keys {
     let gathered: Gathered = HbmTensorView::<bf16, Chip, PagePayload>::gather_buffer(pool)
@@ -613,4 +617,399 @@ impl IndexScores {
             _ => Err(invalid("index scores take 1 or 128 query rows")),
         }
     }
+}
+
+/// Reused QSA score tiles, host read-back storage, and one chunk's pooled attention operands.
+pub struct ScoreScratch {
+    offsets: HbmBuffer,
+    scores1: HbmBuffer,
+    scores128: HbmBuffer,
+    zeros: Zeros,
+    tables: HbmBuffer,
+    biases: HbmBuffer,
+    tiles: usize,
+    host: tokio::sync::Mutex<ScoreHost>,
+}
+
+struct ScoreHost {
+    bytes1: Vec<u8>,
+    bytes128: Vec<u8>,
+    row_scores: Vec<f32>,
+    picked: Vec<[usize; super::qwen4_kvpool::PICKED]>,
+    tables: Vec<u8>,
+    biases: Vec<u8>,
+}
+
+/// One row's selected blocks and, for `QWEN4_QSA_CHECK`, its dense device scores.
+pub struct Selected {
+    pub picked: [usize; super::qwen4_kvpool::PICKED],
+    pub scores: Option<Vec<f32>>,
+}
+
+fn alias<D: Scalar, A: M>(
+    buffer: &HbmBuffer,
+    range: std::ops::Range<usize>,
+) -> io::Result<HbmTensor<D, Chip, A>> {
+    HbmTensor::try_from(buffer.alias(range).map_err(io::Error::other)?).map_err(io::Error::other)
+}
+
+impl ScoreScratch {
+    /// Allocates score storage for every tile a row before `max_positions` can need.
+    pub async fn new(device: &mut Device, max_positions: usize) -> io::Result<Self> {
+        let tiles = max_positions
+            .div_ceil(super::qwen4_kvpool::QSA_BLOCK)
+            .div_ceil(TILE_BLOCKS);
+        if tiles == 0 {
+            return Err(invalid("QSA scratch needs at least one score tile"));
+        }
+        let offsets_bytes = tiles * PageOffsets::size();
+        let scores1_bytes = tiles * Scores1::size();
+        let scores128_bytes = tiles * Scores::<R128>::size();
+        let table_bytes = 128 * super::qwen4_kvattn_decode::Table::size();
+        let bias_bytes = 128 * super::qwen4_kvattn_decode::Bias::size();
+        Ok(Self {
+            offsets: HbmBuffer::alloc(device, offsets_bytes).map_err(io::Error::other)?,
+            scores1: HbmBuffer::alloc(device, scores1_bytes).map_err(io::Error::other)?,
+            scores128: HbmBuffer::alloc(device, scores128_bytes).map_err(io::Error::other)?,
+            zeros: upload(device, vec![0.0; Blocks::SIZE]).await?,
+            tables: HbmBuffer::alloc(device, table_bytes).map_err(io::Error::other)?,
+            biases: HbmBuffer::alloc(device, bias_bytes).map_err(io::Error::other)?,
+            tiles,
+            host: tokio::sync::Mutex::new(ScoreHost {
+                bytes1: vec![0; scores1_bytes],
+                bytes128: vec![0; scores128_bytes],
+                row_scores: vec![0.0; tiles * TILE_BLOCKS],
+                picked: vec![[0; super::qwen4_kvpool::PICKED]; 128],
+                tables: vec![0; table_bytes],
+                biases: vec![0; bias_bytes],
+            }),
+        })
+    }
+
+    async fn write_offsets(
+        &self,
+        device: &mut Device,
+        pool: &super::qwen4_kvcommit::KvPool,
+        slot: usize,
+        complete: usize,
+    ) -> io::Result<usize> {
+        if complete <= super::qwen4_kvpool::PICKED || complete > self.tiles * TILE_BLOCKS {
+            return Err(invalid("sparse QSA block count out of range"));
+        }
+        let table = pool.table(slot)?;
+        if complete * super::qwen4_kvpool::QSA_BLOCK > table.capacity() {
+            return Err(invalid("sparse QSA blocks exceed the slot's pages"));
+        }
+        let tiles = complete.div_ceil(TILE_BLOCKS);
+        let mut offsets = Vec::with_capacity(tiles * TILE_PAGES);
+        for tile in 0..tiles {
+            for page in 0..TILE_PAGES {
+                let block = tile * TILE_BLOCKS + page * super::qwen4_kvpool::PAGE_BLOCKS;
+                offsets.push(if block < complete {
+                    table.block_key_offset(block)
+                } else {
+                    pool.block_key_sink_offset()
+                });
+            }
+        }
+        let bytes = offsets
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut place = self
+            .offsets
+            .alias(..bytes.len())
+            .map_err(io::Error::other)?;
+        device
+            .pdma
+            .to_hbm(vec![(
+                bytes.as_slice(),
+                place.slice_mut(0, ..).map_err(io::Error::other)?,
+            )])
+            .await
+            .map_err(io::Error::other)?;
+        Ok(tiles)
+    }
+
+    /// Queues every score tile of one decode row after its own block key has been prepared.
+    pub async fn score1(
+        &self,
+        device: &mut Device,
+        pool: &super::qwen4_kvcommit::KvPool,
+        slot: usize,
+        layer: usize,
+        query: &HbmBuffer,
+        complete: usize,
+        work: &mut Vec<super::qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        let tiles = self.write_offsets(device, pool, slot, complete).await?;
+        let query: Queries<R1> = alias(query, 0..query.size())?;
+        for tile in 0..tiles {
+            let offsets: PageOffsets = alias(
+                &self.offsets,
+                tile * PageOffsets::size()..(tile + 1) * PageOffsets::size(),
+            )?;
+            let mut scores: Scores1 = alias(
+                &self.scores1,
+                tile * Scores1::size()..(tile + 1) * Scores1::size(),
+            )?;
+            work.push(super::qwen4_arena::pending(
+                launch(
+                    index_scores1,
+                    (&mut *device, &query, pool.block_key_pool(layer)?, &offsets),
+                )
+                .output(&mut scores)
+                .submit(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Waits for one decode row's tiles, downloads them together, and selects its top 512 blocks.
+    pub async fn select1(
+        &self,
+        device: &mut Device,
+        work: Vec<super::qwen4_arena::Pending>,
+        complete: usize,
+        check: bool,
+    ) -> io::Result<Selected> {
+        for pending in work {
+            pending.await?;
+        }
+        let tiles = complete.div_ceil(TILE_BLOCKS);
+        let used = tiles * Scores1::size();
+        let mut host = self.host.lock().await;
+        let scores = self.scores1.alias(..used).map_err(io::Error::other)?;
+        device
+            .pdma
+            .to_host(vec![(
+                scores.slice(0, ..).map_err(io::Error::other)?,
+                &mut host.bytes1[..used],
+            )])
+            .await
+            .map_err(io::Error::other)?;
+        for tile in 0..tiles {
+            for block in 0..TILE_BLOCKS {
+                let at = tile * Scores1::size() + block * 8 * 4;
+                host.row_scores[tile * TILE_BLOCKS + block] = f32::from_le_bytes([
+                    host.bytes1[at],
+                    host.bytes1[at + 1],
+                    host.bytes1[at + 2],
+                    host.bytes1[at + 3],
+                ]);
+            }
+        }
+        let picked = super::qwen4_kvpool::top_picked(&host.row_scores[..complete]);
+        let scores = check.then(|| host.row_scores[..complete].to_vec());
+        Ok(Selected { picked, scores })
+    }
+
+    /// Queues every score tile of a sparse prefill chunk, covering its last row's complete blocks.
+    pub async fn score128(
+        &self,
+        device: &mut Device,
+        pool: &super::qwen4_kvcommit::KvPool,
+        slot: usize,
+        layer: usize,
+        query: &HbmBuffer,
+        complete: usize,
+        work: &mut Vec<super::qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        if complete <= super::qwen4_kvpool::PICKED {
+            return Ok(());
+        }
+        let tiles = self.write_offsets(device, pool, slot, complete).await?;
+        let query: Queries<R128> = alias(query, 0..query.size())?;
+        // SAFETY: this alias retains the zero bias's mapping through the queued launches.
+        let zeros: Zeros = unsafe { self.zeros.view().alias() };
+        for tile in 0..tiles {
+            let offsets: PageOffsets = alias(
+                &self.offsets,
+                tile * PageOffsets::size()..(tile + 1) * PageOffsets::size(),
+            )?;
+            let mut scores: Scores<R128> = alias(
+                &self.scores128,
+                tile * Scores::<R128>::size()..(tile + 1) * Scores::<R128>::size(),
+            )?;
+            work.push(super::qwen4_arena::pending(
+                launch(
+                    index_scores128,
+                    (
+                        &mut *device,
+                        &query,
+                        pool.block_key_pool(layer)?,
+                        &offsets,
+                        &zeros,
+                    ),
+                )
+                .output(&mut scores)
+                .submit(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Selects every chunk row's visible top 512 and uploads all rows' tables and biases together.
+    pub async fn select128(
+        &self,
+        device: &mut Device,
+        pool: &super::qwen4_kvcommit::KvPool,
+        slot: usize,
+        start: usize,
+        work: Vec<super::qwen4_arena::Pending>,
+        check: bool,
+    ) -> io::Result<Selected> {
+        for pending in work {
+            pending.await?;
+        }
+        let complete = (start + 128) / super::qwen4_kvpool::QSA_BLOCK;
+        let tiles = complete.div_ceil(TILE_BLOCKS);
+        let used = tiles * Scores::<R128>::size();
+        let table = pool.table(slot)?;
+        let mut host = self.host.lock().await;
+        if complete > super::qwen4_kvpool::PICKED {
+            let scores = self.scores128.alias(..used).map_err(io::Error::other)?;
+            device
+                .pdma
+                .to_host(vec![(
+                    scores.slice(0, ..).map_err(io::Error::other)?,
+                    &mut host.bytes128[..used],
+                )])
+                .await
+                .map_err(io::Error::other)?;
+        }
+        for row in 0..128 {
+            let row_complete = (start + row + 1) / super::qwen4_kvpool::QSA_BLOCK;
+            if row_complete <= super::qwen4_kvpool::PICKED {
+                continue;
+            }
+            for tile in 0..tiles {
+                for block in 0..TILE_BLOCKS {
+                    let at = ((tile * 128 + row) * TILE_BLOCKS + block) * 4;
+                    host.row_scores[tile * TILE_BLOCKS + block] = f32::from_le_bytes([
+                        host.bytes128[at],
+                        host.bytes128[at + 1],
+                        host.bytes128[at + 2],
+                        host.bytes128[at + 3],
+                    ]);
+                }
+            }
+            host.picked[row] = super::qwen4_kvpool::top_picked(&host.row_scores[..row_complete]);
+        }
+        for row in 0..128 {
+            let position = start + row;
+            let row_complete = (position + 1) / super::qwen4_kvpool::QSA_BLOCK;
+            let entries = if row_complete <= super::qwen4_kvpool::PICKED {
+                super::qwen4_kvpool::dense_entries(table, position)
+            } else {
+                super::qwen4_kvpool::sparse_entries(table, &host.picked[row], position)
+            };
+            let bias = if row_complete <= super::qwen4_kvpool::PICKED {
+                super::qwen4_kvpool::dense_bias(position, row_complete)
+            } else {
+                super::qwen4_kvpool::sparse_bias(position)
+            };
+            let table_at = row * super::qwen4_kvattn_decode::Table::size();
+            let bias_at = row * super::qwen4_kvattn_decode::Bias::size();
+            for (at, value) in super::qwen4_kvattn_decode::decode_table(&entries)
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .enumerate()
+            {
+                host.tables[table_at + at] = value;
+            }
+            for (at, value) in super::qwen4_kvattn_decode::decode_bias(&bias)
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .enumerate()
+            {
+                host.biases[bias_at + at] = value;
+            }
+        }
+        let (mut tables, mut biases) = (
+            self.tables.alias(..).map_err(io::Error::other)?,
+            self.biases.alias(..).map_err(io::Error::other)?,
+        );
+        device
+            .pdma
+            .to_hbm(vec![
+                (
+                    host.tables.as_slice(),
+                    tables.slice_mut(0, ..).map_err(io::Error::other)?,
+                ),
+                (
+                    host.biases.as_slice(),
+                    biases.slice_mut(0, ..).map_err(io::Error::other)?,
+                ),
+            ])
+            .await
+            .map_err(io::Error::other)?;
+        let last = 127;
+        let picked = host.picked[last];
+        let row_complete = (start + 128) / super::qwen4_kvpool::QSA_BLOCK;
+        let scores = if check && row_complete > super::qwen4_kvpool::PICKED {
+            for tile in 0..tiles {
+                for block in 0..TILE_BLOCKS {
+                    let at = ((tile * 128 + last) * TILE_BLOCKS + block) * 4;
+                    host.row_scores[tile * TILE_BLOCKS + block] = f32::from_le_bytes([
+                        host.bytes128[at],
+                        host.bytes128[at + 1],
+                        host.bytes128[at + 2],
+                        host.bytes128[at + 3],
+                    ]);
+                }
+            }
+            Some(host.row_scores[..row_complete].to_vec())
+        } else {
+            None
+        };
+        Ok(Selected { picked, scores })
+    }
+
+    /// One prefill row's selected table.
+    pub fn table(&self, row: usize) -> io::Result<super::qwen4_kvattn_decode::Table> {
+        let size = super::qwen4_kvattn_decode::Table::size();
+        alias(&self.tables, row * size..(row + 1) * size)
+    }
+
+    /// One prefill row's selected bias.
+    pub fn bias(&self, row: usize) -> io::Result<super::qwen4_kvattn_decode::Bias> {
+        let size = super::qwen4_kvattn_decode::Bias::size();
+        alias(&self.biases, row * size..(row + 1) * size)
+    }
+}
+
+/// Checks selected blocks and device scores against the FP32 host reference at attention layer 3.
+pub fn qsa_check(context: &str, query: &[f32], block_keys: &[bf16], selected: &Selected) {
+    assert_eq!(query.len(), Heads::SIZE * Dim::SIZE);
+    let complete = block_keys.len() / Dim::SIZE;
+    assert_eq!(block_keys.len(), complete * Dim::SIZE);
+    let device = selected.scores.as_deref().expect("QSA check scores");
+    assert_eq!(device.len(), complete);
+    let mut reference = Vec::with_capacity(complete);
+    for key in block_keys.chunks_exact(Dim::SIZE) {
+        let mut sum = 0.0;
+        for head in 0..Heads::SIZE {
+            let mut dot = 0.0;
+            for d in 0..Dim::SIZE {
+                let q = bf16::from_f32(query[head * Dim::SIZE + d]).to_f32();
+                dot += q * key[d].to_f32();
+            }
+            sum += dot.max(0.0);
+        }
+        reference.push(sum / BLOCK_SCALE);
+    }
+    let expected = super::qwen4_kvpool::top_picked(&reference);
+    let overlap = expected
+        .iter()
+        .filter(|block| selected.picked.binary_search(block).is_ok())
+        .count();
+    let worst = reference
+        .iter()
+        .zip(device)
+        .fold(0.0f32, |worst, (a, b)| worst.max((a - b).abs()));
+    eprintln!(
+        "qwen4 qsa check {context}: overlap {overlap}/{} max score error {worst:.6e}",
+        super::qwen4_kvpool::PICKED
+    );
 }

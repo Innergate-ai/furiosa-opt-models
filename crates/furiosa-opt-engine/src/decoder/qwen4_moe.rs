@@ -69,6 +69,15 @@ pub fn cache() -> CacheSpec {
             },
         ],
         groups,
+        blocks: None,
+    }
+}
+
+/// The Qwen4 engine's decoder-owned cache, with its scheduler capacity in hybrid blocks.
+pub fn cache_with_blocks(blocks: usize) -> CacheSpec {
+    CacheSpec {
+        blocks: Some(blocks),
+        ..cache()
     }
 }
 

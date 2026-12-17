@@ -126,6 +126,9 @@ def available(runner: Runner) -> int:
     if model.model is not None and (count := slots(model.model.cache)) is not None:
         # vLLM's hybrid allocator, and the engine's cache, share a block's slots among groups.
         block_bytes = count * next(iter(spec.values())).page_size_bytes
+    if (blocks := model.model.cache.blocks) is not None:
+        # The decoder owns its pool and reports its fixed capacity; no second cache allocation fits.
+        return runner.selection.capacity(blocks) * block_bytes
     device = model.device
     memory = device.available - runner.state.workspace
     if config.kv_cache_memory_bytes is not None:

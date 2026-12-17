@@ -337,6 +337,7 @@ mod tests {
                     kind: Kind::Paged,
                     window: None,
                 }],
+                blocks: None,
             },
             adapters: 0,
         }

@@ -23,6 +23,8 @@ pub struct CacheSpec {
     pub pools: Vec<Pool>,
     /// The cached layers, a kind and a pool each; a request names its blocks of every group.
     pub groups: Vec<Group>,
+    /// Fixed scheduler capacity of decoder-owned storage. `Cache` allocates no layer buffers for it.
+    pub blocks: Option<usize>,
 }
 
 /// A block format.
@@ -129,6 +131,20 @@ impl Cache {
     /// `blocks` blocks of every layer `spec` lists, on `device`; block `j` of a layer is its bytes
     /// `j * page..(j + 1) * page`.
     pub fn new(device: &Device, spec: &CacheSpec, blocks: usize) -> io::Result<Self> {
+        if let Some(capacity) = spec.blocks {
+            if blocks != capacity {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("decoder-owned cache holds {capacity} blocks, not {blocks}"),
+                ));
+            }
+            return Ok(Self {
+                layers: Vec::new(),
+                blocks,
+                spec: spec.clone(),
+                views: Mutex::new(Views::Empty),
+            });
+        }
         let mut layers = Vec::new();
         let sizes = spec.sizes(blocks)?;
         if let Some(count) = spec.slots() {
@@ -274,6 +290,7 @@ mod tests {
                 kind: Kind::Paged,
                 window: None,
             }],
+            blocks: None,
         }
     }
 

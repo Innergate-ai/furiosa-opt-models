@@ -22,10 +22,6 @@ mod batch;
 mod cache;
 pub mod qwen4_arena;
 pub mod qwen4_attn;
-pub mod qwen4_kvattn_decode;
-pub mod qwen4_kvpool;
-pub mod qwen4_kvcommit;
-pub mod qwen4_kvattn;
 pub mod qwen4_bank;
 pub mod qwen4_batch;
 pub mod qwen4_bench;
@@ -39,6 +35,10 @@ pub mod qwen4_hc;
 pub mod qwen4_head8;
 pub mod qwen4_index_score;
 pub mod qwen4_indexer;
+pub mod qwen4_kvattn;
+pub mod qwen4_kvattn_decode;
+pub mod qwen4_kvcommit;
+pub mod qwen4_kvpool;
 pub mod qwen4_mix;
 pub mod qwen4_moe;
 pub mod qwen4_ple;
@@ -714,6 +714,7 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
                 kind: Kind::Paged,
                 window: None,
             }],
+            blocks: None,
         },
         adapters,
     }
