@@ -172,6 +172,42 @@ pub fn dense_bias(position: usize, listed: usize) -> Vec<f32> {
     bias
 }
 
+/// The sparse attention table of a row at `position`: its 512 picked blocks in `picked` order, then
+/// its tail block. Every picked block must be complete and visible to the row.
+pub fn sparse_entries(
+    table: &PageTable,
+    picked: &[usize; PICKED],
+    position: usize,
+) -> [i32; ENTRIES] {
+    let complete = (position + 1) / QSA_BLOCK;
+    assert!(complete > PICKED, "position {position} is below the sparse bound");
+    assert!(picked.iter().all(|&block| block < complete));
+    let mut entries = [table.block_offset(0); ENTRIES];
+    for (entry, &block) in entries.iter_mut().zip(picked) {
+        *entry = table.block_offset(block);
+    }
+    entries[PICKED] = table.block_offset(position / QSA_BLOCK);
+    entries
+}
+
+/// The sparse row's bias: every picked position visible, then the row's visible tail positions.
+pub fn sparse_bias(position: usize) -> Vec<f32> {
+    dense_bias(position, PICKED)
+}
+
+/// The 512 highest scores, returned in block order. Ties may select any of the equal blocks.
+pub fn top_picked(scores: &[f32]) -> [usize; PICKED] {
+    assert!(scores.len() > PICKED);
+    let mut order: Vec<(f32, usize)> = scores.iter().copied().zip(0..).collect();
+    order.select_nth_unstable_by(PICKED, |(a, _), (b, _)| b.total_cmp(a));
+    let mut picked = [0; PICKED];
+    for (to, &(_, block)) in picked.iter_mut().zip(&order[..PICKED]) {
+        *to = block;
+    }
+    picked.sort_unstable();
+    picked
+}
+
 /// E4M3 encoding of a BF16 bit pattern, the host model of the device's FP32-to-E4M3 cast.
 pub(crate) fn fp8_e4m3_bits(x: u16) -> u8 {
     let value = f32::from_bits((x as u32) << 16);
@@ -254,6 +290,35 @@ mod tests {
         assert_eq!(t.token_offset(17), (PAGE_BYTES + TOKEN_BYTES) as i32);
         assert_eq!(t.block_offset(5), (PAGE_BYTES + BLOCK_BYTES) as i32);
         assert_eq!(t.block_key_offset(6), (PAGE_KEY_BYTES + 2 * BLOCK_KEY_BYTES) as i32);
+    }
+
+    #[test]
+    fn sparse_rows_show_every_pick_and_the_tail() {
+        let mut pool = PagePool::new(130).unwrap();
+        let mut table = PageTable::default();
+        table.reserve(&mut pool, 2053).unwrap();
+        let picked = std::array::from_fn(|at| PICKED - 1 - at);
+        let entries = sparse_entries(&table, &picked, 2051);
+        for (at, block) in picked.into_iter().enumerate() {
+            assert_eq!(entries[at], table.block_offset(block));
+        }
+        assert_eq!(entries[PICKED], table.block_offset(512));
+        let bias = sparse_bias(2051);
+        assert!(bias[..PICKED * QSA_BLOCK].iter().all(|&x| x == 0.0));
+        assert!(bias[PICKED * QSA_BLOCK..].iter().all(|&x| x == -1e30));
+
+        let entries = sparse_entries(&table, &picked, 2052);
+        assert_eq!(entries[PICKED], table.block_offset(513));
+        let bias = sparse_bias(2052);
+        assert!(bias[..PICKED * QSA_BLOCK].iter().all(|&x| x == 0.0));
+        assert_eq!(&bias[PICKED * QSA_BLOCK..], &[0.0, -1e30, -1e30, -1e30]);
+    }
+
+    #[test]
+    fn top_picked_selects_the_largest_scores() {
+        let scores = (0..600).map(|at| at as f32).collect::<Vec<_>>();
+        let picked = top_picked(&scores);
+        assert_eq!(picked, std::array::from_fn(|at| at + 88));
     }
 
     #[test]
