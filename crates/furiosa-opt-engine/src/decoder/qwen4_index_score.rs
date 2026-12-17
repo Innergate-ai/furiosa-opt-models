@@ -159,32 +159,70 @@ pub fn index_scores1(
     scaled.to_hbm(&mut device.tdma)
 }
 
-fn reduce_rows<R: AxisName>(
-    device: &mut Device,
-    dots: &HbmTensor<f32, Chip, m![R, Heads, Blocks]>,
-) -> Scores<R> {
-    let dots: DmTensor<f32, Chip, Cl, m![R # 256], m![Heads, Blocks]> =
-        dots.to_dm(&mut device.tdma);
-    let positive: DmTensor<f32, Chip, Cl, m![R # 256], m![Heads, Blocks]> = device
+type RowDots<R> = DmTensor<f32, Chip, Cl, m![R # 256], m![Heads, Blocks]>;
+type RowScores<R> = DmTensor<f32, Chip, Cl, m![R # 256], m![Blocks]>;
+
+fn positive_row<R: AxisName>(device: &mut Device, dots: &RowDots<R>, head: usize) -> RowScores<R> {
+    device
         .main
-        .begin(dots.view())
-        .fetch::<m![Heads, Blocks / 8], m![Blocks % 8]>()
-        .collect::<m![Heads, Blocks / 8], m![Blocks % 8]>()
+        .begin(
+            dots.view()
+                .tile::<m![Heads], 1, m![Heads = 1 # 4, Blocks]>(head),
+        )
+        .fetch::<m![Blocks / 8], m![Blocks % 8]>()
+        .collect::<m![Blocks / 8], m![Blocks % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_clip(ClipBinaryOpF32::Max, 0.0f32)
         .vector_final()
         .commit_trim::<m![Blocks % 8]>()
-        .commit();
-    let scores: DmTensor<f32, Chip, Cl, m![R # 256], m![Blocks]> = device
+        .commit()
+}
+
+fn add_row<R: AxisName>(
+    device: &mut Device,
+    sum: &RowScores<R>,
+    term: &RowScores<R>,
+) -> RowScores<R> {
+    let term: VrfTensor<f32, Chip, Cl, m![R # 256], m![Blocks]> = device
+        .sub
+        .begin(term.view())
+        .fetch::<m![Blocks / 8], m![Blocks % 8]>()
+        .collect::<m![Blocks / 8], m![Blocks % 8]>()
+        .to_vrf();
+    device
         .main
-        .begin(positive.view())
-        .fetch::<m![Heads, Blocks / 8], m![Blocks % 8]>()
-        .collect::<m![Heads, Blocks / 8], m![Blocks % 8]>()
+        .begin(sum.view())
+        .fetch::<m![Blocks / 8], m![Blocks % 8]>()
+        .collect::<m![Blocks / 8], m![Blocks % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Heads, Blocks / 4], m![Blocks % 4]>()
-        .vector_intra_slice_reduce::<Heads, m![Blocks / 4], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+        .vector_narrow_split::<m![Blocks / 4], m![Blocks % 4]>()
+        .vector_fp_binary(FpBinaryOp::AddF, &term)
+        .vector_widen_concat::<m![Blocks / 8], m![Blocks % 8]>()
+        .vector_final()
+        .commit_trim::<m![Blocks % 8]>()
+        .commit()
+}
+
+fn reduce_rows<R: AxisName>(
+    device: &mut Device,
+    dots: &HbmTensor<f32, Chip, m![R, Heads, Blocks]>,
+) -> Scores<R> {
+    let dots: RowDots<R> = dots.to_dm(&mut device.tdma);
+    let mut sum = positive_row(device, &dots, 0);
+    for head in 1..Heads::SIZE {
+        let term = positive_row(device, &dots, head);
+        sum = add_row(device, &sum, &term);
+    }
+    let scores: RowScores<R> = device
+        .main
+        .begin(sum.view())
+        .fetch::<m![Blocks / 8], m![Blocks % 8]>()
+        .collect::<m![Blocks / 8], m![Blocks % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Blocks / 4], m![Blocks % 4]>()
         .vector_fp_div(BLOCK_SCALE)
         .vector_widen_concat::<m![Blocks / 8], m![Blocks % 8]>()
         .vector_final()
