@@ -22,7 +22,8 @@ type Scalar<D = bf16> = DmTensor<D, Chip, LCl, LSl, One>;
 type Window<D = bf16> = DmTensor<D, Chip, LCl, LSl, m![Tap, Hidden]>;
 type FullWindow<D = bf16> = DmTensor<D, Chip, LCl, FSl, m![Tap, Hidden]>;
 
-pub type NormWeight = HbmTensor<f32, Chip, m![Hidden]>;
+/// One norm weight per stream (8,192 values, as the checkpoint stores them).
+pub type NormWeight = HbmTensor<f32, Chip, m![Streams, Hidden]>;
 pub type ConvWeight = HbmTensor<f32, Chip, m![Streams, Tap, Hidden]>;
 
 pub struct PleWeights {
@@ -91,8 +92,12 @@ fn stream_lines_of(device: &mut Device, rows: &StreamRows) -> FullLine {
     lines.to_dm(&mut device.tdma)
 }
 
-fn select_line(device: &mut Device, rows: &FullLine, stream: usize) -> Line {
-    let mut out: Line = DmTensor::new();
+fn select_line<D: furiosa_opt_std::prelude::Scalar>(
+    device: &mut Device,
+    rows: &FullLine<D>,
+    stream: usize,
+) -> Line<D> {
+    let mut out: Line<D> = DmTensor::new();
     rows.view()
         .slice_tile::<m![Streams], 1, SSl>(stream)
         .to_dm_view(&mut device.tdma, out.view_mut());
@@ -175,7 +180,7 @@ fn half_op(
         );
 }
 
-fn norm_lines(device: &mut Device, x: &Line, weight: &NormWeight) -> Line {
+fn norm_lines(device: &mut Device, x: &Line, w: &Line<f32>) -> Line {
     const EPS: f32 = 1e-6;
     let variance: DmTensor<f32, Chip, LCl, LSl, One> = device
         .main
@@ -208,10 +213,9 @@ fn norm_lines(device: &mut Device, x: &Line, weight: &NormWeight) -> Line {
         .vector_widen_pad::<One>()
         .vector_final()
         .to_vrf();
-    let w: DmTensor<f32, Chip, LCl, LSl, m![Hidden]> = weight.to_dm(&mut device.tdma);
-    let mut out: Line = DmTensor::new();
+        let mut out: Line = DmTensor::new();
     for half in 0..2 {
-        let w = half_vrf_f32(device, &w, half);
+        let w = half_vrf_f32(device, w, half);
         device
             .main
             .begin(
@@ -366,14 +370,20 @@ pub fn ple_gate_rows(
     let values: HbmTensorView<'_, bf16, Chip, m![Chunk, Hidden]> =
         unsafe { values.view().reshape() };
     let value: Line = values.to_dm(&mut device.tdma);
+        // Each stream's norm weights, copied to every row like the conv taps.
+    let norm_key: FullLine<f32> = norm_key.to_dm(&mut device.tdma);
+    let norm_query: FullLine<f32> = norm_query.to_dm(&mut device.tdma);
+    let norm_conv: FullLine<f32> = norm_conv.to_dm(&mut device.tdma);
     let mut gated_all: FullLine = DmTensor::new();
     let mut normed_all: FullLine = DmTensor::new();
     #[unroll]
     for stream in 0..Streams::SIZE {
         let key_lines = select_line(device, &keys, stream);
-        let key = norm_lines(device, &key_lines, norm_key);
+        let w = select_line(device, &norm_key, stream);
+        let key = norm_lines(device, &key_lines, &w);
         let query_lines = select_line(device, &h, stream);
-        let query = norm_lines(device, &query_lines, norm_query);
+        let w = select_line(device, &norm_query, stream);
+        let query = norm_lines(device, &query_lines, &w);
         let gates = stream_gates(device, &key, &query);
         let gate: VrfTensor<f32, Chip, LCl, LSl, One> = device
             .sub
@@ -397,7 +407,8 @@ pub fn ple_gate_rows(
             .cast::<bf16, m![Hidden % 8 # 16]>()
             .commit_trim::<m![Hidden % 8]>()
             .commit();
-        let normed = norm_lines(device, &product, norm_conv);
+                let w = select_line(device, &norm_conv, stream);
+        let normed = norm_lines(device, &product, &w);
         product.view().to_dm_view(
             &mut device.tdma,
             gated_all
