@@ -96,6 +96,17 @@ def main():
     differing += compare("single row key", got_key, expected(key))
     differing += compare("single row value", got_value, expected(value))
 
+    pool.reserve(0, 192)
+    keys = bf16_rows(2, 700)
+    values = bf16_rows(2, 800)
+    pool.commit_rows(0, [(0, 176), (0, 191)], bf16_bytes(keys), bf16_bytes(values))
+    first_key, first_value = read_back(pool, 0, 0, 176, 177)
+    last_key, last_value = read_back(pool, 0, 0, 191, 192)
+    differing += compare("page first key", first_key, expected(keys[0]))
+    differing += compare("page first value", first_value, expected(values[0]))
+    differing += compare("page last key", last_key, expected(keys[1]))
+    differing += compare("page last value", last_value, expected(values[1]))
+
     pool.release(0)
     pool.release(1)
     print(f"total: {differing} differing elements")

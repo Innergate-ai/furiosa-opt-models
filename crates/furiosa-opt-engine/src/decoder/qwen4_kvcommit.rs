@@ -1,7 +1,7 @@
 //! Qwen4's paged FP8 cache storage and commit kernels (innergate, 2026-12-17): BF16 prefill chunks
 //! and decode rows convert to E4M3 on the chip, then write by page-table byte offset. Row commits
-//! hold 64 rows and a runtime count (1 for one decode row, up to 64 for a batch); only the counted
-//! rows store. Every token store is one contiguous 512-byte payload in each pool.
+//! hold 64 rows (1 for one decode row, up to 64 for a batch); padding rows write the reserved sink
+//! page. Every token store is one contiguous 512-byte payload in each pool.
 
 use super::qwen4_attn::{CacheChunk, ChunkRows, D, Kv};
 use super::qwen4_kvpool::{
@@ -22,9 +22,11 @@ type ChunkSlices = m![ChunkPages, PageTokens / 2];
 type ChunkLocal<T> =
     DmTensor<T, Chip, Cl, Padding<ChunkSlices, Broadcast<256>>, m![PageTokens % 2, Kv, D]>;
 type Token = m![Kv, D];
-type TokenLocal<T> = DmTensor<T, Chip, Cl, m![1 # 256], Token>;
+type DecodeLocal<T> = DmTensor<T, Chip, Cl, m![DecodeRows # 256], Token>;
 type PagePayload = m![PageTokens, Kv, D];
 type PageOffsets = HbmTensor<i32, Chip, m![ChunkPages]>;
+type DecodeChunk = HbmTensor<bf16, Chip, m![DecodeRows, Kv, D]>;
+type RowOffsets = HbmTensor<i32, Chip, m![DecodeRows]>;
 
 /// Rows one [`commit_rows`] launch holds.
 pub const ROW_BATCH: usize = 64;
@@ -76,36 +78,26 @@ pub fn commit_chunk(
         .from_dm(&mut device.tdma, values);
 }
 
-/// Converts the first `count` of 64 key and value rows, each written at its token byte offset.
+/// Converts 64 key and value rows and writes each at its token byte offset; padding offsets name the sink.
 #[device(chip = 1)]
 pub fn commit_rows(
     device: &mut Device,
-    keys: &HbmBuffer,
-    values: &HbmBuffer,
-    token_offsets: &HbmBuffer,
-    count: &HbmScalar<i32>,
+    keys: &DecodeChunk,
+    values: &DecodeChunk,
+    token_offsets: &RowOffsets,
     key_pool: &mut HbmBuffer,
     value_pool: &mut HbmBuffer,
 ) {
-    let count = count.to_spm(&mut device.tdma);
-    for row in 0..(count as usize).min(DecodeRows::SIZE) {
-        let source = HbmTensorView::<bf16, Chip, Token>::new(keys, row * TOKEN_BYTES * 2);
-        let key: TokenLocal<bf16> = source.to_dm(&mut device.tdma);
-        let key = convert(device, key);
-        let offset =
-            HbmTensorView::<i32, Chip, m![1]>::new(token_offsets, row * 4).to_spm(&mut device.tdma);
-        key.view().to_hbm_view(
-            &mut device.tdma,
-            HbmTensorViewMut::<f8e4m3, Chip, Token>::new(key_pool, offset as usize),
-        );
-        let source = HbmTensorView::<bf16, Chip, Token>::new(values, row * TOKEN_BYTES * 2);
-        let value: TokenLocal<bf16> = source.to_dm(&mut device.tdma);
-        let value = convert(device, value);
-        value.view().to_hbm_view(
-            &mut device.tdma,
-            HbmTensorViewMut::<f8e4m3, Chip, Token>::new(value_pool, offset as usize),
-        );
-    }
+    let keys: DecodeLocal<bf16> = keys.to_dm(&mut device.tdma);
+    let values: DecodeLocal<bf16> = values.to_dm(&mut device.tdma);
+    let keys = convert(device, keys);
+    let values = convert(device, values);
+    HbmTensorViewMut::<f8e4m3, Chip, Token>::scatter_buffer(key_pool)
+        .by_byte_offsets(token_offsets.view())
+        .from_dm(&mut device.tdma, keys);
+    HbmTensorViewMut::<f8e4m3, Chip, Token>::scatter_buffer(value_pool)
+        .by_byte_offsets(token_offsets.view())
+        .from_dm(&mut device.tdma, values);
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -136,12 +128,18 @@ pub struct KvPool {
     block_keys: Vec<HbmBuffer>,
     pages: PagePool,
     tables: Vec<PageTable>,
+    sink_offset: i32,
 }
 
 impl KvPool {
-    /// Allocates all ten attention layers; the block-key pools are zeroed, the other pools are not.
+    /// Allocates all ten attention layers with `pages - 1` usable pages; the last page is the row-padding
+    /// sink, which the allocator never hands out. Block-key pools are zeroed, the other pools are not.
     pub async fn new(device: &mut Device, pages: usize, slots: usize) -> io::Result<Self> {
-        let pool = PagePool::new(pages)?;
+        if pages < 2 {
+            return Err(invalid("a pool needs a usable page and a sink page"));
+        }
+        let pool = PagePool::new(pages - 1)?;
+        let sink_offset = ((pages - 1) * PAGE_BYTES) as i32;
         let mut keys = Vec::with_capacity(ATTN_LAYERS);
         let mut values = Vec::with_capacity(ATTN_LAYERS);
         let mut block_keys = Vec::with_capacity(ATTN_LAYERS);
@@ -168,6 +166,7 @@ impl KvPool {
             block_keys,
             pages: pool,
             tables: vec![PageTable::default(); slots],
+            sink_offset,
         })
     }
 
@@ -190,12 +189,12 @@ impl KvPool {
         Ok(())
     }
 
-    /// Physical pages in the pool.
+    /// Usable physical pages, excluding the sink.
     pub fn pages(&self) -> usize {
         self.pages.pages()
     }
 
-    /// Physical pages not held by a slot.
+    /// Usable physical pages not held by a slot.
     pub fn free(&self) -> usize {
         self.pages.free()
     }
@@ -299,19 +298,10 @@ impl KvPool {
         }
         keys.resize(ROW_BATCH * TOKEN_VALUES, bf16::from_bits(0));
         values.resize(ROW_BATCH * TOKEN_VALUES, bf16::from_bits(0));
-        offsets.resize(ROW_BATCH, 0);
-        let keys = upload::<bf16, m![DecodeRows, Kv, D]>(device, keys)
-            .await?
-            .into_buffer();
-        let values = upload::<bf16, m![DecodeRows, Kv, D]>(device, values)
-            .await?
-            .into_buffer();
-        let offsets = upload::<i32, m![DecodeRows]>(device, offsets)
-            .await?
-            .into_buffer();
-        let count = HbmScalar::from_host(rows.len() as i32, &mut device.pdma)
-            .await
-            .map_err(io::Error::other)?;
+        offsets.resize(ROW_BATCH, self.sink_offset);
+        let keys = upload::<bf16, m![DecodeRows, Kv, D]>(device, keys).await?;
+        let values = upload::<bf16, m![DecodeRows, Kv, D]>(device, values).await?;
+        let offsets = upload::<i32, m![DecodeRows]>(device, offsets).await?;
         let mut key_pool = key_pool.alias(..).map_err(io::Error::other)?;
         let mut value_pool = value_pool.alias(..).map_err(io::Error::other)?;
         launch(
@@ -321,7 +311,6 @@ impl KvPool {
                 &keys,
                 &values,
                 &offsets,
-                &count,
                 &mut key_pool,
                 &mut value_pool,
             ),
