@@ -3919,9 +3919,12 @@ pub async fn moe_half_batch(
     let front = ms(t0);
     let t1 = std::time::Instant::now();
     // Rows by expert, in row order; an expert's rows split into items of up to 64.
-    let n_threads = std::thread::available_parallelism()
-        .map_or(8, |n| n.get())
-        .clamp(1, 32);
+    // Few threads: spawning 32 a layer cost ~1.2 ms, more than the routing itself (QWEN4_ROUTE_THREADS).
+    let n_threads = std::env::var("QWEN4_ROUTE_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8usize)
+        .clamp(1, 64);
     let total_rows = chunks * 128;
     let chunk_size = (total_rows + n_threads - 1) / n_threads;
     let mut routes: Vec<([usize; 8], [f32; 8])> = Vec::with_capacity(total_rows);
