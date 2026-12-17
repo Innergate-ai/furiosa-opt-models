@@ -2002,6 +2002,7 @@ pub async fn attn_half(
                 "QWEN4_PROLOGUE_PER_ROW",
                 "QWEN4_PROLOGUE_CHECK",
                 "QWEN4_ATTN_SPLIT",
+                "QWEN4_ATTN_CHECK",
                 "QWEN4_GATE_CHECK",
                 "QWEN4_GATE_PER_ROW",
             ]
@@ -2009,7 +2010,7 @@ pub async fn attn_half(
             .all(|v| std::env::var_os(v).is_none())
     });
     let mut front_work: Vec<super::qwen4_arena::Pending> = Vec::new();
-    use super::qwen4_attn::{AttnSequence, POSITIONS};
+    use super::qwen4_attn::{AttnSequence, D as AttnD, G as AttnG, Kv as AttnKv, POSITIONS};
     use super::qwen4_rope::{Angles, Kh, Qh};
     let t0 = std::time::Instant::now();
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
@@ -2333,7 +2334,8 @@ pub async fn attn_half(
         let queries: ca::Queries = tensor(&queries_b)?;
         let mut att: ca::ChunkAttended = tensor(&att_b)?;
         let ts = std::time::Instant::now();
-        work.push(super::qwen4_arena::pending(
+        if std::env::var_os("QWEN4_ATTN_CHECK").is_some() {
+            let mut reference: ca::ChunkAttended = HbmTensor::alloc(device).map_err(other)?;
             launch(
                 ca::attn_chunk,
                 (
@@ -2348,8 +2350,54 @@ pub async fn attn_half(
                     &mut att,
                 ),
             )
-            .submit(),
-        ));
+            .await
+            .map_err(other)?;
+            launch(
+                ca::attn_chunk_ref,
+                (
+                    &mut *device,
+                    &keys,
+                    &values,
+                    &queries,
+                    &bias,
+                    identity,
+                    zeros,
+                    zeros_d,
+                    &mut reference,
+                ),
+            )
+            .await
+            .map_err(other)?;
+            let got: Vec<bf16> =
+                fetch::<m![Chunk, AttnKv, AttnG, AttnD]>(device, unsafe { att.view().alias() })
+                    .await?;
+            let want: Vec<bf16> = fetch(device, reference).await?;
+            let differ = got
+                .iter()
+                .zip(&want)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            eprintln!("qwen4 attn check: {differ} of {} differ", want.len());
+        } else {
+            let args = (
+                &mut *device,
+                &keys,
+                &values,
+                &queries,
+                bias,
+                identity,
+                zeros,
+                zeros_d,
+                &mut att,
+            );
+            work.push(super::qwen4_arena::pending(
+                if std::env::var_os("QWEN4_ATTN_REF").is_some() {
+                    launch(ca::attn_chunk_ref, args).submit()
+                } else {
+                    launch(ca::attn_chunk, args).submit()
+                },
+            ));
+        }
         if split {
             for w in std::mem::take(&mut work) {
                 w.await?;

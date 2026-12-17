@@ -1,6 +1,7 @@
 //! Qwen4's full attention for a chunk of 128 query rows at once (innergate, 2026-12-13): the
-//! products on the contraction engine through fom's row projection, the key cache of a KV head as
-//! the "weight" of the scores and its values, transposed, as the weight of the weighted sum.
+//! products use fom's row-projection contraction order, the key cache of a KV head as the "weight"
+//! of the scores and its values, transposed, as the weight of the weighted sum. `attn_chunk` stores
+//! unrounded products in feature panels; `attn_chunk_ref` retains the row-major HBM products.
 //!
 //! Per KV head: `S = Q K^T` in FP32 (Q: the 8 groups x 128 rows; the prologue's queries are BF16
 //! values scaled by 1/16, so exact), the causal softmax of each score row in the line layout (a
@@ -38,6 +39,12 @@ type Scalar1 = DmTensor<f32, Chip, LCl, LSl, m![1 # 8]>;
 type HalfVrf = VrfTensor<f32, Chip, LCl, LSl, m![Hidden % 1024]>;
 type OCl = m![QRows / 512];
 type OSl = m![QRows % 512 / 2];
+type ScoreKept = Symbol<AttnKeptOutputs<D, Hidden>>;
+type ScorePanels = m![Hidden / ({ ScoreKept })];
+type ScoreWidth = m![Hidden % ({ ScoreKept })];
+type ProductKept = Symbol<AttnKeptOutputs<Hidden, D>>;
+type ProductPanels = m![D / ({ ProductKept })];
+type ProductWidth = m![D % ({ ProductKept })];
 
 fn half_vrf(device: &mut Device, line: &Line, h: usize) -> HalfVrf {
     device
@@ -208,9 +215,434 @@ fn softmax_lines(device: &mut Device, scores: &Line<f32>, bias: &Line) -> (Line,
     (hi, lo)
 }
 
-/// KV head `h` of a layer's chunk attention: its queries (group-major) to its attended rows.
+#[derive(Clone, Debug)]
+struct AttnChunk<I, O>(core::marker::PhantomData<(I, O)>);
+#[derive(Clone, Debug)]
+struct AttnSliceOutputs<I, O>(core::marker::PhantomData<(I, O)>);
+#[derive(Clone, Debug)]
+struct AttnKeptOutputs<I, O>(core::marker::PhantomData<(I, O)>);
+#[derive(Clone, Debug)]
+struct AttnPassOutputs<I, O>(core::marker::PhantomData<(I, O)>);
+
+/// `rows::Projection`'s derived tile at 128 rows a cluster. Both attention shapes take one pass.
+const fn attn_tile(input: usize, output: usize) -> (usize, usize, usize) {
+    let mut passes = 1;
+    while passes <= output {
+        let mut parts = 16;
+        while parts <= 256 {
+            let chunk = input / parts;
+            let groups = parts / 16;
+            if input.is_multiple_of(parts)
+                && chunk.is_multiple_of(4)
+                && 128 * chunk <= 16_384
+                && output.is_multiple_of(256 / parts * passes)
+            {
+                let outputs = output / (256 / parts * passes);
+                if outputs.is_multiple_of(8 * groups) && outputs * chunk * 2 <= 131_072 {
+                    return (parts, outputs / groups, passes);
+                }
+            }
+            parts *= 2;
+        }
+        passes += 1;
+    }
+    panic!("no attention row tile fits this projection")
+}
+
+impl<I: AxisName, O: AxisName> AxisName for AttnChunk<I, O> {
+    const NAME: Ident = Ident::new("AttnRowChunk");
+    const SIZE: usize = I::SIZE / attn_tile(I::SIZE, O::SIZE).0;
+}
+impl<I: AxisName, O: AxisName> AxisName for AttnSliceOutputs<I, O> {
+    const NAME: Ident = Ident::new("AttnRowSliceOutputs");
+    const SIZE: usize = attn_tile(I::SIZE, O::SIZE).0 / 16 * attn_tile(I::SIZE, O::SIZE).1;
+}
+impl<I: AxisName, O: AxisName> AxisName for AttnKeptOutputs<I, O> {
+    const NAME: Ident = Ident::new("AttnRowKeptOutputs");
+    const SIZE: usize = attn_tile(I::SIZE, O::SIZE).1;
+}
+impl<I: AxisName, O: AxisName> AxisName for AttnPassOutputs<I, O> {
+    const NAME: Ident = Ident::new("AttnRowPassOutputs");
+    const SIZE: usize = 256 / attn_tile(I::SIZE, O::SIZE).0
+        * AttnSliceOutputs::<I, O>::SIZE
+        * attn_tile(I::SIZE, O::SIZE).2;
+}
+
+axes![BlockRows = 256, HalfRows = 128];
+
+type AK<I, O> = Symbol<AttnChunk<I, O>>;
+type AN<I, O> = Symbol<AttnSliceOutputs<I, O>>;
+type AR<I, O> = Symbol<AttnKeptOutputs<I, O>>;
+type AP<I, O> = Symbol<AttnPassOutputs<I, O>>;
+type ACluster = m![BlockRows / HalfRows];
+type ABlocks<R> = m![R / BlockRows];
+type ASlices<I, O> = m![O % ({ AP<I, O> }) / ({ AN<I, O> }), I / ({ AK<I, O> })];
+type AWeight<I, O> =
+    DmTensor<bf16, Chip, ACluster, ASlices<I, O>, m![O % ({ AN<I, O> }), I % ({ AK<I, O> })]>;
+type AInput<I, O> =
+    DmTensor<bf16, Chip, ACluster, ASlices<I, O>, m![BlockRows % HalfRows, I % ({ AK<I, O> })]>;
+type ARegister<I, O> = TrfTensor<
+    bf16,
+    Chip,
+    ACluster,
+    ASlices<I, O>,
+    m![BlockRows % 8],
+    m![
+        I % ({ AK<I, O> }) / 4,
+        BlockRows % HalfRows / 32,
+        BlockRows % 32 / 8,
+        I % 4
+    ],
+>;
+type AKept<I, O> = m![
+    O % ({ AP<I, O> }) / ({ AN<I, O> }),
+    O % ({ AN<I, O> }) / ({ AR<I, O> }),
+    BlockRows % HalfRows / 8
+];
+type AFolded<I, O> = m![
+    O % ({ AN<I, O> }) / ({ AR<I, O> }),
+    O % ({ AR<I, O> }) / 8,
+    BlockRows % HalfRows / 8,
+    O % 8
+];
+type AResult<I, O> =
+    DmTensor<f32, Chip, ACluster, AKept<I, O>, m![1, BlockRows % 8, O % ({ AR<I, O> })]>;
+type AOffsets<I, O> = VrfTensor<
+    f32,
+    Chip,
+    ACluster,
+    ASlices<I, O>,
+    m![O % ({ AN<I, O> }) / ({ AR<I, O> }), O % ({ AR<I, O> }) / 8, O % 8],
+>;
+type Projected<I, O> =
+    HbmTensor<f32, Chip, m![O / ({ AR<I, O> }), Half2, Lines, O % ({ AR<I, O> })]>;
+
+fn land_attend<I: AxisName, O: AxisName, R: AxisName>(
+    device: &mut Device,
+    input: &HbmTensor<bf16, Chip, m![R, I]>,
+    block: usize,
+    landed: &mut AInput<I, O>,
+) {
+    const { assert!(R::SIZE.is_multiple_of(BlockRows::SIZE)) };
+    // SAFETY: the blocks split the rows in order, exactly as `rows::Projection`'s source.
+    let blocked: HbmTensorView<'_, bf16, Chip, m![{ ABlocks<R> }, BlockRows, I]> =
+        unsafe { input.view().reshape() };
+    blocked
+        .tile::<ABlocks<R>, 1, m![{ ABlocks<R> } = 1 # ({ ABlocks<R> }), BlockRows, I]>(block)
+        .to_dm_view(&mut device.tdma, landed.view_mut());
+}
+
+fn attend_register<I: AxisName, O: AxisName>(
+    device: &mut Device,
+    landed: &AInput<I, O>,
+) -> ARegister<I, O> {
+    device
+        .sub
+        .begin(landed.view())
+        .fetch::<m![
+            BlockRows % 8,
+            I % ({ AK<I, O> }) / 4,
+            BlockRows % HalfRows / 32
+        ], m![BlockRows % 32 / 8, I % 4]>()
+        .collect::<m![
+            BlockRows % 8,
+            I % ({ AK<I, O> }) / 4,
+            BlockRows % HalfRows / 32
+        ], m![BlockRows % 32 / 8, I % 4]>()
+        .to_trf()
+}
+
+fn attend_offsets<I: AxisName, O: AxisName>(
+    device: &mut Device,
+    bias: &HbmTensor<f32, Chip, m![O]>,
+) -> AOffsets<I, O> {
+    type Group<I, O> = m![O % ({ AN<I, O> }) / ({ AR<I, O> }), O % ({ AR<I, O> }) / 8];
+    let in_dm: DmTensor<f32, Chip, ACluster, ASlices<I, O>, m![O % ({ AN<I, O> })]> =
+        bias.to_dm(&mut device.tdma);
+    device
+        .main
+        .begin(in_dm.view())
+        .fetch::<Group<I, O>, m![O % 8]>()
+        .collect::<Group<I, O>, m![O % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![{ Group<I, O> }, O % 8 / 4 % 2], m![O % 4]>()
+        .vector_fp_binary(
+            FpBinaryOp::MulF(FpMulAlu::Mul0),
+            const { 1.0 / attn_tile(I::SIZE, O::SIZE).0 as f32 },
+        )
+        .vector_widen_concat::<Group<I, O>, m![O % 8]>()
+        .vector_final()
+        .to_vrf(&mut device.sub)
+}
+
+/// The row projection's contraction and unrounded tail, including its zero-bias addition.
+fn attend_block<I: AxisName, O: AxisName>(
+    device: &mut Device,
+    slab: &AWeight<I, O>,
+    offsets: &AOffsets<I, O>,
+    register: &ARegister<I, O>,
+    kept: &mut AResult<I, O>,
+) {
+    device
+        .main
+        .begin(slab.view())
+        .fetch::<m![O % ({ AN<I, O> }) / 8, I % ({ AK<I, O> }) / 4], m![O % 8, I % 4]>()
+        .collect::<
+            m![(O % ({ AN<I, O> }) / 8, I % ({ AK<I, O> }) / 4), O % 8 / (O % 8 / 2)],
+            m![O % 8 % (O % 8 / 2), I % 4],
+        >()
+        .contract_outer::<
+            m![O % ({ AN<I, O> }) / 8, I % ({ AK<I, O> }) / 4, BlockRows % HalfRows / 8],
+            m![O % 8, I % 4],
+            _,
+            _,
+            _,
+        >(register)
+        .contract_packet::<m![O % 8]>()
+        .contract_time::<m![O % ({ AN<I, O> }) / 8, BlockRows % HalfRows / 8]>()
+        .contract_lane::<AFolded<I, O>, m![BlockRows % 8]>(LaneMode::Interleaved)
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_clip(ClipBinaryOpF32::Add, offsets)
+        .vector_inter_slice_reduce::<AKept<I, O>, m![O % ({ AR<I, O> }) / 8, O % 8]>(
+            InterSliceReduceOpF32::Add,
+        )
+        .vector_final()
+        .transpose::<m![O % ({ AR<I, O> }) / 2, BlockRows % 8], m![O % 2 # 8]>()
+        .commit_trim::<m![O % 2]>()
+        .commit_view(kept.view_mut());
+}
+
+fn store_attend<I: AxisName, O: AxisName>(
+    device: &mut Device,
+    kept: &AResult<I, O>,
+    block: usize,
+    output: &mut Projected<I, O>,
+) {
+    // SAFETY: the half/line and block views cover the same contiguous rows in order.
+    let blocked: HbmTensorViewMut<
+        '_,
+        f32,
+        Chip,
+        m![O / ({ AR<I, O> }), { ABlocks<QRows> }, BlockRows, O % ({ AR<I, O> })],
+    > = unsafe { output.view_mut().reshape() };
+    let target = blocked.tile::<ABlocks<QRows>, 1, m![
+        O / ({ AR<I, O> }),
+        { ABlocks<QRows> } = 1 #{!} ({ ABlocks<QRows> }),
+        BlockRows,
+        O % ({ AR<I, O> })
+    ]>(block);
+    kept.view().to_hbm_view(&mut device.tdma, target);
+}
+
+/// Unrounded FP32 row products stored as contiguous output-feature panels.
+fn project_attend<I: AxisName, O: AxisName, R: AxisName>(
+    device: &mut Device,
+    weight: &HbmTensor<bf16, Chip, m![O, I]>,
+    bias: &HbmTensor<f32, Chip, m![O]>,
+    input: &HbmTensor<bf16, Chip, m![R, I]>,
+) -> Projected<I, O> {
+    const {
+        assert!(attn_tile(I::SIZE, O::SIZE).2 == 1);
+        assert!(R::SIZE == QRows::SIZE);
+    }
+    let mut first: AInput<I, O> = DmTensor::new();
+    let mut second: AInput<I, O> = DmTensor::new();
+    land_attend(device, input, 0, &mut first);
+    land_attend(device, input, 1, &mut second);
+    let slab: AWeight<I, O> = weight.to_dm(&mut device.tdma);
+    let offsets = attend_offsets(device, bias);
+    let mut kept: AResult<I, O> = DmTensor::new();
+    let mut held: AResult<I, O> = DmTensor::new();
+    let mut output = HbmTensor::new();
+    let register = attend_register(device, &first);
+    attend_block(device, &slab, &offsets, &register, &mut kept);
+    let next = attend_register(device, &second);
+    land_attend(device, input, 2, &mut first);
+    store_attend::<I, O>(device, &kept, 0, &mut output);
+    attend_block(device, &slab, &offsets, &next, &mut held);
+    land_attend(device, input, 3, &mut second);
+    store_attend::<I, O>(device, &held, 1, &mut output);
+    let register = attend_register(device, &first);
+    attend_block(device, &slab, &offsets, &register, &mut kept);
+    let next = attend_register(device, &second);
+    store_attend::<I, O>(device, &kept, 2, &mut output);
+    attend_block(device, &slab, &offsets, &next, &mut held);
+    store_attend::<I, O>(device, &held, 3, &mut output);
+    output
+}
+
+/// KV head `h` with score and weighted-sum products in contiguous FP32 feature panels.
 #[allow(clippy::too_many_arguments)]
 fn head(
+    device: &mut Device,
+    keys: &Cache,
+    values: &Cache,
+    q: &HbmTensor<bf16, Chip, m![Kv, G, Chunk, D]>,
+    bias: &Line,
+    identity: &Identity,
+    (zeros, zeros_d): (&Zeros, &ZerosD),
+    h: usize,
+    out: &mut ChunkAttended,
+) {
+    let mut kh: HbmTensor<bf16, Chip, m![Hidden, D]> = HbmTensor::new();
+    let mut vh: HbmTensor<bf16, Chip, m![Hidden, D]> = HbmTensor::new();
+    {
+        // SAFETY: 2048 positions are [256, 8] in order.
+        let kv: HbmTensorViewMut<'_, bf16, Chip, m![Ps, P8, D]> =
+            unsafe { kh.view_mut().reshape() };
+        keys.view()
+            .tile::<m![Kv], 1, m![Ps, P8, Kv = 1 # 2, D]>(h)
+            .to_hbm_view(&mut device.tdma, kv);
+        // SAFETY: as above.
+        let vv: HbmTensorViewMut<'_, bf16, Chip, m![Ps, P8, D]> =
+            unsafe { vh.view_mut().reshape() };
+        values
+            .view()
+            .tile::<m![Kv], 1, m![Ps, P8, Kv = 1 # 2, D]>(h)
+            .to_hbm_view(&mut device.tdma, vv);
+    }
+    // V^T: identity rows times V.
+    let vt: HbmTensor<bf16, Chip, m![Dr, Hidden]> =
+        Linear::<D, Hidden, Chip, &HbmTensor<bf16, Chip, m![Hidden, D]>>::new(Weight::new(&vh))
+            .forward(device, identity);
+    // SAFETY: Dr and D are both the 256 channels.
+    let vt: HbmTensor<bf16, Chip, m![D, Hidden]> = unsafe { vt.reshape::<Chip, m![D, Hidden]>() };
+    let mut qh: HbmTensor<bf16, Chip, m![QRows, D]> = HbmTensor::new();
+    {
+        // SAFETY: [8, 128] rows are 1024 in order.
+        let dst: HbmTensorViewMut<'_, bf16, Chip, m![G, Chunk, D]> =
+            unsafe { qh.view_mut().reshape() };
+        q.view()
+            .tile::<m![Kv], 1, m![Kv = 1 # 2, G, Chunk, D]>(h)
+            .to_hbm_view(&mut device.tdma, dst);
+    }
+    let scores = project_attend(device, &kh, zeros, &qh);
+    let mut w_hi: HbmTensor<bf16, Chip, m![QRows, Hidden]> = HbmTensor::new();
+    let mut w_lo: HbmTensor<bf16, Chip, m![QRows, Hidden]> = HbmTensor::new();
+    for half in 0..2 {
+        let mut lines: Line<f32> = DmTensor::new();
+        for group in 0..ScorePanels::SIZE {
+            scores
+                .view()
+                .tile::<m![Half2], 1, m![
+                    { ScorePanels },
+                    Half2 = 1 # 2,
+                    Lines,
+                    { ScoreWidth }
+                ]>(half)
+                .tile::<ScorePanels, 1, m![
+                    { ScorePanels } = 1 # ({ ScorePanels }),
+                    Lines # QRows,
+                    { ScoreWidth }
+                ]>(group)
+                .to_dm_view(
+                    &mut device.tdma,
+                    lines
+                        .view_mut()
+                        .tile::<ScorePanels, 1, m![{ ScoreWidth } #{!} Hidden]>(group),
+                );
+        }
+        let (hi, lo) = softmax_lines(device, &lines, bias);
+        // SAFETY: as in the reference kernel.
+        let dh: HbmTensorViewMut<'_, bf16, Chip, m![Half2, Lines, Hidden]> =
+            unsafe { w_hi.view_mut().reshape() };
+        hi.view().to_hbm_view(
+            &mut device.tdma,
+            dh.tile::<m![Half2], 1, m![Half2 = 1 #{!} 2, Lines, Hidden]>(half),
+        );
+        // SAFETY: as above.
+        let dl: HbmTensorViewMut<'_, bf16, Chip, m![Half2, Lines, Hidden]> =
+            unsafe { w_lo.view_mut().reshape() };
+        lo.view().to_hbm_view(
+            &mut device.tdma,
+            dl.tile::<m![Half2], 1, m![Half2 = 1 #{!} 2, Lines, Hidden]>(half),
+        );
+    }
+    let o_hi = project_attend(device, &vt, zeros_d, &w_hi);
+    let o_lo = project_attend(device, &vt, zeros_d, &w_lo);
+    let mut o: HbmTensor<bf16, Chip, m![QRows, D]> = HbmTensor::new();
+    for half in 0..2 {
+        let mut ah: DmTensor<f32, Chip, LCl, LSl, m![D]> = DmTensor::new();
+        let mut bh: DmTensor<f32, Chip, LCl, LSl, m![D]> = DmTensor::new();
+        for group in 0..ProductPanels::SIZE {
+            o_hi.view()
+                .tile::<m![Half2], 1, m![
+                    { ProductPanels },
+                    Half2 = 1 # 2,
+                    Lines,
+                    { ProductWidth }
+                ]>(half)
+                .tile::<ProductPanels, 1, m![
+                    { ProductPanels } = 1 # ({ ProductPanels }),
+                    Lines # QRows,
+                    { ProductWidth }
+                ]>(group)
+                .to_dm_view(
+                    &mut device.tdma,
+                    ah.view_mut()
+                        .tile::<ProductPanels, 1, m![{ ProductWidth } #{!} D]>(group),
+                );
+            o_lo.view()
+                .tile::<m![Half2], 1, m![
+                    { ProductPanels },
+                    Half2 = 1 # 2,
+                    Lines,
+                    { ProductWidth }
+                ]>(half)
+                .tile::<ProductPanels, 1, m![
+                    { ProductPanels } = 1 # ({ ProductPanels }),
+                    Lines # QRows,
+                    { ProductWidth }
+                ]>(group)
+                .to_dm_view(
+                    &mut device.tdma,
+                    bh.view_mut()
+                        .tile::<ProductPanels, 1, m![{ ProductWidth } #{!} D]>(group),
+                );
+        }
+        let bv: VrfTensor<f32, Chip, LCl, LSl, m![D]> = device
+            .sub
+            .begin(bh.view())
+            .fetch::<m![D / 8], m![D % 8]>()
+            .collect::<m![D / 8], m![D % 8]>()
+            .to_vrf();
+        let sum: DmTensor<bf16, Chip, LCl, LSl, m![D]> = device
+            .main
+            .begin(ah.view())
+            .fetch::<m![D / 8], m![D % 8]>()
+            .collect::<m![D / 8], m![D % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![D / 4], m![D % 4]>()
+            .vector_fp_binary(FpBinaryOp::AddF, &bv)
+            .vector_widen_concat::<m![D / 8], m![D % 8]>()
+            .vector_final()
+            .cast::<bf16, m![D % 8 # 16]>()
+            .commit_trim::<m![D % 8]>()
+            .commit();
+        let sum: HbmTensor<bf16, Chip, m![Lines, D]> = sum.to_hbm(&mut device.tdma);
+        // SAFETY: the output rows are two 512-line halves in order.
+        let oh: HbmTensorViewMut<'_, bf16, Chip, m![Half2, Lines, D]> =
+            unsafe { o.view_mut().reshape() };
+        sum.view().to_hbm_view(
+            &mut device.tdma,
+            oh.tile::<m![Half2], 1, m![Half2 = 1 #{!} 2, Lines, D]>(half),
+        );
+    }
+    // SAFETY: 1024 rows are [8, 128] in order.
+    let o: HbmTensorView<'_, bf16, Chip, m![G, Chunk, D]> = unsafe { o.view().reshape() };
+    o.to_hbm_view(
+        &mut device.tdma,
+        out.view_mut()
+            .tile::<m![Kv], 1, m![Chunk, Kv = 1 #{!} 2, G, D]>(h),
+    );
+}
+
+/// KV head `h` of a layer's chunk attention: its queries (group-major) to its attended rows.
+#[allow(clippy::too_many_arguments)]
+fn head_ref(
     device: &mut Device,
     keys: &Cache,
     values: &Cache,
@@ -327,8 +759,7 @@ fn head(
     );
 }
 
-/// One layer's attention of a chunk: `queries` as the prologue wrote them, the chunk's keys and
-/// values already in the cache, `bias` the chunk's causal mask.
+/// One layer's attention of a chunk, with unrounded products stored in feature panels.
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
 pub fn attn_chunk(
@@ -386,6 +817,76 @@ pub fn attn_chunk(
         out,
     );
     head(
+        device,
+        keys,
+        values,
+        &q,
+        &lines,
+        identity,
+        (zeros, zeros_d),
+        1,
+        out,
+    );
+}
+
+/// The original row-major HBM products, retained for `QWEN4_ATTN_REF` and `QWEN4_ATTN_CHECK`.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_chunk_ref(
+    device: &mut Device,
+    keys: &Cache,
+    values: &Cache,
+    queries: &Queries,
+    bias: &ChunkBias,
+    identity: &Identity,
+    zeros: &Zeros,
+    zeros_d: &ZerosD,
+    out: &mut ChunkAttended,
+) {
+    // The queries in BF16 (exact), KV-head and group major.
+    let qf: DmTensor<f32, Chip, m![Kv], m![G, Chunk % 32], m![Chunk / 32, D]> =
+        queries.to_dm(&mut device.tdma);
+    let qb: DmTensor<bf16, Chip, m![Kv], m![G, Chunk % 32], m![Chunk / 32, D]> = device
+        .main
+        .begin(qf.view())
+        .fetch::<m![Chunk / 32, D / 8], m![D % 8]>()
+        .collect::<m![Chunk / 32, D / 8], m![D % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Chunk / 32, D / 4], m![D % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 1.0f32)
+        .vector_widen_concat::<m![Chunk / 32, D / 8], m![D % 8]>()
+        .vector_final()
+        .cast::<bf16, m![D % 8 # 16]>()
+        .commit_trim::<m![D % 8]>()
+        .commit();
+    let q: HbmTensor<bf16, Chip, m![Kv, G, Chunk, D]> = qb.to_hbm(&mut device.tdma);
+    // The mask, line `l` of a group of 512 taking row `l % 128`.
+    let mut copies: HbmTensor<bf16, Chip, m![Quad, Chunk, Hidden]> = HbmTensor::new();
+    for j in 0..4 {
+        bias.view().to_hbm_view(
+            &mut device.tdma,
+            copies
+                .view_mut()
+                .tile::<m![Quad], 1, m![Quad = 1 #{!} 4, Chunk, Hidden]>(j),
+        );
+    }
+    // SAFETY: [4, 128] rows are 512 lines in order.
+    let copies: HbmTensor<bf16, Chip, m![Lines, Hidden]> =
+        unsafe { copies.reshape::<Chip, m![Lines, Hidden]>() };
+    let lines: Line = copies.to_dm(&mut device.tdma);
+    head_ref(
+        device,
+        keys,
+        values,
+        &q,
+        &lines,
+        identity,
+        (zeros, zeros_d),
+        0,
+        out,
+    );
+    head_ref(
         device,
         keys,
         values,
