@@ -5,7 +5,9 @@ use super::super::tensor::Device;
 use super::super::{Context, Error, Shared};
 use super::{Checkpoint, Constructor, Decoder};
 use furiosa_opt_engine as engine;
+use furiosa_opt_std::prelude::Device as EngineDevice;
 use furiosa_opt_std::prelude::bf16;
+use furiosa_opt_std::runtime::HbmBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyModule};
@@ -20,6 +22,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<GatedDelta>()?;
     module.add_class::<FullAttention>()?;
     module.add_class::<KvPool>()?;
+    module.add_class::<IndexerPrep>()?;
     module.add_class::<KvAttention>()?;
     module.add_class::<KvDecodeAttention>()?;
     module.add_function(pyo3::wrap_pyfunction!(bench_transfers, module)?)?;
@@ -531,6 +534,160 @@ impl KvPool {
     }
 }
 
+async fn upload_pool(device: &mut EngineDevice, bytes: &[u8]) -> std::io::Result<HbmBuffer> {
+    let buffer = HbmBuffer::alloc(device, bytes.len()).map_err(std::io::Error::other)?;
+    let mut alias = buffer.alias(..).map_err(std::io::Error::other)?;
+    let pairs = vec![(
+        bytes,
+        alias.slice_mut(0, ..).map_err(std::io::Error::other)?,
+    )];
+    device
+        .pdma
+        .to_hbm(pairs)
+        .await
+        .map_err(std::io::Error::other)?;
+    Ok(buffer)
+}
+
+async fn download_pool(device: &mut EngineDevice, buffer: &HbmBuffer) -> std::io::Result<Vec<u8>> {
+    let bytes = buffer
+        .alias(..)
+        .map_err(std::io::Error::other)?
+        .to_host(&mut device.pdma)
+        .await
+        .map_err(std::io::Error::other)?;
+    Ok(bytes.to_vec())
+}
+
+fn query_angles(values: &[f32]) -> Vec<f32> {
+    (0..4).flat_map(|_| values.iter().copied()).collect()
+}
+
+/// Qwen4 QSA indexer query and block-key preparation for one sequence slot on a device.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine.qwen4_moe")]
+pub(super) struct IndexerPrep {
+    inner: std::sync::Mutex<engine::decoder::qwen4_indexer::IndexerPrep>,
+    context: Shared,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl IndexerPrep {
+    /// Constructs the prep from the checkpoint's two BF16 `[128]` norm weight vectors.
+    #[new]
+    fn new(
+        py: Python<'_>,
+        device: &Device,
+        q_norm: &Bound<'_, PyBytes>,
+        k_norm: &Bound<'_, PyBytes>,
+    ) -> Result<Self, Error> {
+        let context = device.0.clone();
+        let (q_norm, k_norm) = (values(q_norm.as_bytes())?, values(k_norm.as_bytes())?);
+        let inner = py.detach(|| {
+            let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            runtime.block_on(engine::decoder::qwen4_indexer::IndexerPrep::new(
+                device, q_norm, k_norm,
+            ))
+        })?;
+        Ok(Self {
+            inner: std::sync::Mutex::new(inner),
+            context,
+        })
+    }
+
+    /// Prepares BF16 `q` `[128, 4, 128]` and `raw_k` `[128, 128]`. `cos` and `sin` are FP32
+    /// `[128, 32]` BF16-valued angle rows. `pool` is the raw BF16 block-key pool and `page_offsets`
+    /// its eight I32 page offsets. Returns FP32 `[128, 4, 128]` query bytes and updated pool bytes.
+    fn chunk<'py>(
+        &self,
+        py: Python<'py>,
+        q: &Bound<'_, PyBytes>,
+        raw_k: &Bound<'_, PyBytes>,
+        cos: &Bound<'_, PyBytes>,
+        sin: &Bound<'_, PyBytes>,
+        pool: &Bound<'_, PyBytes>,
+        page_offsets: Vec<i32>,
+    ) -> Result<(Bound<'py, PyBytes>, Bound<'py, PyBytes>), Error> {
+        let (q, raw_k, cos, sin) = (
+            values(q.as_bytes())?,
+            values(raw_k.as_bytes())?,
+            floats(cos.as_bytes())?,
+            floats(sin.as_bytes())?,
+        );
+        let pool = pool.as_bytes().to_vec();
+        let (query, pool) = py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.block_on(async {
+                let mut device_pool = upload_pool(device, &pool).await?;
+                let query = inner
+                    .chunk(device, q, raw_k, cos, sin, page_offsets, &mut device_pool)
+                    .await?;
+                let pool = download_pool(device, &device_pool).await?;
+                std::io::Result::Ok((query, pool))
+            })
+        })?;
+        Ok((float_bytes(py, &query), PyBytes::new(py, &pool)))
+    }
+
+    /// Prepares one row at `position` from BF16 `q` `[4, 128]` and `raw_k` `[128]`. Query and
+    /// block-start angles are FP32 `[32]` BF16 values. `block_key_offset` names the completed
+    /// key's pool byte offset, or the sink for an incomplete block. Returns FP32 `[4, 128]` query
+    /// bytes and the updated pool bytes; calls in position order retain the four-raw-key ring.
+    #[allow(clippy::too_many_arguments)]
+    fn row<'py>(
+        &self,
+        py: Python<'py>,
+        position: usize,
+        q: &Bound<'_, PyBytes>,
+        raw_k: &Bound<'_, PyBytes>,
+        q_cos: &Bound<'_, PyBytes>,
+        q_sin: &Bound<'_, PyBytes>,
+        k_cos: &Bound<'_, PyBytes>,
+        k_sin: &Bound<'_, PyBytes>,
+        pool: &Bound<'_, PyBytes>,
+        block_key_offset: i32,
+    ) -> Result<(Bound<'py, PyBytes>, Bound<'py, PyBytes>), Error> {
+        let (q, raw_k, q_cos, q_sin, k_cos, k_sin) = (
+            values(q.as_bytes())?,
+            values(raw_k.as_bytes())?,
+            floats(q_cos.as_bytes())?,
+            floats(q_sin.as_bytes())?,
+            floats(k_cos.as_bytes())?,
+            floats(k_sin.as_bytes())?,
+        );
+        let pool = pool.as_bytes().to_vec();
+        let (query, pool) = py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.block_on(async {
+                let mut device_pool = upload_pool(device, &pool).await?;
+                let query = inner
+                    .row(
+                        device,
+                        position,
+                        q,
+                        raw_k,
+                        query_angles(&q_cos),
+                        query_angles(&q_sin),
+                        k_cos,
+                        k_sin,
+                        block_key_offset,
+                        &mut device_pool,
+                    )
+                    .await?;
+                let pool = download_pool(device, &device_pool).await?;
+                std::io::Result::Ok((query, pool))
+            })
+        })?;
+        Ok((float_bytes(py, &query), PyBytes::new(py, &pool)))
+    }
+}
+
 /// Qwen4 attention over per-row tables of one layer's FP8 key and value pools.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.qwen4_moe")]
@@ -550,7 +707,10 @@ impl KvAttention {
             let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
             engine::decoder::qwen4_kvattn::KvAttention::new(&mut shared.device, pages)
         })?;
-        Ok(Self { inner: std::sync::Mutex::new(inner), context })
+        Ok(Self {
+            inner: std::sync::Mutex::new(inner),
+            context,
+        })
     }
 
     /// Replaces the layer's pools with raw FP8 bytes in `[pages, 16, 2, 256]` order.

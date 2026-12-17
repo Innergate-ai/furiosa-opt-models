@@ -9,6 +9,8 @@
 //! offset unless `position % 4 == 3`, so incomplete blocks have no visible pool write.
 
 use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::{HbmBuffer, launch};
+use std::io;
 
 axes![
     Ih = 4,
@@ -467,4 +469,324 @@ pub fn index_prep_row(
     HbmTensorViewMut::<bf16, Chip, m![Hd]>::scatter_buffer(block_key_pool)
         .by_byte_offsets(block_key_offset.view())
         .from_dm(&mut device.tdma, key);
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+async fn upload<D: MaterializableScalar, A: M>(
+    device: &mut Device,
+    values: Vec<D>,
+) -> io::Result<HbmTensor<D, Chip, A>> {
+    if values.len() != A::SIZE {
+        return Err(invalid(format!(
+            "expected {} values, not {}",
+            A::SIZE,
+            values.len()
+        )));
+    }
+    HostTensor::<D, A>::from_vec(values)
+        .to_hbm::<Chip, A>(&mut device.pdma)
+        .await
+        .map_err(io::Error::other)
+}
+
+async fn download<A: M>(
+    device: &mut Device,
+    tensor: HbmTensor<f32, Chip, A>,
+) -> io::Result<Vec<f32>> {
+    let buffer = tensor.into_buffer();
+    let bytes = buffer
+        .alias(..)
+        .map_err(io::Error::other)?
+        .to_host(&mut device.pdma)
+        .await
+        .map_err(io::Error::other)?;
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|four| f32::from_le_bytes([four[0], four[1], four[2], four[3]]))
+        .collect())
+}
+
+/// One layer's indexer norm weights and one sequence slot's raw-key ring on a device.
+pub struct IndexerPrep {
+    q_norm: NormRows<Ih>,
+    k_norm: NormRows<Kh>,
+    ring: RawKeyRing,
+}
+
+impl IndexerPrep {
+    /// Uploads the checkpoint's two 128-value BF16 norm weight vectors and zeroes the raw-key ring.
+    pub async fn new(
+        device: &mut Device,
+        q_norm: Vec<bf16>,
+        k_norm: Vec<bf16>,
+    ) -> io::Result<Self> {
+        if q_norm.len() != Hd::SIZE || k_norm.len() != Hd::SIZE {
+            return Err(invalid("each indexer norm weight has 128 values"));
+        }
+        let q_values = (0..Ih::SIZE)
+            .flat_map(|_| q_norm.iter().map(|w| 1.0 + w.to_f32()))
+            .collect();
+        let k_values = k_norm.iter().map(|w| 1.0 + w.to_f32()).collect();
+        Ok(Self {
+            q_norm: upload(device, q_values).await?,
+            k_norm: upload(device, k_values).await?,
+            ring: upload(device, vec![bf16::from_bits(0); Block::SIZE * Hd::SIZE]).await?,
+        })
+    }
+
+    /// Runs [`index_prep_chunk`]. `cos` and `sin` are `[128, 32]` FP32 rows holding BF16 values;
+    /// the host replicates them across query heads and selects rows `0, 4, .., 124` for block keys.
+    /// `page_offsets` and `block_key_pool` use [`crate::decoder::qwen4_kvpool`] byte layouts.
+    /// Returns the unscaled FP32 `[128, 4, 128]` queries.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chunk(
+        &self,
+        device: &mut Device,
+        q: Vec<bf16>,
+        raw_k: Vec<bf16>,
+        cos: Vec<f32>,
+        sin: Vec<f32>,
+        page_offsets: Vec<i32>,
+        block_key_pool: &mut HbmBuffer,
+    ) -> io::Result<Vec<f32>> {
+        let (q_cos, k_cos) = chunk_angles(&cos)?;
+        let (q_sin, k_sin) = chunk_angles(&sin)?;
+        let q = upload(device, q).await?;
+        let raw_k = upload(device, raw_k).await?;
+        let q_cos = upload(device, q_cos).await?;
+        let q_sin = upload(device, q_sin).await?;
+        let k_cos = upload(device, k_cos).await?;
+        let k_sin = upload(device, k_sin).await?;
+        let page_offsets = upload(device, page_offsets).await?;
+        let mut query: QueryChunk = HbmTensor::alloc(device).map_err(io::Error::other)?;
+        launch(
+            index_prep_chunk,
+            (
+                &mut *device,
+                &q,
+                &raw_k,
+                &self.q_norm,
+                &self.k_norm,
+                &q_cos,
+                &q_sin,
+                &k_cos,
+                &k_sin,
+                &page_offsets,
+                &mut query,
+                block_key_pool,
+            ),
+        )
+        .await
+        .map_err(io::Error::other)?;
+        download(device, query).await
+    }
+
+    /// Runs [`index_prep_row`] at `position`. Query angles are `[4, 32]`; block-start angles are
+    /// `[1, 32]`, all FP32 holding BF16 values. The host passes a real `block_key_offset` only when
+    /// `position % 4 == 3`, and the block-key pool's sink offset otherwise. Returns `[4, 128]` FP32.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn row(
+        &mut self,
+        device: &mut Device,
+        position: usize,
+        q: Vec<bf16>,
+        raw_k: Vec<bf16>,
+        q_cos: Vec<f32>,
+        q_sin: Vec<f32>,
+        k_cos: Vec<f32>,
+        k_sin: Vec<f32>,
+        block_key_offset: i32,
+        block_key_pool: &mut HbmBuffer,
+    ) -> io::Result<Vec<f32>> {
+        let q = upload(device, q).await?;
+        let raw_k = upload(device, raw_k).await?;
+        let q_cos = upload(device, q_cos).await?;
+        let q_sin = upload(device, q_sin).await?;
+        let k_cos = upload(device, k_cos).await?;
+        let k_sin = upload(device, k_sin).await?;
+        let ring_slot = upload(device, vec![(position % Block::SIZE) as i32]).await?;
+        let block_key_offset = upload(device, vec![block_key_offset]).await?;
+        let mut query: IndexQuery = HbmTensor::alloc(device).map_err(io::Error::other)?;
+        launch(
+            index_prep_row,
+            (
+                &mut *device,
+                &q,
+                &raw_k,
+                &self.q_norm,
+                &self.k_norm,
+                &q_cos,
+                &q_sin,
+                &k_cos,
+                &k_sin,
+                &ring_slot,
+                &mut self.ring,
+                &block_key_offset,
+                &mut query,
+                block_key_pool,
+            ),
+        )
+        .await
+        .map_err(io::Error::other)?;
+        download(device, query).await
+    }
+}
+
+fn chunk_angles(values: &[f32]) -> io::Result<(Vec<f32>, Vec<f32>)> {
+    if values.len() != Rows::SIZE * Rot::SIZE {
+        return Err(invalid("a chunk angle table has [128, 32] values"));
+    }
+    let mut queries = Vec::with_capacity(Rows::SIZE * Ih::SIZE * Rot::SIZE);
+    for row in values.chunks_exact(Rot::SIZE) {
+        for _ in 0..Ih::SIZE {
+            queries.extend_from_slice(row);
+        }
+    }
+    let blocks = (0..Blocks::SIZE)
+        .flat_map(|block| {
+            values[block * Block::SIZE * Rot::SIZE..][..Rot::SIZE]
+                .iter()
+                .copied()
+        })
+        .collect();
+    Ok((queries, blocks))
+}
+
+fn round(x: f32) -> bf16 {
+    bf16::from_f32(x)
+}
+
+fn normed(x: &[bf16], w: &[bf16]) -> Vec<bf16> {
+    let mean = x
+        .iter()
+        .map(|v| {
+            let v = v.to_f32();
+            v * v
+        })
+        .sum::<f32>()
+        / Hd::SIZE as f32;
+    let root = (mean + EPS).sqrt();
+    x.iter()
+        .zip(w)
+        .map(|(v, w)| round(v.to_f32() / root * (1.0 + w.to_f32())))
+        .collect()
+}
+
+fn roped(x: &[bf16], cos: &[f32], sin: &[f32]) -> Vec<bf16> {
+    let mut out = x.to_vec();
+    for i in 0..Rot::SIZE {
+        let a = round(x[i].to_f32() * round(cos[i]).to_f32());
+        let b = round(x[i + Rot::SIZE].to_f32() * round(sin[i]).to_f32());
+        out[i] = round(a.to_f32() - b.to_f32());
+        let c = round(x[i + Rot::SIZE].to_f32() * round(cos[i + Rot::SIZE]).to_f32());
+        let d = round(x[i].to_f32() * round(sin[i + Rot::SIZE]).to_f32());
+        out[i + Rot::SIZE] = round(c.to_f32() + d.to_f32());
+    }
+    out
+}
+
+fn reference_query(q: &[bf16], q_norm: &[bf16], cos: &[f32], sin: &[f32]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(Ih::SIZE * Hd::SIZE);
+    for head in q.chunks_exact(Hd::SIZE) {
+        out.extend(
+            roped(&normed(head, q_norm), cos, sin)
+                .into_iter()
+                .map(|v| v.to_f32()),
+        );
+    }
+    out
+}
+
+fn reference_block_key(raw: &[bf16], k_norm: &[bf16], cos: &[f32], sin: &[f32]) -> Vec<bf16> {
+    let mut pooled = Vec::with_capacity(Hd::SIZE);
+    for d in 0..Hd::SIZE {
+        let mut sum = 0.0;
+        for token in 0..Block::SIZE {
+            sum += raw[token * Hd::SIZE + d].to_f32();
+        }
+        pooled.push(round(sum / Block::SIZE as f32));
+    }
+    roped(&normed(&pooled, k_norm), cos, sin)
+}
+
+fn check_len(name: &str, values: usize, expected: usize) -> io::Result<()> {
+    if values == expected {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "{name} has {values} values, expected {expected}"
+        )))
+    }
+}
+
+/// Exact BF16-rounding host model of [`index_prep_chunk`], with `[128, 32]` angle tables.
+/// Returns unscaled FP32 queries and the chunk's 32 BF16 block keys in logical order.
+pub fn reference_chunk(
+    q: &[bf16],
+    raw_k: &[bf16],
+    q_norm: &[bf16],
+    k_norm: &[bf16],
+    cos: &[f32],
+    sin: &[f32],
+) -> io::Result<(Vec<f32>, Vec<bf16>)> {
+    check_len("q", q.len(), Rows::SIZE * Ih::SIZE * Hd::SIZE)?;
+    check_len("raw_k", raw_k.len(), Rows::SIZE * Hd::SIZE)?;
+    check_len("q_norm", q_norm.len(), Hd::SIZE)?;
+    check_len("k_norm", k_norm.len(), Hd::SIZE)?;
+    check_len("cos", cos.len(), Rows::SIZE * Rot::SIZE)?;
+    check_len("sin", sin.len(), Rows::SIZE * Rot::SIZE)?;
+    let mut queries = Vec::with_capacity(q.len());
+    for row in 0..Rows::SIZE {
+        queries.extend(reference_query(
+            &q[row * Ih::SIZE * Hd::SIZE..][..Ih::SIZE * Hd::SIZE],
+            q_norm,
+            &cos[row * Rot::SIZE..][..Rot::SIZE],
+            &sin[row * Rot::SIZE..][..Rot::SIZE],
+        ));
+    }
+    let mut keys = Vec::with_capacity(Blocks::SIZE * Hd::SIZE);
+    for block in 0..Blocks::SIZE {
+        let at = block * Block::SIZE * Rot::SIZE;
+        keys.extend(reference_block_key(
+            &raw_k[block * Block::SIZE * Hd::SIZE..][..Block::SIZE * Hd::SIZE],
+            k_norm,
+            &cos[at..at + Rot::SIZE],
+            &sin[at..at + Rot::SIZE],
+        ));
+    }
+    Ok((queries, keys))
+}
+
+/// Exact BF16-rounding host model of [`index_prep_row`]. Updates `ring` at `position % 4` and
+/// returns the unscaled FP32 query plus a BF16 block key only when the row completes its block.
+#[allow(clippy::too_many_arguments)]
+pub fn reference_row(
+    position: usize,
+    q: &[bf16],
+    raw_k: &[bf16],
+    q_norm: &[bf16],
+    k_norm: &[bf16],
+    q_cos: &[f32],
+    q_sin: &[f32],
+    k_cos: &[f32],
+    k_sin: &[f32],
+    ring: &mut [bf16],
+) -> io::Result<(Vec<f32>, Option<Vec<bf16>>)> {
+    check_len("q", q.len(), Ih::SIZE * Hd::SIZE)?;
+    check_len("raw_k", raw_k.len(), Hd::SIZE)?;
+    check_len("q_norm", q_norm.len(), Hd::SIZE)?;
+    check_len("k_norm", k_norm.len(), Hd::SIZE)?;
+    check_len("q_cos", q_cos.len(), Rot::SIZE)?;
+    check_len("q_sin", q_sin.len(), Rot::SIZE)?;
+    check_len("k_cos", k_cos.len(), Rot::SIZE)?;
+    check_len("k_sin", k_sin.len(), Rot::SIZE)?;
+    check_len("ring", ring.len(), Block::SIZE * Hd::SIZE)?;
+    let query = reference_query(q, q_norm, q_cos, q_sin);
+    let slot = position % Block::SIZE;
+    ring[slot * Hd::SIZE..][..Hd::SIZE].copy_from_slice(raw_k);
+    let key = (slot == Block::SIZE - 1).then(|| reference_block_key(ring, k_norm, k_cos, k_sin));
+    Ok((query, key))
 }
