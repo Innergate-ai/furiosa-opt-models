@@ -24,6 +24,7 @@ pub mod qwen4_arena;
 pub mod qwen4_attn;
 pub mod qwen4_kvpool;
 pub mod qwen4_kvcommit;
+pub mod qwen4_kvattn;
 pub mod qwen4_bank;
 pub mod qwen4_batch;
 pub mod qwen4_bench;
