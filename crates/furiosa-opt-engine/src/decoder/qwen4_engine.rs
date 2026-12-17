@@ -1781,7 +1781,7 @@ impl Qwen4 {
                     flat.chunks(128 * HIDDEN).map(|c| c.to_vec()).collect();
                 let t_embed = t.elapsed();
                 let at = format!("{P}.layers.{PLE_LAYER}.ple");
-                                // The device tail is the default (accepted 2026-12-17: not bit-exact with the host tail, ~0.02% of
+                // The device tail is the default (accepted 2026-12-17: not bit-exact with the host tail, ~0.02% of
                 // values one BF16 step apart); QWEN4_PLE_HOST=1 runs the host tail.
                 let device_selected = std::env::var_os("QWEN4_PLE_HOST").is_none();
                 let device_check = std::env::var_os("QWEN4_PLE_DEVICE_CHECK").is_some();

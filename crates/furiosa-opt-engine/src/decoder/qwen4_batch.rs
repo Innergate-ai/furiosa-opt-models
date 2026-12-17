@@ -118,7 +118,26 @@ impl ItemLoads {
     }
 }
 
-fn load_rows(device: &mut Device, x: &PassRows, src: &ItemSrc, loads: &mut ItemLoads) {
+/// The item's rows into the quantization layout. `direct` (innergate 2026-12-17): gathered in that layout into
+/// cluster 0, then copied to both clusters (3.5k cycles); otherwise gathered a row a slice, stored, and read back
+/// (8.1k).
+fn load_rows(
+    device: &mut Device,
+    x: &PassRows,
+    src: &ItemSrc,
+    loads: &mut ItemLoads,
+    direct: bool,
+) {
+    if direct {
+        // SAFETY: 2048 inputs are 16 blocks of 128 in order.
+        let xv: HbmTensorView<'_, bf16, Chip, m![Tok, Blk, G128]> = unsafe { x.view().reshape() };
+        let one: DmTensor<bf16, Chip, m![1 # 2], XSl, m![R % 4, G128]> = xv
+            .gather::<m![Tok], m![Blk, G128]>()
+            .by_byte_offsets(src)
+            .to_dm(&mut device.tdma);
+        one.view().to_dm_view(&mut device.tdma, loads.xd.view_mut());
+        return;
+    }
     let picked: DmTensor<bf16, Chip, m![1 # 2], m![R # 256], m![Hidden]> = x
         .gather::<m![Tok], m![Hidden]>()
         .by_byte_offsets(src)
@@ -176,9 +195,10 @@ fn load_item(
     x: &PassRows,
     src: &ItemSrc,
     wd: RoutingWeights,
+    direct: bool,
 ) -> ItemLoads {
     let mut loads = ItemLoads::new(wd);
-    load_rows(device, x, src, &mut loads);
+    load_rows(device, x, src, &mut loads, direct);
     load_gu(device, bank, gu_table, e, &mut loads);
     load_down(device, bank, dn_table, e, &mut loads);
     loads
@@ -196,7 +216,7 @@ pub(crate) fn item(
     wd: RoutingWeights,
     partials: &mut Partials,
 ) -> Terms {
-    let loads = load_item(device, bank, tables, e, x, src, wd);
+    let loads = load_item(device, bank, tables, e, x, src, wd, false);
     item_loaded(device, &loads, partials, |_, _| {})
 }
 
@@ -580,20 +600,25 @@ pub type BatchSrc = HbmTensor<i32, Chip, m![Items8, R]>;
 pub type BatchW = HbmTensor<f32, Chip, m![Items8, R, 1 # 8]>;
 pub type BatchTerms = HbmTensor<bf16, Chip, m![Items8, R, Hidden]>;
 
-/// Eight items, with the next item's loads staged between the current item's compute chains.
-#[device(chip = 1)]
-#[allow(clippy::too_many_arguments)]
-pub fn experts_batch(
-    device: &mut Device,
-    bank: &HbmBuffer,
-    tables: (&HbmBuffer, &HbmBuffer),
-    experts: &BatchExperts,
-    x: &PassRows,
-    src: &BatchSrc,
-    ws: &BatchW,
-    partials: &mut Partials,
-    out: &mut BatchTerms,
-) {
+/// Eight items, with the next item's loads staged between the current item's compute chains. The kernels
+/// differ in how the rows come in (`load_rows`' `direct`); a macro because `#[unroll]` needs a `#[device]` body.
+macro_rules! experts_batch_kernel {
+    ($(#[$doc:meta])* $name:ident, $direct:expr) => {
+        $(#[$doc])*
+        #[device(chip = 1)]
+        #[allow(clippy::too_many_arguments)]
+        pub fn $name(
+            device: &mut Device,
+            bank: &HbmBuffer,
+            tables: (&HbmBuffer, &HbmBuffer),
+            experts: &BatchExperts,
+            x: &PassRows,
+            src: &BatchSrc,
+            ws: &BatchW,
+            partials: &mut Partials,
+            out: &mut BatchTerms,
+        ) {
+            let direct: bool = $direct;
     let load = |device: &mut Device, i: usize| {
         let e: i32 = experts
             .view()
@@ -607,7 +632,7 @@ pub fn experts_batch(
             .view()
             .tile::<m![Items8], 1, m![Items8 = 1 # 8, R, 1 # 8]>(i)
             .to_dm(&mut device.tdma);
-        load_item(device, bank, tables, e as usize, x, &s, wd)
+        load_item(device, bank, tables, e as usize, x, &s, wd, direct)
     };
     let store = |device: &mut Device, i: usize, t: Terms, out: &mut BatchTerms| {
         t.view().to_hbm_view(
@@ -633,7 +658,7 @@ pub fn experts_batch(
             .to_dm_view(&mut device.tdma, next.wd.view_mut());
         let e = e as usize;
         let prefetch = |device: &mut Device, stage| match stage {
-            0 => load_rows(device, x, &s, &mut next),
+            0 => load_rows(device, x, &s, &mut next, direct),
             1 => load_gu(device, bank, tables.0, e, &mut next),
             2 => load_down(device, bank, tables.1, e, &mut next),
             _ => unreachable!(),
@@ -644,4 +669,17 @@ pub fn experts_batch(
     }
     let t = item_loaded(device, &cur, partials, |_, _| {});
     store(device, 7, t, out);
+        }
+    };
 }
+
+experts_batch_kernel!(
+    /// The rows gathered straight into the quantization layout.
+    experts_batch,
+    true
+);
+experts_batch_kernel!(
+    /// The rows gathered a row a slice (`QWEN4_EXPERTS_ROWS_REF=1`).
+    experts_batch_ref,
+    false
+);

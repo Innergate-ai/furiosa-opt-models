@@ -4023,6 +4023,7 @@ pub async fn moe_half_batch(
     let route = ms(t1);
     let t2 = std::time::Instant::now();
     let pass: qb::PassRows = tensor(pass_b)?;
+    let rows_ref = std::env::var_os("QWEN4_EXPERTS_ROWS_REF").is_some();
     let mut work = Vec::new();
     for (l, sc) in scratch.partials.iter().take(launches).enumerate() {
         let al = |b: &HbmBuffer, per: usize| b.alias(l * 8 * per..(l + 1) * 8 * per).map_err(other);
@@ -4031,23 +4032,22 @@ pub async fn moe_half_batch(
         let w: qb::BatchW = tensor(&al(ws_b, 64 * 32)?)?;
         let mut o: qb::BatchTerms = tensor(&al(terms_b, 64 * ROW)?)?;
         let mut p: qb::Partials = tensor(sc)?;
-        work.push(super::qwen4_arena::pending(
-            launch(
-                qb::experts_batch,
-                (
-                    &mut *device,
-                    parts.bank,
-                    tables,
-                    &t,
-                    &pass,
-                    &s,
-                    &w,
-                    &mut p,
-                    &mut o,
-                ),
-            )
-            .submit(),
-        ));
+        let args = (
+            &mut *device,
+            parts.bank,
+            tables,
+            &t,
+            &pass,
+            &s,
+            &w,
+            &mut p,
+            &mut o,
+        );
+        work.push(super::qwen4_arena::pending(if rows_ref {
+            launch(qb::experts_batch_ref, args).submit()
+        } else {
+            launch(qb::experts_batch, args).submit()
+        }));
     }
     if !picks_early {
         for w in std::mem::take(&mut work) {

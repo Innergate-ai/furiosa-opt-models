@@ -213,7 +213,7 @@ fn norm_lines(device: &mut Device, x: &Line, w: &Line<f32>) -> Line {
         .vector_widen_pad::<One>()
         .vector_final()
         .to_vrf();
-        let mut out: Line = DmTensor::new();
+    let mut out: Line = DmTensor::new();
     for half in 0..2 {
         let w = half_vrf_f32(device, w, half);
         device
@@ -259,7 +259,7 @@ fn stream_gates(device: &mut Device, key: &Line, query: &Line) -> Scalar {
         );
         drop(kv);
     }
-        // The host rounds the dot product to BF16 before the division: g = bf16(bf16(dot) / sqrt(2048)).
+    // The host rounds the dot product to BF16 before the division: g = bf16(bf16(dot) / sqrt(2048)).
     let dot: Scalar = device
         .main
         .begin(product.view())
@@ -370,7 +370,7 @@ pub fn ple_gate_rows(
     let values: HbmTensorView<'_, bf16, Chip, m![Chunk, Hidden]> =
         unsafe { values.view().reshape() };
     let value: Line = values.to_dm(&mut device.tdma);
-        // Each stream's norm weights, copied to every row like the conv taps.
+    // Each stream's norm weights, copied to every row like the conv taps.
     let norm_key: FullLine<f32> = norm_key.to_dm(&mut device.tdma);
     let norm_query: FullLine<f32> = norm_query.to_dm(&mut device.tdma);
     let norm_conv: FullLine<f32> = norm_conv.to_dm(&mut device.tdma);
@@ -407,7 +407,7 @@ pub fn ple_gate_rows(
             .cast::<bf16, m![Hidden % 8 # 16]>()
             .commit_trim::<m![Hidden % 8]>()
             .commit();
-                let w = select_line(device, &norm_conv, stream);
+        let w = select_line(device, &norm_conv, stream);
         let normed = norm_lines(device, &product, &w);
         product.view().to_dm_view(
             &mut device.tdma,
