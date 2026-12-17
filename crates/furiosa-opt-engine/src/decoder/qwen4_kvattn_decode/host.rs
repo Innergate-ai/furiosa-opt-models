@@ -12,11 +12,11 @@ pub const ENTRIES: usize = PICKED + 1;
 /// Attention slices in the kernel.
 pub const SLICES: usize = 256;
 /// Table entries gathered into one slice.
-pub const ENTRIES_PER_SLICE: usize = 3;
+pub const ENTRIES_PER_SLICE: usize = 4;
 /// Tokens in one table entry.
 pub const BLOCK_TOKENS: usize = 4;
-/// Positions in one kernel slice, including four hidden padding positions.
-pub const POSITIONS_PER_SLICE: usize = ENTRIES_PER_SLICE * BLOCK_TOKENS + 4;
+/// Positions in one kernel slice, including its hidden filler block.
+pub const POSITIONS_PER_SLICE: usize = ENTRIES_PER_SLICE * BLOCK_TOKENS;
 /// Bytes of one FP8 block, four tokens of two 256-wide KV heads.
 pub const BLOCK_BYTES: usize = BLOCK_TOKENS * 2 * 256;
 /// KV heads, query groups per KV head, and head width.
@@ -25,10 +25,11 @@ pub const GROUPS: usize = 8;
 pub const HEAD: usize = 256;
 const HIDDEN: f32 = -1e30;
 
-/// Lays out a 513-entry table as `[256, 3]` I32 byte offsets.
+/// Lays out a 513-entry table as `[256, 4]` I32 byte offsets.
 ///
 /// Slice `s` reads entries `2s` and `2s + 1`; its third entry is the tail in slice 0 and readable
-/// filler entry 0 elsewhere. All offsets are copied unchanged.
+/// filler entry 0 elsewhere, and its fourth entry is always readable filler entry 0. Gathering the
+/// fourth block defines the keys and values beneath the fourth block's hidden bias.
 pub fn decode_table(entries: &[i32; ENTRIES]) -> Vec<i32> {
     let mut table = vec![entries[0]; SLICES * ENTRIES_PER_SLICE];
     for slice in 0..SLICES {
@@ -42,7 +43,7 @@ pub fn decode_table(entries: &[i32; ENTRIES]) -> Vec<i32> {
 }
 
 /// Lays out a 513 x 4 bias as `[256, 16]` FP32 positions, with hidden filler in every third slot
-/// except slice 0's tail and four hidden padding positions per slice.
+/// except slice 0's tail and a hidden fourth block per slice.
 pub fn decode_bias(bias_513x4: &[f32]) -> Vec<f32> {
     assert_eq!(bias_513x4.len(), ENTRIES * BLOCK_TOKENS);
     let mut bias = vec![HIDDEN; SLICES * POSITIONS_PER_SLICE];
@@ -159,12 +160,11 @@ mod tests {
         let table = decode_table(&entries);
         assert_eq!(table.len(), SLICES * ENTRIES_PER_SLICE);
         for slice in 0..SLICES {
-            assert_eq!(table[slice * 3], entries[2 * slice]);
-            assert_eq!(table[slice * 3 + 1], entries[2 * slice + 1]);
-            assert_eq!(
-                table[slice * 3 + 2],
-                entries[if slice == 0 { PICKED } else { 0 }]
-            );
+            let at = slice * ENTRIES_PER_SLICE;
+            assert_eq!(table[at], entries[2 * slice]);
+            assert_eq!(table[at + 1], entries[2 * slice + 1]);
+            assert_eq!(table[at + 2], entries[if slice == 0 { PICKED } else { 0 }]);
+            assert_eq!(table[at + 3], entries[0]);
         }
     }
 
@@ -187,8 +187,8 @@ mod tests {
             } else {
                 assert!(bias[third..third + 4].iter().all(|&x| x == HIDDEN));
             }
-            let padding = slice * POSITIONS_PER_SLICE + ENTRIES_PER_SLICE * BLOCK_TOKENS;
-            assert!(bias[padding..padding + 4].iter().all(|&x| x == HIDDEN));
+            let filler = slice * POSITIONS_PER_SLICE + 3 * BLOCK_TOKENS;
+            assert!(bias[filler..filler + 4].iter().all(|&x| x == HIDDEN));
         }
     }
 

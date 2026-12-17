@@ -1,10 +1,10 @@
 //! Qwen4 decode attention over the shared paged FP8 cache, one query row a launch.
 //!
 //! This keeps [`super::qwen4_attn`]'s score, softmax and weighted-value structure. A slice holds
-//! three four-token QSA blocks and four hidden padding positions (16 positions): picked entries
-//! `2s` and `2s + 1`, then the tail in slice 0 or hidden readable filler elsewhere. Keys and values
-//! are gathered as 2 KiB blocks from native pool buffers, converted exactly from E4M3 to BF16, and
-//! reduced over 256 slices.
+//! four four-token QSA blocks (16 positions): picked entries `2s` and `2s + 1`, then the tail in
+//! slice 0 or hidden readable filler elsewhere, then a fourth hidden readable filler. Gathering the
+//! fourth block defines every key and value, so hidden positions cannot introduce NaNs. Keys and
+//! values convert exactly from E4M3 to BF16 and reduce over 256 slices.
 
 use super::qwen4_attn::{AttendedRows, D, G, Kv, Ps, Query};
 use super::qwen4_kvpool::{ATTN_LAYERS, ENTRIES, MAX_PAGES, PAGE_BYTES};
@@ -17,7 +17,7 @@ use std::io;
 mod host;
 pub use host::{decode_bias, decode_table, reference};
 
-axes![P16 = 16, E3 = 3, B4 = 4];
+axes![P16 = 16, E4 = 4, B4 = 4];
 
 type Chip = m![1];
 type Cl = m![Kv];
@@ -26,13 +26,13 @@ type One = m![1 # 8];
 type Dm<E> = DmTensor<f32, Chip, Cl, Sl, E>;
 type Vrf<E> = VrfTensor<f32, Chip, Cl, Sl, E>;
 type Reduced<E> = DmTensor<f32, Chip, Cl, m![1 # 256], E>;
-type Positions = Padding<m![E3, B4], Broadcast<16>>;
+type Positions = m![E4, B4];
 type GatheredKeys<T> = DmTensor<T, Chip, Cl, Sl, m![{ Positions }, D]>;
 type GatheredValues<T> = DmTensor<T, Chip, Cl, Sl, m![D / 32, { Positions }, D % 32]>;
 type BlockPayload = m![B4, Kv, D];
 
-/// The kernel's `[256, 3]` table of block byte offsets, built by [`decode_table`].
-pub type Table = HbmTensor<i32, Chip, m![Ps, E3]>;
+/// The kernel's `[256, 4]` table of block byte offsets, built by [`decode_table`].
+pub type Table = HbmTensor<i32, Chip, m![Ps, E4]>;
 /// The kernel's `[256, 16]` additive position bias, built by [`decode_bias`].
 pub type Bias = HbmTensor<f32, Chip, m![Ps, P16]>;
 
@@ -64,7 +64,7 @@ fn bias_vrf(device: &mut Device, b: &Dm<m![P16]>) -> Vrf<m![P16]> {
         .to_vrf()
 }
 
-/// `q . k + bias` of the slice's 16 positions, four of them hidden padding.
+/// `q . k + bias` of the slice's 16 positions, including its hidden filler block.
 fn scores(
     device: &mut Device,
     k: &DmTensor<bf16, Chip, Cl, Sl, m![P16, D]>,
@@ -203,7 +203,7 @@ pub fn attend_rows(
             .by_byte_offsets(table)
             .to_dm(&mut device.tdma);
     let gathered = Convert::<bf16>::default().forward(device, gathered);
-    // SAFETY: the three gathered blocks fill positions 0..12; padding holds positions 12..16.
+    // SAFETY: four gathered blocks define every one of the slice's 16 positions.
     let k: DmTensor<bf16, Chip, Cl, Sl, m![P16, D]> = unsafe { gathered.reshape() };
     let v: GatheredValues<f8e4m3> =
         HbmTensorView::<f8e4m3, Chip, BlockPayload>::gather_buffer(value_pool)
