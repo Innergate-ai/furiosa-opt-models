@@ -197,14 +197,86 @@ struct AttentionHost {
     k_rows: qwen4_rope::NormRows<qwen4_rope::Kh>,
 }
 
-/// The n-gram embedding's tables and weights.
-struct PleHost {
+/// The n-gram embedding's table, shared with the thread that builds a batch's rows.
+struct NgramTable {
     multipliers: Vec<i64>,
     sizes: Vec<i64>,
     offsets: Vec<i64>,
     shards: Vec<Held>,
     shard_rows: usize,
     scale: f32,
+}
+
+impl NgramTable {
+    /// The n-gram embedding of `token` after `older`, `old`.
+    fn row(&self, older: i64, old: i64, token: i64) -> Vec<f32> {
+        let shifted = [token, old, if old == EOS { EOS } else { older }];
+        let mut embedding = Vec::with_capacity(HIDDEN);
+        for head in 0..NGRAM_HEADS {
+            let n = head / 8 + 2;
+            let mixed = (0..n).fold(0i64, |acc, s| {
+                acc ^ shifted[s].wrapping_mul(self.multipliers[s])
+            });
+            let row = (mixed.rem_euclid(self.sizes[head]) + self.offsets[head]) as usize;
+            let shard = &self.shards[row / self.shard_rows];
+            let at = row % self.shard_rows * NGRAM_ROW;
+            embedding.extend(
+                shard.bytes()[at..at + NGRAM_ROW]
+                    .iter()
+                    .map(|&b| r(e4m3(b) * self.scale)),
+            );
+        }
+        embedding
+    }
+
+    /// The BF16 n-gram rows of `tokens` after `context` (the last two tokens), 128 rows a chunk, built on
+    /// several threads; and the context after them.
+    fn batch_rows(&self, context: [i64; 2], tokens: &[i64]) -> (Vec<Vec<bf16>>, [i64; 2]) {
+        let [mut older, mut old] = context;
+        let mut contexts = Vec::with_capacity(tokens.len());
+        for &token in tokens {
+            contexts.push((older, old));
+            older = old;
+            old = token;
+        }
+        let threads = std::thread::available_parallelism()
+            .map_or(8, |n| n.get())
+            .clamp(1, 64);
+        let per = tokens.len().div_ceil(threads).max(1);
+        let parts: Vec<Vec<bf16>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..tokens.len())
+                .step_by(per)
+                .map(|first| {
+                    let end = (first + per).min(tokens.len());
+                    let local_contexts = &contexts[first..end];
+                    let local_tokens = &tokens[first..end];
+                    scope.spawn(move || {
+                        local_contexts
+                            .iter()
+                            .zip(local_tokens)
+                            .flat_map(|((older, old), token)| {
+                                to_bf16(&self.row(*older, *old, *token))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("ngram thread"))
+                .collect()
+        });
+        let flat: Vec<bf16> = parts.into_iter().flatten().collect();
+        (
+            flat.chunks(128 * HIDDEN).map(|c| c.to_vec()).collect(),
+            [older, old],
+        )
+    }
+}
+
+/// The n-gram embedding's tables and weights.
+struct PleHost {
+    ngram: std::sync::Arc<NgramTable>,
     conv: Vec<f32>,
     norm_key: Vec<f32>,
     norm_query: Vec<f32>,
@@ -550,25 +622,28 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
             &conv,
         ))
         .map_err(fail)?;
-        let ple = PleHost {
+        let ngram = NgramTable {
             multipliers: integers(checkpoint, &format!("{table}.layer_multipliers"))?,
             sizes: integers(checkpoint, &format!("{table}.ngram_heads_vocab_sizes"))?,
             offsets: integers(checkpoint, &format!("{table}.ngram_heads_offsets"))?,
             scale: floats(checkpoint, &format!("{table}.ngram_embedding.weight_scale"))?[0],
             shards,
             shard_rows,
+        };
+        if ngram.multipliers.len() != NGRAM
+            || ngram.sizes.len() != NGRAM_HEADS
+            || ngram.offsets.len() != NGRAM_HEADS
+        {
+            return Err(invalid(&table, "3 multipliers, 16 head sizes and offsets"));
+        }
+        let ple = PleHost {
+            ngram: std::sync::Arc::new(ngram),
             conv,
             norm_key,
             norm_query,
             norm_conv,
             device: device_weights,
         };
-        if ple.multipliers.len() != NGRAM
-            || ple.sizes.len() != NGRAM_HEADS
-            || ple.offsets.len() != NGRAM_HEADS
-        {
-            return Err(invalid(&table, "3 multipliers, 16 head sizes and offsets"));
-        }
 
         // inv_freq over the 64 rotated coordinates, theta 1e7, as Transformers computes it in FP32.
         let rotary = (0..32)
@@ -926,24 +1001,7 @@ impl Qwen4 {
 
     /// The n-gram embedding of `token` after the context `[older, old]`.
     fn ngram_row(&self, older: i64, old: i64, token: i64) -> Vec<f32> {
-        let ple = &self.ple;
-        let shifted = [token, old, if old == EOS { EOS } else { older }];
-        let mut embedding = Vec::with_capacity(HIDDEN);
-        for head in 0..NGRAM_HEADS {
-            let n = head / 8 + 2;
-            let mixed = (0..n).fold(0i64, |acc, s| {
-                acc ^ shifted[s].wrapping_mul(ple.multipliers[s])
-            });
-            let row = (mixed.rem_euclid(ple.sizes[head]) + ple.offsets[head]) as usize;
-            let shard = &ple.shards[row / ple.shard_rows];
-            let at = row % ple.shard_rows * NGRAM_ROW;
-            embedding.extend(
-                shard.bytes()[at..at + NGRAM_ROW]
-                    .iter()
-                    .map(|&b| r(e4m3(b) * ple.scale)),
-            );
-        }
-        embedding
+        self.ple.ngram.row(older, old, token)
     }
 
     /// The n-gram embedding of `token` after the slot's context, which it advances.
@@ -1707,6 +1765,17 @@ impl Qwen4 {
             ));
         }
         let start = slot.position;
+        // The n-gram rows depend only on the tokens: built on the host while layer 0 runs
+        // (QWEN4_NGRAM_LATE=1: at the PLE layer).
+        let mut ngram_early = (std::env::var_os("QWEN4_NGRAM_LATE").is_none()
+            && std::env::var_os("QWEN4_PLE_PER_CHUNK").is_none())
+        .then(|| {
+            let table = self.ple.ngram.clone();
+            let context = slot.context;
+            let owned = tokens.to_vec();
+            std::thread::spawn(move || table.batch_rows(context, &owned))
+        });
+
         let mut consts = pf::AttnConsts::with_biases(device, start, chunks).await?;
         if std::env::var_os("QWEN4_ANGLES_PER_LAYER").is_none() {
             consts.add_angles(device, &self.rotary).await?;
@@ -1756,44 +1825,11 @@ impl Qwen4 {
                 // All chunks at once: the same values as chunk by chunk (n-gram rows and tails are
                 // row-wise; the dilated conv reads the normalized rows before it, across chunks too).
                 let t = Instant::now();
-                let [mut older, mut old] = slot.context;
-                let mut contexts = Vec::with_capacity(tokens.len());
-                for &token in tokens {
-                    contexts.push((older, old));
-                    older = old;
-                    old = token;
-                }
-                slot.context = [older, old];
-                let threads = std::thread::available_parallelism()
-                    .map_or(8, |n| n.get())
-                    .clamp(1, 64);
-                let per = tokens.len().div_ceil(threads).max(1);
-                let parts: Vec<Vec<bf16>> = std::thread::scope(|scope| {
-                    let handles: Vec<_> = (0..tokens.len())
-                        .step_by(per)
-                        .map(|first| {
-                            let end = (first + per).min(tokens.len());
-                            let local_contexts = &contexts[first..end];
-                            let local_tokens = &tokens[first..end];
-                            scope.spawn(move || {
-                                local_contexts
-                                    .iter()
-                                    .zip(local_tokens)
-                                    .flat_map(|((older, old), token)| {
-                                        to_bf16(&self.ngram_row(*older, *old, *token))
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("ngram thread"))
-                        .collect()
-                });
-                let flat: Vec<bf16> = parts.into_iter().flatten().collect();
-                let embeddings: Vec<Vec<bf16>> =
-                    flat.chunks(128 * HIDDEN).map(|c| c.to_vec()).collect();
+                let (embeddings, context) = match ngram_early.take() {
+                    Some(handle) => handle.join().expect("n-gram rows thread"),
+                    None => self.ple.ngram.batch_rows(slot.context, tokens),
+                };
+                slot.context = context;
                 let t_embed = t.elapsed();
                 let at = format!("{P}.layers.{PLE_LAYER}.ple");
                 // The device tail is the default (accepted 2026-12-17: not bit-exact with the host tail, ~0.02% of
