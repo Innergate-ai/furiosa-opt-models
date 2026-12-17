@@ -1,0 +1,226 @@
+//! Qwen4's paged FP8 attention cache (innergate, 2026-12-17): the interface the long-context work
+//! builds on.
+//!
+//! - Each of the 10 attention layers has a key pool and a value pool of 16-token pages, FP8 E4M3 at
+//!   unit scale, saturated at +-448 (as vLLM's `--kv-cache-dtype fp8` without calibrated scales).
+//!   A page is `[Block 16, Kv 2, D 256]`: token-major, both KV heads a token, 512 bytes a token,
+//!   8 KiB a page. A QSA block (4 aligned tokens) is one contiguous 2 KiB run.
+//! - Each attention layer also has a block-key pool for the QSA indexer: `[4, 128]` BF16 a page
+//!   (the page's four block keys), 1 KiB a page, indexed by the same page id.
+//! - A sequence slot owns a page table: logical page `n` (positions `16n..16n+16`) is physical page
+//!   `table[n]`, in every layer's pools. Pages are taken from one free list shared by all slots and
+//!   given back when the slot is cleared.
+//! - Byte offsets are I32 (the DMA gather's offsets), so one pool buffer stays under 2 GiB:
+//!   at most 262,144 pages (4M tokens) a layer.
+
+use std::io;
+
+/// Tokens a page holds.
+pub const PAGE_TOKENS: usize = 16;
+/// Tokens a QSA block holds (`indexer_compress_ratio`).
+pub const QSA_BLOCK: usize = 4;
+/// QSA blocks a page holds.
+pub const PAGE_BLOCKS: usize = PAGE_TOKENS / QSA_BLOCK;
+/// KV heads.
+pub const KV_HEADS: usize = 2;
+/// Head width.
+pub const HEAD: usize = 256;
+/// Bytes of one token's keys (or values), both heads, in FP8.
+pub const TOKEN_BYTES: usize = KV_HEADS * HEAD;
+/// Bytes of one page of keys (or values).
+pub const PAGE_BYTES: usize = PAGE_TOKENS * TOKEN_BYTES;
+/// Bytes of one QSA block of keys (or values).
+pub const BLOCK_BYTES: usize = QSA_BLOCK * TOKEN_BYTES;
+/// Indexer key width.
+pub const INDEX_HEAD: usize = 128;
+/// Bytes of one block key (BF16).
+pub const BLOCK_KEY_BYTES: usize = INDEX_HEAD * 2;
+/// Bytes of one page of block keys.
+pub const PAGE_KEY_BYTES: usize = PAGE_BLOCKS * BLOCK_KEY_BYTES;
+/// Attention layers with a cache.
+pub const ATTN_LAYERS: usize = 10;
+/// HBM bytes one page costs across every attention layer: keys, values and block keys.
+pub const PAGE_COST: usize = ATTN_LAYERS * (2 * PAGE_BYTES + PAGE_KEY_BYTES);
+/// Pages one pool buffer may hold with I32 byte offsets.
+pub const MAX_PAGES: usize = (i32::MAX as usize + 1) / PAGE_BYTES;
+/// QSA: the blocks a query picks past its tail (`indexer_budget / indexer_compress_ratio`).
+pub const PICKED: usize = 512;
+/// Entries of a row's attention table: the picked (or, below the bound, all complete) blocks,
+/// then the tail block.
+pub const ENTRIES: usize = PICKED + 1;
+
+/// The physical pages of the pool, shared by every slot.
+#[derive(Debug)]
+pub struct PagePool {
+    free: Vec<u32>,
+    pages: usize,
+}
+
+impl PagePool {
+    /// A pool of `pages` free pages.
+    pub fn new(pages: usize) -> io::Result<Self> {
+        if pages == 0 || pages > MAX_PAGES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("a pool holds 1 to {MAX_PAGES} pages, not {pages}"),
+            ));
+        }
+        // Popped from the back: low page ids first.
+        Ok(Self { free: (0..pages as u32).rev().collect(), pages })
+    }
+
+    /// Pages in the pool.
+    pub fn pages(&self) -> usize {
+        self.pages
+    }
+
+    /// Pages not held by any slot.
+    pub fn free(&self) -> usize {
+        self.free.len()
+    }
+}
+
+/// One slot's page table.
+#[derive(Debug, Default, Clone)]
+pub struct PageTable {
+    pages: Vec<u32>,
+}
+
+impl PageTable {
+    /// Positions the table can hold now.
+    pub fn capacity(&self) -> usize {
+        self.pages.len() * PAGE_TOKENS
+    }
+
+    /// The physical pages, in logical order.
+    pub fn pages(&self) -> &[u32] {
+        &self.pages
+    }
+
+    /// Takes pages from `pool` until positions `0..positions` are held. On failure nothing is taken.
+    pub fn reserve(&mut self, pool: &mut PagePool, positions: usize) -> io::Result<()> {
+        let need = positions.div_ceil(PAGE_TOKENS).saturating_sub(self.pages.len());
+        if need > pool.free.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!("{need} cache pages needed, {} free", pool.free.len()),
+            ));
+        }
+        for _ in 0..need {
+            self.pages.push(pool.free.pop().expect("counted"));
+        }
+        Ok(())
+    }
+
+    /// Gives every page back to `pool`.
+    pub fn release(&mut self, pool: &mut PagePool) {
+        pool.free.extend(self.pages.drain(..).rev());
+    }
+
+    /// Byte offset, in a key or value pool, of the token at `position`.
+    pub fn token_offset(&self, position: usize) -> i32 {
+        let page = self.pages[position / PAGE_TOKENS] as usize;
+        (page * PAGE_BYTES + position % PAGE_TOKENS * TOKEN_BYTES) as i32
+    }
+
+    /// Byte offset, in a key or value pool, of QSA block `block` (positions `4 block..4 block + 4`).
+    pub fn block_offset(&self, block: usize) -> i32 {
+        let page = self.pages[block / PAGE_BLOCKS] as usize;
+        (page * PAGE_BYTES + block % PAGE_BLOCKS * BLOCK_BYTES) as i32
+    }
+
+    /// Byte offset, in a block-key pool, of QSA block `block`'s key.
+    pub fn block_key_offset(&self, block: usize) -> i32 {
+        let page = self.pages[block / PAGE_BLOCKS] as usize;
+        (page * PAGE_KEY_BYTES + block % PAGE_BLOCKS * BLOCK_KEY_BYTES) as i32
+    }
+
+    /// Byte offset, in a key or value pool, of logical page `page`.
+    pub fn page_offset(&self, page: usize) -> i32 {
+        (self.pages[page] as usize * PAGE_BYTES) as i32
+    }
+}
+
+/// The dense attention table of a row at `position` (below the QSA bound, or for a check): every
+/// complete block before the row's own, then the tail block, which holds the row's own position.
+/// Entries `0..complete` and `ENTRIES - 1` are block byte offsets; the rest repeat entry 0 (any
+/// readable offset) and are hidden by [`dense_bias`]. Panics past `ENTRIES - 1` complete blocks.
+pub fn dense_entries(table: &PageTable, position: usize) -> [i32; ENTRIES] {
+    let complete = (position + 1) / QSA_BLOCK;
+    let tail = position / QSA_BLOCK;
+    assert!(complete <= PICKED, "position {position} is past the dense bound");
+    let filler = table.block_offset(0);
+    let mut entries = [filler; ENTRIES];
+    for (block, entry) in entries.iter_mut().enumerate().take(complete) {
+        *entry = table.block_offset(block);
+    }
+    // With `position + 1` a multiple of 4 the row's block is complete: the tail entry is hidden.
+    entries[ENTRIES - 1] = table.block_offset(tail);
+    entries
+}
+
+/// The additive bias, `ENTRIES x 4` positions, of a row at `position` whose first `listed` entries
+/// are real blocks and whose last entry is its tail block: 0 for a visible position, -1e30 otherwise.
+pub fn dense_bias(position: usize, listed: usize) -> Vec<f32> {
+    const HIDDEN: f32 = -1e30;
+    let mut bias = vec![HIDDEN; ENTRIES * QSA_BLOCK];
+    bias[..listed * QSA_BLOCK].fill(0.0);
+    if (position + 1) % QSA_BLOCK != 0 {
+        let own = position % QSA_BLOCK;
+        bias[PICKED * QSA_BLOCK..PICKED * QSA_BLOCK + own + 1].fill(0.0);
+    }
+    bias
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_come_and_go() {
+        let mut pool = PagePool::new(8).unwrap();
+        let mut a = PageTable::default();
+        let mut b = PageTable::default();
+        a.reserve(&mut pool, 33).unwrap();
+        assert_eq!(a.pages(), &[0, 1, 2]);
+        b.reserve(&mut pool, 16).unwrap();
+        assert_eq!(b.pages(), &[3]);
+        assert!(a.reserve(&mut pool, 16 * 8).is_err());
+        assert_eq!(a.pages().len(), 3);
+        a.release(&mut pool);
+        assert_eq!(pool.free(), 7);
+        b.reserve(&mut pool, 40).unwrap();
+        assert_eq!(b.pages(), &[3, 0, 1]);
+    }
+
+    #[test]
+    fn offsets() {
+        let mut pool = PagePool::new(4).unwrap();
+        let mut t = PageTable::default();
+        t.reserve(&mut pool, 64).unwrap();
+        t.pages.swap(0, 2);
+        assert_eq!(t.token_offset(0), (2 * PAGE_BYTES) as i32);
+        assert_eq!(t.token_offset(17), (PAGE_BYTES + TOKEN_BYTES) as i32);
+        assert_eq!(t.block_offset(5), (PAGE_BYTES + BLOCK_BYTES) as i32);
+        assert_eq!(t.block_key_offset(6), (PAGE_KEY_BYTES + 2 * BLOCK_KEY_BYTES) as i32);
+    }
+
+    #[test]
+    fn dense_rows() {
+        let mut pool = PagePool::new(4).unwrap();
+        let mut t = PageTable::default();
+        t.reserve(&mut pool, 64).unwrap();
+        // Position 5: block 0 complete, tail block 1 with positions 4 and 5 visible.
+        let e = dense_entries(&t, 5);
+        assert_eq!(e[0], t.block_offset(0));
+        assert_eq!(e[ENTRIES - 1], t.block_offset(1));
+        let b = dense_bias(5, 1);
+        assert!(b[..4].iter().all(|&x| x == 0.0));
+        assert!(b[4..PICKED * 4].iter().all(|&x| x < -1e29));
+        assert_eq!(&b[PICKED * 4..PICKED * 4 + 4], &[0.0, 0.0, -1e30, -1e30]);
+        // Position 7: blocks 0 and 1 complete, the tail hidden.
+        let b = dense_bias(7, 2);
+        assert!(b[..8].iter().all(|&x| x == 0.0));
+        assert!(b[PICKED * 4..].iter().all(|&x| x < -1e29));
+    }
+}
