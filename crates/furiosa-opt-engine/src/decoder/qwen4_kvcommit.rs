@@ -4,7 +4,7 @@
 //! one dense-cache row without staging. Every token store is one contiguous 512-byte payload in each
 //! pool.
 
-use super::qwen4_attn::{CacheChunk, ChunkRows, D, Kv, Row};
+use super::qwen4_attn::{Cache, CacheChunk, ChunkRows, D, Kv, Row};
 use super::qwen4_kvpool::{
     ATTN_LAYERS, PAGE_BYTES, PAGE_KEY_BYTES, PAGE_TOKENS, PagePool, PageTable, TOKEN_BYTES,
     fp8_e4m3_bits,
@@ -15,18 +15,26 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
 use std::io;
 
-axes![ChunkPages = 8, PageTokens = 16, DecodeRows = 64];
+axes![
+    ChunkPages = 8,
+    WindowPages = 128,
+    PageTokens = 16,
+    DecodeRows = 64
+];
 
 type Chip = m![1];
 type Cl = m![1 # 2];
 type ChunkSlices = m![ChunkPages, PageTokens / 2];
 type ChunkLocal<T> =
     DmTensor<T, Chip, Cl, Padding<ChunkSlices, Broadcast<256>>, m![PageTokens % 2, Kv, D]>;
+type WindowLocal<T> = DmTensor<T, Chip, Cl, Padding<m![WindowPages], Broadcast<256>>, PagePayload>;
 type Token = m![Kv, D];
 type DecodeLocal<T> = DmTensor<T, Chip, Cl, m![DecodeRows # 256], Token>;
 type RowLocal<T> = DmTensor<T, Chip, Cl, m![1 # 256], Token>;
 type PagePayload = m![PageTokens, Kv, D];
 type PageOffsets = HbmTensor<i32, Chip, m![ChunkPages]>;
+/// Byte offsets of a slot's 128 logical pages, with unheld pages naming the sink.
+pub type WindowOffsets = HbmTensor<i32, Chip, m![WindowPages]>;
 type DecodeChunk = HbmTensor<bf16, Chip, m![DecodeRows, Kv, D]>;
 type RowOffsets = HbmTensor<i32, Chip, m![DecodeRows]>;
 type RowOffset = HbmTensor<i32, Chip, m![1]>;
@@ -79,6 +87,41 @@ pub fn commit_chunk(
     HbmTensorViewMut::<f8e4m3, Chip, PagePayload>::scatter_buffer(value_pool)
         .by_byte_offsets(page_offsets.view())
         .from_dm(&mut device.tdma, values);
+}
+
+/// Gathers a slot's 2,048 positions from the FP8 pools and converts them into dense BF16 windows.
+/// Pages the slot does not hold name the zeroed sink. Each converted pool is stored as long runs.
+#[device(chip = 1)]
+pub fn gather_window(
+    device: &mut Device,
+    key_pool: &HbmBuffer,
+    value_pool: &HbmBuffer,
+    page_offsets: &WindowOffsets,
+    keys: &mut Cache,
+    values: &mut Cache,
+) {
+    let gathered: WindowLocal<f8e4m3> =
+        HbmTensorView::<f8e4m3, Chip, PagePayload>::gather_buffer(key_pool)
+            .by_byte_offsets(page_offsets)
+            .to_dm(&mut device.tdma);
+    // SAFETY: 128 pages of 16 key rows are the dense cache's 2,048 rows in the same order.
+    let out: HbmTensorViewMut<'_, bf16, Chip, m![WindowPages, PageTokens, Kv, D]> =
+        unsafe { keys.view_mut().reshape() };
+    Convert::<bf16>::default()
+        .forward(device, gathered)
+        .view()
+        .to_hbm_view(&mut device.tdma, out);
+    let gathered: WindowLocal<f8e4m3> =
+        HbmTensorView::<f8e4m3, Chip, PagePayload>::gather_buffer(value_pool)
+            .by_byte_offsets(page_offsets)
+            .to_dm(&mut device.tdma);
+    // SAFETY: the value window has the key window's layout.
+    let out: HbmTensorViewMut<'_, bf16, Chip, m![WindowPages, PageTokens, Kv, D]> =
+        unsafe { values.view_mut().reshape() };
+    Convert::<bf16>::default()
+        .forward(device, gathered)
+        .view()
+        .to_hbm_view(&mut device.tdma, out);
 }
 
 /// Converts 64 key and value rows and writes each at its token byte offset; padding offsets name the sink.
@@ -158,7 +201,7 @@ pub struct KvPool {
 
 impl KvPool {
     /// Allocates all ten attention layers with `pages - 1` usable pages; the last page is the row-padding
-    /// sink, which the allocator never hands out. Block-key pools are zeroed, the other pools are not.
+    /// sink, which the allocator never hands out. Every pool is zeroed, including every sink page.
     pub async fn new(device: &mut Device, pages: usize, slots: usize) -> io::Result<Self> {
         if pages < 2 {
             return Err(invalid("a pool needs a usable page and a sink page"));
@@ -174,14 +217,20 @@ impl KvPool {
             block_keys
                 .push(HbmBuffer::alloc(device, pages * PAGE_KEY_BYTES).map_err(io::Error::other)?);
         }
-        let zeros = vec![0u8; pages * PAGE_KEY_BYTES];
-        let pairs = block_keys
+        let zeros = vec![0u8; pages * PAGE_BYTES];
+        let pairs = keys
             .iter_mut()
+            .chain(values.iter_mut())
             .map(|buffer| {
                 buffer
                     .slice_mut(0, ..)
                     .map(|slice| (zeros.as_slice(), slice))
             })
+            .chain(block_keys.iter_mut().map(|buffer| {
+                buffer
+                    .slice_mut(0, ..)
+                    .map(|slice| (&zeros[..pages * PAGE_KEY_BYTES], slice))
+            }))
             .collect::<Result<Vec<_>, _>>()
             .map_err(io::Error::other)?;
         device.pdma.to_hbm(pairs).await.map_err(io::Error::other)?;
@@ -289,6 +338,38 @@ impl KvPool {
                     &mut key_pool,
                     &mut value_pool,
                 ),
+            )
+            .submit(),
+        ))
+    }
+
+    /// Submits a gather of `slot`'s first 2,048 positions in `layer` into the reused BF16 windows.
+    /// Logical pages the slot does not hold read the zeroed sink.
+    pub async fn submit_gather_window(
+        &self,
+        device: &mut Device,
+        layer: usize,
+        slot: usize,
+        keys: &mut Cache,
+        values: &mut Cache,
+    ) -> io::Result<super::qwen4_arena::Pending> {
+        let (key_pool, value_pool) = (self.key_pool(layer)?, self.value_pool(layer)?);
+        let table = self.table(slot)?;
+        let offsets = (0..WindowPages::SIZE)
+            .map(|page| {
+                table
+                    .pages()
+                    .get(page)
+                    .map_or(self.sink_offset, |_| table.page_offset(page))
+            })
+            .collect();
+        let offsets = upload::<i32, m![WindowPages]>(device, offsets).await?;
+        let key_pool = key_pool.alias(..).map_err(io::Error::other)?;
+        let value_pool = value_pool.alias(..).map_err(io::Error::other)?;
+        Ok(super::qwen4_arena::pending(
+            launch(
+                gather_window,
+                (&mut *device, &key_pool, &value_pool, &offsets, keys, values),
             )
             .submit(),
         ))
