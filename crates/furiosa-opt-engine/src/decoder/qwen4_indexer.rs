@@ -845,14 +845,18 @@ fn normed(x: &[bf16], w: &[bf16]) -> Vec<bf16> {
         .collect()
 }
 
+/// Rotates the first `2 * Rot` dims. `cos`/`sin` hold one angle per pair (`Rot` wide, the kernels'
+/// tables) or the HF layout with each angle twice (`2 * Rot`); both halves use the same angle.
 fn roped(x: &[bf16], cos: &[f32], sin: &[f32]) -> Vec<bf16> {
+    assert!(cos.len() == sin.len() && (cos.len() == Rot::SIZE || cos.len() == 2 * Rot::SIZE));
+    let half = |t: &[f32], i: usize| t[i % t.len()];
     let mut out = x.to_vec();
     for i in 0..Rot::SIZE {
         let a = round(x[i].to_f32() * round(cos[i]).to_f32());
         let b = round(x[i + Rot::SIZE].to_f32() * round(sin[i]).to_f32());
         out[i] = round(a.to_f32() - b.to_f32());
-        let c = round(x[i + Rot::SIZE].to_f32() * round(cos[i + Rot::SIZE]).to_f32());
-        let d = round(x[i].to_f32() * round(sin[i + Rot::SIZE]).to_f32());
+        let c = round(x[i + Rot::SIZE].to_f32() * round(half(cos, i + Rot::SIZE)).to_f32());
+        let d = round(x[i].to_f32() * round(half(sin, i + Rot::SIZE)).to_f32());
         out[i + Rot::SIZE] = round(c.to_f32() + d.to_f32());
     }
     out
