@@ -2106,12 +2106,9 @@ pub fn gdn_recur_chunk_t(
                 .tile::<m![PRows], 32, m![PRows = 32 # PRows, Vg, Kh, { One }]>(at)
                 .reshape()
         };
-        let gv: HbmTensorView<'_, f32, Chip, m![Kh, Vg, GRows, Gab]> = unsafe {
-            gates
-                .view()
-                .tile::<m![PGroup4], 1, m![PGroup4 = 1 # 4, Kh, Vg, GRows, Gab]>(group)
-                .reshape()
-        };
+        let gv = gates
+            .view()
+            .tile::<m![PGroup4], 1, m![PGroup4 = 1 # 4, Kh, Vg, GRows, Gab]>(group);
         let pairs: Dm<m![GRows, Gab]> = gv.to_dm(&mut device.tdma);
         (
             qv.to_dm(&mut device.tdma),
