@@ -19,6 +19,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<HyperConnections>()?;
     module.add_class::<GatedDelta>()?;
     module.add_class::<FullAttention>()?;
+    module.add_class::<KvAttention>()?;
     module.add_function(pyo3::wrap_pyfunction!(bench_transfers, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(trace_start, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(tail_check, module)?)?;
@@ -221,6 +222,16 @@ fn float_bytes<'py>(py: Python<'py>, values: &[f32]) -> Bound<'py, PyBytes> {
     PyBytes::new(py, &bytes)
 }
 
+/// I32 values from little-endian bytes.
+fn integers(bytes: &[u8]) -> Result<Vec<i32>, Error> {
+    if bytes.len() % 4 != 0 {
+        return Err(PyValueError::new_err("I32 values take 4 bytes each").into());
+    }
+    Ok((bytes.chunks_exact(4))
+        .map(|four| i32::from_le_bytes([four[0], four[1], four[2], four[3]]))
+        .collect())
+}
+
 /// One Qwen4 MoE gated delta-net layer on a device, from its projected rows to o (before the gated
 /// norm), with one sequence's state (innergate's stepping stone). Weights are F32 bytes and rows BF16
 /// bytes, in the kernel's layouts.
@@ -367,6 +378,69 @@ impl FullAttention {
             let Context { device, runtime } = &mut *shared;
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             runtime.block_on(inner.token(device, layer, position, q, k, v))
+        })?;
+        Ok(float_bytes(py, &out))
+    }
+}
+
+/// Qwen4 attention over per-row tables of one layer's FP8 key and value pools.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine.qwen4_moe")]
+pub(super) struct KvAttention {
+    inner: std::sync::Mutex<engine::decoder::qwen4_kvattn::KvAttention>,
+    context: Shared,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl KvAttention {
+    /// Allocates key and value pools of `pages` 16-token pages each.
+    #[new]
+    fn new(py: Python<'_>, device: &Device, pages: usize) -> Result<Self, Error> {
+        let context = device.0.clone();
+        let inner = py.detach(|| {
+            let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+            engine::decoder::qwen4_kvattn::KvAttention::new(&mut shared.device, pages)
+        })?;
+        Ok(Self { inner: std::sync::Mutex::new(inner), context })
+    }
+
+    /// Replaces the layer's pools with raw FP8 bytes in `[pages, 16, 2, 256]` order.
+    fn upload(
+        &self,
+        py: Python<'_>,
+        keys: &Bound<'_, PyBytes>,
+        values: &Bound<'_, PyBytes>,
+    ) -> Result<(), Error> {
+        let (keys, values) = (keys.as_bytes().to_vec(), values.as_bytes().to_vec());
+        py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.block_on(inner.upload(device, keys, values))
+        })?;
+        Ok(())
+    }
+
+    /// Attends 1, 16 or 128 rows: `q` FP32 `[R, 2, 8, 256]`, `table` I32 `[R, 513]` block byte
+    /// offsets, and `bias` FP32 `[R, 513, 4]`; returns FP32 `[R, 8, 2, 256]` bytes.
+    fn attend<'py>(
+        &self,
+        py: Python<'py>,
+        q: &Bound<'_, PyBytes>,
+        table: &Bound<'_, PyBytes>,
+        bias: &Bound<'_, PyBytes>,
+    ) -> Result<Bound<'py, PyBytes>, Error> {
+        let (q, table, bias) = (
+            floats(q.as_bytes())?,
+            integers(table.as_bytes())?,
+            floats(bias.as_bytes())?,
+        );
+        let out = py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.block_on(inner.attend(device, q, table, bias))
         })?;
         Ok(float_bytes(py, &out))
     }

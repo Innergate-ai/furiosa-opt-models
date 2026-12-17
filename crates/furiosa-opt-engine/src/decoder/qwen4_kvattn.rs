@@ -939,6 +939,33 @@ async fn put<D: MaterializableScalar, A: M>(device: &mut Device, values: Vec<D>)
         .map_err(io::Error::other)
 }
 
+fn padded_table<R: AxisName>(table: Vec<i32>) -> Vec<i32> {
+    let width = TableWindows::SIZE * Window::SIZE;
+    let mut padded = vec![0; R::SIZE * width];
+    for row in 0..R::SIZE {
+        padded[row * width..row * width + ENTRIES]
+            .copy_from_slice(&table[row * ENTRIES..(row + 1) * ENTRIES]);
+    }
+    padded
+}
+
+fn padded_bias<R: AxisName>(bias: Vec<f32>) -> Vec<f32> {
+    let width = TableWindows::SIZE * Window::SIZE;
+    let mut padded = vec![-1e30; R::SIZE * width * Kv::SIZE * P4::SIZE];
+    for row in 0..R::SIZE {
+        for entry in 0..ENTRIES {
+            let source = (row * ENTRIES + entry) * P4::SIZE;
+            let target = (row * width + entry) * Kv::SIZE * P4::SIZE;
+            for kv in 0..Kv::SIZE {
+                let target = target + kv * P4::SIZE;
+                padded[target..target + P4::SIZE]
+                    .copy_from_slice(&bias[source..source + P4::SIZE]);
+            }
+        }
+    }
+    padded
+}
+
 impl KvAttention {
     /// Allocates `pages` pages in each pool.
     pub fn new(device: &mut Device, pages: usize) -> io::Result<Self> {
@@ -977,7 +1004,7 @@ impl KvAttention {
             .map_err(io::Error::other)
     }
 
-    /// Runs 16 or 128 rows and returns FP32 `[R, 8, 2, 256]` values.
+    /// Runs 1, 16 or 128 rows and returns FP32 `[R, 8, 2, 256]` values.
     pub async fn attend(&self, device: &mut Device, q: Vec<f32>, table: Vec<i32>, bias: Vec<f32>) -> io::Result<Vec<f32>> {
         let rows = table.len() / ENTRIES;
         if table.len() % ENTRIES != 0
@@ -987,10 +1014,22 @@ impl KvAttention {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "q, table and bias row counts differ"));
         }
         match rows {
+            R1::SIZE => {
+                let q: Query<R1> = put(device, q).await?;
+                let table: Table<R1> = put(device, padded_table::<R1>(table)).await?;
+                let bias: Bias<R1> = put(device, padded_bias::<R1>(bias)).await?;
+                launch(attend1, (&mut *device, &self.keys, &self.values, &q, &table, &bias))
+                    .await
+                    .map_err(io::Error::other)?
+                    .to_host::<m![R1, G, Kv, D]>(&mut device.pdma)
+                    .await
+                    .map_err(io::Error::other)
+                    .map(HostTensor::into_vec)
+            }
             R16::SIZE => {
                 let q: Query<R16> = put(device, q).await?;
-                let table: Table<R16> = put(device, table).await?;
-                let bias: Bias<R16> = put(device, bias).await?;
+                let table: Table<R16> = put(device, padded_table::<R16>(table)).await?;
+                let bias: Bias<R16> = put(device, padded_bias::<R16>(bias)).await?;
                 launch(attend16, (&mut *device, &self.keys, &self.values, &q, &table, &bias))
                     .await
                     .map_err(io::Error::other)?
@@ -1001,8 +1040,8 @@ impl KvAttention {
             }
             R128::SIZE => {
                 let q: Query<R128> = put(device, q).await?;
-                let table: Table<R128> = put(device, table).await?;
-                let bias: Bias<R128> = put(device, bias).await?;
+                let table: Table<R128> = put(device, padded_table::<R128>(table)).await?;
+                let bias: Bias<R128> = put(device, padded_bias::<R128>(bias)).await?;
                 launch(attend128, (&mut *device, &self.keys, &self.values, &q, &table, &bias))
                     .await
                     .map_err(io::Error::other)?
@@ -1011,7 +1050,7 @@ impl KvAttention {
                     .map_err(io::Error::other)
                     .map(HostTensor::into_vec)
             }
-            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "attention takes 16 or 128 rows")),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "attention takes 1, 16 or 128 rows")),
         }
     }
 }
