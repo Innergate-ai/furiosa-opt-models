@@ -285,8 +285,11 @@ fn raw_token<B: AxisName>(
     raw: &RawBlocks<B>,
     token: usize,
 ) -> DmTensorView<'_, bf16, Chip, Cl, Full<m![B]>, m![Hd]> {
-    let token = raw.view().tile::<m![Block], 1, m![1 # Block, Hd]>(token);
-    // SAFETY: selecting one token leaves one contiguous 128-value head in every block slice.
+    let token = raw
+        .view()
+        .tile::<m![Block], 1, m![1 # Block, Hd]>(token)
+        .unpad::<m![1, Hd]>();
+    // SAFETY: one selected token is one contiguous 128-value head in every block slice.
     unsafe { token.reshape() }
 }
 
