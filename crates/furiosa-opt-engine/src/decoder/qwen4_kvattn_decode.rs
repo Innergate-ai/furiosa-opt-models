@@ -346,7 +346,7 @@ impl KvDecodeAttention {
         let query: Query = upload(device, query).await?;
         let table: Table = upload(device, decode_table(entries)).await?;
         let bias: Bias = upload(device, decode_bias(&bias)).await?;
-        let mut out = AttendedRows::new();
+        let mut out: AttendedRows = HbmTensor::alloc(device).map_err(io::Error::other)?;
         launch(
             attend_rows,
             (
