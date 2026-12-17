@@ -2507,6 +2507,65 @@ pub fn moe_front_rows2(
     mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
 }
 
+/// [`moe_front_rows2`] up to the routing (innergate 2026-12-17): the mixer, the gates, the router and shared-gate
+/// logits and `x`. [`moe_shared_rows`] does the shared expert from `x`, so the host routes while it runs.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_router_rows(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    router: &Dense<Hidden, Experts>,
+    gate16: &GateRows16,
+    input: &StreamRows,
+    (x, gates, logits, sgl): (
+        &mut Rows<Hidden>,
+        &mut Rows<Gates>,
+        &mut Rows<Experts>,
+        &mut Rows<G16>,
+    ),
+) {
+    let (down, up, inject) = mixer;
+    let normed = hc_norm_rows(device, offsets, input);
+    let (low, injected) = project_two_rows(device, (down, inject), &normed);
+    let low = Silu.forward(device, &low);
+    let weights = project_panel_rows(device, up, &low);
+    let mixed = mix_tail_rows(device, &weights, &normed);
+    let mixed_panel: Panel<Hidden, Rank> = rows_panel(device, &mixed);
+    let g = Sigmoid.forward(device, &injected);
+    store_panel_rows(device, &g, gates.view_mut());
+    let routes = project_pair(device, (router, gate16), &mixed_panel);
+    let l = panel_first(&routes);
+    store_panel_rows(device, &l, logits.view_mut());
+    let l = panel_second(&routes);
+    let sgl_experts: HbmTensorViewMut<'_, bf16, Chip, m![Chunk, Experts]> =
+        unsafe { sgl.view_mut().reshape() };
+    store_panel_rows(device, &l, sgl_experts);
+    mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
+}
+
+/// The shared expert of [`moe_front_rows2`] from the rows `x` [`moe_router_rows`] stored.
+#[device(chip = 1)]
+pub fn moe_shared_rows(
+    device: &mut Device,
+    (shared_gate, shared_up, shared_down): (
+        &Dense<Hidden, Narrow>,
+        &Dense<Hidden, Narrow>,
+        &Dense<Narrow, Hidden>,
+    ),
+    x: &Rows<Hidden>,
+    shared: &mut Rows<Hidden>,
+) {
+    let mixed_panel: Panel<Hidden, Rank> = rows_panel(device, x);
+    let gate_up = project_pair(device, (shared_gate, shared_up), &mixed_panel);
+    let a = panel_first(&gate_up);
+    let b = panel_second(&gate_up);
+    let a = Silu.forward(device, &a);
+    let hh = Multiply.forward(device, (&a, &b));
+    let y = project_panel(device, shared_down, &hh);
+    store_panel_rows(device, &y, shared.view_mut());
+}
+
 /// The original HBM-round-tripping front, retained for `QWEN4_FRONT_CHECK`.
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
@@ -3858,24 +3917,58 @@ pub async fn moe_half_batch(
         logits_tensors.push(logits);
     }
     let mut work = Vec::new();
-    for (c, h) in rows.iter().enumerate() {
-        let (gates, shared, sgl) = &mut fronts[c];
-        work.push(super::qwen4_arena::pending(
-            launch(
-                moe_front_rows2,
-                (
-                    &mut *device,
-                    offsets,
-                    parts.mixer,
-                    parts.router,
-                    parts.gate16,
-                    parts.shared,
-                    h,
-                    (&mut xs[c], gates, &mut logits_tensors[c], shared, sgl),
-                ),
-            )
-            .submit(),
-        ));
+    // The shared experts, queued behind the router fronts and awaited with the combines (QWEN4_MOE_FRONT_FUSED=1:
+    // one front kernel).
+    let mut shared_work = Vec::new();
+    if std::env::var_os("QWEN4_MOE_FRONT_FUSED").is_none() {
+        for (c, h) in rows.iter().enumerate() {
+            let (gates, _, sgl) = &mut fronts[c];
+            work.push(super::qwen4_arena::pending(
+                launch(
+                    moe_router_rows,
+                    (
+                        &mut *device,
+                        offsets,
+                        parts.mixer,
+                        parts.router,
+                        parts.gate16,
+                        h,
+                        (&mut xs[c], gates, &mut logits_tensors[c], sgl),
+                    ),
+                )
+                .submit(),
+            ));
+        }
+        for c in 0..chunks {
+            let (_, shared, _) = &mut fronts[c];
+            shared_work.push(super::qwen4_arena::pending(
+                launch(
+                    moe_shared_rows,
+                    (&mut *device, parts.shared, &xs[c], shared),
+                )
+                .submit(),
+            ));
+        }
+    } else {
+        for (c, h) in rows.iter().enumerate() {
+            let (gates, shared, sgl) = &mut fronts[c];
+            work.push(super::qwen4_arena::pending(
+                launch(
+                    moe_front_rows2,
+                    (
+                        &mut *device,
+                        offsets,
+                        parts.mixer,
+                        parts.router,
+                        parts.gate16,
+                        parts.shared,
+                        h,
+                        (&mut xs[c], gates, &mut logits_tensors[c], shared, sgl),
+                    ),
+                )
+                .submit(),
+            ));
+        }
     }
     for w in before {
         w.await?;
@@ -3884,6 +3977,9 @@ pub async fn moe_half_batch(
         w.await?;
     }
     if std::env::var_os("QWEN4_FRONT_CHECK").is_some() {
+        for w in std::mem::take(&mut shared_work) {
+            w.await?;
+        }
         for c in 0..chunks {
             let mut ref_x: Rows<Hidden> = HbmTensor::alloc(device).map_err(other)?;
             let mut ref_gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
@@ -4139,6 +4235,7 @@ pub async fn moe_half_batch(
             .submit(),
         ));
     }
+    work.append(&mut shared_work);
     if let Some(carry) = carry {
         carry.append(&mut work);
     } else {
