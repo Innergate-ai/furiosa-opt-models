@@ -62,9 +62,22 @@ def compare(name, got, want, results):
     got = np.asarray(got, dtype=np.uint16)
     want = np.asarray(want, dtype=np.uint16)
     assert got.shape == want.shape, (name, got.shape, want.shape)
+    gf = (got.astype(np.uint32) << 16).view(np.float32)
+    wf = (want.astype(np.uint32) << 16).view(np.float32)
+    diff = np.abs(gf - wf)
     different = int(np.count_nonzero(got != want))
     max_ulp = int(np.max(np.abs(ordered(got) - ordered(want)), initial=0))
-    print(f"{name}: {different}/{want.size} BF16 values differ, max ULP {max_ulp}", flush=True)
+    mask = got != want
+    flat = mask.reshape(-1, mask.shape[-1]) if mask.ndim > 1 else mask.reshape(1, -1)
+    cols = np.nonzero(flat.any(axis=0))[0]
+    print(
+        f"{name}: {different}/{want.size} BF16 values differ, max ULP {max_ulp}; "
+        f"max|diff| {np.nanmax(diff):.4g}, max|want| {np.nanmax(np.abs(wf)):.4g}, "
+        f"non-finite got {int((~np.isfinite(gf)).sum())}; "
+        f"differing last-axis indices (n={len(cols)}): "
+        f"{cols[:12].tolist()}..{cols[-4:].tolist()}",
+        flush=True,
+    )
     results.append((different, max_ulp))
 
 
@@ -100,11 +113,11 @@ def run_chunk(prep, q_norm, k_norm, positions, seed, results):
     want_keys = ref.block_keys(raw_k, k_norm, cos, sin)
     want_pool = pool.reshape(PAGES, PAGE_BLOCKS, DIM)
     want_pool[physical] = bf16_bits(want_keys).reshape(8, PAGE_BLOCKS, DIM)
-    got_pool = pool_array(pool_bytes).reshape(PAGES, PAGE_VALUES)
+    got_pool = pool_array(pool_bytes).reshape(PAGES, PAGE_BLOCKS, DIM)
     compare(
         f"chunk {positions[0]} block keys and untouched pool",
         got_pool,
-        want_pool.reshape(PAGES, PAGE_VALUES),
+        want_pool,
         results,
     )
 
@@ -118,7 +131,7 @@ def run_decode(prep, q_norm, k_norm, positions, seed, results):
     cos, sin = angles(positions)
     physical_page = 5
     pool = pool_array()
-    want_pool = pool.reshape(PAGES, PAGE_VALUES).copy()
+    want_pool = pool.reshape(PAGES, PAGE_BLOCKS, DIM).copy()
     got_queries, want_queries = [], []
     got_keys, want_keys = [], []
 
@@ -132,7 +145,7 @@ def run_decode(prep, q_norm, k_norm, positions, seed, results):
             if complete
             else SINK * PAGE_VALUES * 2
         )
-        before = pool_array(pool.astype("<u2").tobytes())
+        before = pool.copy()
         query_bytes, pool_bytes = prep.row(
             position,
             bf16_bytes(q[i]),
@@ -167,8 +180,8 @@ def run_decode(prep, q_norm, k_norm, positions, seed, results):
     compare(f"decode {base} block keys", np.stack(got_keys), np.stack(want_keys), results)
     compare(
         f"decode {base} usable pool",
-        pool[: SINK * PAGE_VALUES],
-        want_pool[: SINK * PAGE_VALUES],
+        pool[: SINK * PAGE_VALUES].reshape(SINK, PAGE_BLOCKS, DIM),
+        want_pool[:SINK],
         results,
     )
 

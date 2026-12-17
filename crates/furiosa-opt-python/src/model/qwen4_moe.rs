@@ -903,3 +903,63 @@ fn trace_start(path: &str) -> Result<(), Error> {
 fn trace_stop() {
     TRACE.lock().unwrap_or_else(PoisonError::into_inner).take();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexer_position_zero_packing_matches_host_reference() {
+        let unique: Vec<f32> = (0..32).map(|i| i as f32).collect();
+        let packed = query_angles(&unique);
+        assert_eq!(packed.len(), 4 * 32);
+        for head in 0..4 {
+            assert_eq!(&packed[head * 32..][..32], unique.as_slice());
+        }
+
+        let q: Vec<bf16> = (0..4 * 128)
+            .map(|i| bf16::from_f32((i % 101) as f32 / 32.0 - 1.5))
+            .collect();
+        let raw_k = vec![bf16::from_f32(0.25); 128];
+        let norm: Vec<bf16> = (0..128)
+            .map(|i| bf16::from_f32(i as f32 / 1024.0 - 0.0625))
+            .collect();
+        let zero_cos = query_angles(&vec![1.0; 32]);
+        let zero_sin = query_angles(&vec![0.0; 32]);
+        let mut ring = vec![bf16::from_f32(0.0); 4 * 128];
+        let (prepared, key) = engine::decoder::qwen4_indexer::reference_row(
+            0,
+            &q,
+            &raw_k,
+            &norm,
+            &norm,
+            &zero_cos[..32],
+            &zero_sin[..32],
+            &zero_cos[..32],
+            &zero_sin[..32],
+            &mut ring,
+        )
+        .unwrap();
+        assert!(key.is_none());
+        for head in 0..4 {
+            let x = &q[head * 128..][..128];
+            let mean = x
+                .iter()
+                .map(|v| {
+                    let v = v.to_f32();
+                    v * v
+                })
+                .sum::<f32>()
+                / 128.0;
+            let root = (mean + 1e-6).sqrt();
+            for d in 0..128 {
+                let expected = bf16::from_f32(x[d].to_f32() / root * (1.0 + norm[d].to_f32()));
+                assert_eq!(
+                    bf16::from_f32(prepared[head * 128 + d]).to_bits(),
+                    expected.to_bits(),
+                    "head {head}, dimension {d}"
+                );
+            }
+        }
+    }
+}

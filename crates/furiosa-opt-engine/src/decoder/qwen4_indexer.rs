@@ -17,6 +17,7 @@ axes![
     Kh = 1,
     Hd = 128,
     Rot = 32,
+    Tiles = 4,
     Rows = 128,
     RowPass = 32,
     Blocks = 32,
@@ -31,7 +32,7 @@ type Cl = m![1 # 2];
 type Slices<H> = m![H # 256];
 type Heads<D, H> = DmTensor<D, Chip, Cl, Slices<H>, m![Hd]>;
 type HeadsS<D, S> = DmTensor<D, Chip, Cl, S, m![Hd]>;
-type ChunkS<D, S> = DmTensor<D, Chip, Cl, S, m![Hd % 32]>;
+type ChunkS<D, S> = DmTensor<D, Chip, Cl, S, m![Rot]>;
 type PerHeadS<S> = DmTensor<f32, Chip, Cl, S, m![1 # 8]>;
 type Full<S> = Padding<S, Broadcast<256>>;
 type QuerySlices = Full<m![RowPass, Ih]>;
@@ -164,37 +165,48 @@ fn norm<S: M, E: M>(
 fn angles_view<S: M, E: M>(
     device: &mut Device,
     table: DmTensorView<'_, f32, Chip, Cl, S, E>,
-) -> VrfTensor<f32, Chip, Cl, S, m![Hd % 32]> {
-    let table: VrfTensor<f32, Chip, Cl, S, m![Rot]> = device
+) -> VrfTensor<f32, Chip, Cl, S, m![Rot]> {
+    device
         .sub
         .begin(table)
         .fetch::<m![Rot / 8], m![Rot % 8]>()
         .collect::<m![Rot / 8], m![Rot % 8]>()
-        .to_vrf();
-    // SAFETY: both element mappings describe the same 32-angle register.
-    unsafe { table.reshape() }
+        .to_vrf()
+}
+
+fn rotary_tile<S: M>(
+    h: DmTensorView<'_, bf16, Chip, Cl, S, m![Hd]>,
+    j: usize,
+) -> DmTensorView<'_, bf16, Chip, Cl, S, m![Rot]> {
+    // SAFETY: 128 contiguous head values are four adjacent 32-value tiles.
+    let tiles: DmTensorView<'_, bf16, Chip, Cl, S, m![Tiles, Rot]> = unsafe { h.reshape() };
+    let tile = tiles
+        .tile::<m![Tiles], 1, m![1 # Tiles, Rot]>(j)
+        .unpad::<m![1, Rot]>();
+    // SAFETY: the selected tile contains exactly 32 contiguous values.
+    unsafe { tile.reshape() }
 }
 
 fn product<S: M>(
     device: &mut Device,
     h: &HeadsS<bf16, S>,
     j: usize,
-    angle: &VrfTensor<f32, Chip, Cl, S, m![Hd % 32]>,
+    angle: &VrfTensor<f32, Chip, Cl, S, m![Rot]>,
 ) -> ChunkS<bf16, S> {
     device
         .main
-        .begin(h.view().tile::<m![Hd / 32], 1, m![Hd % 32 # 128]>(j))
-        .fetch::<m![Hd % 32 / 8], m![Hd % 8]>()
+        .begin(rotary_tile(h.view(), j))
+        .fetch::<m![Rot / 8], m![Rot % 8]>()
         .fetch_cast::<f32>()
-        .collect::<m![Hd % 32 / 8], m![Hd % 8]>()
+        .collect::<m![Rot / 8], m![Rot % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Hd % 32 / 4], m![Hd % 4]>()
+        .vector_narrow_split::<m![Rot / 4], m![Rot % 4]>()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), angle)
-        .vector_widen_concat::<m![Hd % 32 / 8], m![Hd % 8]>()
+        .vector_widen_concat::<m![Rot / 8], m![Rot % 8]>()
         .vector_final()
-        .cast::<bf16, m![Hd % 8 # 16]>()
-        .commit_trim::<m![Hd % 8]>()
+        .cast::<bf16, m![Rot % 8 # 16]>()
+        .commit_trim::<m![Rot % 8]>()
         .commit()
 }
 
@@ -206,43 +218,43 @@ fn combine<S: M>(
     out: &mut HeadsS<bf16, S>,
     j: usize,
 ) {
-    let b: VrfTensor<f32, Chip, Cl, S, m![Hd % 32]> = device
+    let b: VrfTensor<f32, Chip, Cl, S, m![Rot]> = device
         .sub
         .begin(b.view())
-        .fetch::<m![Hd % 32 / 8], m![Hd % 8]>()
+        .fetch::<m![Rot / 8], m![Rot % 8]>()
         .fetch_cast::<f32>()
-        .collect::<m![Hd % 32 / 8], m![Hd % 8]>()
+        .collect::<m![Rot / 8], m![Rot % 8]>()
         .to_vrf();
     let op = if subtract {
         FpBinaryOp::SubF
     } else {
         FpBinaryOp::AddF
     };
+    // SAFETY: 128 contiguous output values are four adjacent 32-value tiles.
+    let out: DmTensorViewMut<'_, bf16, Chip, Cl, S, m![Tiles, Rot]> =
+        unsafe { out.view_mut().reshape() };
     device
         .main
         .begin(a.view())
-        .fetch::<m![Hd % 32 / 8], m![Hd % 8]>()
+        .fetch::<m![Rot / 8], m![Rot % 8]>()
         .fetch_cast::<f32>()
-        .collect::<m![Hd % 32 / 8], m![Hd % 8]>()
+        .collect::<m![Rot / 8], m![Rot % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Hd % 32 / 4], m![Hd % 4]>()
+        .vector_narrow_split::<m![Rot / 4], m![Rot % 4]>()
         .vector_fp_binary(op, &b)
-        .vector_widen_concat::<m![Hd % 32 / 8], m![Hd % 8]>()
+        .vector_widen_concat::<m![Rot / 8], m![Rot % 8]>()
         .vector_final()
-        .cast::<bf16, m![Hd % 8 # 16]>()
-        .commit_trim::<m![Hd % 8]>()
-        .commit_view(
-            out.view_mut()
-                .tile::<m![Hd / 32], 1, m![Hd % 32 #{!} 128]>(j),
-        );
+        .cast::<bf16, m![Rot % 8 # 16]>()
+        .commit_trim::<m![Rot % 8]>()
+        .commit_view(out.tile::<m![Tiles], 1, m![1 #{!} Tiles, Rot]>(j));
 }
 
 fn rotate<S: M>(
     device: &mut Device,
     mut h: HeadsS<bf16, S>,
-    cos: VrfTensor<f32, Chip, Cl, S, m![Hd % 32]>,
-    sin: VrfTensor<f32, Chip, Cl, S, m![Hd % 32]>,
+    cos: VrfTensor<f32, Chip, Cl, S, m![Rot]>,
+    sin: VrfTensor<f32, Chip, Cl, S, m![Rot]>,
 ) -> HeadsS<bf16, S> {
     let a = product(device, &h, 0, &cos);
     let b = product(device, &h, 1, &sin);
@@ -792,4 +804,56 @@ pub fn reference_row(
     ring[slot * Hd::SIZE..][..Hd::SIZE].copy_from_slice(raw_k);
     let key = (slot == Block::SIZE - 1).then(|| reference_block_key(ring, k_norm, k_cos, k_sin));
     Ok((query, key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn position_zero_chunk_packing_matches_host_reference() -> io::Result<()> {
+        let unique: Vec<f32> = (0..Rows::SIZE * Rot::SIZE).map(|i| i as f32).collect();
+        let (queries, blocks) = chunk_angles(&unique)?;
+        for row in 0..Rows::SIZE {
+            for head in 0..Ih::SIZE {
+                let at = (row * Ih::SIZE + head) * Rot::SIZE;
+                assert_eq!(
+                    &queries[at..at + Rot::SIZE],
+                    &unique[row * Rot::SIZE..][..Rot::SIZE]
+                );
+            }
+        }
+        for block in 0..Blocks::SIZE {
+            assert_eq!(
+                &blocks[block * Rot::SIZE..][..Rot::SIZE],
+                &unique[block * Block::SIZE * Rot::SIZE..][..Rot::SIZE]
+            );
+        }
+
+        let q: Vec<bf16> = (0..Rows::SIZE * Ih::SIZE * Hd::SIZE)
+            .map(|i| bf16::from_f32((i % 257) as f32 / 64.0 - 2.0))
+            .collect();
+        let raw_k = vec![bf16::from_f32(0.0); Rows::SIZE * Hd::SIZE];
+        let q_norm: Vec<bf16> = (0..Hd::SIZE)
+            .map(|i| bf16::from_f32(i as f32 / 1024.0 - 0.0625))
+            .collect();
+        let k_norm = q_norm.clone();
+        let cos = vec![1.0; Rows::SIZE * Rot::SIZE];
+        let sin = vec![0.0; Rows::SIZE * Rot::SIZE];
+        let (prepared, _) = reference_chunk(&q, &raw_k, &q_norm, &k_norm, &cos, &sin)?;
+        for row in 0..Rows::SIZE {
+            for head in 0..Ih::SIZE {
+                let at = (row * Ih::SIZE + head) * Hd::SIZE;
+                let expected = normed(&q[at..at + Hd::SIZE], &q_norm);
+                for d in 0..Hd::SIZE {
+                    assert_eq!(
+                        bf16::from_f32(prepared[at + d]).to_bits(),
+                        expected[d].to_bits(),
+                        "row {row}, head {head}, dimension {d}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }
