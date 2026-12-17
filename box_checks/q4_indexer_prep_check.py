@@ -15,7 +15,8 @@ PAGE_BLOCKS = 4
 PAGE_VALUES = PAGE_BLOCKS * DIM
 PAGES = 9
 SINK = PAGES - 1
-INV_FREQ = 1.0 / (1e7 ** (np.arange(ROT, dtype=np.float32) / (2 * ROT)))
+# The model's rotary dim is 64 (2 * ROT): inv_freq[i] = theta^(-2i / 64).
+INV_FREQ = 1.0 / (1e7 ** (np.arange(ROT, dtype=np.float32) / ROT))
 
 
 def bf16_bits(x):
@@ -46,9 +47,14 @@ def projected(rng, shape, scale):
     return ref.bf16((scale * rng.standard_normal(shape)).astype(np.float32))
 
 
+def full(table):
+    """The reference takes HF-style 64-wide tables, each angle twice (cat(freqs, freqs))."""
+    return np.concatenate([table, table], axis=-1)
+
+
 def query_reference(q, norm_w, cos, sin):
     normed = np.stack([ref.rms_norm(q[:, h, :], norm_w) for h in range(HEADS)], axis=1)
-    return ref.rope(normed, cos[:, None, :], sin[:, None, :])
+    return ref.rope(normed, full(cos)[:, None, :], full(sin)[:, None, :])
 
 
 def ordered(bits):
@@ -110,7 +116,7 @@ def run_chunk(prep, q_norm, k_norm, positions, seed, results):
     want_q = query_reference(q, q_norm, cos, sin)
     compare(f"chunk {positions[0]} queries", bf16_bits(got_q), bf16_bits(want_q), results)
 
-    want_keys = ref.block_keys(raw_k, k_norm, cos, sin)
+    want_keys = ref.block_keys(raw_k, k_norm, full(cos), full(sin))
     want_pool = pool.reshape(PAGES, PAGE_BLOCKS, DIM)
     want_pool[physical] = bf16_bits(want_keys).reshape(8, PAGE_BLOCKS, DIM)
     got_pool = pool_array(pool_bytes).reshape(PAGES, PAGE_BLOCKS, DIM)
@@ -161,7 +167,7 @@ def run_decode(prep, q_norm, k_norm, positions, seed, results):
         got_queries.append(np.frombuffer(query_bytes, dtype="<f4").reshape(HEADS, DIM))
         want_queries.append(query_reference(q[i : i + 1], q_norm, cos[i : i + 1], sin[i : i + 1])[0])
         if complete:
-            want = ref.block_keys(raw_k[: i + 1], k_norm, cos[: i + 1], sin[: i + 1])[-1]
+            want = ref.block_keys(raw_k[: i + 1], k_norm, full(cos[: i + 1]), full(sin[: i + 1]))[-1]
             at = physical_page * PAGE_VALUES + (position // BLOCK % PAGE_BLOCKS) * DIM
             got_keys.append(pool[at : at + DIM])
             want_keys.append(bf16_bits(want))
