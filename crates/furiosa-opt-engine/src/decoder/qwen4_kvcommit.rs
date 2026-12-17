@@ -1,8 +1,7 @@
 //! Qwen4's paged FP8 cache storage and commit kernels (innergate, 2026-12-17): BF16 prefill chunks
 //! and decode rows convert to E4M3 on the chip, then write by page-table byte offset. Batched row
 //! commits hold 64 rows, with padding rows written to the reserved sink page; [`commit_row`] commits
-//! one dense-cache row without staging. Every token store is one contiguous 512-byte payload in each
-//! pool.
+//! one staged row. Every token store is one contiguous 512-byte payload in each pool.
 
 use super::qwen4_attn::{Cache, CacheChunk, ChunkRows, D, Kv, Row};
 use super::qwen4_kvpool::{
@@ -301,8 +300,8 @@ impl KvPool {
             .ok_or_else(|| invalid("slot out of range"))
     }
 
-    /// Submits a commit of the dense cache's 128-row chunk at 16-row-aligned `start` of `slot` in
-    /// `layer`. Only the eight page offsets cross from the host; the launch reads `keys` and `values`.
+    /// Submits a commit of the staged 128-row chunk at 16-row-aligned `start` of `slot` in `layer`.
+    /// Only the eight page offsets cross from the host; the launch reads `keys` and `values`.
     pub async fn submit_commit_chunk(
         &self,
         device: &mut Device,
@@ -375,7 +374,7 @@ impl KvPool {
         ))
     }
 
-    /// Submits a commit of the dense cache's key and value row at `position` of `slot` in `layer`.
+    /// Submits a commit of the staged key and value row at `position` of `slot` in `layer`.
     /// Only the token offset crosses from the host; the launch reads `key` and `value`.
     pub async fn submit_commit_row(
         &self,

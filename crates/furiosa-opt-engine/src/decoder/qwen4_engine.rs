@@ -7,12 +7,11 @@
 //! - A sequence's recurrent and attention state lives in one of `SLOTS` slots on the chip, held
 //!   from load (vLLM sizes its cache from what the load leaves). A slot is keyed by the request's
 //!   first block of the first delta-net group, which vLLM keeps for the request's life; a request
-//!   with nothing cached clears its slot. The paged FP8 cache mirrors every attention write while
-//!   dense attention continues to read the per-slot BF16 cache.
+//!   with nothing cached clears its slot. Attention reads the shared paged FP8 cache.
 //! - Dense attention: below the QSA indexer's 2048 budget the sparse attention attends every key.
 
 use super::qwen4_arena;
-use super::qwen4_attn::{self, AttnSequence};
+use super::qwen4_attn;
 use super::qwen4_fused;
 use super::qwen4_gdn::{self, GdnSequence, GdnWeights};
 use super::qwen4_gemv;
@@ -21,6 +20,7 @@ use super::qwen4_hc::Gates;
 use super::qwen4_hc::Streams as HcStreams;
 use super::qwen4_hc::{HcScratch, HyperConnections};
 use super::qwen4_head8;
+use super::qwen4_kvattn_decode;
 use super::qwen4_kvcommit::KvPool;
 use super::qwen4_kvpool;
 use super::qwen4_moe::cache;
@@ -311,7 +311,6 @@ struct Slot {
     used: u64,
     position: usize,
     deltas: Vec<GdnSequence>,
-    attention: AttnSequence,
     /// The last two tokens, oldest first.
     context: [i64; 2],
     /// The PLE convolution's input rows at t-3, t-6, t-9 and those between: the last 9, oldest first.
@@ -398,8 +397,14 @@ struct Scratch {
     /// The experts' rows, [16, Hidden] BF16, and their weights, [16] BF16.
     rows: HbmBuffer,
     weights: HbmBuffer,
-    /// Attention's query and bias, written with the row's key and value in one transfer.
+    /// Attention's scaled query, [2 KV heads, 8 groups, 256] FP32.
     staged: HbmBuffer,
+    /// The row's paged decode table and bias, shared by every attention layer.
+    decode_table: HbmBuffer,
+    decode_bias: HbmBuffer,
+    /// The key and value rows the prologue writes before their pool commit.
+    key: HbmBuffer,
+    value: HbmBuffer,
     /// Attention's attended rows, [16 heads, 256] BF16.
     attended: HbmBuffer,
     /// The shared expert's output row, [Hidden] BF16.
@@ -432,7 +437,11 @@ impl Scratch {
             y: arena.take(HIDDEN * 2)?,
             rows: arena.take(16 * HIDDEN * 2)?,
             weights: arena.take(16 * 2)?,
-            staged: arena.take(qwen4_attn::AttnSequence::STAGED)?,
+            staged: arena.take(2 * 8 * 256 * 4)?,
+            decode_table: arena.take(qwen4_kvattn_decode::Table::size())?,
+            decode_bias: arena.take(qwen4_kvattn_decode::Bias::size())?,
+            key: arena.take(qwen4_attn::Row::size())?,
+            value: arena.take(qwen4_attn::Row::size())?,
             attended: arena.take(16 * 256 * 2)?,
             shared: arena.take(HIDDEN * 2)?,
             token: arena.take(16)?,
@@ -681,8 +690,7 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
         let mut slots = Vec::with_capacity(SLOTS);
         for _ in 0..SLOTS {
             // One allocation a slot: thousands of small ones would slow every later allocation.
-            let bytes = deltas.len() * GdnSequence::BYTES.next_multiple_of(512)
-                + qwen4_attn::AttnSequence::bytes(attentions.len());
+            let bytes = deltas.len() * GdnSequence::BYTES.next_multiple_of(512);
             let mut arena = qwen4_arena::Arena::new(device, bytes).map_err(fail)?;
             let mut sequences = Vec::new();
             for _ in 0..deltas.len() {
@@ -693,8 +701,6 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
                 used: 0,
                 position: 0,
                 deltas: sequences,
-                attention: block_on(AttnSequence::new_in(device, &mut arena, attentions.len()))
-                    .map_err(fail)?,
                 context: [EOS; 2],
                 conv: vec![vec![0.0; WIDE]; (CONV_TAPS - 1) * NGRAM],
             });
@@ -1238,15 +1244,86 @@ impl Qwen4 {
         (q, gate, keys)
     }
 
-    /// Attention layer `layer` of the row on the chip (innergate, 2026-12-11): the host normalizes
-    /// and rotates the query and key, writes them, the value and the bias in one transfer, then
-    /// submits the attention and its output gate into `core`, so the layer's chain goes on.
+    /// Writes a host-prepared query and its key and value into the row staging buffers.
+    async fn stage_attention_row(
+        &self,
+        device: &mut Device,
+        q: &[f32],
+        k: &[bf16],
+        v: &[bf16],
+    ) -> io::Result<()> {
+        let s = &self.scratch;
+        if q.len() != 4096 || k.len() != 512 || v.len() != 512 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "attention query, key or value row out of range",
+            ));
+        }
+        let halves = |x: &[bf16]| {
+            x.iter()
+                .flat_map(|v| v.to_bits().to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let query = q.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        let (key, value) = (halves(k), halves(v));
+        let (mut query_place, mut key_place, mut value_place) = (
+            s.staged.alias(..).map_err(other)?,
+            s.key.alias(..).map_err(other)?,
+            s.value.alias(..).map_err(other)?,
+        );
+        let pairs = vec![
+            (
+                query.as_slice(),
+                query_place.slice_mut(0, ..).map_err(other)?,
+            ),
+            (key.as_slice(), key_place.slice_mut(0, ..).map_err(other)?),
+            (
+                value.as_slice(),
+                value_place.slice_mut(0, ..).map_err(other)?,
+            ),
+        ];
+        device.pdma.to_hbm(pairs).await.map_err(other)
+    }
+
+    /// Submits pooled decode attention with the current row's shared table and bias.
+    fn submit_attention(
+        &self,
+        device: &mut Device,
+        pool: &KvPool,
+        layer: usize,
+        work: &mut Vec<qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        let s = &self.scratch;
+        let table: qwen4_kvattn_decode::Table = qwen4_arena::tensor(&s.decode_table)?;
+        let query: qwen4_attn::Query = qwen4_arena::tensor(&s.staged)?;
+        let bias: qwen4_kvattn_decode::Bias = qwen4_arena::tensor(&s.decode_bias)?;
+        let mut out: qwen4_attn::AttendedRows = qwen4_arena::tensor(&s.attended)?;
+        work.push(qwen4_arena::pending(
+            launch(
+                qwen4_kvattn_decode::attend_rows,
+                (
+                    &mut *device,
+                    pool.key_pool(layer)?,
+                    pool.value_pool(layer)?,
+                    &table,
+                    &query,
+                    &bias,
+                    &mut out,
+                ),
+            )
+            .submit(),
+        ));
+        Ok(())
+    }
+
+    /// Attention layer `layer` of the row on the chip: the host normalizes and rotates the query
+    /// and key, writes them and the value into staging, then commits and attends from the pool.
     async fn attention_submit(
         &self,
         device: &mut Device,
         pool: &KvPool,
         slot_index: usize,
-        slot: &mut Slot,
+        slot: &Slot,
         layer: usize,
         qg: &[f32],
         k: &[f32],
@@ -1256,24 +1333,14 @@ impl Qwen4 {
         let s = &self.scratch;
         let (q, _, keys) = self.attention_inputs(slot, layer, qg, k);
         let index = layer / 4;
-        let sequence = &slot.attention;
-        sequence
-            .write_token(
-                device,
-                index,
-                slot.position,
-                &q,
-                &to_bf16(&keys),
-                &to_bf16(v),
-                &s.staged,
-            )
+        self.stage_attention_row(device, &q, &to_bf16(&keys), &to_bf16(v))
             .await?;
-        let (key, value) = sequence.cache_rows(index, slot.position)?;
+        let (key, value) = (qwen4_arena::tensor(&s.key)?, qwen4_arena::tensor(&s.value)?);
         work.push(
             pool.submit_commit_row(device, index, slot_index, slot.position, &key, &value)
                 .await?,
         );
-        sequence.submit_attend(device, index, &s.staged, &s.attended, work)?;
+        self.submit_attention(device, pool, index, work)?;
         let attended: qwen4_tail::QHeadRows = qwen4_arena::tensor(&s.attended)?;
         let rows: qwen4_tail::QRows = qwen4_arena::tensor(&s.q)?;
         let mut core: qwen4_tail::QHeadRows = qwen4_arena::tensor(&s.core)?;
@@ -1287,16 +1354,29 @@ impl Qwen4 {
         Ok(())
     }
 
-    /// Writes position `position`'s causal bias and rotary angles, which every attention layer of
-    /// the token reads, in one host transfer.
-    async fn write_position(&self, device: &mut Device, position: usize) -> io::Result<()> {
+    /// Writes position `position`'s pooled decode table, bias and rotary angles once for every
+    /// attention layer of the row.
+    async fn write_position(
+        &self,
+        device: &mut Device,
+        pool: &KvPool,
+        slot: usize,
+        position: usize,
+    ) -> io::Result<()> {
         let s = &self.scratch;
         let floats = |values: &mut dyn Iterator<Item = f32>| {
             values.flat_map(f32::to_le_bytes).collect::<Vec<u8>>()
         };
-        let bias = floats(
-            &mut (0..qwen4_attn::POSITIONS).map(|p| if p <= position { 0.0 } else { -1e30 }),
-        );
+        let listed = (position + 1) / qwen4_kvpool::QSA_BLOCK;
+        let entries = qwen4_kvpool::dense_entries(pool.table(slot)?, position);
+        let table = qwen4_kvattn_decode::decode_table(&entries)
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let bias = qwen4_kvattn_decode::decode_bias(&qwen4_kvpool::dense_bias(position, listed))
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
         let (cos, sin): (Vec<f32>, Vec<f32>) = (0..32)
             .map(|i| {
                 let angle = position as f32 * self.rotary[i];
@@ -1307,10 +1387,16 @@ impl Qwen4 {
         for (table, heads) in [(&cos, 16), (&sin, 16), (&cos, 2), (&sin, 2)] {
             angles.extend(floats(&mut (0..heads).flat_map(|_| table.iter().copied())));
         }
-        let at = 2 * 8 * 256 * 4;
-        let mut bias_place = s.staged.alias(at..at + bias.len()).map_err(other)?;
-        let mut angle_place = s.angles.alias(..).map_err(other)?;
+        let (mut table_place, mut bias_place, mut angle_place) = (
+            s.decode_table.alias(..).map_err(other)?,
+            s.decode_bias.alias(..).map_err(other)?,
+            s.angles.alias(..).map_err(other)?,
+        );
         let pairs = vec![
+            (
+                table.as_slice(),
+                table_place.slice_mut(0, ..).map_err(other)?,
+            ),
             (bias.as_slice(), bias_place.slice_mut(0, ..).map_err(other)?),
             (
                 angles.as_slice(),
@@ -1320,8 +1406,8 @@ impl Qwen4 {
         device.pdma.to_hbm(pairs).await.map_err(other)
     }
 
-    /// Attention layer `layer` on the chip after its projections (innergate, 2026-12-12): the
-    /// prologue (norms, rotary, the key and value into the cache), the attention and its gate.
+    /// Attention layer `layer` on the chip after its projections: the prologue writes staging,
+    /// the commit fills the pool, then pooled decode attention and its gate run.
     async fn attention_device(
         &self,
         device: &mut Device,
@@ -1346,9 +1432,9 @@ impl Qwen4 {
         let q_sin: qwen4_rope::Angles<qwen4_rope::Qh> = tensor(&a(2048..4096)?)?;
         let k_cos: qwen4_rope::Angles<qwen4_rope::Kh> = tensor(&a(4096..4352)?)?;
         let k_sin: qwen4_rope::Angles<qwen4_rope::Kh> = tensor(&a(4352..4608)?)?;
-        let mut query: qwen4_attn::Query =
-            tensor(&s.staged.alias(..2 * 8 * 256 * 4).map_err(other)?)?;
-        let (mut key, mut value) = slot.attention.cache_rows(index, slot.position)?;
+        let mut query: qwen4_attn::Query = tensor(&s.staged)?;
+        let (mut key, mut value): (qwen4_attn::Row, qwen4_attn::Row) =
+            (tensor(&s.key)?, tensor(&s.value)?);
         work.push(pending(
             launch(
                 qwen4_rope::prologue,
@@ -1368,13 +1454,11 @@ impl Qwen4 {
             )
             .submit(),
         ));
-        let (key, value) = slot.attention.cache_rows(index, slot.position)?;
         work.push(
             pool.submit_commit_row(device, index, slot_index, slot.position, &key, &value)
                 .await?,
         );
-        slot.attention
-            .submit_attend(device, index, &s.staged, &s.attended, work)?;
+        self.submit_attention(device, pool, index, work)?;
         if !gate {
             return Ok(());
         }
@@ -1406,21 +1490,29 @@ impl Qwen4 {
     ) -> io::Result<Vec<f32>> {
         let (q, gate, keys) = self.attention_inputs(slot, layer, qg, k);
         let index = layer / 4;
-        let attended = slot
-            .attention
-            .token(device, index, slot.position, q, to_bf16(&keys), to_bf16(v))
+        self.stage_attention_row(device, &q, &to_bf16(&keys), &to_bf16(v))
             .await?;
-        let (key, value) = slot.attention.cache_rows(index, slot.position)?;
-        pool.submit_commit_row(device, index, slot_index, slot.position, &key, &value)
+        let (key, value) = (
+            qwen4_arena::tensor(&self.scratch.key)?,
+            qwen4_arena::tensor(&self.scratch.value)?,
+        );
+        let mut work = vec![
+            pool.submit_commit_row(device, index, slot_index, slot.position, &key, &value)
+                .await?,
+        ];
+        self.submit_attention(device, pool, index, &mut work)?;
+        let attended = qwen4_arena::finish(device, work, &[&self.scratch.attended])
             .await?
-            .await?;
-        // [8 groups, 2 KV heads, 256] -> head kv * 8 + g, gated by sigmoid(gate).
+            .into_iter()
+            .next()
+            .expect("attended row");
+        // Head order is kv * 8 + g, gated by sigmoid(gate).
         let mut o = vec![0f32; 16 * 256];
         for g in 0..8 {
             for kv in 0..2 {
                 for d in 0..256 {
                     let head = kv * 8 + g;
-                    let value = r(attended[(g * 2 + kv) * 256 + d]);
+                    let value = r(attended[head * 256 + d].to_f32());
                     o[head * 256 + d] = r(value * r(sigmoid(gate[head * 256 + d])));
                 }
             }
@@ -1650,6 +1742,7 @@ impl Qwen4 {
         }
         pool.reserve(slot_index, slot.position + 128)?;
         let start = slot.position;
+        let consts = pf::AttnConsts::with_biases(device, pool, slot_index, start, 1).await?;
         let mut h: Vec<bf16> = Vec::with_capacity(128 * STREAMS * HIDDEN);
         for &token in tokens {
             let embedding = to_bf16(&bf16_row(&self.embed, token as usize, HIDDEN));
@@ -1751,12 +1844,11 @@ impl Qwen4 {
                     &parts,
                     pool,
                     slot_index,
-                    &slot.attention,
                     layer / 4,
                     start,
                     &offsets,
                     &mut rows,
-                    None,
+                    Some(&consts),
                     None,
                 )
                 .await?;
@@ -1808,9 +1900,6 @@ impl Qwen4 {
         } else {
             None
         };
-        if std::env::var_os("QWEN4_KVPOOL_CHECK").is_some() {
-            self.kvpool_check(device, pool, slot_index, slot).await?;
-        }
         Ok(next)
     }
 
@@ -1849,7 +1938,8 @@ impl Qwen4 {
             std::thread::spawn(move || table.batch_rows(context, &owned))
         });
 
-        let mut consts = pf::AttnConsts::with_biases(device, start, chunks).await?;
+        let mut consts =
+            pf::AttnConsts::with_biases(device, pool, slot_index, start, chunks).await?;
         if std::env::var_os("QWEN4_ANGLES_PER_LAYER").is_none() {
             consts.add_angles(device, &self.rotary).await?;
         }
@@ -2226,7 +2316,6 @@ impl Qwen4 {
                         &parts,
                         pool,
                         slot_index,
-                        &slot.attention,
                         layer / 4,
                         start + c * 128,
                         &offsets,
@@ -2343,9 +2432,6 @@ impl Qwen4 {
         } else {
             None
         };
-        if std::env::var_os("QWEN4_KVPOOL_CHECK").is_some() {
-            self.kvpool_check(device, pool, slot_index, slot).await?;
-        }
         Ok(next)
     }
 
@@ -2386,44 +2472,6 @@ impl Qwen4 {
             .gate16
             .insert(layer, t.clone());
         Ok(t)
-    }
-
-    /// Compares every pooled key and value with its dense BF16 row converted to E4M3 on the host.
-    async fn kvpool_check(
-        &self,
-        device: &mut Device,
-        pool: &KvPool,
-        slot_index: usize,
-        slot: &Slot,
-    ) -> io::Result<()> {
-        const WIDTH: usize = qwen4_attn::Kv::SIZE * qwen4_attn::D::SIZE;
-        let (mut differ, mut total) = (0usize, 0usize);
-        let mut first = None;
-        for layer in 0..qwen4_kvpool::ATTN_LAYERS {
-            let (keys, values) = pool
-                .read_back(device, layer, slot_index, 0, slot.position)
-                .await?;
-            let (dense_keys, dense_values) = slot
-                .attention
-                .read_back(device, layer, 0, slot.position)
-                .await?;
-            for (pooled, dense) in [(keys, dense_keys), (values, dense_values)] {
-                total += pooled.len();
-                for (at, (&got, &want)) in pooled.iter().zip(&dense).enumerate() {
-                    let bits = qwen4_kvpool::fp8_e4m3_bits(want.to_bits());
-                    let want = <f8e4m3 as Scalar>::load(&[bits], 0).to_f32();
-                    if got.to_bits() != want.to_bits() {
-                        differ += 1;
-                        if first.is_none() {
-                            first = Some((layer, at / WIDTH));
-                        }
-                    }
-                }
-            }
-        }
-        let (layer, position) = first.unwrap_or((0, 0));
-        eprintln!("qwen4 kvpool check: {differ} of {total} values differ ({layer}, {position})");
-        Ok(())
     }
 
     /// `QWEN4_PREFILL_CHECK` for a GDN layer's mixer half (innergate): records the streams
@@ -2490,7 +2538,6 @@ impl Qwen4 {
                 &parts,
                 pool,
                 slot_index,
-                &slot.attention,
                 layer / 4,
                 0,
                 rows.iter().flat_map(|r| r.0.clone()).collect(),
@@ -2586,12 +2633,11 @@ impl Qwen4 {
             .collect();
         let s = &self.scratch;
         HyperConnections::upload(device, to_bf16(&h), &s.hc).await?;
-        // QWEN4_CHAIN_ATTN / QWEN4_HOST_ATTN: the host normalizes and rotates (and attends).
+        self.write_position(device, pool, slot_index, slot.position)
+            .await?;
+        // QWEN4_CHAIN_ATTN / QWEN4_HOST_ATTN: the host normalizes and rotates (and gates).
         let device_attn = std::env::var_os("QWEN4_CHAIN_ATTN").is_none()
             && std::env::var_os("QWEN4_HOST_ATTN").is_none();
-        if device_attn {
-            self.write_position(device, slot.position).await?;
-        }
         // The residual streams stay on the chip; the host waits only where it computes.
         let mut work: Vec<qwen4_arena::Pending> = Vec::new();
         let rows_of = |buffer: &HbmBuffer| -> io::Result<HbmTensor<bf16, m![1], m![Half]>> {
@@ -3358,9 +3404,6 @@ impl Qwen4 {
             qwen4_arena::finish(device, work, &[]).await?;
             None
         };
-        if slot.position % 64 == 0 && std::env::var_os("QWEN4_KVPOOL_CHECK").is_some() {
-            self.kvpool_check(device, pool, slot_index, slot).await?;
-        }
         Ok(next)
     }
 
