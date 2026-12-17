@@ -201,7 +201,7 @@ pub struct KvPool {
 
 impl KvPool {
     /// Allocates all ten attention layers with `pages - 1` usable pages; the last page is the row-padding
-    /// sink, which the allocator never hands out. Block-key pools are zeroed, the other pools are not.
+    /// sink, which the allocator never hands out. Every pool is zeroed, including every sink page.
     pub async fn new(device: &mut Device, pages: usize, slots: usize) -> io::Result<Self> {
         if pages < 2 {
             return Err(invalid("a pool needs a usable page and a sink page"));
@@ -217,14 +217,20 @@ impl KvPool {
             block_keys
                 .push(HbmBuffer::alloc(device, pages * PAGE_KEY_BYTES).map_err(io::Error::other)?);
         }
-        let zeros = vec![0u8; pages * PAGE_KEY_BYTES];
-        let pairs = block_keys
+        let zeros = vec![0u8; pages * PAGE_BYTES];
+        let pairs = keys
             .iter_mut()
+            .chain(values.iter_mut())
             .map(|buffer| {
                 buffer
                     .slice_mut(0, ..)
                     .map(|slice| (zeros.as_slice(), slice))
             })
+            .chain(block_keys.iter_mut().map(|buffer| {
+                buffer
+                    .slice_mut(0, ..)
+                    .map(|slice| (&zeros[..pages * PAGE_KEY_BYTES], slice))
+            }))
             .collect::<Result<Vec<_>, _>>()
             .map_err(io::Error::other)?;
         device.pdma.to_hbm(pairs).await.map_err(io::Error::other)?;
@@ -332,6 +338,38 @@ impl KvPool {
                     &mut key_pool,
                     &mut value_pool,
                 ),
+            )
+            .submit(),
+        ))
+    }
+
+    /// Submits a gather of `slot`'s first 2,048 positions in `layer` into the reused BF16 windows.
+    /// Logical pages the slot does not hold read the zeroed sink.
+    pub async fn submit_gather_window(
+        &self,
+        device: &mut Device,
+        layer: usize,
+        slot: usize,
+        keys: &mut Cache,
+        values: &mut Cache,
+    ) -> io::Result<super::qwen4_arena::Pending> {
+        let (key_pool, value_pool) = (self.key_pool(layer)?, self.value_pool(layer)?);
+        let table = self.table(slot)?;
+        let offsets = (0..WindowPages::SIZE)
+            .map(|page| {
+                table
+                    .pages()
+                    .get(page)
+                    .map_or(self.sink_offset, |_| table.page_offset(page))
+            })
+            .collect();
+        let offsets = upload::<i32, m![WindowPages]>(device, offsets).await?;
+        let key_pool = key_pool.alias(..).map_err(io::Error::other)?;
+        let value_pool = value_pool.alias(..).map_err(io::Error::other)?;
+        Ok(super::qwen4_arena::pending(
+            launch(
+                gather_window,
+                (&mut *device, &key_pool, &value_pool, &offsets, keys, values),
             )
             .submit(),
         ))

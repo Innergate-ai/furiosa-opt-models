@@ -1841,6 +1841,8 @@ pub struct AttnConsts {
     biases: Vec<(usize, super::qwen4_chunk_attn::ChunkBias)>,
     /// Rotary tables (q cos, q sin, k cos, k sin) by chunk start, the same for every attention layer.
     angles: Vec<(usize, [HbmBuffer; 4])>,
+    /// Reused key and value windows gathered from the pool under `QWEN4_POOL_PREFILL`.
+    window: Option<(HbmBuffer, HbmBuffer)>,
 }
 
 /// The rotary tables of the 128 rows from `start`, as `attn_half` lays them out: per row, every
@@ -1888,12 +1890,19 @@ impl AttnConsts {
         for i in 0..256 {
             eye[i * 257] = bf16::from_f32(1.0);
         }
+        let window = if std::env::var_os("QWEN4_POOL_PREFILL").is_some() {
+            let bytes = super::qwen4_attn::Cache::size();
+            Some((buffer(device, bytes)?, buffer(device, bytes)?))
+        } else {
+            None
+        };
         Ok(Self {
             identity: upload(device, eye).await?,
             zeros: upload_f32(device, vec![0f32; super::qwen4_attn::POSITIONS]).await?,
             zeros_d: upload_f32(device, vec![0f32; 256]).await?,
             biases: Vec::new(),
             angles: Vec::new(),
+            window,
         })
     }
 
@@ -1959,6 +1968,44 @@ pub struct AttnParts<'a> {
     pub out: &'a Dense<Half, Hidden>,
 }
 
+/// Compares a gathered key/value window with the dense cache's written prefix after an FP8 round trip.
+async fn pool_window_check(
+    device: &mut Device,
+    cache: &super::qwen4_attn::AttnSequence,
+    layer: usize,
+    start: usize,
+    keys: &super::qwen4_attn::Cache,
+    values: &super::qwen4_attn::Cache,
+) -> io::Result<()> {
+    use super::qwen4_attn::{D, Kv, P8, Ps};
+    const WIDTH: usize = Kv::SIZE * D::SIZE;
+    // SAFETY: these aliases retain the window allocations while the original tensors feed attention.
+    let got = [
+        fetch::<m![Ps, P8, Kv, D]>(device, unsafe { keys.view().alias() }).await?,
+        fetch::<m![Ps, P8, Kv, D]>(device, unsafe { values.view().alias() }).await?,
+    ];
+    let (dense_keys, dense_values) = cache.read_back(device, layer, 0, start + 128).await?;
+    let (mut differ, mut total, mut first) = (0usize, 0usize, None);
+    for (got, dense) in got.iter().zip([dense_keys, dense_values]) {
+        total += dense.len();
+        for (at, (&got, &want)) in got.iter().zip(&dense).enumerate() {
+            let bits = super::qwen4_kvpool::fp8_e4m3_bits(want.to_bits());
+            let want = <f8e4m3 as Scalar>::load(&[bits], 0).to_f32();
+            if got.to_f32().to_bits() != want.to_bits() {
+                differ += 1;
+                if first.is_none() {
+                    first = Some(at / WIDTH);
+                }
+            }
+        }
+    }
+    eprintln!(
+        "qwen4 pool window check: {differ} of {total} values differ ({layer}, {})",
+        first.unwrap_or(0)
+    );
+    Ok(())
+}
+
 /// An attention layer's mixer half over a chunk of 128 rows at positions `start..start + 128`:
 /// the chunk front and back, with the prologue, attention and gate between them. The prologue is
 /// one batched launch unless a row-wise fallback is selected; its keys and values enter the dense
@@ -2009,6 +2056,7 @@ pub async fn attn_half(
                 "QWEN4_PROLOGUE_CHECK",
                 "QWEN4_ATTN_SPLIT",
                 "QWEN4_ATTN_CHECK",
+                "QWEN4_POOL_WINDOW_CHECK",
                 "QWEN4_GATE_CHECK",
                 "QWEN4_GATE_PER_ROW",
             ]
@@ -2348,7 +2396,28 @@ pub async fn attn_half(
             }
         };
         let (identity, zeros, zeros_d) = (&consts.identity, &consts.zeros, &consts.zeros_d);
-        let (keys, values) = cache.layer_cache(index)?;
+        let pooled = batched && std::env::var_os("QWEN4_POOL_PREFILL").is_some();
+        let (keys, values) = if pooled {
+            let window = consts
+                .window
+                .as_ref()
+                .ok_or_else(|| io::Error::other("pool prefill has no window scratch"))?;
+            let mut keys: super::qwen4_attn::Cache = tensor(&window.0)?;
+            let mut values: super::qwen4_attn::Cache = tensor(&window.1)?;
+            work.push(
+                pool.submit_gather_window(device, index, slot, &mut keys, &mut values)
+                    .await?,
+            );
+            (keys, values)
+        } else {
+            cache.layer_cache(index)?
+        };
+        if pooled && std::env::var_os("QWEN4_POOL_WINDOW_CHECK").is_some() {
+            for w in std::mem::take(&mut work) {
+                w.await?;
+            }
+            pool_window_check(device, cache, index, start, &keys, &values).await?;
+        }
         let queries: ca::Queries = tensor(&queries_b)?;
         let mut att: ca::ChunkAttended = tensor(&att_b)?;
         let ts = std::time::Instant::now();
