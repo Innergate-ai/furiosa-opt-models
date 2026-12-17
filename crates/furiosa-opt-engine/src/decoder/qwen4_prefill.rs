@@ -3433,6 +3433,60 @@ pub async fn ple_device(
         .collect())
 }
 
+/// A chunk's embedding rows copied into all four residual streams (innergate 2026-12-17).
+#[device(chip = 1)]
+pub fn expand_streams(device: &mut Device, e: &Rows<Hidden>, out: &mut StreamRows) {
+    #[unroll]
+    for stream in 0..Streams::SIZE {
+        // SAFETY: the 512 lines are 128 rows of four streams.
+        let lines: HbmTensorViewMut<'_, bf16, Chip, m![Chunk, Streams, Hidden]> =
+            unsafe { out.view_mut().reshape() };
+        e.view().to_hbm_view(
+            &mut device.tdma,
+            lines.tile::<m![Streams], 1, m![Chunk, Streams = 1 #{!} 4, Hidden]>(stream),
+        );
+    }
+}
+
+/// Each chunk's embedding rows uploaded in one transfer, then copied into its four streams on the device:
+/// a quarter of the bytes of uploading the streams. The copies are left in `work`.
+pub async fn upload_embeddings(
+    device: &mut Device,
+    chunks: Vec<Vec<bf16>>,
+    work: &mut Vec<super::qwen4_arena::Pending>,
+) -> io::Result<Vec<StreamRows>> {
+    let ebufs = chunks
+        .iter()
+        .map(|_| buffer(device, Chunk::SIZE * Hidden::SIZE * 2))
+        .collect::<io::Result<Vec<_>>>()?;
+    {
+        let bytes: Vec<Vec<u8>> = chunks
+            .iter()
+            .map(|e| e.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect())
+            .collect();
+        let mut slices = ebufs
+            .iter()
+            .map(|b| b.alias(..).map_err(other))
+            .collect::<io::Result<Vec<_>>>()?;
+        let pairs = bytes
+            .iter()
+            .zip(slices.iter_mut())
+            .map(|(b, s)| Ok((b.as_slice(), s.slice_mut(0, ..).map_err(other)?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        device.pdma.to_hbm(pairs).await.map_err(other)?;
+    }
+    let mut rows = Vec::with_capacity(ebufs.len());
+    for e_b in &ebufs {
+        let e: Rows<Hidden> = tensor(e_b)?;
+        let mut out: StreamRows = HbmTensor::alloc(device).map_err(other)?;
+        work.push(super::qwen4_arena::pending(
+            launch(expand_streams, (&mut *device, &e, &mut out)).submit(),
+        ));
+        rows.push(out);
+    }
+    Ok(rows)
+}
+
 /// Uploads each chunk's stream rows in one transfer.
 pub async fn upload_rows(
     device: &mut Device,

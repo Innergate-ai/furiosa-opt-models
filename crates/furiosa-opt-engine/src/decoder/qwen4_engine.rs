@@ -1713,24 +1713,39 @@ impl Qwen4 {
         }
         let scratch = pf::BatchScratch::new(device)?;
         let mut all_rows: Vec<pf::StreamRows> = Vec::with_capacity(chunks);
+        // The last MoE half's combines, pending until the next host read (QWEN4_MOE_WAIT=1: awaited in the half).
+        let carry_moe = std::env::var_os("QWEN4_MOE_WAIT").is_none()
+            && std::env::var_os("QWEN4_BATCH_MOE_CHECK").is_none();
+        let mut carry: Vec<qwen4_arena::Pending> = Vec::new();
+        let expand = std::env::var_os("QWEN4_UPLOAD_STREAMS").is_none();
         let mut first_rows = Vec::with_capacity(chunks);
         for chunk in tokens.chunks(128) {
-            let mut h: Vec<bf16> = Vec::with_capacity(128 * STREAMS * HIDDEN);
+            let mut h: Vec<bf16> =
+                Vec::with_capacity(128 * if expand { 1 } else { STREAMS } * HIDDEN);
             for &token in chunk {
                 let embedding = to_bf16(&bf16_row(&self.embed, token as usize, HIDDEN));
-                for _ in 0..STREAMS {
+                for _ in 0..if expand { 1 } else { STREAMS } {
                     h.extend_from_slice(&embedding);
                 }
             }
             first_rows.push(h);
         }
-        // Every chunk's rows in one transfer.
-        all_rows.extend(pf::upload_rows(device, first_rows).await?);
+        // Every chunk's rows in one transfer: the embeddings, copied into the four streams on the device
+        // (QWEN4_UPLOAD_STREAMS=1: the streams themselves).
+        if expand {
+            all_rows.extend(pf::upload_embeddings(device, first_rows, &mut carry).await?);
+            // The checks read rows back on the host before layer 0's MoE half awaits the copies.
+            if std::env::vars_os().any(|(k, _)| {
+                k.to_string_lossy().starts_with("QWEN4_") && k.to_string_lossy().ends_with("_CHECK")
+            }) {
+                for w in std::mem::take(&mut carry) {
+                    w.await?;
+                }
+            }
+        } else {
+            all_rows.extend(pf::upload_rows(device, first_rows).await?);
+        }
         let p = &self.projections;
-        // The last MoE half's combines, pending until the next host read (QWEN4_MOE_WAIT=1: awaited in the half).
-        let carry_moe = std::env::var_os("QWEN4_MOE_WAIT").is_none()
-            && std::env::var_os("QWEN4_BATCH_MOE_CHECK").is_none();
-        let mut carry: Vec<qwen4_arena::Pending> = Vec::new();
         for layer in 0..LAYERS {
             if layer == PLE_LAYER {
                 for w in std::mem::take(&mut carry) {
