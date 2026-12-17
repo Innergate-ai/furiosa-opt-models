@@ -21,6 +21,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<FullAttention>()?;
     module.add_class::<KvPool>()?;
     module.add_class::<KvAttention>()?;
+    module.add_class::<KvDecodeAttention>()?;
     module.add_function(pyo3::wrap_pyfunction!(bench_transfers, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(trace_start, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(tail_check, module)?)?;
@@ -102,7 +103,9 @@ impl Projections {
             let Context { device, runtime } = &mut *shared;
             runtime.block_on(self.inner.project(device, name, input))
         })?;
-        let bytes: Vec<u8> = (output.iter()).flat_map(|value| value.to_bits().to_le_bytes()).collect();
+        let bytes: Vec<u8> = (output.iter())
+            .flat_map(|value| value.to_bits().to_le_bytes())
+            .collect();
         Ok(PyBytes::new(py, &bytes))
     }
 }
@@ -119,7 +122,9 @@ fn values(bytes: &[u8]) -> Result<Vec<bf16>, Error> {
 
 /// Little-endian bytes of BF16 values.
 fn bytes<'py>(py: Python<'py>, values: &[bf16]) -> Bound<'py, PyBytes> {
-    let bytes: Vec<u8> = (values.iter()).flat_map(|value| value.to_bits().to_le_bytes()).collect();
+    let bytes: Vec<u8> = (values.iter())
+        .flat_map(|value| value.to_bits().to_le_bytes())
+        .collect();
     PyBytes::new(py, &bytes)
 }
 
@@ -142,9 +147,14 @@ impl HyperConnections {
         let inner = py.detach(|| {
             let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
             let Context { device, runtime } = &mut *shared;
-            runtime.block_on(engine::decoder::qwen4_hc::HyperConnections::new(device, epsilon))
+            runtime.block_on(engine::decoder::qwen4_hc::HyperConnections::new(
+                device, epsilon,
+            ))
         })?;
-        Ok(Self { inner: std::sync::Mutex::new(inner), context })
+        Ok(Self {
+            inner: std::sync::Mutex::new(inner),
+            context,
+        })
     }
 
     /// Adds mixer `name`: `offset` its norm weight (8192), `down` [256, 8192] divided by 4, `up`
@@ -219,7 +229,9 @@ fn floats(bytes: &[u8]) -> Result<Vec<f32>, Error> {
 }
 
 fn float_bytes<'py>(py: Python<'py>, values: &[f32]) -> Bound<'py, PyBytes> {
-    let bytes: Vec<u8> = (values.iter()).flat_map(|value| value.to_le_bytes()).collect();
+    let bytes: Vec<u8> = (values.iter())
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
     PyBytes::new(py, &bytes)
 }
 
@@ -239,7 +251,10 @@ fn integers(bytes: &[u8]) -> Result<Vec<i32>, Error> {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.qwen4_moe")]
 pub(super) struct GatedDelta {
-    inner: std::sync::Mutex<(engine::decoder::qwen4_gdn::GdnWeights, engine::decoder::qwen4_gdn::GdnSequence)>,
+    inner: std::sync::Mutex<(
+        engine::decoder::qwen4_gdn::GdnWeights,
+        engine::decoder::qwen4_gdn::GdnSequence,
+    )>,
     context: Shared,
 }
 
@@ -263,7 +278,8 @@ impl GatedDelta {
         let context = device.0.clone();
         let args = [q_taps, k_taps, v_taps, shift, sign, factor].map(|b| floats(b.as_bytes()));
         let [q_taps, k_taps, v_taps, shift, sign, factor] = args;
-        let (q_taps, k_taps, v_taps, shift, sign, factor) = (q_taps?, k_taps?, v_taps?, shift?, sign?, factor?);
+        let (q_taps, k_taps, v_taps, shift, sign, factor) =
+            (q_taps?, k_taps?, v_taps?, shift?, sign?, factor?);
         let inner = py.detach(|| {
             let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
             let Context { device, runtime } = &mut *shared;
@@ -276,7 +292,10 @@ impl GatedDelta {
                 std::io::Result::Ok((weights, sequence))
             })
         })?;
-        Ok(Self { inner: std::sync::Mutex::new(inner), context })
+        Ok(Self {
+            inner: std::sync::Mutex::new(inner),
+            context,
+        })
     }
 
     /// Starts a fresh sequence.
@@ -312,7 +331,12 @@ impl GatedDelta {
         v: &Bound<'py, PyBytes>,
         ab: &Bound<'py, PyBytes>,
     ) -> Result<Bound<'py, PyBytes>, Error> {
-        let (q, k, v, ab) = (values(q.as_bytes())?, values(k.as_bytes())?, values(v.as_bytes())?, values(ab.as_bytes())?);
+        let (q, k, v, ab) = (
+            values(q.as_bytes())?,
+            values(k.as_bytes())?,
+            values(v.as_bytes())?,
+            values(ab.as_bytes())?,
+        );
         let o = py.detach(|| {
             let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
             let Context { device, runtime } = &mut *shared;
@@ -344,9 +368,15 @@ impl FullAttention {
         let inner = py.detach(|| {
             let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
             let Context { device, runtime } = &mut *shared;
-            runtime.block_on(engine::decoder::qwen4_attn::AttnSequence::new(device, layers))
+            runtime.block_on(engine::decoder::qwen4_attn::AttnSequence::new(
+                device, layers,
+            ))
         })?;
-        Ok(Self { inner: std::sync::Mutex::new(inner), layers, context })
+        Ok(Self {
+            inner: std::sync::Mutex::new(inner),
+            layers,
+            context,
+        })
     }
 
     /// Starts a fresh sequence (zeroed caches).
@@ -355,7 +385,10 @@ impl FullAttention {
             let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
             let Context { device, runtime } = &mut *shared;
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            *inner = runtime.block_on(engine::decoder::qwen4_attn::AttnSequence::new(device, self.layers))?;
+            *inner = runtime.block_on(engine::decoder::qwen4_attn::AttnSequence::new(
+                device,
+                self.layers,
+            ))?;
             std::io::Result::Ok(())
         })?;
         Ok(())
@@ -373,7 +406,11 @@ impl FullAttention {
         k: &Bound<'py, PyBytes>,
         v: &Bound<'py, PyBytes>,
     ) -> Result<Bound<'py, PyBytes>, Error> {
-        let (q, k, v) = (floats(q.as_bytes())?, values(k.as_bytes())?, values(v.as_bytes())?);
+        let (q, k, v) = (
+            floats(q.as_bytes())?,
+            values(k.as_bytes())?,
+            values(v.as_bytes())?,
+        );
         let out = py.detach(|| {
             let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
             let Context { device, runtime } = &mut *shared;
@@ -440,7 +477,10 @@ impl KvPool {
         keys: &Bound<'_, PyBytes>,
         values: &Bound<'_, PyBytes>,
     ) -> Result<(), Error> {
-        let (keys, values) = (self::values(keys.as_bytes())?, self::values(values.as_bytes())?);
+        let (keys, values) = (
+            self::values(keys.as_bytes())?,
+            self::values(values.as_bytes())?,
+        );
         py.detach(|| {
             let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
             let Context { device, runtime } = &mut *shared;
@@ -459,7 +499,10 @@ impl KvPool {
         keys: &Bound<'_, PyBytes>,
         values: &Bound<'_, PyBytes>,
     ) -> Result<(), Error> {
-        let (keys, values) = (self::values(keys.as_bytes())?, self::values(values.as_bytes())?);
+        let (keys, values) = (
+            self::values(keys.as_bytes())?,
+            self::values(values.as_bytes())?,
+        );
         py.detach(|| {
             let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
             let Context { device, runtime } = &mut *shared;
@@ -551,6 +594,74 @@ impl KvAttention {
     }
 }
 
+/// One decode row's attention over raw paged FP8 key and value pools.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine.qwen4_moe")]
+pub(super) struct KvDecodeAttention {
+    inner: std::sync::Mutex<engine::decoder::qwen4_kvattn_decode::KvDecodeAttention>,
+    context: Shared,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl KvDecodeAttention {
+    /// Allocates every attention layer's key and value pools with `pages` physical pages.
+    #[new]
+    fn new(py: Python<'_>, device: &Device, pages: usize) -> Result<Self, Error> {
+        let context = device.0.clone();
+        let inner = py.detach(|| {
+            let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+            engine::decoder::qwen4_kvattn_decode::KvDecodeAttention::new(&mut shared.device, pages)
+        })?;
+        Ok(Self {
+            inner: std::sync::Mutex::new(inner),
+            context,
+        })
+    }
+
+    /// Uploads a layer's complete raw E4M3 key and value pool byte arrays.
+    fn upload(
+        &self,
+        py: Python<'_>,
+        layer: usize,
+        keys: &Bound<'_, PyBytes>,
+        values: &Bound<'_, PyBytes>,
+    ) -> Result<(), Error> {
+        let (keys, values) = (keys.as_bytes().to_vec(), values.as_bytes().to_vec());
+        py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.block_on(inner.upload(device, layer, &keys, &values))
+        })?;
+        Ok(())
+    }
+
+    /// Attends `q` (FP32 bytes [2, 8, 256], normed, rotated and scaled by 1/16) over the 513 I32
+    /// block byte offsets and FP32 [513, 4] bias. Returns BF16 bytes [2, 8, 256] in head order.
+    fn run<'py>(
+        &self,
+        py: Python<'py>,
+        layer: usize,
+        q: &Bound<'_, PyBytes>,
+        entries: Vec<i32>,
+        bias: &Bound<'_, PyBytes>,
+    ) -> Result<Bound<'py, PyBytes>, Error> {
+        let (q, bias) = (floats(q.as_bytes())?, floats(bias.as_bytes())?);
+        let entries: [i32; engine::decoder::qwen4_kvpool::ENTRIES] =
+            entries.try_into().map_err(|entries: Vec<i32>| {
+                PyValueError::new_err(format!("expected 513 table entries, not {}", entries.len()))
+            })?;
+        let out = py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.block_on(inner.run(device, layer, q, &entries, bias))
+        })?;
+        Ok(bytes(py, &out))
+    }
+}
+
 /// Host-transfer and launch micro-benchmarks: (name, mean microseconds) over `n` runs (innergate).
 #[pyo3::pyfunction]
 fn bench_transfers(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
@@ -586,7 +697,12 @@ fn gemv_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, 
 
 /// The fused hyper-connection mix against fom's op chain (innergate).
 #[pyo3::pyfunction]
-fn mix_check(py: Python<'_>, device: &Device, rows: usize, n: usize) -> Result<Vec<(String, f64)>, Error> {
+fn mix_check(
+    py: Python<'_>,
+    device: &Device,
+    rows: usize,
+    n: usize,
+) -> Result<Vec<(String, f64)>, Error> {
     let context = device.0.clone();
     Ok(py.detach(|| {
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
@@ -606,7 +722,8 @@ fn route_check(py: Python<'_>, device: &Device) -> Result<Vec<(String, f64)>, Er
     })?)
 }
 
-static TRACE: std::sync::Mutex<Option<tracing_chrometrace::Trace<std::fs::File>>> = std::sync::Mutex::new(None);
+static TRACE: std::sync::Mutex<Option<tracing_chrometrace::Trace<std::fs::File>>> =
+    std::sync::Mutex::new(None);
 
 /// Records device spans (with `FURIOSA_OPT_PROFILE=info`) as a Chrome trace in `path` until
 /// `trace_stop`; call before the first launch of any function (innergate profiling).
