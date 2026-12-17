@@ -193,6 +193,18 @@ mod tests {
     }
 
     #[test]
+    fn reference_softmax_selects_visible_values() {
+        let entries = [0; ENTRIES];
+        let mut bias = vec![HIDDEN; ENTRIES * BLOCK_TOKENS];
+        bias[0] = 0.0;
+        let keys = vec![0x38; BLOCK_BYTES];
+        let values = vec![0x38; BLOCK_BYTES];
+        let query = vec![0.0; KV_HEADS * GROUPS * HEAD];
+        let output = reference(&keys, &values, &query, &entries, &bias).unwrap();
+        assert!(output.iter().all(|&x| x == 1.0));
+    }
+
+    #[test]
     fn decodes_e4m3_exactly() {
         assert_eq!(fp8_e4m3(0x00), 0.0);
         assert_eq!(fp8_e4m3(0x38), 1.0);
