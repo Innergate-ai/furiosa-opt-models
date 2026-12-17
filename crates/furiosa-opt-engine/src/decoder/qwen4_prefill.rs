@@ -3976,6 +3976,7 @@ pub async fn moe_half_batch(
     for w in work {
         w.await?;
     }
+    let t_wait = ms(t0);
     if std::env::var_os("QWEN4_FRONT_CHECK").is_some() {
         for w in std::mem::take(&mut shared_work) {
             w.await?;
@@ -4246,8 +4247,9 @@ pub async fn moe_half_batch(
     super::qwen4_profile::note(
         "prefill.moe",
         format!(
-            "batch {chunks} front {front:.1} route {route:.1} (top-k {t_topk:.2} tables {:.2} upload {:.2}) items {} \
+            "batch {chunks} front {front:.1} (wait {t_wait:.2} read {:.2}) route {route:.1} (top-k {t_topk:.2} tables {:.2} upload {:.2}) items {} \
              launches {launches} experts {experts:.1} combine {:.1} ms",
+            front - t_wait,
             t_tables - t_topk,
             route - t_tables,
             items.len(),
