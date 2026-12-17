@@ -1,0 +1,384 @@
+//! Qwen4's paged FP8 cache storage and commit kernels (innergate, 2026-12-17): BF16 prefill chunks
+//! and decode rows convert to E4M3 on the chip, then write by page-table byte offset. Row commits
+//! hold 64 rows and a runtime count (1 for one decode row, up to 64 for a batch); only the counted
+//! rows store. Every token store is one contiguous 512-byte payload in each pool.
+
+use super::qwen4_attn::{CacheChunk, ChunkRows, D, Kv};
+use super::qwen4_kvpool::{
+    ATTN_LAYERS, PAGE_BYTES, PAGE_KEY_BYTES, PAGE_TOKENS, PagePool, PageTable, TOKEN_BYTES,
+    fp8_e4m3_bits,
+};
+use furiosa_opt_models::Op;
+use furiosa_opt_models::ops::pointwise::cast::Convert;
+use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::{HbmBuffer, launch};
+use std::io;
+
+axes![ChunkPages = 8, PageTokens = 16, DecodeRows = 64];
+
+type Chip = m![1];
+type Cl = m![1 # 2];
+type ChunkSlices = m![ChunkPages, PageTokens / 2];
+type ChunkLocal<T> =
+    DmTensor<T, Chip, Cl, Padding<ChunkSlices, Broadcast<256>>, m![PageTokens % 2, Kv, D]>;
+type Token = m![Kv, D];
+type TokenLocal<T> = DmTensor<T, Chip, Cl, m![1 # 256], Token>;
+type PagePayload = m![PageTokens, Kv, D];
+type PageOffsets = HbmTensor<i32, Chip, m![ChunkPages]>;
+
+/// Rows one [`commit_rows`] launch holds.
+pub const ROW_BATCH: usize = 64;
+const TOKEN_VALUES: usize = TOKEN_BYTES;
+const CHUNK_VALUES: usize = 128 * TOKEN_VALUES;
+
+/// Saturating BF16-to-E4M3 conversion, bit-exact with the device cast.
+pub fn fp8_e4m3(x: bf16) -> u8 {
+    fp8_e4m3_bits(x.to_bits())
+}
+
+fn convert<C: M, S: M, E: M + 'static>(
+    device: &mut Device,
+    input: DmTensor<bf16, Chip, C, S, E>,
+) -> DmTensor<f8e4m3, Chip, C, S, E> {
+    Convert::<f8e4m3>::default().forward(device, input)
+}
+
+/// Converts 128 key and value rows and writes their eight pages at `page_offsets`.
+#[device(chip = 1)]
+pub fn commit_chunk(
+    device: &mut Device,
+    keys: &CacheChunk,
+    values: &CacheChunk,
+    page_offsets: &PageOffsets,
+    key_pool: &mut HbmBuffer,
+    value_pool: &mut HbmBuffer,
+) {
+    // SAFETY: 128 contiguous rows are eight pages of 16 rows in the same physical order.
+    let keys = unsafe {
+        keys.view()
+            .reshape::<Chip, m![ChunkPages, PageTokens, Kv, D]>()
+    };
+    let keys: ChunkLocal<bf16> = keys.to_dm(&mut device.tdma);
+    // SAFETY: the value rows have the key rows' layout.
+    let values = unsafe {
+        values
+            .view()
+            .reshape::<Chip, m![ChunkPages, PageTokens, Kv, D]>()
+    };
+    let values: ChunkLocal<bf16> = values.to_dm(&mut device.tdma);
+    let keys = convert(device, keys);
+    let values = convert(device, values);
+    HbmTensorViewMut::<f8e4m3, Chip, PagePayload>::scatter_buffer(key_pool)
+        .by_byte_offsets(page_offsets.view())
+        .from_dm(&mut device.tdma, keys);
+    HbmTensorViewMut::<f8e4m3, Chip, PagePayload>::scatter_buffer(value_pool)
+        .by_byte_offsets(page_offsets.view())
+        .from_dm(&mut device.tdma, values);
+}
+
+/// Converts the first `count` of 64 key and value rows, each written at its token byte offset.
+#[device(chip = 1)]
+pub fn commit_rows(
+    device: &mut Device,
+    keys: &HbmBuffer,
+    values: &HbmBuffer,
+    token_offsets: &HbmBuffer,
+    count: &HbmScalar<i32>,
+    key_pool: &mut HbmBuffer,
+    value_pool: &mut HbmBuffer,
+) {
+    let count = count.to_spm(&mut device.tdma);
+    for row in 0..(count as usize).min(DecodeRows::SIZE) {
+        let source = HbmTensorView::<bf16, Chip, Token>::new(keys, row * TOKEN_BYTES * 2);
+        let key: TokenLocal<bf16> = source.to_dm(&mut device.tdma);
+        let key = convert(device, key);
+        let offset =
+            HbmTensorView::<i32, Chip, m![1]>::new(token_offsets, row * 4).to_spm(&mut device.tdma);
+        key.view().to_hbm_view(
+            &mut device.tdma,
+            HbmTensorViewMut::<f8e4m3, Chip, Token>::new(key_pool, offset as usize),
+        );
+        let source = HbmTensorView::<bf16, Chip, Token>::new(values, row * TOKEN_BYTES * 2);
+        let value: TokenLocal<bf16> = source.to_dm(&mut device.tdma);
+        let value = convert(device, value);
+        value.view().to_hbm_view(
+            &mut device.tdma,
+            HbmTensorViewMut::<f8e4m3, Chip, Token>::new(value_pool, offset as usize),
+        );
+    }
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+async fn upload<D: MaterializableScalar, A: M>(
+    device: &mut Device,
+    values: Vec<D>,
+) -> io::Result<HbmTensor<D, Chip, A>> {
+    if values.len() != A::SIZE {
+        return Err(invalid(format!(
+            "expected {} values, not {}",
+            A::SIZE,
+            values.len()
+        )));
+    }
+    HostTensor::<D, A>::from_vec(values)
+        .to_hbm::<Chip, A>(&mut device.pdma)
+        .await
+        .map_err(io::Error::other)
+}
+
+/// The shared physical pages and each sequence slot's logical-to-physical table.
+pub struct KvPool {
+    keys: Vec<HbmBuffer>,
+    values: Vec<HbmBuffer>,
+    block_keys: Vec<HbmBuffer>,
+    pages: PagePool,
+    tables: Vec<PageTable>,
+}
+
+impl KvPool {
+    /// Allocates all ten attention layers; the block-key pools are zeroed, the other pools are not.
+    pub async fn new(device: &mut Device, pages: usize, slots: usize) -> io::Result<Self> {
+        let pool = PagePool::new(pages)?;
+        let mut keys = Vec::with_capacity(ATTN_LAYERS);
+        let mut values = Vec::with_capacity(ATTN_LAYERS);
+        let mut block_keys = Vec::with_capacity(ATTN_LAYERS);
+        for _ in 0..ATTN_LAYERS {
+            keys.push(HbmBuffer::alloc(device, pages * PAGE_BYTES).map_err(io::Error::other)?);
+            values.push(HbmBuffer::alloc(device, pages * PAGE_BYTES).map_err(io::Error::other)?);
+            block_keys
+                .push(HbmBuffer::alloc(device, pages * PAGE_KEY_BYTES).map_err(io::Error::other)?);
+        }
+        let zeros = vec![0u8; pages * PAGE_KEY_BYTES];
+        let pairs = block_keys
+            .iter_mut()
+            .map(|buffer| {
+                buffer
+                    .slice_mut(0, ..)
+                    .map(|slice| (zeros.as_slice(), slice))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io::Error::other)?;
+        device.pdma.to_hbm(pairs).await.map_err(io::Error::other)?;
+        Ok(Self {
+            keys,
+            values,
+            block_keys,
+            pages: pool,
+            tables: vec![PageTable::default(); slots],
+        })
+    }
+
+    /// Takes pages until `slot` holds positions `0..positions`.
+    pub fn reserve(&mut self, slot: usize, positions: usize) -> io::Result<()> {
+        let Self { pages, tables, .. } = self;
+        tables
+            .get_mut(slot)
+            .ok_or_else(|| invalid("slot out of range"))?
+            .reserve(pages, positions)
+    }
+
+    /// Returns every page `slot` holds to the shared free list.
+    pub fn release(&mut self, slot: usize) -> io::Result<()> {
+        let Self { pages, tables, .. } = self;
+        tables
+            .get_mut(slot)
+            .ok_or_else(|| invalid("slot out of range"))?
+            .release(pages);
+        Ok(())
+    }
+
+    /// Physical pages in the pool.
+    pub fn pages(&self) -> usize {
+        self.pages.pages()
+    }
+
+    /// Physical pages not held by a slot.
+    pub fn free(&self) -> usize {
+        self.pages.free()
+    }
+
+    /// A layer's FP8 key pool.
+    pub fn key_pool(&self, layer: usize) -> io::Result<&HbmBuffer> {
+        self.keys
+            .get(layer)
+            .ok_or_else(|| invalid("layer out of range"))
+    }
+
+    /// A layer's FP8 value pool.
+    pub fn value_pool(&self, layer: usize) -> io::Result<&HbmBuffer> {
+        self.values
+            .get(layer)
+            .ok_or_else(|| invalid("layer out of range"))
+    }
+
+    /// A layer's BF16 block-key pool.
+    pub fn block_key_pool(&self, layer: usize) -> io::Result<&HbmBuffer> {
+        self.block_keys
+            .get(layer)
+            .ok_or_else(|| invalid("layer out of range"))
+    }
+
+    /// A slot's page table.
+    pub fn table(&self, slot: usize) -> io::Result<&PageTable> {
+        self.tables
+            .get(slot)
+            .ok_or_else(|| invalid("slot out of range"))
+    }
+
+    /// Commits a 128-row chunk starting at 16-row-aligned `start` of `slot` in `layer`.
+    pub async fn commit_chunk(
+        &self,
+        device: &mut Device,
+        layer: usize,
+        slot: usize,
+        start: usize,
+        keys: Vec<bf16>,
+        values: Vec<bf16>,
+    ) -> io::Result<()> {
+        let (key_pool, value_pool) = (self.key_pool(layer)?, self.value_pool(layer)?);
+        let table = self.table(slot)?;
+        if start % PAGE_TOKENS != 0
+            || start
+                .checked_add(128)
+                .is_none_or(|end| end > table.capacity())
+            || keys.len() != CHUNK_VALUES
+            || values.len() != CHUNK_VALUES
+        {
+            return Err(invalid("cache chunk, start or row count out of range"));
+        }
+        let offsets = (0..8)
+            .map(|page| table.page_offset(start / PAGE_TOKENS + page))
+            .collect();
+        let keys = upload::<bf16, m![ChunkRows, Kv, D]>(device, keys).await?;
+        let values = upload::<bf16, m![ChunkRows, Kv, D]>(device, values).await?;
+        let offsets = upload::<i32, m![ChunkPages]>(device, offsets).await?;
+        let mut key_pool = key_pool.alias(..).map_err(io::Error::other)?;
+        let mut value_pool = value_pool.alias(..).map_err(io::Error::other)?;
+        launch(
+            commit_chunk,
+            (
+                &mut *device,
+                &keys,
+                &values,
+                &offsets,
+                &mut key_pool,
+                &mut value_pool,
+            ),
+        )
+        .await
+        .map_err(io::Error::other)
+    }
+
+    /// Commits `rows.len()` rows, where each `(slot, position)` names its destination token.
+    pub async fn commit_rows(
+        &self,
+        device: &mut Device,
+        layer: usize,
+        rows: &[(usize, usize)],
+        mut keys: Vec<bf16>,
+        mut values: Vec<bf16>,
+    ) -> io::Result<()> {
+        let (key_pool, value_pool) = (self.key_pool(layer)?, self.value_pool(layer)?);
+        if rows.is_empty()
+            || rows.len() > ROW_BATCH
+            || keys.len() != rows.len() * TOKEN_VALUES
+            || values.len() != rows.len() * TOKEN_VALUES
+        {
+            return Err(invalid("row count or row data out of range"));
+        }
+        let mut offsets = Vec::with_capacity(rows.len());
+        for &(slot, position) in rows {
+            let table = self.table(slot)?;
+            if position >= table.capacity() {
+                return Err(invalid("row position out of range"));
+            }
+            offsets.push(table.token_offset(position));
+        }
+        keys.resize(ROW_BATCH * TOKEN_VALUES, bf16::from_bits(0));
+        values.resize(ROW_BATCH * TOKEN_VALUES, bf16::from_bits(0));
+        offsets.resize(ROW_BATCH, 0);
+        let keys = upload::<bf16, m![DecodeRows, Kv, D]>(device, keys)
+            .await?
+            .into_buffer();
+        let values = upload::<bf16, m![DecodeRows, Kv, D]>(device, values)
+            .await?
+            .into_buffer();
+        let offsets = upload::<i32, m![DecodeRows]>(device, offsets)
+            .await?
+            .into_buffer();
+        let count = HbmScalar::from_host(rows.len() as i32, &mut device.pdma)
+            .await
+            .map_err(io::Error::other)?;
+        let mut key_pool = key_pool.alias(..).map_err(io::Error::other)?;
+        let mut value_pool = value_pool.alias(..).map_err(io::Error::other)?;
+        launch(
+            commit_rows,
+            (
+                &mut *device,
+                &keys,
+                &values,
+                &offsets,
+                &count,
+                &mut key_pool,
+                &mut value_pool,
+            ),
+        )
+        .await
+        .map_err(io::Error::other)
+    }
+
+    /// Downloads `slot`'s keys and values at positions `from..to` of `layer`, decoded to FP32.
+    pub async fn read_back(
+        &self,
+        device: &mut Device,
+        layer: usize,
+        slot: usize,
+        from: usize,
+        to: usize,
+    ) -> io::Result<(Vec<f32>, Vec<f32>)> {
+        let (key_pool, value_pool) = (self.key_pool(layer)?, self.value_pool(layer)?);
+        let table = self.table(slot)?;
+        if from > to || to > table.capacity() {
+            return Err(invalid("read-back range out of range"));
+        }
+        let offsets: Vec<i32> = (from..to).map(|at| table.token_offset(at)).collect();
+        let keys = Self::download(device, key_pool, &offsets).await?;
+        let values = Self::download(device, value_pool, &offsets).await?;
+        let decode = |bytes: Vec<u8>| {
+            bytes
+                .into_iter()
+                .map(|byte| <f8e4m3 as Scalar>::load(&[byte], 0).to_f32())
+                .collect()
+        };
+        Ok((decode(keys), decode(values)))
+    }
+
+    async fn download(
+        device: &mut Device,
+        buffer: &HbmBuffer,
+        offsets: &[i32],
+    ) -> io::Result<Vec<u8>> {
+        if offsets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let aliases = offsets
+            .iter()
+            .map(|&offset| {
+                let at = offset as usize;
+                buffer.alias(at..at + TOKEN_BYTES).map_err(io::Error::other)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut host = vec![0u8; offsets.len() * TOKEN_BYTES];
+        let pairs = aliases
+            .iter()
+            .zip(host.chunks_exact_mut(TOKEN_BYTES))
+            .map(|(buffer, bytes)| buffer.slice(0, ..).map(|slice| (slice, bytes)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io::Error::other)?;
+        device.pdma.to_host(pairs).await.map_err(io::Error::other)?;
+        Ok(host)
+    }
+}

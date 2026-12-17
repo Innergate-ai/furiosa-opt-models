@@ -19,6 +19,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<HyperConnections>()?;
     module.add_class::<GatedDelta>()?;
     module.add_class::<FullAttention>()?;
+    module.add_class::<KvPool>()?;
     module.add_function(pyo3::wrap_pyfunction!(bench_transfers, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(trace_start, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(tail_check, module)?)?;
@@ -369,6 +370,110 @@ impl FullAttention {
             runtime.block_on(inner.token(device, layer, position, q, k, v))
         })?;
         Ok(float_bytes(py, &out))
+    }
+}
+
+/// Qwen4 MoE's ten-layer shared paged FP8 cache, with host page tables for checking its commits.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine.qwen4_moe")]
+pub(super) struct KvPool {
+    inner: std::sync::Mutex<engine::decoder::qwen4_kvcommit::KvPool>,
+    context: Shared,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl KvPool {
+    /// A pool of `pages` physical pages and `slots` sequence page tables on `device`.
+    #[new]
+    fn new(py: Python<'_>, device: &Device, pages: usize, slots: usize) -> Result<Self, Error> {
+        let context = device.0.clone();
+        let inner = py.detach(|| {
+            let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            runtime.block_on(engine::decoder::qwen4_kvcommit::KvPool::new(
+                device, pages, slots,
+            ))
+        })?;
+        Ok(Self {
+            inner: std::sync::Mutex::new(inner),
+            context,
+        })
+    }
+
+    /// Takes pages until `slot` holds positions `0..positions`.
+    fn reserve(&self, py: Python<'_>, slot: usize, positions: usize) -> Result<(), Error> {
+        py.detach(|| {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.reserve(slot, positions)
+        })?;
+        Ok(())
+    }
+
+    /// Returns every page `slot` holds to the free list.
+    fn release(&self, py: Python<'_>, slot: usize) -> Result<(), Error> {
+        py.detach(|| {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.release(slot)
+        })?;
+        Ok(())
+    }
+
+    /// Commits BF16 `keys` and `values` [128, 2, 256] at 16-row-aligned `start` of `slot` in `layer`.
+    fn commit_chunk(
+        &self,
+        py: Python<'_>,
+        layer: usize,
+        slot: usize,
+        start: usize,
+        keys: &Bound<'_, PyBytes>,
+        values: &Bound<'_, PyBytes>,
+    ) -> Result<(), Error> {
+        let (keys, values) = (self::values(keys.as_bytes())?, self::values(values.as_bytes())?);
+        py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.block_on(inner.commit_chunk(device, layer, slot, start, keys, values))
+        })?;
+        Ok(())
+    }
+
+    /// Commits BF16 rows [R, 2, 256], R at most 64; `rows` holds each row's `(slot, position)`.
+    fn commit_rows(
+        &self,
+        py: Python<'_>,
+        layer: usize,
+        rows: Vec<(usize, usize)>,
+        keys: &Bound<'_, PyBytes>,
+        values: &Bound<'_, PyBytes>,
+    ) -> Result<(), Error> {
+        let (keys, values) = (self::values(keys.as_bytes())?, self::values(values.as_bytes())?);
+        py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.block_on(inner.commit_rows(device, layer, &rows, keys, values))
+        })?;
+        Ok(())
+    }
+
+    /// Reads `slot`'s keys and values at `from..to` of `layer`, as F32 bytes [to - from, 2, 256].
+    fn read_back<'py>(
+        &self,
+        py: Python<'py>,
+        layer: usize,
+        slot: usize,
+        from: usize,
+        to: usize,
+    ) -> Result<(Bound<'py, PyBytes>, Bound<'py, PyBytes>), Error> {
+        let (keys, values) = py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.block_on(inner.read_back(device, layer, slot, from, to))
+        })?;
+        Ok((float_bytes(py, &keys), float_bytes(py, &values)))
     }
 }
 

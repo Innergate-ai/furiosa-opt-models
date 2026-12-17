@@ -172,6 +172,57 @@ pub fn dense_bias(position: usize, listed: usize) -> Vec<f32> {
     bias
 }
 
+/// E4M3 encoding of a BF16 bit pattern, the host model of the device's FP32-to-E4M3 cast.
+pub(crate) fn fp8_e4m3_bits(x: u16) -> u8 {
+    let value = f32::from_bits((x as u32) << 16);
+    if value.is_nan() {
+        return 0x7f;
+    }
+    let bits = value.to_bits();
+    let exponent = (bits >> 23) & 0xff;
+    let mantissa = bits & 0x7f_ffff;
+    let magnitude = if exponent > 127 - 7 {
+        let rounded = (bits >> 20) & 0x7ff;
+        let value = if (bits & 0xf_ffff) + (rounded & 1) > 0x8_0000 {
+            rounded + 1
+        } else {
+            rounded
+        };
+        if value >= (((127 + 8) << 3) | 0x6) {
+            0x7e
+        } else {
+            value - ((127 - 7) << 3)
+        }
+    } else if exponent == 127 - 7 {
+        if mantissa >= 0x70_0000 {
+            8
+        } else if mantissa > 0x50_0000 {
+            7
+        } else if mantissa >= 0x30_0000 {
+            6
+        } else if mantissa > 0x10_0000 {
+            5
+        } else {
+            4
+        }
+    } else if exponent == 127 - 8 {
+        if mantissa >= 0x60_0000 {
+            4
+        } else if mantissa > 0x20_0000 {
+            3
+        } else {
+            2
+        }
+    } else if exponent == 127 - 9 {
+        if mantissa >= 0x40_0000 { 2 } else { 1 }
+    } else if exponent == 127 - 10 && mantissa != 0 {
+        1
+    } else {
+        0
+    };
+    (((bits >> 31) << 7) | magnitude) as u8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +254,30 @@ mod tests {
         assert_eq!(t.token_offset(17), (PAGE_BYTES + TOKEN_BYTES) as i32);
         assert_eq!(t.block_offset(5), (PAGE_BYTES + BLOCK_BYTES) as i32);
         assert_eq!(t.block_key_offset(6), (PAGE_KEY_BYTES + 2 * BLOCK_KEY_BYTES) as i32);
+    }
+
+    #[test]
+    fn e4m3_encodings() {
+        let cases = [
+            (0x0000, 0x00), // +0
+            (0x8000, 0x80), // -0
+            (0x3f80, 0x38), // 1
+            (0xc000, 0xc0), // -2
+            (0x3f88, 0x38), // 1.0625: the halfway case rounds to even 1.0
+            (0x3f98, 0x3a), // 1.1875: the halfway case rounds to even 1.25
+            (0x3b00, 0x01), // 2^-9, the least subnormal
+            (0x3a80, 0x00), // 2^-10, halfway to zero
+            (0xba80, 0x80), // -2^-10, preserving the sign of zero
+            (0x3b40, 0x02), // 3 * 2^-10, halfway to an even mantissa
+            (0x43e0, 0x7e), // 448
+            (0xc3e0, 0xfe), // -448
+            (0x43f0, 0x7e), // 480 saturates
+            (0x7f80, 0x7e), // infinity saturates
+            (0x7fc0, 0x7f), // NaN canonicalizes
+        ];
+        for (input, expected) in cases {
+            assert_eq!(fp8_e4m3_bits(input), expected, "BF16 0x{input:04x}");
+        }
     }
 
     #[test]
