@@ -27,6 +27,7 @@ axes![
     Wide = 8192,
     Half = 4096,
     Narrow = 512,
+    IndexPadded = 1024,
     Experts = 256,
     Vocabulary = 248_320,
     Padded = 262_144

@@ -22,6 +22,7 @@ axes![
     RowPass = 32,
     Blocks = 32,
     Block = 4,
+    Qk = 5,
     ChunkPages = 8,
     PageBlocks = 4,
     One = 1
@@ -43,6 +44,8 @@ type PagePayload = m![PageBlocks, Hd];
 pub type QueryRows = HbmTensor<bf16, Chip, m![Rows, Ih, Hd]>;
 /// A chunk's projected raw index keys.
 pub type RawKeyRows = HbmTensor<bf16, Chip, m![Rows, Hd]>;
+/// A chunk's packed index projection: four query heads, then the raw key, on each row.
+pub type ProjectedRows = HbmTensor<bf16, Chip, m![Rows, Qk, Hd]>;
 /// One row's four projected index-query heads.
 pub type QueryRow = HbmTensor<bf16, Chip, m![Ih, Hd]>;
 /// One projected raw index key.
@@ -368,14 +371,14 @@ fn pool4<B: AxisName>(device: &mut Device, raw: &RawBlocks<B>) -> HeadsS<bf16, F
         .commit()
 }
 
-/// Prepares 128 query rows and their 32 complete block keys. `page_offsets` names the slot's eight
-/// pages in the layer's block-key pool; every scattered payload is four adjacent block keys.
+/// Prepares 128 query rows and their 32 complete block keys from packed `[128, 640]` projections.
+/// `page_offsets` names the slot's eight pages in the layer's block-key pool; every scattered
+/// payload is four adjacent block keys.
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
 pub fn index_prep_chunk(
     device: &mut Device,
-    q: &QueryRows,
-    raw_k: &RawKeyRows,
+    projected: &ProjectedRows,
     q_norm: &NormRows<Ih>,
     k_norm: &NormRows<Kh>,
     q_cos: &AngleRows,
@@ -389,11 +392,12 @@ pub fn index_prep_chunk(
     let qw: HeadsS<f32, QuerySlices> = q_norm.to_dm(&mut device.tdma);
     for pass in 0..Rows::SIZE / RowPass::SIZE {
         let first = pass * RowPass::SIZE;
-        let qx: DmTensor<bf16, Chip, Cl, Full<m![Rows = 32, Ih]>, m![Hd]> = q
+        let qx: DmTensor<bf16, Chip, Cl, Full<m![Rows = 32, Qk = 4]>, m![Hd]> = projected
             .view()
-            .tile::<m![Rows], 32, m![Rows = 32 # Rows, Ih, Hd]>(first)
+            .tile::<m![Rows], 32, m![Rows = 32 # Rows, Qk, Hd]>(first)
+            .tile::<m![Qk], 4, m![Rows = 32 # Rows, Qk = 4 # Qk, Hd]>(0)
             .to_dm(&mut device.tdma);
-        // SAFETY: RowPass names the 32 selected rows without changing their order.
+        // SAFETY: the selected four heads retain their order in each selected row.
         let qx: DmTensor<bf16, Chip, Cl, QuerySlices, m![Hd]> = unsafe { qx.reshape() };
         let qc: DmTensor<f32, Chip, Cl, Full<m![Rows = 32, Ih]>, m![Rot]> = q_cos
             .view()
@@ -419,10 +423,25 @@ pub fn index_prep_chunk(
         );
     }
 
-    // SAFETY: 128 raw rows are 32 blocks of four rows in the same order.
-    let raw: HbmTensorView<'_, bf16, Chip, m![Blocks, Block, Hd]> =
-        unsafe { raw_k.view().reshape() };
-    let raw: RawBlocks<Blocks> = raw.to_dm(&mut device.tdma);
+    let raw_rows: DmTensor<bf16, Chip, Cl, Full<m![Rows, Qk = 1]>, m![Hd]> = projected
+        .view()
+        .tile::<m![Qk], 1, m![Rows, Qk = 1 # Qk, Hd]>(Ih::SIZE)
+        .to_dm(&mut device.tdma);
+    let mut raw: RawBlocks<Blocks> = DmTensor::new();
+    for row in 0..Rows::SIZE {
+        let source = raw_rows
+            .view()
+            .tile::<m![Rows], 1, m![Rows = 1 # Rows, Qk = 1, Hd]>(row)
+            .unpad::<m![Rows = 1, Qk = 1, Hd]>();
+        // SAFETY: one selected row is one contiguous 128-value head in its slice.
+        let source: DmTensorView<'_, bf16, Chip, Cl, Full<m![One]>, m![Hd]> =
+            unsafe { source.reshape() };
+        let target = raw
+            .view_mut()
+            .tile::<m![Blocks], 1, m![Blocks = 1 # Blocks, Block, Hd]>(row / Block::SIZE)
+            .tile::<m![Block], 1, m![Blocks = 1, Block = 1 # Block, Hd]>(row % Block::SIZE);
+        source.to_dm_view(&mut device.tdma, target);
+    }
     let pooled = pool4(device, &raw);
     let kw: HeadsS<f32, Full<m![Blocks]>> = k_norm.to_dm(&mut device.tdma);
     let kc: DmTensor<f32, Chip, Cl, Full<m![Blocks]>, m![Rot]> = k_cos.to_dm(&mut device.tdma);
@@ -524,15 +543,14 @@ async fn download<A: M>(
         .collect())
 }
 
-/// One layer's indexer norm weights and one sequence slot's raw-key ring on a device.
-pub struct IndexerPrep {
+/// One attention layer's indexer norm weights on a device.
+pub struct IndexerWeights {
     q_norm: NormRows<Ih>,
     k_norm: NormRows<Kh>,
-    ring: RawKeyRing,
 }
 
-impl IndexerPrep {
-    /// Uploads the checkpoint's two 128-value BF16 norm weight vectors and zeroes the raw-key ring.
+impl IndexerWeights {
+    /// Uploads the checkpoint's two 128-value BF16 norm weight vectors as FP32 `1 + w`.
     pub async fn new(
         device: &mut Device,
         q_norm: Vec<bf16>,
@@ -548,6 +566,64 @@ impl IndexerPrep {
         Ok(Self {
             q_norm: upload(device, q_values).await?,
             k_norm: upload(device, k_values).await?,
+        })
+    }
+
+    /// The four query heads' norm weights.
+    pub fn q_norm(&self) -> &NormRows<Ih> {
+        &self.q_norm
+    }
+
+    /// The key head's norm weights.
+    pub fn k_norm(&self) -> &NormRows<Kh> {
+        &self.k_norm
+    }
+}
+
+/// One sequence slot and layer's raw-key ring and index-query scratch. The query allocation holds a
+/// whole chunk; a row launch uses its first 4 x 128 FP32 values.
+pub struct IndexSlot {
+    pub ring: HbmBuffer,
+    pub query: HbmBuffer,
+}
+
+impl IndexSlot {
+    /// Places a slot's state in `arena`, with the ring initially zeroed by the caller's slot clear.
+    pub fn new(arena: &mut super::qwen4_arena::Arena) -> io::Result<Self> {
+        Ok(Self {
+            ring: arena.take(RawKeyRing::size())?,
+            query: arena.take(QueryChunk::size())?,
+        })
+    }
+
+    /// Allocates standalone state for a diagnostic chunk call.
+    pub async fn alloc(device: &mut Device) -> io::Result<Self> {
+        let ring = upload::<bf16, m![Block, Hd]>(
+            device,
+            vec![bf16::from_bits(0); Block::SIZE * Hd::SIZE],
+        )
+        .await?
+        .into_buffer();
+        let query = HbmBuffer::alloc(device, QueryChunk::size()).map_err(io::Error::other)?;
+        Ok(Self { ring, query })
+    }
+}
+
+/// One layer's indexer norm weights and one sequence slot's raw-key ring on a device.
+pub struct IndexerPrep {
+    weights: IndexerWeights,
+    ring: RawKeyRing,
+}
+
+impl IndexerPrep {
+    /// Uploads the checkpoint's two 128-value BF16 norm weight vectors and zeroes the raw-key ring.
+    pub async fn new(
+        device: &mut Device,
+        q_norm: Vec<bf16>,
+        k_norm: Vec<bf16>,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            weights: IndexerWeights::new(device, q_norm, k_norm).await?,
             ring: upload(device, vec![bf16::from_bits(0); Block::SIZE * Hd::SIZE]).await?,
         })
     }
@@ -569,8 +645,17 @@ impl IndexerPrep {
     ) -> io::Result<Vec<f32>> {
         let (q_cos, k_cos) = chunk_angles(&cos)?;
         let (q_sin, k_sin) = chunk_angles(&sin)?;
-        let q = upload(device, q).await?;
-        let raw_k = upload(device, raw_k).await?;
+        check_len("q", q.len(), Rows::SIZE * Ih::SIZE * Hd::SIZE)?;
+        check_len("raw_k", raw_k.len(), Rows::SIZE * Hd::SIZE)?;
+        let mut projected = Vec::with_capacity(Rows::SIZE * Qk::SIZE * Hd::SIZE);
+        for (q, raw_k) in q
+            .chunks_exact(Ih::SIZE * Hd::SIZE)
+            .zip(raw_k.chunks_exact(Hd::SIZE))
+        {
+            projected.extend_from_slice(q);
+            projected.extend_from_slice(raw_k);
+        }
+        let projected = upload(device, projected).await?;
         let q_cos = upload(device, q_cos).await?;
         let q_sin = upload(device, q_sin).await?;
         let k_cos = upload(device, k_cos).await?;
@@ -581,10 +666,9 @@ impl IndexerPrep {
             index_prep_chunk,
             (
                 &mut *device,
-                &q,
-                &raw_k,
-                &self.q_norm,
-                &self.k_norm,
+                &projected,
+                &self.weights.q_norm,
+                &self.weights.k_norm,
                 &q_cos,
                 &q_sin,
                 &k_cos,
@@ -631,8 +715,8 @@ impl IndexerPrep {
                 &mut *device,
                 &q,
                 &raw_k,
-                &self.q_norm,
-                &self.k_norm,
+                &self.weights.q_norm,
+                &self.weights.k_norm,
                 &q_cos,
                 &q_sin,
                 &k_cos,

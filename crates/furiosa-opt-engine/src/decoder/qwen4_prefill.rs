@@ -11,7 +11,9 @@ use super::qwen4_arena::tensor;
 use super::qwen4_gdn::{GdnSequence, GdnWeights, OutputChunkT, Vc, Vr};
 use super::qwen4_hc::{Gates, Norm, Rank, Streams};
 use super::qwen4_kvcommit::KvPool;
-use super::qwen4_project::{Dense, EXPERT_STRIDE, Experts, Half, Hidden, Narrow, Row, Wide};
+use super::qwen4_project::{
+    Dense, EXPERT_STRIDE, Experts, Half, Hidden, IndexPadded, Narrow, Row, Wide,
+};
 use super::qwen4_route::Picks;
 use super::qwen4_rows8::{Row8, expert8_body};
 use furiosa_opt_models::Op;
@@ -1767,9 +1769,11 @@ pub fn attn_front_rows(
         &Dense<Hidden, Narrow>,
         &Dense<Hidden, Narrow>,
     ),
+    windex: &Dense<Hidden, IndexPadded>,
     input: &StreamRows,
     gates: &mut Rows<Gates>,
     (q, k, v): (&mut Rows<Wide>, &mut Rows<Narrow>, &mut Rows<Narrow>),
+    index: &mut Rows<IndexPadded>,
 ) {
     let (down, up, inject) = mixer;
     let normed = hc_norm_rows(device, offsets, input);
@@ -1784,6 +1788,10 @@ pub fn attn_front_rows(
     let kv = project_pair(device, (wk, wv), &mixed_panel);
     store_panel_rows(device, &panel_first(&kv), k.view_mut());
     store_panel_rows(device, &panel_second(&kv), v.view_mut());
+    let projected = project(device, windex, &mixed);
+    projected
+        .view()
+        .to_hbm_view(&mut device.tdma, index.view_mut());
 }
 
 /// The original HBM-round-tripping front, retained for `QWEN4_FRONTS_CHECK`.
@@ -2025,11 +2033,154 @@ pub struct AttnParts<'a> {
         &'a Dense<Hidden, Narrow>,
         &'a Dense<Hidden, Narrow>,
     ),
+    pub index: &'a Dense<Hidden, IndexPadded>,
+    pub index_norms: &'a super::qwen4_indexer::IndexerWeights,
     pub q_norm: &'a super::qwen4_rope::NormRows<super::qwen4_rope::Qh>,
     pub k_norm: &'a super::qwen4_rope::NormRows<super::qwen4_rope::Kh>,
     /// The rotary frequencies (32).
     pub rotary: &'a [f32],
     pub out: &'a Dense<Half, Hidden>,
+}
+
+/// Query, block-start and per-row block-start angles for one chunk, all FP32 holding BF16 values.
+fn index_angles(start: usize, rotary: &[f32]) -> [Vec<f32>; 6] {
+    let at = |position: usize| {
+        (0..32)
+            .map(|i| {
+                let angle = position as f32 * rotary[i];
+                (round(angle.cos()), round(angle.sin()))
+            })
+            .collect::<(Vec<_>, Vec<_>)>()
+    };
+    let (mut q_cos, mut q_sin) = (Vec::new(), Vec::new());
+    let (mut row_k_cos, mut row_k_sin) = (Vec::new(), Vec::new());
+    for row in 0..128 {
+        let (cos, sin) = at(start + row);
+        for _ in 0..4 {
+            q_cos.extend_from_slice(&cos);
+            q_sin.extend_from_slice(&sin);
+        }
+        let (cos, sin) = at((start + row) / 4 * 4);
+        row_k_cos.extend_from_slice(&cos);
+        row_k_sin.extend_from_slice(&sin);
+    }
+    let (mut k_cos, mut k_sin) = (Vec::new(), Vec::new());
+    for block in 0..32 {
+        let (cos, sin) = at(start + block * 4);
+        k_cos.extend_from_slice(&cos);
+        k_sin.extend_from_slice(&sin);
+    }
+    [q_cos, q_sin, k_cos, k_sin, row_k_cos, row_k_sin]
+}
+
+/// Submits QSA prep after the chunk front. Whole-block chunks do not touch the ring: their end is
+/// four-aligned, so the next row starts a fresh ring slot and overwrites all four rows before a key
+/// completes. An unaligned chunk instead runs row prep and retains its partial block in the ring.
+async fn submit_index_chunk(
+    device: &mut Device,
+    parts: &AttnParts<'_>,
+    pool: &KvPool,
+    slot: usize,
+    layer: usize,
+    start: usize,
+    state: &mut super::qwen4_indexer::IndexSlot,
+    projected: &super::qwen4_indexer::ProjectedRows,
+    work: &mut Vec<super::qwen4_arena::Pending>,
+) -> io::Result<()> {
+    use super::qwen4_indexer as ix;
+    let [q_cos, q_sin, k_cos, k_sin, row_k_cos, row_k_sin] = index_angles(start, parts.rotary);
+    let q_cos: ix::AngleRows = upload_f32(device, q_cos).await?;
+    let q_sin: ix::AngleRows = upload_f32(device, q_sin).await?;
+    let mut block_key_pool = pool.block_key_pool(layer)?.alias(..).map_err(other)?;
+    let mut query: ix::QueryChunk = tensor(&state.query)?;
+    if start % 4 == 0 {
+        let k_cos: ix::BlockAngles = upload_f32(device, k_cos).await?;
+        let k_sin: ix::BlockAngles = upload_f32(device, k_sin).await?;
+        let offsets: ix::PageOffsets =
+            upload_i32(device, pool.block_key_chunk_offsets(slot, start)?).await?;
+        work.push(super::qwen4_arena::pending(
+            launch(
+                ix::index_prep_chunk,
+                (
+                    &mut *device,
+                    projected,
+                    parts.index_norms.q_norm(),
+                    parts.index_norms.k_norm(),
+                    &q_cos,
+                    &q_sin,
+                    &k_cos,
+                    &k_sin,
+                    &offsets,
+                    &mut query,
+                    &mut block_key_pool,
+                ),
+            )
+            .submit(),
+        ));
+        return Ok(());
+    }
+
+    let q_cos = q_cos.into_buffer();
+    let q_sin = q_sin.into_buffer();
+    use ix::Rot;
+    type RowAngles = HbmTensor<f32, m![1], m![Chunk, Rot]>;
+    let row_k_cos: RowAngles = upload_f32(device, row_k_cos).await?;
+    let row_k_sin: RowAngles = upload_f32(device, row_k_sin).await?;
+    let (row_k_cos, row_k_sin) = (row_k_cos.into_buffer(), row_k_sin.into_buffer());
+    let positions: Vec<i32> = (0..128).map(|row| ((start + row) % 4) as i32).collect();
+    let offsets: Vec<i32> = (0..128)
+        .map(|row| {
+            let position = start + row;
+            if position % 4 == 3 {
+                pool.table(slot).map(|table| table.block_key_offset(position / 4))
+            } else {
+                Ok(pool.block_key_sink_offset())
+            }
+        })
+        .collect::<io::Result<_>>()?;
+    let ring_slots = upload_i32::<m![Chunk]>(device, positions).await?.into_buffer();
+    let key_offsets = upload_i32::<m![Chunk]>(device, offsets).await?.into_buffer();
+    // SAFETY: the row launches hold read-only aliases of the live projection allocation.
+    let projected: ix::ProjectedRows = unsafe { projected.view().alias() };
+    let projected = projected.into_buffer();
+    for row in 0..128 {
+        let at = |buffer: &HbmBuffer, at: usize, bytes: usize| {
+            buffer.alias(at..at + bytes).map_err(other)
+        };
+        let q: ix::QueryRow = tensor(&at(&projected, row * 1280, 1024)?)?;
+        let raw_k: ix::RawKeyRow = tensor(&at(&projected, row * 1280 + 1024, 256)?)?;
+        let q_cos: ix::Angles<ix::Ih> = tensor(&at(&q_cos, row * 512, 512)?)?;
+        let q_sin: ix::Angles<ix::Ih> = tensor(&at(&q_sin, row * 512, 512)?)?;
+        let k_cos: ix::Angles<ix::Kh> = tensor(&at(&row_k_cos, row * 128, 128)?)?;
+        let k_sin: ix::Angles<ix::Kh> = tensor(&at(&row_k_sin, row * 128, 128)?)?;
+        let ring_slot: ix::RingSlot = tensor(&at(&ring_slots, row * 4, 4)?)?;
+        let key_offset: ix::BlockKeyOffset = tensor(&at(&key_offsets, row * 4, 4)?)?;
+        let mut ring: ix::RawKeyRing = tensor(&state.ring)?;
+        let mut query: ix::IndexQuery = tensor(&at(&state.query, row * 2048, 2048)?)?;
+        work.push(super::qwen4_arena::pending(
+            launch(
+                ix::index_prep_row,
+                (
+                    &mut *device,
+                    &q,
+                    &raw_k,
+                    parts.index_norms.q_norm(),
+                    parts.index_norms.k_norm(),
+                    &q_cos,
+                    &q_sin,
+                    &k_cos,
+                    &k_sin,
+                    &ring_slot,
+                    &mut ring,
+                    &key_offset,
+                    &mut query,
+                    &mut block_key_pool,
+                ),
+            )
+            .submit(),
+        ));
+    }
+    Ok(())
 }
 
 /// An attention layer's mixer half over a chunk of 128 rows at positions `start..start + 128`:
@@ -2048,8 +2199,19 @@ pub async fn attn_half_rows(
 ) -> io::Result<Vec<bf16>> {
     let offsets = row_offsets(device, parts.offset).await?;
     let mut input: StreamRows = upload::<m![Lines, Hidden]>(device, h).await?;
+    let mut index_state = super::qwen4_indexer::IndexSlot::alloc(device).await?;
     attn_half(
-        device, parts, pool, slot, index, start, &offsets, &mut input, None, None,
+        device,
+        parts,
+        pool,
+        slot,
+        index,
+        start,
+        &mut index_state,
+        &offsets,
+        &mut input,
+        None,
+        None,
     )
     .await?;
     fetch(device, input).await
@@ -2064,6 +2226,7 @@ pub async fn attn_half(
     slot: usize,
     index: usize,
     start: usize,
+    index_state: &mut super::qwen4_indexer::IndexSlot,
     offsets: &Rows<Wide>,
     input: &mut StreamRows,
     consts: Option<&AttnConsts>,
@@ -2100,6 +2263,8 @@ pub async fn attn_half(
         buffer(device, 128 * 4096 * 2)?,
         buffer(device, 128 * 4096 * 2)?,
     );
+    let index_b = buffer(device, 128 * IndexPadded::SIZE * 2)?;
+    let mut index_projected: Rows<IndexPadded> = tensor(&index_b)?;
     let per_row = std::env::var_os("QWEN4_ATTN_PER_ROW").is_some();
     let local_consts;
     let consts = match consts {
@@ -2186,9 +2351,11 @@ pub async fn attn_half(
             offsets,
             parts.mixer,
             parts.inputs,
+            parts.index,
             &*input,
             &mut gates,
             (&mut q, &mut k, &mut v),
+            &mut index_projected,
         ),
     );
     if defer.is_some() {
@@ -2224,6 +2391,21 @@ pub async fn attn_half(
     let t = std::time::Instant::now();
     let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
     let al = |b: &HbmBuffer, at: usize, bytes: usize| b.alias(at..at + bytes).map_err(other);
+    // SAFETY: 640 BF16 outputs a row are five adjacent 128-value heads in the same allocation.
+    let packed_index: super::qwen4_indexer::ProjectedRows =
+        unsafe { index_projected.view().alias() };
+    submit_index_chunk(
+        device,
+        parts,
+        pool,
+        slot,
+        index,
+        start,
+        index_state,
+        &packed_index,
+        &mut work,
+    )
+    .await?;
     let queries_b = buffer(device, 128 * 16384)?;
     let full_chunk = start <= POSITIONS - 128;
     let batched = !per_row && full_chunk && std::env::var_os("QWEN4_PROLOGUE_PER_ROW").is_none();

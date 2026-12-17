@@ -20,6 +20,7 @@ use super::qwen4_hc::Gates;
 use super::qwen4_hc::Streams as HcStreams;
 use super::qwen4_hc::{HcScratch, HyperConnections};
 use super::qwen4_head8;
+use super::qwen4_indexer::{self, IndexSlot, IndexerWeights};
 use super::qwen4_kvattn_decode;
 use super::qwen4_kvcommit::KvPool;
 use super::qwen4_kvpool;
@@ -27,7 +28,7 @@ use super::qwen4_moe::cache;
 use super::qwen4_prefill::Lines as PfLines;
 use super::qwen4_profile as profile;
 use super::qwen4_project::{self, Projections};
-use super::qwen4_project::{Half, Hidden, Row, Wide};
+use super::qwen4_project::{Half, Hidden, IndexPadded, Row, Wide};
 use super::qwen4_rope;
 use super::qwen4_route;
 use super::qwen4_tail::{self, Rows16};
@@ -216,6 +217,9 @@ struct AttentionHost {
     /// `1 + w` of each norm tiled over its heads, on the chip.
     q_rows: qwen4_rope::NormRows<qwen4_rope::Qh>,
     k_rows: qwen4_rope::NormRows<qwen4_rope::Kh>,
+    index: IndexerWeights,
+    /// `index_qk_proj`, zero-padded from 640 to 1,024 outputs for the projection kernels.
+    index_weight: qwen4_project::Dense<Hidden, IndexPadded>,
 }
 
 /// The n-gram embedding's table, shared with the thread that builds a batch's rows.
@@ -311,6 +315,8 @@ struct Slot {
     used: u64,
     position: usize,
     deltas: Vec<GdnSequence>,
+    /// QSA state in attention-layer order (checkpoint layers 3, 7, .., 39).
+    index: Vec<IndexSlot>,
     /// The last two tokens, oldest first.
     context: [i64; 2],
     /// The PLE convolution's input rows at t-3, t-6, t-9 and those between: the last 9, oldest first.
@@ -417,6 +423,10 @@ struct Scratch {
     shared_gate: HbmBuffer,
     /// The position's rotary angles: query cos, sin ([16, 32] FP32 each), key cos, sin ([2, 32]).
     angles: HbmBuffer,
+    /// The QSA index projection ([640] BF16), its query/key angles, ring slot and pool offset.
+    index_projected: HbmBuffer,
+    index_angles: HbmBuffer,
+    index_control: HbmBuffer,
 }
 
 impl Scratch {
@@ -449,6 +459,9 @@ impl Scratch {
             pick_weights: arena.take(256)?,
             shared_gate: arena.take(8)?,
             angles: arena.take(2 * (16 + 2) * 32 * 4)?,
+            index_projected: arena.take(IndexPadded::SIZE * 2)?,
+            index_angles: arena.take(2 * (4 + 1) * 32 * 4)?,
+            index_control: arena.take(2 * 4)?,
         })
     }
 }
@@ -540,6 +553,28 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
                 };
                 let q_rows = block_on(put(device, tiled(&q_norm, 16))).map_err(fail)?;
                 let k_rows = block_on(put(device, tiled(&k_norm, 2))).map_err(fail)?;
+                let index_q = floats(
+                    checkpoint,
+                    &format!("{at}.self_attn.indexer.q_layernorm.weight"),
+                )?;
+                let index_k = floats(
+                    checkpoint,
+                    &format!("{at}.self_attn.indexer.k_layernorm.weight"),
+                )?;
+                let index = block_on(IndexerWeights::new(device, raw(index_q), raw(index_k)))
+                    .map_err(fail)?;
+                let index_name = format!("{at}.self_attn.indexer.index_qk_proj.weight");
+                let held = hold(checkpoint, &index_name)?;
+                if held.shape != [640, HIDDEN] || held.dtype != Dtype::BF16 {
+                    return Err(invalid(&index_name, "expected [640, 2048] BF16"));
+                }
+                let mut index_weight: Vec<bf16> = held
+                    .bytes()
+                    .chunks_exact(2)
+                    .map(|b| bf16::from_bits(u16::from_le_bytes([b[0], b[1]])))
+                    .collect();
+                index_weight.resize(IndexPadded::SIZE * HIDDEN, bf16::from_bits(0));
+                let index_weight = block_on(put(device, index_weight)).map_err(fail)?;
                 attentions.insert(
                     layer,
                     AttentionHost {
@@ -547,6 +582,8 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
                         k_norm,
                         q_rows,
                         k_rows,
+                        index,
+                        index_weight,
                     },
                 );
                 continue;
@@ -690,17 +727,25 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
         let mut slots = Vec::with_capacity(SLOTS);
         for _ in 0..SLOTS {
             // One allocation a slot: thousands of small ones would slow every later allocation.
-            let bytes = deltas.len() * GdnSequence::BYTES.next_multiple_of(512);
+            let index_bytes = qwen4_indexer::RawKeyRing::size().next_multiple_of(512)
+                + qwen4_indexer::QueryChunk::size().next_multiple_of(512);
+            let bytes = deltas.len() * GdnSequence::BYTES.next_multiple_of(512)
+                + attentions.len() * index_bytes;
             let mut arena = qwen4_arena::Arena::new(device, bytes).map_err(fail)?;
             let mut sequences = Vec::new();
             for _ in 0..deltas.len() {
                 sequences.push(block_on(GdnSequence::new_in(device, &mut arena)).map_err(fail)?);
             }
+            let index = (0..attentions.len())
+                .map(|_| IndexSlot::new(&mut arena))
+                .collect::<io::Result<Vec<_>>>()
+                .map_err(fail)?;
             slots.push(Slot {
                 key: None,
                 used: 0,
                 position: 0,
                 deltas: sequences,
+                index,
                 context: [EOS; 2],
                 conv: vec![vec![0.0; WIDE]; (CONV_TAPS - 1) * NGRAM],
             });
@@ -1017,6 +1062,15 @@ impl Qwen4 {
                 .map_err(other)?;
             }
             sequence.seen = 0;
+        }
+        use qwen4_indexer::{Block, Hd};
+        for index in &slot.index {
+            let mut ring: qwen4_indexer::RawKeyRing = qwen4_arena::tensor(&index.ring)?;
+            (HostTensor::<bf16, m![Block, Hd]>::from_vec(vec![bf16::from_bits(0); 4 * 128])
+                .to_hbm::<m![1], m![Block, Hd]>(&mut device.pdma))
+            .output(&mut ring)
+            .await
+            .map_err(other)?;
         }
         slot.position = 0;
         slot.context = [EOS; 2];
@@ -1387,10 +1441,42 @@ impl Qwen4 {
         for (table, heads) in [(&cos, 16), (&sin, 16), (&cos, 2), (&sin, 2)] {
             angles.extend(floats(&mut (0..heads).flat_map(|_| table.iter().copied())));
         }
+        let block_position = position / qwen4_kvpool::QSA_BLOCK * qwen4_kvpool::QSA_BLOCK;
+        let (block_cos, block_sin): (Vec<f32>, Vec<f32>) = (0..32)
+            .map(|i| {
+                let angle = block_position as f32 * self.rotary[i];
+                (r(angle.cos()), r(angle.sin()))
+            })
+            .unzip();
+        let mut index_angles = Vec::with_capacity(2 * 5 * 32 * 4);
+        for (table, heads) in [
+            (&cos, 4),
+            (&sin, 4),
+            (&block_cos, 1),
+            (&block_sin, 1),
+        ] {
+            index_angles.extend(floats(&mut (0..heads).flat_map(|_| table.iter().copied())));
+        }
+        let block_key_offset = if position % qwen4_kvpool::QSA_BLOCK == qwen4_kvpool::QSA_BLOCK - 1 {
+            pool.table(slot)?.block_key_offset(position / qwen4_kvpool::QSA_BLOCK)
+        } else {
+            pool.block_key_sink_offset()
+        };
+        let control = [
+            (position % qwen4_kvpool::QSA_BLOCK) as i32,
+            block_key_offset,
+        ]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect::<Vec<_>>();
         let (mut table_place, mut bias_place, mut angle_place) = (
             s.decode_table.alias(..).map_err(other)?,
             s.decode_bias.alias(..).map_err(other)?,
             s.angles.alias(..).map_err(other)?,
+        );
+        let (mut index_angle_place, mut control_place) = (
+            s.index_angles.alias(..).map_err(other)?,
+            s.index_control.alias(..).map_err(other)?,
         );
         let pairs = vec![
             (
@@ -1402,8 +1488,88 @@ impl Qwen4 {
                 angles.as_slice(),
                 angle_place.slice_mut(0, ..).map_err(other)?,
             ),
+            (
+                index_angles.as_slice(),
+                index_angle_place.slice_mut(0, ..).map_err(other)?,
+            ),
+            (
+                control.as_slice(),
+                control_place.slice_mut(0, ..).map_err(other)?,
+            ),
         ];
         device.pdma.to_hbm(pairs).await.map_err(other)
+    }
+
+    /// Projects the attention input into the QSA indexer's four queries and raw key, then prepares
+    /// them in the same ordered work list. The query scratch is per slot and attention layer.
+    async fn index_row(
+        &self,
+        device: &mut Device,
+        pool: &KvPool,
+        slot: &mut Slot,
+        layer: usize,
+        work: &mut Vec<qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        use qwen4_arena::{pending, tensor};
+        let s = &self.scratch;
+        let x: Row<Hidden> = tensor(&s.hc.x)?;
+        let mut projected: Row<IndexPadded> = tensor(&s.index_projected)?;
+        work.push(pending(
+            launch(
+                qwen4_project::dense,
+                (
+                    &mut *device,
+                    &self.attentions[&layer].index_weight,
+                    &x,
+                ),
+            )
+            .output(&mut projected)
+            .submit(),
+        ));
+        let at = |buffer: &HbmBuffer, range: std::ops::Range<usize>| {
+            buffer.alias(range).map_err(other)
+        };
+        let q: qwen4_indexer::QueryRow = tensor(&at(&s.index_projected, 0..1024)?)?;
+        let raw_k: qwen4_indexer::RawKeyRow = tensor(&at(&s.index_projected, 1024..1280)?)?;
+        let q_cos: qwen4_indexer::Angles<qwen4_indexer::Ih> =
+            tensor(&at(&s.index_angles, 0..512)?)?;
+        let q_sin: qwen4_indexer::Angles<qwen4_indexer::Ih> =
+            tensor(&at(&s.index_angles, 512..1024)?)?;
+        let k_cos: qwen4_indexer::Angles<qwen4_indexer::Kh> =
+            tensor(&at(&s.index_angles, 1024..1152)?)?;
+        let k_sin: qwen4_indexer::Angles<qwen4_indexer::Kh> =
+            tensor(&at(&s.index_angles, 1152..1280)?)?;
+        let ring_slot: qwen4_indexer::RingSlot = tensor(&at(&s.index_control, 0..4)?)?;
+        let block_key_offset: qwen4_indexer::BlockKeyOffset =
+            tensor(&at(&s.index_control, 4..8)?)?;
+        let state = &slot.index[layer / 4];
+        let mut ring: qwen4_indexer::RawKeyRing = tensor(&state.ring)?;
+        let mut query: qwen4_indexer::IndexQuery = tensor(&at(&state.query, 0..4 * 128 * 4)?)?;
+        let mut block_key_pool = pool.block_key_pool(layer / 4)?.alias(..).map_err(other)?;
+        let weights = &self.attentions[&layer].index;
+        work.push(pending(
+            launch(
+                qwen4_indexer::index_prep_row,
+                (
+                    &mut *device,
+                    &q,
+                    &raw_k,
+                    weights.q_norm(),
+                    weights.k_norm(),
+                    &q_cos,
+                    &q_sin,
+                    &k_cos,
+                    &k_sin,
+                    &ring_slot,
+                    &mut ring,
+                    &block_key_offset,
+                    &mut query,
+                    &mut block_key_pool,
+                ),
+            )
+            .submit(),
+        ));
+        Ok(())
     }
 
     /// Attention layer `layer` on the chip after its projections: the prologue writes staging,
@@ -1638,6 +1804,7 @@ impl Qwen4 {
                     )
                 )
             }));
+            self.index_row(device, pool, slot, layer, work).await?;
             self.attention_device(device, pool, slot_index, slot, layer, false, work)
                 .await?;
             let attended: qwen4_tail::QHeadRows = tensor(&s.attended)?;
@@ -1834,6 +2001,8 @@ impl Qwen4 {
                         p.narrow(&format!("{a}.k_proj"))?,
                         p.narrow(&format!("{a}.v_proj"))?,
                     ),
+                    index: &host.index_weight,
+                    index_norms: &host.index,
                     q_norm: &host.q_rows,
                     k_norm: &host.k_rows,
                     rotary: &self.rotary,
@@ -1846,6 +2015,7 @@ impl Qwen4 {
                     slot_index,
                     layer / 4,
                     start,
+                    &mut slot.index[layer / 4],
                     &offsets,
                     &mut rows,
                     Some(&consts),
@@ -2306,6 +2476,8 @@ impl Qwen4 {
                             p.narrow(&format!("{a}.k_proj"))?,
                             p.narrow(&format!("{a}.v_proj"))?,
                         ),
+                        index: &host.index_weight,
+                        index_norms: &host.index,
                         q_norm: &host.q_rows,
                         k_norm: &host.k_rows,
                         rotary: &self.rotary,
@@ -2318,6 +2490,7 @@ impl Qwen4 {
                         slot_index,
                         layer / 4,
                         start + c * 128,
+                        &mut slot.index[layer / 4],
                         &offsets,
                         rows,
                         Some(&consts),
@@ -2527,6 +2700,8 @@ impl Qwen4 {
                     p.narrow(&format!("{a}.k_proj"))?,
                     p.narrow(&format!("{a}.v_proj"))?,
                 ),
+                index: &host.index_weight,
+                index_norms: &host.index,
                 q_norm: &host.q_rows,
                 k_norm: &host.k_rows,
                 rotary: &self.rotary,
@@ -2721,6 +2896,7 @@ impl Qwen4 {
                                 &mut work,
                             )?;
                         }
+                        self.index_row(device, pool, slot, layer, &mut work).await?;
                         if device_attn {
                             self.attention_device(
                                 device, pool, slot_index, slot, layer, true, &mut work,

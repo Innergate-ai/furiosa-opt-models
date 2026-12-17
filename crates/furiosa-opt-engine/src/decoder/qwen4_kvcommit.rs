@@ -5,8 +5,8 @@
 
 use super::qwen4_attn::{Cache, CacheChunk, ChunkRows, D, Kv, Row};
 use super::qwen4_kvpool::{
-    ATTN_LAYERS, PAGE_BYTES, PAGE_KEY_BYTES, PAGE_TOKENS, PagePool, PageTable, TOKEN_BYTES,
-    fp8_e4m3_bits,
+    ATTN_LAYERS, PAGE_BYTES, PAGE_BLOCKS, PAGE_KEY_BYTES, PAGE_TOKENS, PagePool, PageTable,
+    QSA_BLOCK, TOKEN_BYTES, fp8_e4m3_bits,
 };
 use furiosa_opt_models::Op;
 use furiosa_opt_models::ops::pointwise::cast::Convert;
@@ -196,6 +196,7 @@ pub struct KvPool {
     pages: PagePool,
     tables: Vec<PageTable>,
     sink_offset: i32,
+    block_key_sink_offset: i32,
 }
 
 impl KvPool {
@@ -240,6 +241,7 @@ impl KvPool {
             pages: pool,
             tables: vec![PageTable::default(); slots],
             sink_offset,
+            block_key_sink_offset: ((pages - 1) * PAGE_KEY_BYTES) as i32,
         })
     }
 
@@ -291,6 +293,26 @@ impl KvPool {
         self.block_keys
             .get(layer)
             .ok_or_else(|| invalid("layer out of range"))
+    }
+
+    /// The block-key pool's sink byte offset, shared by every layer.
+    pub fn block_key_sink_offset(&self) -> i32 {
+        self.block_key_sink_offset
+    }
+
+    /// The eight block-key page offsets of a 128-row chunk at 16-row-aligned `start`.
+    pub fn block_key_chunk_offsets(&self, slot: usize, start: usize) -> io::Result<Vec<i32>> {
+        let table = self.table(slot)?;
+        if start % PAGE_TOKENS != 0
+            || start
+                .checked_add(128)
+                .is_none_or(|end| end > table.capacity())
+        {
+            return Err(invalid("block-key chunk start out of range"));
+        }
+        Ok((0..8)
+            .map(|page| table.block_key_offset(start / QSA_BLOCK + page * PAGE_BLOCKS))
+            .collect())
     }
 
     /// A slot's page table.
