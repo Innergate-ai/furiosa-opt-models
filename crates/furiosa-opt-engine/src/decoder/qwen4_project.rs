@@ -48,6 +48,16 @@ pub fn dense<I: AxisName, O: AxisName>(
     Affine::new(weight, ()).forward(device, input)
 }
 
+/// The QSA index projection, zero-padded from 640 to 1,024 outputs.
+#[device(chip = 1)]
+pub fn index(
+    device: &mut Device,
+    weight: &Dense<Hidden, IndexPadded>,
+    input: &Row<Hidden>,
+) -> Row<IndexPadded> {
+    Affine::new(weight, ()).forward(device, input)
+}
+
 /// The block-FP8 `weight` times `input`, one row.
 #[device(chip = 1)]
 pub fn block_fp8<I: AxisName, O: AxisName>(

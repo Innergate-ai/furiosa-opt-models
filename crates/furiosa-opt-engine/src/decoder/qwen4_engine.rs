@@ -1518,7 +1518,7 @@ impl Qwen4 {
         let mut projected: Row<IndexPadded> = tensor(&s.index_projected)?;
         work.push(pending(
             launch(
-                qwen4_project::dense,
+                qwen4_project::index,
                 (
                     &mut *device,
                     &self.attentions[&layer].index_weight,
@@ -1956,7 +1956,7 @@ impl Qwen4 {
         }
         pool.reserve(slot_index, slot.position + 128)?;
         let start = slot.position;
-        let consts = pf::AttnConsts::with_biases(device, pool, slot_index, start, 1).await?;
+        let consts = pf::AttnConsts::with_biases(device, pool, slot_index, start, 1, &self.rotary).await?;
         let mut h: Vec<bf16> = Vec::with_capacity(128 * STREAMS * HIDDEN);
         for &token in tokens {
             let embedding = to_bf16(&bf16_row(&self.embed, token as usize, HIDDEN));
@@ -2156,7 +2156,7 @@ impl Qwen4 {
         });
 
         let mut consts =
-            pf::AttnConsts::with_biases(device, pool, slot_index, start, chunks).await?;
+            pf::AttnConsts::with_biases(device, pool, slot_index, start, chunks, &self.rotary).await?;
         if std::env::var_os("QWEN4_ANGLES_PER_LAYER").is_none() {
             consts.add_angles(device, &self.rotary).await?;
         }

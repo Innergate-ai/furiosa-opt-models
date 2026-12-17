@@ -1908,6 +1908,8 @@ pub struct AttnConsts {
     biases: Vec<(usize, super::qwen4_chunk_attn::ChunkBias)>,
     /// Rotary tables (q cos, q sin, k cos, k sin) by chunk start, the same for every attention layer.
     angles: Vec<(usize, [HbmBuffer; 4])>,
+    /// Indexer query, block-start and per-row block-start tables by chunk start.
+    index: Vec<(usize, [HbmBuffer; 6])>,
     /// Reused key and value windows gathered from the pool.
     window: (HbmBuffer, HbmBuffer),
     /// Per-row pooled decode tables and biases by chunk start, for `QWEN4_ATTN_PER_ROW`.
@@ -1969,6 +1971,7 @@ impl AttnConsts {
             zeros_d: upload_f32(device, vec![0f32; 256]).await?,
             biases: Vec::new(),
             angles: Vec::new(),
+            index: Vec::new(),
             window,
             decode: Vec::new(),
         })
@@ -2006,6 +2009,44 @@ impl AttnConsts {
         Ok(())
     }
 
+    /// Uploads every chunk's indexer angle tables once, for all attention layers to share.
+    async fn add_index_angles(&mut self, device: &mut Device, rotary: &[f32]) -> io::Result<()> {
+        let starts: Vec<usize> = self.biases.iter().map(|(at, _)| *at).collect();
+        let tables: Vec<[Vec<f32>; 6]> = starts
+            .iter()
+            .map(|&at| index_angles(at, rotary))
+            .collect();
+        let mut bufs: Vec<[HbmBuffer; 6]> = Vec::with_capacity(starts.len());
+        for table in &tables {
+            let mut buffers = Vec::with_capacity(6);
+            for values in table {
+                buffers.push(buffer(device, values.len() * 4)?);
+            }
+            bufs.push(buffers.try_into().expect("six indexer angle tables"));
+        }
+        {
+            let bytes: Vec<Vec<u8>> = tables
+                .iter()
+                .flat_map(|table| table.iter())
+                .map(|values| values.iter().flat_map(|v| v.to_le_bytes()).collect())
+                .collect();
+            let mut slices = Vec::new();
+            for buffers in &bufs {
+                for buffer in buffers {
+                    slices.push(buffer.alias(..).map_err(other)?);
+                }
+            }
+            let pairs = bytes
+                .iter()
+                .zip(slices.iter_mut())
+                .map(|(bytes, slice)| Ok((bytes.as_slice(), slice.slice_mut(0, ..).map_err(other)?)))
+                .collect::<io::Result<Vec<_>>>()?;
+            device.pdma.to_hbm(pairs).await.map_err(other)?;
+        }
+        self.index = starts.into_iter().zip(bufs).collect();
+        Ok(())
+    }
+
     /// Also the biases and per-row decode operands of `chunks` chunks from `start`.
     pub async fn with_biases(
         device: &mut Device,
@@ -2013,6 +2054,7 @@ impl AttnConsts {
         slot: usize,
         start: usize,
         chunks: usize,
+        rotary: &[f32],
     ) -> io::Result<Self> {
         let mut c = Self::new(device).await?;
         for i in 0..chunks {
@@ -2022,6 +2064,7 @@ impl AttnConsts {
         if std::env::var_os("QWEN4_ATTN_PER_ROW").is_some() {
             c.add_decode(device, pool, slot, start, chunks).await?;
         }
+        c.add_index_angles(device, rotary).await?;
         Ok(c)
     }
 
@@ -2145,25 +2188,38 @@ async fn submit_index_chunk(
     start: usize,
     state: &mut super::qwen4_indexer::IndexSlot,
     projected: &super::qwen4_indexer::ProjectedRows,
+    angles: &[HbmBuffer; 6],
     work: &mut Vec<super::qwen4_arena::Pending>,
 ) -> io::Result<()> {
     use super::qwen4_indexer as ix;
-    let [q_cos, q_sin, k_cos, k_sin, row_k_cos, row_k_sin] = index_angles(start, parts.rotary);
-    let q_cos: ix::AngleRows = upload_f32(device, q_cos).await?;
-    let q_sin: ix::AngleRows = upload_f32(device, q_sin).await?;
+    let q_cos: ix::AngleRows = tensor(&angles[0])?;
+    let q_sin: ix::AngleRows = tensor(&angles[1])?;
     let mut block_key_pool = pool.block_key_pool(layer)?.alias(..).map_err(other)?;
     let mut query: ix::QueryChunk = tensor(&state.query)?;
     if start % super::qwen4_kvpool::PAGE_TOKENS == 0 {
-        let k_cos: ix::BlockAngles = upload_f32(device, k_cos).await?;
-        let k_sin: ix::BlockAngles = upload_f32(device, k_sin).await?;
+        let k_cos: ix::BlockAngles = tensor(&angles[2])?;
+        let k_sin: ix::BlockAngles = tensor(&angles[3])?;
         let offsets: ix::PageOffsets =
             upload_i32(device, pool.block_key_chunk_offsets(slot, start)?).await?;
+        let mut split_q: ix::SplitQueryRows = HbmTensor::alloc(device).map_err(other)?;
+        let mut split_raw: ix::SplitRawRows = HbmTensor::alloc(device).map_err(other)?;
+        work.push(super::qwen4_arena::pending(
+            launch(
+                ix::split_index_chunk,
+                (&mut *device, projected, &mut split_q, &mut split_raw),
+            )
+            .submit(),
+        ));
+        // SAFETY: the split allocations are contiguous and have exactly the prep input sizes.
+        let q: ix::QueryRows = unsafe { split_q.view().alias() };
+        let raw_k: ix::RawKeyRows = unsafe { split_raw.view().alias() };
         work.push(super::qwen4_arena::pending(
             launch(
                 ix::index_prep_chunk,
                 (
                     &mut *device,
-                    projected,
+                    &q,
+                    &raw_k,
                     parts.index_norms.q_norm(),
                     parts.index_norms.k_norm(),
                     &q_cos,
@@ -2180,13 +2236,10 @@ async fn submit_index_chunk(
         return Ok(());
     }
 
-    let q_cos = q_cos.into_buffer();
-    let q_sin = q_sin.into_buffer();
-    use ix::Rot;
-    type RowAngles = HbmTensor<f32, m![1], m![Chunk, Rot]>;
-    let row_k_cos: RowAngles = upload_f32(device, row_k_cos).await?;
-    let row_k_sin: RowAngles = upload_f32(device, row_k_sin).await?;
-    let (row_k_cos, row_k_sin) = (row_k_cos.into_buffer(), row_k_sin.into_buffer());
+    let q_cos = &angles[0];
+    let q_sin = &angles[1];
+    let row_k_cos = &angles[4];
+    let row_k_sin = &angles[5];
     let positions: Vec<i32> = (0..128).map(|row| ((start + row) % 4) as i32).collect();
     let offsets: Vec<i32> = (0..128)
         .map(|row| {
@@ -2209,10 +2262,10 @@ async fn submit_index_chunk(
         };
         let q: ix::QueryRow = tensor(&at(&projected, row * 2048, 1024)?)?;
         let raw_k: ix::RawKeyRow = tensor(&at(&projected, row * 2048 + 1024, 256)?)?;
-        let q_cos: ix::Angles<ix::Ih> = tensor(&at(&q_cos, row * 512, 512)?)?;
-        let q_sin: ix::Angles<ix::Ih> = tensor(&at(&q_sin, row * 512, 512)?)?;
-        let k_cos: ix::Angles<ix::Kh> = tensor(&at(&row_k_cos, row * 128, 128)?)?;
-        let k_sin: ix::Angles<ix::Kh> = tensor(&at(&row_k_sin, row * 128, 128)?)?;
+        let q_cos: ix::Angles<ix::Ih> = tensor(&at(q_cos, row * 512, 512)?)?;
+        let q_sin: ix::Angles<ix::Ih> = tensor(&at(q_sin, row * 512, 512)?)?;
+        let k_cos: ix::Angles<ix::Kh> = tensor(&at(row_k_cos, row * 128, 128)?)?;
+        let k_sin: ix::Angles<ix::Kh> = tensor(&at(row_k_sin, row * 128, 128)?)?;
         let ring_slot: ix::RingSlot = tensor(&at(&ring_slots, row * 4, 4)?)?;
         let key_offset: ix::BlockKeyOffset = tensor(&at(&key_offsets, row * 4, 4)?)?;
         let mut ring: ix::RawKeyRing = tensor(&state.ring)?;
@@ -2380,7 +2433,7 @@ pub async fn attn_half(
     let consts = match consts {
         Some(c) => c,
         None => {
-            local_consts = AttnConsts::with_biases(device, pool, slot, start, 1).await?;
+            local_consts = AttnConsts::with_biases(device, pool, slot, start, 1, parts.rotary).await?;
             &local_consts
         }
     };
@@ -2528,6 +2581,12 @@ pub async fn attn_half(
     // SAFETY: 640 BF16 outputs a row are five adjacent 128-value heads in the same allocation.
     let packed_index: super::qwen4_indexer::ProjectedRows =
         unsafe { index_projected.view().alias() };
+    let index_angles = &consts
+        .index
+        .iter()
+        .find(|(at, _)| *at == start)
+        .ok_or_else(|| io::Error::other("indexer chunk has no angle tables"))?
+        .1;
     submit_index_chunk(
         device,
         parts,
@@ -2537,6 +2596,7 @@ pub async fn attn_half(
         start,
         index_state,
         &packed_index,
+        index_angles,
         &mut work,
     )
     .await?;

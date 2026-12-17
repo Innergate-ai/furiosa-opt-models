@@ -46,6 +46,10 @@ pub type QueryRows = HbmTensor<bf16, Chip, m![Rows, Ih, Hd]>;
 pub type RawKeyRows = HbmTensor<bf16, Chip, m![Rows, Hd]>;
 /// A chunk's packed index projection: four query heads, the raw key, then three zero heads a row.
 pub type ProjectedRows = HbmTensor<bf16, Chip, m![Rows, Qk, Hd]>;
+/// The selected four query heads of a packed projection.
+pub type SplitQueryRows = HbmTensor<bf16, Chip, m![Rows, Qk = 4, Hd]>;
+/// The selected raw-key head of a packed projection.
+pub type SplitRawRows = HbmTensor<bf16, Chip, m![Rows, Qk = 1, Hd]>;
 /// One row's four projected index-query heads.
 pub type QueryRow = HbmTensor<bf16, Chip, m![Ih, Hd]>;
 /// One projected raw index key.
@@ -373,15 +377,44 @@ fn pool4<B: AxisName>(device: &mut Device, raw: &RawBlocks<B>) -> HeadsS<bf16, F
         .commit()
 }
 
-/// Prepares 128 query rows and their 32 complete block keys from packed `[128, 8, 128]`
-/// projections (four queries, one raw key and three zero-padding heads).
-/// `page_offsets` names the slot's eight pages in the layer's block-key pool; every scattered
-/// payload is four adjacent block keys.
+/// Splits a padded, packed chunk projection into the contiguous query and raw-key buffers that
+/// [`index_prep_chunk`] reads. The last three projected heads are zero padding and are dropped.
+#[device(chip = 1)]
+pub fn split_index_chunk(
+    device: &mut Device,
+    projected: &ProjectedRows,
+    q: &mut SplitQueryRows,
+    raw_k: &mut SplitRawRows,
+) {
+    for pass in 0..Rows::SIZE / RowPass::SIZE {
+        let first = pass * RowPass::SIZE;
+        let queries: DmTensor<bf16, Chip, Cl, Full<m![Rows = 32, Qk = 4]>, m![Hd]> = projected
+            .view()
+            .tile::<m![Rows], 32, m![Rows = 32 # Rows, Qk, Hd]>(first)
+            .tile::<m![Qk], 4, m![Rows = 32 # Rows, Qk = 4 # Qk, Hd]>(0)
+            .to_dm(&mut device.tdma);
+        queries.view().to_hbm_view(
+            &mut device.tdma,
+            q.view_mut()
+                .tile::<m![Rows], 32, m![Rows = 32 #{!} Rows, Qk = 4, Hd]>(first),
+        );
+    }
+    let raw: DmTensor<bf16, Chip, Cl, Full<m![Rows, Qk = 1]>, m![Hd]> = projected
+        .view()
+        .tile::<m![Qk], 1, m![Rows, Qk = 1 # Qk, Hd]>(Ih::SIZE)
+        .to_dm(&mut device.tdma);
+    raw.view()
+        .to_hbm_view(&mut device.tdma, raw_k.view_mut());
+}
+
+/// Prepares 128 query rows and their 32 complete block keys. `page_offsets` names the slot's eight
+/// pages in the layer's block-key pool; every scattered payload is four adjacent block keys.
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
 pub fn index_prep_chunk(
     device: &mut Device,
-    projected: &ProjectedRows,
+    q: &QueryRows,
+    raw_k: &RawKeyRows,
     q_norm: &NormRows<Ih>,
     k_norm: &NormRows<Kh>,
     q_cos: &AngleRows,
@@ -395,12 +428,11 @@ pub fn index_prep_chunk(
     let qw: HeadsS<f32, QuerySlices> = q_norm.to_dm(&mut device.tdma);
     for pass in 0..Rows::SIZE / RowPass::SIZE {
         let first = pass * RowPass::SIZE;
-        let qx: DmTensor<bf16, Chip, Cl, Full<m![Rows = 32, Qk = 4]>, m![Hd]> = projected
+        let qx: DmTensor<bf16, Chip, Cl, Full<m![Rows = 32, Ih]>, m![Hd]> = q
             .view()
-            .tile::<m![Rows], 32, m![Rows = 32 # Rows, Qk, Hd]>(first)
-            .tile::<m![Qk], 4, m![Rows = 32 # Rows, Qk = 4 # Qk, Hd]>(0)
+            .tile::<m![Rows], 32, m![Rows = 32 # Rows, Ih, Hd]>(first)
             .to_dm(&mut device.tdma);
-        // SAFETY: the selected four heads retain their order in each selected row.
+        // SAFETY: RowPass names the 32 selected rows without changing their order.
         let qx: DmTensor<bf16, Chip, Cl, QuerySlices, m![Hd]> = unsafe { qx.reshape() };
         let qc: DmTensor<f32, Chip, Cl, Full<m![Rows = 32, Ih]>, m![Rot]> = q_cos
             .view()
@@ -426,25 +458,10 @@ pub fn index_prep_chunk(
         );
     }
 
-    let raw_rows: DmTensor<bf16, Chip, Cl, Full<m![Rows, Qk = 1]>, m![Hd]> = projected
-        .view()
-        .tile::<m![Qk], 1, m![Rows, Qk = 1 # Qk, Hd]>(Ih::SIZE)
-        .to_dm(&mut device.tdma);
-    let mut raw: RawBlocks<Blocks> = DmTensor::new();
-    for row in 0..Rows::SIZE {
-        let source = raw_rows
-            .view()
-            .tile::<m![Rows], 1, m![Rows = 1 # Rows, Qk = 1, Hd]>(row)
-            .unpad::<m![Rows = 1, Qk = 1, Hd]>();
-        // SAFETY: one selected row is one contiguous 128-value head in its slice.
-        let source: DmTensorView<'_, bf16, Chip, Cl, Full<m![One]>, m![Hd]> =
-            unsafe { source.reshape() };
-        let target = raw
-            .view_mut()
-            .tile::<m![Blocks], 1, m![Blocks = 1 # Blocks, Block, Hd]>(row / Block::SIZE)
-            .tile::<m![Block], 1, m![Blocks = 1, Block = 1 # Block, Hd]>(row % Block::SIZE);
-        source.to_dm_view(&mut device.tdma, target);
-    }
+    // SAFETY: 128 raw rows are 32 blocks of four rows in the same order.
+    let raw: HbmTensorView<'_, bf16, Chip, m![Blocks, Block, Hd]> =
+        unsafe { raw_k.view().reshape() };
+    let raw: RawBlocks<Blocks> = raw.to_dm(&mut device.tdma);
     let pooled = pool4(device, &raw);
     let kw: HeadsS<f32, Full<m![Blocks]>> = k_norm.to_dm(&mut device.tdma);
     let kc: DmTensor<f32, Chip, Cl, Full<m![Blocks]>, m![Rot]> = k_cos.to_dm(&mut device.tdma);
@@ -707,18 +724,8 @@ impl IndexerPrep {
     ) -> io::Result<Vec<f32>> {
         let (q_cos, k_cos) = chunk_angles(&cos)?;
         let (q_sin, k_sin) = chunk_angles(&sin)?;
-        check_len("q", q.len(), Rows::SIZE * Ih::SIZE * Hd::SIZE)?;
-        check_len("raw_k", raw_k.len(), Rows::SIZE * Hd::SIZE)?;
-        let mut projected = Vec::with_capacity(Rows::SIZE * Qk::SIZE * Hd::SIZE);
-        for (q, raw_k) in q
-            .chunks_exact(Ih::SIZE * Hd::SIZE)
-            .zip(raw_k.chunks_exact(Hd::SIZE))
-        {
-            projected.extend_from_slice(q);
-            projected.extend_from_slice(raw_k);
-            projected.resize(projected.len() + (Qk::SIZE - 5) * Hd::SIZE, bf16::from_bits(0));
-        }
-        let projected = upload(device, projected).await?;
+        let q = upload(device, q).await?;
+        let raw_k = upload(device, raw_k).await?;
         let q_cos = upload(device, q_cos).await?;
         let q_sin = upload(device, q_sin).await?;
         let k_cos = upload(device, k_cos).await?;
@@ -729,7 +736,8 @@ impl IndexerPrep {
             index_prep_chunk,
             (
                 &mut *device,
-                &projected,
+                &q,
+                &raw_k,
                 &self.weights.q_norm,
                 &self.weights.k_norm,
                 &q_cos,
