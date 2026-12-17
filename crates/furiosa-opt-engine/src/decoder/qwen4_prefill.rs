@@ -10,6 +10,7 @@
 use super::qwen4_arena::tensor;
 use super::qwen4_gdn::{GdnSequence, GdnWeights, OutputChunkT, Vc, Vr};
 use super::qwen4_hc::{Gates, Norm, Rank, Streams};
+use super::qwen4_kvcommit::KvPool;
 use super::qwen4_project::{Dense, EXPERT_STRIDE, Experts, Half, Hidden, Narrow, Row, Wide};
 use super::qwen4_route::Picks;
 use super::qwen4_rows8::{Row8, expert8_body};
@@ -1960,11 +1961,14 @@ pub struct AttnParts<'a> {
 
 /// An attention layer's mixer half over a chunk of 128 rows at positions `start..start + 128`:
 /// the chunk front and back, with the prologue, attention and gate between them. The prologue is
-/// one batched launch unless a row-wise fallback is selected; its keys and values enter the cache.
+/// one batched launch unless a row-wise fallback is selected; its keys and values enter the dense
+/// cache and are committed to `pool` from the same device rows.
 #[allow(clippy::too_many_arguments)]
 pub async fn attn_half_rows(
     device: &mut Device,
     parts: &AttnParts<'_>,
+    pool: &KvPool,
+    slot: usize,
     cache: &super::qwen4_attn::AttnSequence,
     index: usize,
     start: usize,
@@ -1973,7 +1977,7 @@ pub async fn attn_half_rows(
     let offsets = row_offsets(device, parts.offset).await?;
     let mut input: StreamRows = upload::<m![Lines, Hidden]>(device, h).await?;
     attn_half(
-        device, parts, cache, index, start, &offsets, &mut input, None, None,
+        device, parts, pool, slot, cache, index, start, &offsets, &mut input, None, None,
     )
     .await?;
     fetch(device, input).await
@@ -1984,6 +1988,8 @@ pub async fn attn_half_rows(
 pub async fn attn_half(
     device: &mut Device,
     parts: &AttnParts<'_>,
+    pool: &KvPool,
+    slot: usize,
     cache: &super::qwen4_attn::AttnSequence,
     index: usize,
     start: usize,
@@ -2222,6 +2228,13 @@ pub async fn attn_half(
                 )
                 .submit(),
             ));
+            if !prologue_check {
+                let (key, value) = cache.cache_rows(index, start + r)?;
+                work.push(
+                    pool.submit_commit_row(device, index, slot, start + r, &key, &value)
+                        .await?,
+                );
+            }
             if !per_row {
                 continue;
             }
@@ -2271,6 +2284,11 @@ pub async fn attn_half(
                 launch(super::qwen4_rope::prologue_rows2, args).submit()
             },
         ));
+        let (keys, values) = cache.cache_chunk(index, start)?;
+        work.push(
+            pool.submit_commit_chunk(device, index, slot, start, &keys, &values)
+                .await?,
+        );
     }
     if prologue_check {
         for w in std::mem::take(&mut work) {

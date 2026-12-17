@@ -7,7 +7,8 @@
 //! - A sequence's recurrent and attention state lives in one of `SLOTS` slots on the chip, held
 //!   from load (vLLM sizes its cache from what the load leaves). A slot is keyed by the request's
 //!   first block of the first delta-net group, which vLLM keeps for the request's life; a request
-//!   with nothing cached clears its slot. The engine's own cache pages are allocated but unused.
+//!   with nothing cached clears its slot. The paged FP8 cache mirrors every attention write while
+//!   dense attention continues to read the per-slot BF16 cache.
 //! - Dense attention: below the QSA indexer's 2048 budget the sparse attention attends every key.
 
 use super::qwen4_arena;
@@ -20,6 +21,8 @@ use super::qwen4_hc::Gates;
 use super::qwen4_hc::Streams as HcStreams;
 use super::qwen4_hc::{HcScratch, HyperConnections};
 use super::qwen4_head8;
+use super::qwen4_kvcommit::KvPool;
+use super::qwen4_kvpool;
 use super::qwen4_moe::cache;
 use super::qwen4_prefill::Lines as PfLines;
 use super::qwen4_profile as profile;
@@ -100,6 +103,24 @@ fn from_bf16(values: &[bf16]) -> Vec<f32> {
 
 fn other(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
+}
+
+/// Physical pages in the shared pool, including its sink page.
+fn kv_pages() -> io::Result<usize> {
+    const DEFAULT: usize = SLOTS * qwen4_attn::POSITIONS / qwen4_kvpool::PAGE_TOKENS + 1;
+    let Some(value) = std::env::var_os("QWEN4_KV_PAGES") else {
+        return Ok(DEFAULT);
+    };
+    value
+        .into_string()
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "QWEN4_KV_PAGES is not a positive page count",
+            )
+        })
 }
 
 fn invalid(name: &str, reason: impl Into<String>) -> LoadError {
@@ -307,6 +328,8 @@ struct Zeros {
 struct Slots {
     slots: Vec<Slot>,
     clock: u64,
+    /// Shared with every slot so reservation and release can borrow the allocator and slot together.
+    pool: KvPool,
 }
 
 /// Tensors the chunk prefill makes once: mixer offsets repeated over 128 rows, padded shared gates.
@@ -676,6 +699,8 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
                 conv: vec![vec![0.0; WIDE]; (CONV_TAPS - 1) * NGRAM],
             });
         }
+        let pages = kv_pages().map_err(fail)?;
+        let pool = block_on(KvPool::new(device, pages, SLOTS)).map_err(fail)?;
         let scratch = Scratch::new(device).map_err(fail)?;
         let greedy =
             qwen4_project::Greedy::load(&mut Context::new(&mut *device), &Checkpoint::default())?;
@@ -822,7 +847,11 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
             ple,
             rotary,
             zeros,
-            slots: tokio::sync::Mutex::new(Slots { slots, clock: 0 }),
+            slots: tokio::sync::Mutex::new(Slots {
+                slots,
+                clock: 0,
+                pool,
+            }),
             scratch,
             tail_norm,
         };
@@ -937,15 +966,23 @@ impl Qwen4 {
     /// (a fresh process can miscompute one, furiosa-kernel-validation).
     async fn warm(&self, device: &mut Device) -> io::Result<()> {
         let mut slots = self.slots.lock().await;
-        let slot = &mut slots.slots[0];
-        self.clear(device, slot).await?;
+        let Slots { slots, pool, .. } = &mut *slots;
+        let slot = &mut slots[0];
+        self.clear(device, pool, 0, slot).await?;
         for token in [0, 1] {
-            self.step_inner(device, slot, token, true).await?;
+            self.step_inner(device, pool, 0, slot, token, true).await?;
         }
-        self.clear(device, slot).await
+        self.clear(device, pool, 0, slot).await
     }
 
-    async fn clear(&self, device: &mut Device, slot: &mut Slot) -> io::Result<()> {
+    async fn clear(
+        &self,
+        device: &mut Device,
+        pool: &mut KvPool,
+        slot_index: usize,
+        slot: &mut Slot,
+    ) -> io::Result<()> {
+        pool.release(slot_index)?;
         for sequence in &mut slot.deltas {
             launch(
                 qwen4_gdn::copy_state,
@@ -1207,6 +1244,8 @@ impl Qwen4 {
     async fn attention_submit(
         &self,
         device: &mut Device,
+        pool: &KvPool,
+        slot_index: usize,
         slot: &mut Slot,
         layer: usize,
         qg: &[f32],
@@ -1229,6 +1268,11 @@ impl Qwen4 {
                 &s.staged,
             )
             .await?;
+        let (key, value) = sequence.cache_rows(index, slot.position)?;
+        work.push(
+            pool.submit_commit_row(device, index, slot_index, slot.position, &key, &value)
+                .await?,
+        );
         sequence.submit_attend(device, index, &s.staged, &s.attended, work)?;
         let attended: qwen4_tail::QHeadRows = qwen4_arena::tensor(&s.attended)?;
         let rows: qwen4_tail::QRows = qwen4_arena::tensor(&s.q)?;
@@ -1278,9 +1322,11 @@ impl Qwen4 {
 
     /// Attention layer `layer` on the chip after its projections (innergate, 2026-12-12): the
     /// prologue (norms, rotary, the key and value into the cache), the attention and its gate.
-    fn attention_device(
+    async fn attention_device(
         &self,
         device: &mut Device,
+        pool: &KvPool,
+        slot_index: usize,
         slot: &Slot,
         layer: usize,
         gate: bool,
@@ -1322,6 +1368,11 @@ impl Qwen4 {
             )
             .submit(),
         ));
+        let (key, value) = slot.attention.cache_rows(index, slot.position)?;
+        work.push(
+            pool.submit_commit_row(device, index, slot_index, slot.position, &key, &value)
+                .await?,
+        );
         slot.attention
             .submit_attend(device, index, &s.staged, &s.attended, work)?;
         if !gate {
@@ -1345,6 +1396,8 @@ impl Qwen4 {
     async fn attention(
         &self,
         device: &mut Device,
+        pool: &KvPool,
+        slot_index: usize,
         slot: &mut Slot,
         layer: usize,
         qg: &[f32],
@@ -1356,6 +1409,10 @@ impl Qwen4 {
         let attended = slot
             .attention
             .token(device, index, slot.position, q, to_bf16(&keys), to_bf16(v))
+            .await?;
+        let (key, value) = slot.attention.cache_rows(index, slot.position)?;
+        pool.submit_commit_row(device, index, slot_index, slot.position, &key, &value)
+            .await?
             .await?;
         // [8 groups, 2 KV heads, 256] -> head kv * 8 + g, gated by sigmoid(gate).
         let mut o = vec![0f32; 16 * 256];
@@ -1429,9 +1486,11 @@ impl Qwen4 {
 
     /// Submits layer `layer`'s mixer half fused: the read and input projections, the GDN token or
     /// the attention, then the output projection and inject (`qwen4_fused`).
-    fn mixer_half(
+    async fn mixer_half(
         &self,
         device: &mut Device,
+        pool: &KvPool,
+        slot_index: usize,
         slot: &mut Slot,
         layer: usize,
         mixer: &str,
@@ -1487,7 +1546,8 @@ impl Qwen4 {
                     )
                 )
             }));
-            self.attention_device(device, slot, layer, false, work)?;
+            self.attention_device(device, pool, slot_index, slot, layer, false, work)
+                .await?;
             let attended: qwen4_tail::QHeadRows = tensor(&s.attended)?;
             let rows: qwen4_tail::QRows = tensor(&s.q)?;
             let out = p.from_half(&format!("{a}.o_proj"))?;
@@ -1574,6 +1634,8 @@ impl Qwen4 {
     async fn prefill_chunk(
         &self,
         device: &mut Device,
+        pool: &mut KvPool,
+        slot_index: usize,
         slot: &mut Slot,
         tokens: &[i64],
         keep: bool,
@@ -1586,6 +1648,7 @@ impl Qwen4 {
                 "a chunk is 128 valid tokens",
             ));
         }
+        pool.reserve(slot_index, slot.position + 128)?;
         let start = slot.position;
         let mut h: Vec<bf16> = Vec::with_capacity(128 * STREAMS * HIDDEN);
         for &token in tokens {
@@ -1686,6 +1749,8 @@ impl Qwen4 {
                 pf::attn_half(
                     device,
                     &parts,
+                    pool,
+                    slot_index,
                     &slot.attention,
                     layer / 4,
                     start,
@@ -1736,17 +1801,24 @@ impl Qwen4 {
         }
         slot.position += 128;
         pf::note_chunk(t0);
-        if !keep {
-            return Ok(None);
+        let next = if keep {
+            let all = pf::fetch(device, rows).await?;
+            HyperConnections::upload(device, all[127 * WIDE..].to_vec(), &self.scratch.hc).await?;
+            self.head_tail(device, Vec::new()).await?
+        } else {
+            None
+        };
+        if std::env::var_os("QWEN4_KVPOOL_CHECK").is_some() {
+            self.kvpool_check(device, pool, slot_index, slot).await?;
         }
-        let all = pf::fetch(device, rows).await?;
-        HyperConnections::upload(device, all[127 * WIDE..].to_vec(), &self.scratch.hc).await?;
-        self.head_tail(device, Vec::new()).await
+        Ok(next)
     }
 
     async fn prefill_batch(
         &self,
         device: &mut Device,
+        pool: &mut KvPool,
+        slot_index: usize,
         slot: &mut Slot,
         tokens: &[i64],
         keep: bool,
@@ -1764,6 +1836,7 @@ impl Qwen4 {
                 "a batch is 1 to 16 chunks of 128 valid tokens",
             ));
         }
+        pool.reserve(slot_index, slot.position + tokens.len())?;
         let start = slot.position;
         // The n-gram rows depend only on the tokens: built on the host while layer 0 runs
         // (QWEN4_NGRAM_LATE=1: at the PLE layer).
@@ -2151,6 +2224,8 @@ impl Qwen4 {
                     pf::attn_half(
                         device,
                         &parts,
+                        pool,
+                        slot_index,
                         &slot.attention,
                         layer / 4,
                         start + c * 128,
@@ -2260,13 +2335,18 @@ impl Qwen4 {
         }
         slot.position += chunks * 128;
         pf::note_rows(t0, chunks * 128);
-        if !keep {
-            return Ok(None);
+        let next = if keep {
+            let last = all_rows.pop().expect("a chunk");
+            let all = pf::fetch(device, last).await?;
+            HyperConnections::upload(device, all[127 * WIDE..].to_vec(), &self.scratch.hc).await?;
+            self.head_tail(device, Vec::new()).await?
+        } else {
+            None
+        };
+        if std::env::var_os("QWEN4_KVPOOL_CHECK").is_some() {
+            self.kvpool_check(device, pool, slot_index, slot).await?;
         }
-        let last = all_rows.pop().expect("a chunk");
-        let all = pf::fetch(device, last).await?;
-        HyperConnections::upload(device, all[127 * WIDE..].to_vec(), &self.scratch.hc).await?;
-        self.head_tail(device, Vec::new()).await
+        Ok(next)
     }
 
     /// A mixer's offsets repeated for 128 rows, made once.
@@ -2308,12 +2388,52 @@ impl Qwen4 {
         Ok(t)
     }
 
+    /// Compares every pooled key and value with its dense BF16 row converted to E4M3 on the host.
+    async fn kvpool_check(
+        &self,
+        device: &mut Device,
+        pool: &KvPool,
+        slot_index: usize,
+        slot: &Slot,
+    ) -> io::Result<()> {
+        const WIDTH: usize = qwen4_attn::Kv::SIZE * qwen4_attn::D::SIZE;
+        let (mut differ, mut total) = (0usize, 0usize);
+        let mut first = None;
+        for layer in 0..qwen4_kvpool::ATTN_LAYERS {
+            let (keys, values) = pool
+                .read_back(device, layer, slot_index, 0, slot.position)
+                .await?;
+            let (dense_keys, dense_values) = slot
+                .attention
+                .read_back(device, layer, 0, slot.position)
+                .await?;
+            for (pooled, dense) in [(keys, dense_keys), (values, dense_values)] {
+                total += pooled.len();
+                for (at, (&got, &want)) in pooled.iter().zip(&dense).enumerate() {
+                    let bits = qwen4_kvpool::fp8_e4m3_bits(want.to_bits());
+                    let want = <f8e4m3 as Scalar>::load(&[bits], 0).to_f32();
+                    if got.to_bits() != want.to_bits() {
+                        differ += 1;
+                        if first.is_none() {
+                            first = Some((layer, at / WIDTH));
+                        }
+                    }
+                }
+            }
+        }
+        let (layer, position) = first.unwrap_or((0, 0));
+        eprintln!("qwen4 kvpool check: {differ} of {total} values differ ({layer}, {position})");
+        Ok(())
+    }
+
     /// `QWEN4_PREFILL_CHECK` for a GDN layer's mixer half (innergate): records the streams
     /// before and after each of a sequence's first 128 tokens, then runs them as one chunk from a
     /// fresh recurrence and compares.
     async fn gdn_rows_check(
         &self,
         device: &mut Device,
+        pool: &KvPool,
+        slot_index: usize,
         slot: &Slot,
         layer: usize,
         before: Vec<bf16>,
@@ -2368,6 +2488,8 @@ impl Qwen4 {
             let got = super::qwen4_prefill::attn_half_rows(
                 device,
                 &parts,
+                pool,
+                slot_index,
                 &slot.attention,
                 layer / 4,
                 0,
@@ -2424,12 +2546,16 @@ impl Qwen4 {
     async fn step(
         &self,
         device: &mut Device,
+        pool: &mut KvPool,
+        slot_index: usize,
         slot: &mut Slot,
         token: i64,
         keep: bool,
     ) -> io::Result<Option<i32>> {
         let start = Instant::now();
-        let result = self.step_inner(device, slot, token, keep).await;
+        let result = self
+            .step_inner(device, pool, slot_index, slot, token, keep)
+            .await;
         profile::record("token", start);
         let tokens = TOKENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if tokens % 64 == 0 {
@@ -2441,6 +2567,8 @@ impl Qwen4 {
     async fn step_inner(
         &self,
         device: &mut Device,
+        pool: &mut KvPool,
+        slot_index: usize,
         slot: &mut Slot,
         token: i64,
         keep: bool,
@@ -2451,6 +2579,7 @@ impl Qwen4 {
                 "token or position out of range",
             ));
         }
+        pool.reserve(slot_index, slot.position + 1)?;
         let embedding = bf16_row(&self.embed, token as usize, HIDDEN);
         let h: Vec<f32> = (0..STREAMS)
             .flat_map(|_| embedding.iter().copied())
@@ -2500,10 +2629,11 @@ impl Qwen4 {
                             .into_vec(),
                     );
                 }
-                self.mixer_half(device, slot, layer, &mixer, &mut work)?;
+                self.mixer_half(device, pool, slot_index, slot, layer, &mixer, &mut work)
+                    .await?;
                 profile::record("layer.mixer_submit", t);
                 if let Some(before) = before {
-                    self.gdn_rows_check(device, slot, layer, before, &mut work)
+                    self.gdn_rows_check(device, pool, slot_index, slot, layer, before, &mut work)
                         .await?;
                 }
             } else {
@@ -2546,7 +2676,10 @@ impl Qwen4 {
                             )?;
                         }
                         if device_attn {
-                            self.attention_device(device, slot, layer, true, &mut work)?;
+                            self.attention_device(
+                                device, pool, slot_index, slot, layer, true, &mut work,
+                            )
+                            .await?;
                             profile::record("layer.attention", t);
                             format!("{at}.self_attn.o_proj")
                         } else {
@@ -2564,7 +2697,9 @@ impl Qwen4 {
                                 from_bf16(&rows[2]),
                             );
                             if std::env::var_os("QWEN4_HOST_ATTN").is_some() {
-                                let o = self.attention(device, slot, layer, &q, &k, &v).await?;
+                                let o = self
+                                    .attention(device, pool, slot_index, slot, layer, &q, &k, &v)
+                                    .await?;
                                 let mut core = rows_of(&s.core)?;
                                 (HostTensor::<bf16, m![Half]>::from_vec(to_bf16(&o))
                                     .to_hbm::<m![1], m![Half]>(&mut device.pdma))
@@ -2572,8 +2707,10 @@ impl Qwen4 {
                                 .await
                                 .map_err(io::Error::other)?;
                             } else {
-                                self.attention_submit(device, slot, layer, &q, &k, &v, &mut work)
-                                    .await?;
+                                self.attention_submit(
+                                    device, pool, slot_index, slot, layer, &q, &k, &v, &mut work,
+                                )
+                                .await?;
                             }
                             profile::record("layer.attention", t);
                             format!("{at}.self_attn.o_proj")
@@ -3215,11 +3352,16 @@ impl Qwen4 {
             profile::record("layer.moe_submit", t);
         }
         slot.position += 1;
-        if !keep {
+        let next = if keep {
+            self.head_tail(device, work).await?
+        } else {
             qwen4_arena::finish(device, work, &[]).await?;
-            return Ok(None);
+            None
+        };
+        if slot.position % 64 == 0 && std::env::var_os("QWEN4_KVPOOL_CHECK").is_some() {
+            self.kvpool_check(device, pool, slot_index, slot).await?;
         }
-        self.head_tail(device, work).await
+        Ok(next)
     }
 
     /// The final mixer, the LM head and the greedy token of the streams in `scratch.hc`.
@@ -3412,11 +3554,16 @@ impl Decoder for Qwen4 {
                         ));
                     }
                 };
-                let slot = &mut slots.slots[at];
+                let Slots {
+                    slots: sequences,
+                    pool,
+                    ..
+                } = &mut *slots;
+                let slot = &mut sequences[at];
                 slot.key = Some(key);
                 slot.used = clock;
                 if sequence.cached == 0 {
-                    self.clear(device, slot).await?;
+                    self.clear(device, pool, at, slot).await?;
                 }
                 if slot.position != sequence.cached {
                     return Err(io::Error::other(format!(
@@ -3439,7 +3586,14 @@ impl Decoder for Qwen4 {
                     if n >= 2 && (0..n * 128 - 1).all(|j| !kept.contains(&(row + j))) {
                         let place = kept.iter().position(|&k| k == row + n * 128 - 1);
                         let next = self
-                            .prefill_batch(device, slot, &tokens[i..i + n * 128], place.is_some())
+                            .prefill_batch(
+                                device,
+                                pool,
+                                at,
+                                slot,
+                                &tokens[i..i + n * 128],
+                                place.is_some(),
+                            )
                             .await?;
                         if let Some(next) = next {
                             tokens_out[place.expect("kept")] = next;
@@ -3455,7 +3609,14 @@ impl Decoder for Qwen4 {
                     {
                         let place = kept.iter().position(|&k| k == row + 127);
                         let next = self
-                            .prefill_chunk(device, slot, &tokens[i..i + 128], place.is_some())
+                            .prefill_chunk(
+                                device,
+                                pool,
+                                at,
+                                slot,
+                                &tokens[i..i + 128],
+                                place.is_some(),
+                            )
                             .await?;
                         if let Some(next) = next {
                             tokens_out[place.expect("kept")] = next;
@@ -3464,7 +3625,10 @@ impl Decoder for Qwen4 {
                         continue;
                     }
                     let place = kept.iter().position(|&k| k == row);
-                    if let Some(next) = self.step(device, slot, tokens[i], place.is_some()).await? {
+                    if let Some(next) = self
+                        .step(device, pool, at, slot, tokens[i], place.is_some())
+                        .await?
+                    {
                         tokens_out[place.expect("kept")] = next;
                     }
                     i += 1;

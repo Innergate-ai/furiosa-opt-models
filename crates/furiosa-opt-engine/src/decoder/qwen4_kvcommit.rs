@@ -1,9 +1,10 @@
 //! Qwen4's paged FP8 cache storage and commit kernels (innergate, 2026-12-17): BF16 prefill chunks
-//! and decode rows convert to E4M3 on the chip, then write by page-table byte offset. Row commits
-//! hold 64 rows (1 for one decode row, up to 64 for a batch); padding rows write the reserved sink
-//! page. Every token store is one contiguous 512-byte payload in each pool.
+//! and decode rows convert to E4M3 on the chip, then write by page-table byte offset. Batched row
+//! commits hold 64 rows, with padding rows written to the reserved sink page; [`commit_row`] commits
+//! one dense-cache row without staging. Every token store is one contiguous 512-byte payload in each
+//! pool.
 
-use super::qwen4_attn::{CacheChunk, ChunkRows, D, Kv};
+use super::qwen4_attn::{CacheChunk, ChunkRows, D, Kv, Row};
 use super::qwen4_kvpool::{
     ATTN_LAYERS, PAGE_BYTES, PAGE_KEY_BYTES, PAGE_TOKENS, PagePool, PageTable, TOKEN_BYTES,
     fp8_e4m3_bits,
@@ -23,10 +24,12 @@ type ChunkLocal<T> =
     DmTensor<T, Chip, Cl, Padding<ChunkSlices, Broadcast<256>>, m![PageTokens % 2, Kv, D]>;
 type Token = m![Kv, D];
 type DecodeLocal<T> = DmTensor<T, Chip, Cl, m![DecodeRows # 256], Token>;
+type RowLocal<T> = DmTensor<T, Chip, Cl, m![1 # 256], Token>;
 type PagePayload = m![PageTokens, Kv, D];
 type PageOffsets = HbmTensor<i32, Chip, m![ChunkPages]>;
 type DecodeChunk = HbmTensor<bf16, Chip, m![DecodeRows, Kv, D]>;
 type RowOffsets = HbmTensor<i32, Chip, m![DecodeRows]>;
+type RowOffset = HbmTensor<i32, Chip, m![1]>;
 
 /// Rows one [`commit_rows`] launch holds.
 pub const ROW_BATCH: usize = 64;
@@ -97,6 +100,28 @@ pub fn commit_rows(
         .from_dm(&mut device.tdma, keys);
     HbmTensorViewMut::<f8e4m3, Chip, Token>::scatter_buffer(value_pool)
         .by_byte_offsets(token_offsets.view())
+        .from_dm(&mut device.tdma, values);
+}
+
+/// Converts one key and value row and writes each at its token byte offset.
+#[device(chip = 1)]
+pub fn commit_row(
+    device: &mut Device,
+    keys: &Row,
+    values: &Row,
+    token_offset: &RowOffset,
+    key_pool: &mut HbmBuffer,
+    value_pool: &mut HbmBuffer,
+) {
+    let keys: RowLocal<bf16> = keys.to_dm(&mut device.tdma);
+    let values: RowLocal<bf16> = values.to_dm(&mut device.tdma);
+    let keys = convert(device, keys);
+    let values = convert(device, values);
+    HbmTensorViewMut::<f8e4m3, Chip, Token>::scatter_buffer(key_pool)
+        .by_byte_offsets(token_offset.view())
+        .from_dm(&mut device.tdma, keys);
+    HbmTensorViewMut::<f8e4m3, Chip, Token>::scatter_buffer(value_pool)
+        .by_byte_offsets(token_offset.view())
         .from_dm(&mut device.tdma, values);
 }
 
@@ -225,6 +250,83 @@ impl KvPool {
         self.tables
             .get(slot)
             .ok_or_else(|| invalid("slot out of range"))
+    }
+
+    /// Submits a commit of the dense cache's 128-row chunk at 16-row-aligned `start` of `slot` in
+    /// `layer`. Only the eight page offsets cross from the host; the launch reads `keys` and `values`.
+    pub async fn submit_commit_chunk(
+        &self,
+        device: &mut Device,
+        layer: usize,
+        slot: usize,
+        start: usize,
+        keys: &CacheChunk,
+        values: &CacheChunk,
+    ) -> io::Result<super::qwen4_arena::Pending> {
+        let (key_pool, value_pool) = (self.key_pool(layer)?, self.value_pool(layer)?);
+        let table = self.table(slot)?;
+        if start % PAGE_TOKENS != 0
+            || start
+                .checked_add(128)
+                .is_none_or(|end| end > table.capacity())
+        {
+            return Err(invalid("cache chunk start out of range"));
+        }
+        let offsets = (0..8)
+            .map(|page| table.page_offset(start / PAGE_TOKENS + page))
+            .collect();
+        let offsets = upload::<i32, m![ChunkPages]>(device, offsets).await?;
+        let mut key_pool = key_pool.alias(..).map_err(io::Error::other)?;
+        let mut value_pool = value_pool.alias(..).map_err(io::Error::other)?;
+        Ok(super::qwen4_arena::pending(
+            launch(
+                commit_chunk,
+                (
+                    &mut *device,
+                    keys,
+                    values,
+                    &offsets,
+                    &mut key_pool,
+                    &mut value_pool,
+                ),
+            )
+            .submit(),
+        ))
+    }
+
+    /// Submits a commit of the dense cache's key and value row at `position` of `slot` in `layer`.
+    /// Only the token offset crosses from the host; the launch reads `key` and `value`.
+    pub async fn submit_commit_row(
+        &self,
+        device: &mut Device,
+        layer: usize,
+        slot: usize,
+        position: usize,
+        key: &Row,
+        value: &Row,
+    ) -> io::Result<super::qwen4_arena::Pending> {
+        let (key_pool, value_pool) = (self.key_pool(layer)?, self.value_pool(layer)?);
+        let table = self.table(slot)?;
+        if position >= table.capacity() {
+            return Err(invalid("row position out of range"));
+        }
+        let offset = upload::<i32, m![1]>(device, vec![table.token_offset(position)]).await?;
+        let mut key_pool = key_pool.alias(..).map_err(io::Error::other)?;
+        let mut value_pool = value_pool.alias(..).map_err(io::Error::other)?;
+        Ok(super::qwen4_arena::pending(
+            launch(
+                commit_row,
+                (
+                    &mut *device,
+                    key,
+                    value,
+                    &offset,
+                    &mut key_pool,
+                    &mut value_pool,
+                ),
+            )
+            .submit(),
+        ))
     }
 
     /// Commits a 128-row chunk starting at 16-row-aligned `start` of `slot` in `layer`.

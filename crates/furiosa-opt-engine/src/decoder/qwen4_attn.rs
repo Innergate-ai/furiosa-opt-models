@@ -412,6 +412,42 @@ impl AttnSequence {
         ))
     }
 
+    /// Downloads `from..to` of `layer`'s dense keys and values as BF16, for the KV-pool check.
+    pub async fn read_back(
+        &self,
+        device: &mut Device,
+        layer: usize,
+        from: usize,
+        to: usize,
+    ) -> io::Result<(Vec<bf16>, Vec<bf16>)> {
+        if layer >= self.keys.len() || from > to || to > POSITIONS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "layer or read-back range out of range",
+            ));
+        }
+        let range = from * ROW..to * ROW;
+        let keys = self.keys[layer]
+            .alias(range.clone())
+            .map_err(io::Error::other)?
+            .to_host(&mut device.pdma)
+            .await
+            .map_err(io::Error::other)?;
+        let values = self.values[layer]
+            .alias(range)
+            .map_err(io::Error::other)?
+            .to_host(&mut device.pdma)
+            .await
+            .map_err(io::Error::other)?;
+        let decode = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(2)
+                .map(|b| bf16::from_bits(u16::from_le_bytes([b[0], b[1]])))
+                .collect()
+        };
+        Ok((decode(&keys), decode(&values)))
+    }
+
     /// The bytes of a staging buffer for [`Self::write_token`]: the query (FP32 [2, 8, 256]) then the
     /// bias (FP32 [2048]).
     pub const STAGED: usize = 2 * 8 * 256 * 4 + POSITIONS * 4;
