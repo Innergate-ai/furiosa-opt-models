@@ -594,7 +594,8 @@ impl IndexScores {
                     .to_host::<m![TilePages, PageBlocks, 1 # 8]>(&mut device.pdma)
                     .await
                     .map_err(io::Error::other)
-                    .map(HostTensor::into_vec)
+                    // Each score is padded to 8 values; the score is the first.
+                    .map(|scores| scores.into_vec().into_iter().step_by(8).collect())
             }
             R128::SIZE => {
                 let q: Queries<R128> = upload(device, q).await?;
