@@ -82,6 +82,27 @@ struct State {
     acc: Reduced<m![D]>,
 }
 
+/// A supported row count and its mutable single-row output view.
+pub trait AttentionRow: AxisName {
+    type OutRow: M;
+    type OutGroup: M;
+}
+
+impl AttentionRow for R1 {
+    type OutRow = m![G #{!} 8, Kv, D];
+    type OutGroup = m![Kv #{!} 16, D];
+}
+
+impl AttentionRow for R16 {
+    type OutRow = m![G #{!} 128, Kv, D];
+    type OutGroup = m![Kv #{!} 256, D];
+}
+
+impl AttentionRow for R128 {
+    type OutRow = m![G #{!} 1024, Kv, D];
+    type OutGroup = m![Kv #{!} 2048, D];
+}
+
 fn scalar(device: &mut Device, x: &Reduced<One>) -> ScalarVrf {
     // SAFETY: an inter-slice reduction leaves its result in every window slice.
     let x: DmTensorView<'_, f32, Chip, Cl, Slices, One> = unsafe { x.view().reshape() };
@@ -697,7 +718,7 @@ fn inverse(device: &mut Device, x: &Reduced<One>) -> ReducedScalar {
         .to_vrf()
 }
 
-fn write_group<R: AxisName>(
+fn write_group<R: AttentionRow>(
     device: &mut Device,
     state: &State,
     out: &mut Attended<R>,
@@ -709,12 +730,12 @@ fn write_group<R: AxisName>(
     attended.view().to_hbm_view(
         &mut device.tdma,
         out.view_mut()
-            .tile::<m![R], 1, m![R = 1 # R, G, Kv, D]>(row)
-            .tile::<m![G], 1, m![1 #{!} 8, Kv, D]>(g),
+            .tile::<m![R], 1, R::OutRow>(row)
+            .tile::<m![G], 1, R::OutGroup>(g),
     );
 }
 
-fn write_row<R: AxisName>(
+fn write_row<R: AttentionRow>(
     device: &mut Device,
     states: &[State; G::SIZE],
     out: &mut Attended<R>,
@@ -730,7 +751,7 @@ fn write_row<R: AxisName>(
     write_group(device, &states[7], out, row, 7);
 }
 
-fn body<A: M, I: M, R: AxisName>(
+fn body<A: M, I: M, R: AttentionRow>(
     device: &mut Device,
     keys: HbmTensorView<'_, f8e4m3, Chip, A>,
     values: HbmTensorView<'_, f8e4m3, Chip, A>,
@@ -764,7 +785,7 @@ fn body<A: M, I: M, R: AxisName>(
 
 /// Attention of `R` rows over pools whose page count is the type parameter `P`.
 #[device(chip = 1)]
-pub fn attend<R: AxisName, P: AxisName>(
+pub fn attend<R: AttentionRow, P: AxisName>(
     device: &mut Device,
     keys: &Pool<P>,
     values: &Pool<P>,
