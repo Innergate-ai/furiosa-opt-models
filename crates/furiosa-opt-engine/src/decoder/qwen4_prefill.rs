@@ -1757,7 +1757,8 @@ pub async fn gdn_half(
     Ok(())
 }
 
-/// An attention layer's chunk front: the hyper-connection read, then `q`, `k`, `v` of every row.
+/// An attention layer's chunk front: the hyper-connection read, then `q`, `k`, `v` and the packed
+/// QSA index projection of every row.
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
 pub fn attn_front_rows(
@@ -1775,12 +1776,70 @@ pub fn attn_front_rows(
     (q, k, v): (&mut Rows<Wide>, &mut Rows<Narrow>, &mut Rows<Narrow>),
     index: &mut Rows<IndexPadded>,
 ) {
+    attn_front_rows_body(
+        device, offsets, mixer, (wq, wk, wv), windex, input, gates, (q, k, v), index, None,
+    );
+}
+
+/// [`attn_front_rows`] that also saves the exact attention-input rows for `QWEN4_INDEX_CHECK`.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_front_rows_checked(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wq, wk, wv): (
+        &Dense<Hidden, Wide>,
+        &Dense<Hidden, Narrow>,
+        &Dense<Hidden, Narrow>,
+    ),
+    windex: &Dense<Hidden, IndexPadded>,
+    input: &StreamRows,
+    gates: &mut Rows<Gates>,
+    (q, k, v): (&mut Rows<Wide>, &mut Rows<Narrow>, &mut Rows<Narrow>),
+    index: &mut Rows<IndexPadded>,
+    index_input: &mut Rows<Hidden>,
+) {
+    attn_front_rows_body(
+        device,
+        offsets,
+        mixer,
+        (wq, wk, wv),
+        windex,
+        input,
+        gates,
+        (q, k, v),
+        index,
+        Some(index_input),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attn_front_rows_body(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wq, wk, wv): (
+        &Dense<Hidden, Wide>,
+        &Dense<Hidden, Narrow>,
+        &Dense<Hidden, Narrow>,
+    ),
+    windex: &Dense<Hidden, IndexPadded>,
+    input: &StreamRows,
+    gates: &mut Rows<Gates>,
+    (q, k, v): (&mut Rows<Wide>, &mut Rows<Narrow>, &mut Rows<Narrow>),
+    index: &mut Rows<IndexPadded>,
+    mut index_input: Option<&mut Rows<Hidden>>,
+) {
     let (down, up, inject) = mixer;
     let normed = hc_norm_rows(device, offsets, input);
     let (low, injected) = project_two_rows(device, (down, inject), &normed);
     let low = Silu.forward(device, &low);
     let weights = project_panel_rows(device, up, &low);
     let mixed = mix_tail_rows(device, &weights, &normed);
+    if let Some(output) = index_input.as_deref_mut() {
+        mixed.view().to_hbm_view(&mut device.tdma, output.view_mut());
+    }
     let mixed_panel: Panel<Hidden, Rank> = rows_panel(device, &mixed);
     let g = Sigmoid.forward(device, &injected);
     store_panel_rows(device, &g, gates.view_mut());
@@ -2073,9 +2132,10 @@ fn index_angles(start: usize, rotary: &[f32]) -> [Vec<f32>; 6] {
     [q_cos, q_sin, k_cos, k_sin, row_k_cos, row_k_sin]
 }
 
-/// Submits QSA prep after the chunk front. Whole-block chunks do not touch the ring: their end is
+/// Submits QSA prep after the chunk front. Page-aligned chunks do not touch the ring: their end is
 /// four-aligned, so the next row starts a fresh ring slot and overwrites all four rows before a key
-/// completes. An unaligned chunk instead runs row prep and retains its partial block in the ring.
+/// completes. Other chunks run row prep, both for partial blocks and for block groups that cross
+/// physical pages, and retain their partial block in the ring.
 async fn submit_index_chunk(
     device: &mut Device,
     parts: &AttnParts<'_>,
@@ -2093,7 +2153,7 @@ async fn submit_index_chunk(
     let q_sin: ix::AngleRows = upload_f32(device, q_sin).await?;
     let mut block_key_pool = pool.block_key_pool(layer)?.alias(..).map_err(other)?;
     let mut query: ix::QueryChunk = tensor(&state.query)?;
-    if start % 4 == 0 {
+    if start % super::qwen4_kvpool::PAGE_TOKENS == 0 {
         let k_cos: ix::BlockAngles = upload_f32(device, k_cos).await?;
         let k_sin: ix::BlockAngles = upload_f32(device, k_sin).await?;
         let offsets: ix::PageOffsets =
@@ -2147,8 +2207,8 @@ async fn submit_index_chunk(
         let at = |buffer: &HbmBuffer, at: usize, bytes: usize| {
             buffer.alias(at..at + bytes).map_err(other)
         };
-        let q: ix::QueryRow = tensor(&at(&projected, row * 1280, 1024)?)?;
-        let raw_k: ix::RawKeyRow = tensor(&at(&projected, row * 1280 + 1024, 256)?)?;
+        let q: ix::QueryRow = tensor(&at(&projected, row * 2048, 1024)?)?;
+        let raw_k: ix::RawKeyRow = tensor(&at(&projected, row * 2048 + 1024, 256)?)?;
         let q_cos: ix::Angles<ix::Ih> = tensor(&at(&q_cos, row * 512, 512)?)?;
         let q_sin: ix::Angles<ix::Ih> = tensor(&at(&q_sin, row * 512, 512)?)?;
         let k_cos: ix::Angles<ix::Kh> = tensor(&at(&row_k_cos, row * 128, 128)?)?;
@@ -2180,6 +2240,48 @@ async fn submit_index_chunk(
             .submit(),
         ));
     }
+    Ok(())
+}
+
+/// Reads back layer 3's chunk inputs, weights, projection, queries and all block keys written so far.
+async fn check_index_chunk(
+    device: &mut Device,
+    parts: &AttnParts<'_>,
+    pool: &KvPool,
+    slot: usize,
+    start: usize,
+    state: &mut super::qwen4_indexer::IndexSlot,
+    input: &HbmBuffer,
+    projected: &HbmBuffer,
+) -> io::Result<()> {
+    use super::qwen4_indexer as ix;
+    let input = ix::read_bf16(device, input).await?;
+    let projected = ix::read_bf16(device, projected).await?;
+    // SAFETY: the alias keeps the padded weight's mapping and lives through the transfer.
+    let weight: Dense<Hidden, IndexPadded> = unsafe { parts.index.view().alias() };
+    let mut weight = weight
+        .to_host::<m![IndexPadded, Hidden]>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec();
+    weight.truncate(640 * Hidden::SIZE);
+    let (q_norm, k_norm) = parts.index_norms.download(device).await?;
+    let context = format!("prefill {start}");
+    ix::check_projection(&context, &input, &weight, &projected, IndexPadded::SIZE);
+    let expected = state.check.chunk(
+        start,
+        &projected,
+        IndexPadded::SIZE,
+        &q_norm,
+        &k_norm,
+        parts.rotary,
+    )?;
+    let queries = ix::read_f32(device, &state.query).await?;
+    ix::check_queries(&context, &queries, &expected);
+    let keys = pool
+        .read_block_keys(device, 0, slot, (start + 128) / 4)
+        .await?;
+    ix::check_keys(&context, &keys, state.check.keys());
     Ok(())
 }
 
@@ -2263,7 +2365,15 @@ pub async fn attn_half(
         buffer(device, 128 * 4096 * 2)?,
         buffer(device, 128 * 4096 * 2)?,
     );
+    let index_check = index == 0 && std::env::var_os("QWEN4_INDEX_CHECK").as_deref() == Some(std::ffi::OsStr::new("1"));
     let index_b = buffer(device, 128 * IndexPadded::SIZE * 2)?;
+    let index_input_b = index_check
+        .then(|| buffer(device, 128 * Hidden::SIZE * 2))
+        .transpose()?;
+    let mut index_input: Option<Rows<Hidden>> = match &index_input_b {
+        Some(buffer) => Some(tensor(buffer)?),
+        None => None,
+    };
     let mut index_projected: Rows<IndexPadded> = tensor(&index_b)?;
     let per_row = std::env::var_os("QWEN4_ATTN_PER_ROW").is_some();
     let local_consts;
@@ -2344,24 +2454,48 @@ pub async fn attn_half(
     let (mut q, mut k, mut v): (Rows<Wide>, Rows<Narrow>, Rows<Narrow>) =
         (tensor(&q_b)?, tensor(&k_b)?, tensor(&v_b)?);
     let t = std::time::Instant::now();
-    let front_launch = launch(
-        attn_front_rows,
-        (
-            &mut *device,
-            offsets,
-            parts.mixer,
-            parts.inputs,
-            parts.index,
-            &*input,
-            &mut gates,
-            (&mut q, &mut k, &mut v),
-            &mut index_projected,
-        ),
-    );
-    if defer.is_some() {
-        front_work.push(super::qwen4_arena::pending(front_launch.submit()));
+    let front_launch = if let Some(index_input) = index_input.as_mut() {
+        super::qwen4_arena::pending(
+            launch(
+                attn_front_rows_checked,
+                (
+                    &mut *device,
+                    offsets,
+                    parts.mixer,
+                    parts.inputs,
+                    parts.index,
+                    &*input,
+                    &mut gates,
+                    (&mut q, &mut k, &mut v),
+                    &mut index_projected,
+                    index_input,
+                ),
+            )
+            .submit(),
+        )
     } else {
-        front_launch.await.map_err(other)?;
+        super::qwen4_arena::pending(
+            launch(
+                attn_front_rows,
+                (
+                    &mut *device,
+                    offsets,
+                    parts.mixer,
+                    parts.inputs,
+                    parts.index,
+                    &*input,
+                    &mut gates,
+                    (&mut q, &mut k, &mut v),
+                    &mut index_projected,
+                ),
+            )
+            .submit(),
+        )
+    };
+    if defer.is_some() {
+        front_work.push(front_launch);
+    } else {
+        front_launch.await?;
     }
     if std::env::var_os("QWEN4_FRONTS_CHECK").is_some() {
         let mut ref_gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
@@ -2406,6 +2540,25 @@ pub async fn attn_half(
         &mut work,
     )
     .await?;
+    if index_check {
+        for pending in std::mem::take(&mut front_work) {
+            pending.await?;
+        }
+        for pending in std::mem::take(&mut work) {
+            pending.await?;
+        }
+        check_index_chunk(
+            device,
+            parts,
+            pool,
+            slot,
+            start,
+            index_state,
+            index_input_b.as_ref().expect("checked input"),
+            &index_b,
+        )
+        .await?;
+    }
     let queries_b = buffer(device, 128 * 16384)?;
     let full_chunk = start <= POSITIONS - 128;
     let batched = !per_row && full_chunk && std::env::var_os("QWEN4_PROLOGUE_PER_ROW").is_none();

@@ -22,7 +22,7 @@ axes![
     RowPass = 32,
     Blocks = 32,
     Block = 4,
-    Qk = 5,
+    Qk = 8,
     ChunkPages = 8,
     PageBlocks = 4,
     One = 1
@@ -44,7 +44,7 @@ type PagePayload = m![PageBlocks, Hd];
 pub type QueryRows = HbmTensor<bf16, Chip, m![Rows, Ih, Hd]>;
 /// A chunk's projected raw index keys.
 pub type RawKeyRows = HbmTensor<bf16, Chip, m![Rows, Hd]>;
-/// A chunk's packed index projection: four query heads, then the raw key, on each row.
+/// A chunk's packed index projection: four query heads, the raw key, then three zero heads a row.
 pub type ProjectedRows = HbmTensor<bf16, Chip, m![Rows, Qk, Hd]>;
 /// One row's four projected index-query heads.
 pub type QueryRow = HbmTensor<bf16, Chip, m![Ih, Hd]>;
@@ -72,6 +72,8 @@ pub type BlockKeyOffset = HbmTensor<i32, Chip, m![One]>;
 pub type RingSlot = HbmTensor<i32, Chip, m![One]>;
 
 const EPS: f32 = 1e-6;
+/// Real outputs of `index_qk_proj`; device projections pad them to `Qk` 128-wide slots.
+pub const INDEX_VALUES: usize = 640;
 
 /// `bf16(x / sqrt(mean(x^2) + eps) * w1)` of each 128-wide head.
 fn norm<S: M, E: M>(
@@ -371,7 +373,8 @@ fn pool4<B: AxisName>(device: &mut Device, raw: &RawBlocks<B>) -> HeadsS<bf16, F
         .commit()
 }
 
-/// Prepares 128 query rows and their 32 complete block keys from packed `[128, 640]` projections.
+/// Prepares 128 query rows and their 32 complete block keys from packed `[128, 8, 128]`
+/// projections (four queries, one raw key and three zero-padding heads).
 /// `page_offsets` names the slot's eight pages in the layer's block-key pool; every scattered
 /// payload is four adjacent block keys.
 #[device(chip = 1)]
@@ -543,6 +546,34 @@ async fn download<A: M>(
         .collect())
 }
 
+/// Reads a raw HBM range as BF16 values for `QWEN4_INDEX_CHECK`.
+pub async fn read_bf16(device: &mut Device, buffer: &HbmBuffer) -> io::Result<Vec<bf16>> {
+    let bytes = buffer
+        .alias(..)
+        .map_err(io::Error::other)?
+        .to_host(&mut device.pdma)
+        .await
+        .map_err(io::Error::other)?;
+    Ok(bytes
+        .chunks_exact(2)
+        .map(|pair| bf16::from_bits(u16::from_le_bytes([pair[0], pair[1]])))
+        .collect())
+}
+
+/// Reads a raw HBM range as FP32 values for `QWEN4_INDEX_CHECK`.
+pub async fn read_f32(device: &mut Device, buffer: &HbmBuffer) -> io::Result<Vec<f32>> {
+    let bytes = buffer
+        .alias(..)
+        .map_err(io::Error::other)?
+        .to_host(&mut device.pdma)
+        .await
+        .map_err(io::Error::other)?;
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|four| f32::from_le_bytes([four[0], four[1], four[2], four[3]]))
+        .collect())
+}
+
 /// One attention layer's indexer norm weights on a device.
 pub struct IndexerWeights {
     q_norm: NormRows<Ih>,
@@ -578,6 +609,31 @@ impl IndexerWeights {
     pub fn k_norm(&self) -> &NormRows<Kh> {
         &self.k_norm
     }
+
+    /// Reads the norm vectors back for `QWEN4_INDEX_CHECK`, removing their FP32 `1 +` offset.
+    pub async fn download(&self, device: &mut Device) -> io::Result<(Vec<bf16>, Vec<bf16>)> {
+        // SAFETY: these aliases retain the norms' mappings and live through the transfers.
+        let q: NormRows<Ih> = unsafe { self.q_norm.view().alias() };
+        let k: NormRows<Kh> = unsafe { self.k_norm.view().alias() };
+        let q = q
+            .to_host::<m![Ih, Hd]>(&mut device.pdma)
+            .await
+            .map_err(io::Error::other)?
+            .into_vec();
+        let k = k
+            .to_host::<m![Kh, Hd]>(&mut device.pdma)
+            .await
+            .map_err(io::Error::other)?
+            .into_vec();
+        let raw = |values: Vec<f32>| {
+            values
+                .into_iter()
+                .take(Hd::SIZE)
+                .map(|v| bf16::from_f32(v - 1.0))
+                .collect()
+        };
+        Ok((raw(q), raw(k)))
+    }
 }
 
 /// One sequence slot and layer's raw-key ring and index-query scratch. The query allocation holds a
@@ -585,6 +641,7 @@ impl IndexerWeights {
 pub struct IndexSlot {
     pub ring: HbmBuffer,
     pub query: HbmBuffer,
+    pub check: IndexCheck,
 }
 
 impl IndexSlot {
@@ -593,6 +650,7 @@ impl IndexSlot {
         Ok(Self {
             ring: arena.take(RawKeyRing::size())?,
             query: arena.take(QueryChunk::size())?,
+            check: IndexCheck::default(),
         })
     }
 
@@ -605,7 +663,11 @@ impl IndexSlot {
         .await?
         .into_buffer();
         let query = HbmBuffer::alloc(device, QueryChunk::size()).map_err(io::Error::other)?;
-        Ok(Self { ring, query })
+        Ok(Self {
+            ring,
+            query,
+            check: IndexCheck::default(),
+        })
     }
 }
 
@@ -654,6 +716,7 @@ impl IndexerPrep {
         {
             projected.extend_from_slice(q);
             projected.extend_from_slice(raw_k);
+            projected.resize(projected.len() + (Qk::SIZE - 5) * Hd::SIZE, bf16::from_bits(0));
         }
         let projected = upload(device, projected).await?;
         let q_cos = upload(device, q_cos).await?;
@@ -889,6 +952,205 @@ pub fn reference_row(
     let key = (slot == Block::SIZE - 1).then(|| reference_block_key(ring, k_norm, k_cos, k_sin));
     Ok((query, key))
 }
+
+/// Host-side expected block keys of one slot's layer 3, maintained only by `QWEN4_INDEX_CHECK`.
+pub struct IndexCheck {
+    ring: Vec<bf16>,
+    keys: Vec<bf16>,
+}
+
+impl Default for IndexCheck {
+    fn default() -> Self {
+        Self {
+            ring: vec![bf16::from_bits(0); Block::SIZE * Hd::SIZE],
+            keys: Vec::new(),
+        }
+    }
+}
+
+fn check_angles(position: usize, rotary: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    (0..Rot::SIZE)
+        .map(|i| {
+            let angle = position as f32 * rotary[i];
+            (
+                round(angle.cos()).to_f32(),
+                round(angle.sin()).to_f32(),
+            )
+        })
+        .unzip()
+}
+
+fn unpack(projected: &[bf16], row_width: usize, rows: usize) -> (Vec<bf16>, Vec<bf16>) {
+    let mut q = Vec::with_capacity(rows * Ih::SIZE * Hd::SIZE);
+    let mut raw = Vec::with_capacity(rows * Hd::SIZE);
+    for row in 0..rows {
+        let values = &projected[row * row_width..][..INDEX_VALUES];
+        q.extend_from_slice(&values[..Ih::SIZE * Hd::SIZE]);
+        raw.extend_from_slice(&values[Ih::SIZE * Hd::SIZE..]);
+    }
+    (q, raw)
+}
+
+impl IndexCheck {
+    /// Clears the host oracle with its sequence slot.
+    pub fn clear(&mut self) {
+        self.ring.fill(bf16::from_bits(0));
+        self.keys.clear();
+    }
+
+    /// Applies [`reference_row`] to one read-back packed projection and returns its expected query.
+    pub fn row(
+        &mut self,
+        position: usize,
+        projected: &[bf16],
+        q_norm: &[bf16],
+        k_norm: &[bf16],
+        rotary: &[f32],
+    ) -> io::Result<Vec<f32>> {
+        let (q, raw) = unpack(projected, INDEX_VALUES, 1);
+        let (q_cos, q_sin) = check_angles(position, rotary);
+        let (k_cos, k_sin) = check_angles(position / Block::SIZE * Block::SIZE, rotary);
+        let (query, key) = reference_row(
+            position, &q, &raw, q_norm, k_norm, &q_cos, &q_sin, &k_cos, &k_sin, &mut self.ring,
+        )?;
+        if let Some(key) = key {
+            self.keys.extend(key);
+        }
+        Ok(query)
+    }
+
+    /// Applies the matching chunk or row reference to 128 read-back packed projections.
+    pub fn chunk(
+        &mut self,
+        start: usize,
+        projected: &[bf16],
+        row_width: usize,
+        q_norm: &[bf16],
+        k_norm: &[bf16],
+        rotary: &[f32],
+    ) -> io::Result<Vec<f32>> {
+        let (q, raw) = unpack(projected, row_width, Rows::SIZE);
+        if start % Block::SIZE == 0 {
+            let (mut cos, mut sin) = (Vec::new(), Vec::new());
+            for row in 0..Rows::SIZE {
+                let (c, s) = check_angles(start + row, rotary);
+                cos.extend(c);
+                sin.extend(s);
+            }
+            let (queries, keys) = reference_chunk(&q, &raw, q_norm, k_norm, &cos, &sin)?;
+            self.keys.extend(keys);
+            self.ring.fill(bf16::from_bits(0));
+            return Ok(queries);
+        }
+        let mut queries = Vec::with_capacity(Rows::SIZE * Ih::SIZE * Hd::SIZE);
+        for row in 0..Rows::SIZE {
+            let position = start + row;
+            let at = row * row_width;
+            queries.extend(self.row(
+                position,
+                &projected[at..at + INDEX_VALUES],
+                q_norm,
+                k_norm,
+                rotary,
+            )?);
+        }
+        Ok(queries)
+    }
+
+    /// Every complete block key expected so far, in logical block order.
+    pub fn keys(&self) -> &[bf16] {
+        &self.keys
+    }
+}
+
+/// Compares a read-back packed projection with FP32 host products rounded once to BF16.
+pub fn check_projection(
+    context: &str,
+    input: &[bf16],
+    weight: &[bf16],
+    projected: &[bf16],
+    row_width: usize,
+) {
+    let rows = input.len() / HiddenForCheck::SIZE;
+    let (got, raw) = unpack(projected, row_width, rows);
+    let got: Vec<bf16> = got
+        .chunks_exact(Ih::SIZE * Hd::SIZE)
+        .zip(raw.chunks_exact(Hd::SIZE))
+        .flat_map(|(q, raw)| q.iter().chain(raw).copied())
+        .collect();
+    let (mut differ, mut worst) = (0usize, 0f64);
+    for row in 0..rows {
+        let x = &input[row * HiddenForCheck::SIZE..][..HiddenForCheck::SIZE];
+        let mut sums = vec![0f32; INDEX_VALUES];
+        let mut scale = 0f64;
+        for output in 0..INDEX_VALUES {
+            let w = &weight[output * HiddenForCheck::SIZE..][..HiddenForCheck::SIZE];
+            let sum = w
+                .iter()
+                .zip(x)
+                .map(|(w, x)| w.to_f32() * x.to_f32())
+                .sum::<f32>();
+            let want = round(sum);
+            let at = row * INDEX_VALUES + output;
+            sums[output] = sum;
+            differ += usize::from(got[at].to_bits() != want.to_bits());
+            scale = scale.max(want.to_f32().abs() as f64);
+        }
+        for output in 0..INDEX_VALUES {
+            let got = got[row * INDEX_VALUES + output].to_f32();
+            worst = worst.max((got - sums[output]).abs() as f64 / scale.max(1e-30));
+        }
+    }
+    eprintln!(
+        "qwen4 index check {context} projection: {differ} of {} differ, max error / row scale {worst:.6e}",
+        got.len()
+    );
+}
+
+fn ordered(bits: u16) -> i32 {
+    if bits & 0x8000 != 0 {
+        0x8000 - (bits & 0x7fff) as i32
+    } else {
+        0x8000 + bits as i32
+    }
+}
+
+fn compare_bits(got: &[u16], want: &[u16]) -> (usize, u32) {
+    assert_eq!(got.len(), want.len(), "index comparison lengths");
+    let mut result = (0usize, 0u32);
+    for (&got, &want) in got.iter().zip(want) {
+        if got != want {
+            result.0 += 1;
+            result.1 = result.1.max((ordered(got) - ordered(want)).unsigned_abs());
+        }
+    }
+    result
+}
+
+/// Compares FP32 tensors holding BF16 queries with the exact host reference.
+pub fn check_queries(context: &str, got: &[f32], want: &[f32]) {
+    let got: Vec<u16> = got.iter().map(|&v| round(v).to_bits()).collect();
+    let want: Vec<u16> = want.iter().map(|&v| round(v).to_bits()).collect();
+    let (differ, ulp) = compare_bits(&got, &want);
+    eprintln!(
+        "qwen4 index check {context} queries: {differ} of {} differ, max {ulp} ULP",
+        want.len()
+    );
+}
+
+/// Compares every block key written so far with the exact host reference.
+pub fn check_keys(context: &str, got: &[bf16], want: &[bf16]) {
+    let got: Vec<u16> = got.iter().map(|v| v.to_bits()).collect();
+    let want: Vec<u16> = want.iter().map(|v| v.to_bits()).collect();
+    let (differ, ulp) = compare_bits(&got, &want);
+    eprintln!(
+        "qwen4 index check {context} block keys: {differ} of {} differ, max {ulp} ULP",
+        want.len()
+    );
+}
+
+// The engine's attention-input width, kept local so the host oracle has no engine dependency.
+axes![HiddenForCheck = 2048];
 
 #[cfg(test)]
 mod tests {

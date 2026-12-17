@@ -523,6 +523,45 @@ impl KvPool {
         .map_err(io::Error::other)
     }
 
+    /// Downloads the slot's first `blocks` block keys of `layer` for `QWEN4_INDEX_CHECK`.
+    pub async fn read_block_keys(
+        &self,
+        device: &mut Device,
+        layer: usize,
+        slot: usize,
+        blocks: usize,
+    ) -> io::Result<Vec<bf16>> {
+        use super::qwen4_kvpool::BLOCK_KEY_BYTES;
+        let pool = self.block_key_pool(layer)?;
+        let table = self.table(slot)?;
+        if blocks * QSA_BLOCK > table.capacity() {
+            return Err(invalid("block-key read-back range out of range"));
+        }
+        if blocks == 0 {
+            return Ok(Vec::new());
+        }
+        let offsets: Vec<i32> = (0..blocks).map(|block| table.block_key_offset(block)).collect();
+        let aliases = offsets
+            .iter()
+            .map(|&offset| {
+                let at = offset as usize;
+                pool.alias(at..at + BLOCK_KEY_BYTES).map_err(io::Error::other)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut host = vec![0u8; blocks * BLOCK_KEY_BYTES];
+        let pairs = aliases
+            .iter()
+            .zip(host.chunks_exact_mut(BLOCK_KEY_BYTES))
+            .map(|(buffer, bytes)| buffer.slice(0, ..).map(|slice| (slice, bytes)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io::Error::other)?;
+        device.pdma.to_host(pairs).await.map_err(io::Error::other)?;
+        Ok(host
+            .chunks_exact(2)
+            .map(|pair| bf16::from_bits(u16::from_le_bytes([pair[0], pair[1]])))
+            .collect())
+    }
+
     /// Downloads `slot`'s keys and values at positions `from..to` of `layer`, decoded to FP32.
     pub async fn read_back(
         &self,

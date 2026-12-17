@@ -1064,7 +1064,8 @@ impl Qwen4 {
             sequence.seen = 0;
         }
         use qwen4_indexer::{Block, Hd};
-        for index in &slot.index {
+        for index in &mut slot.index {
+            index.check.clear();
             let mut ring: qwen4_indexer::RawKeyRing = qwen4_arena::tensor(&index.ring)?;
             (HostTensor::<bf16, m![Block, Hd]>::from_vec(vec![bf16::from_bits(0); 4 * 128])
                 .to_hbm::<m![1], m![Block, Hd]>(&mut device.pdma))
@@ -1506,6 +1507,7 @@ impl Qwen4 {
         &self,
         device: &mut Device,
         pool: &KvPool,
+        slot_index: usize,
         slot: &mut Slot,
         layer: usize,
         work: &mut Vec<qwen4_arena::Pending>,
@@ -1542,7 +1544,7 @@ impl Qwen4 {
         let ring_slot: qwen4_indexer::RingSlot = tensor(&at(&s.index_control, 0..4)?)?;
         let block_key_offset: qwen4_indexer::BlockKeyOffset =
             tensor(&at(&s.index_control, 4..8)?)?;
-        let state = &slot.index[layer / 4];
+        let state = &mut slot.index[layer / 4];
         let mut ring: qwen4_indexer::RawKeyRing = tensor(&state.ring)?;
         let mut query: qwen4_indexer::IndexQuery = tensor(&at(&state.query, 0..4 * 128 * 4)?)?;
         let mut block_key_pool = pool.block_key_pool(layer / 4)?.alias(..).map_err(other)?;
@@ -1569,6 +1571,50 @@ impl Qwen4 {
             )
             .submit(),
         ));
+        if layer == 3
+            && std::env::var_os("QWEN4_INDEX_CHECK").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
+            let position = slot.position;
+            qwen4_arena::finish(device, std::mem::take(work), &[]).await?;
+            let input = qwen4_indexer::read_bf16(device, &s.hc.x).await?;
+            let projected = s.index_projected.alias(..1280).map_err(other)?;
+            let projected = qwen4_indexer::read_bf16(device, &projected).await?;
+            let (q_norm, k_norm) = self.attentions[&layer].index.download(device).await?;
+            let expected = slot.index[0].check.row(
+                position,
+                &projected,
+                &q_norm,
+                &k_norm,
+                &self.rotary,
+            )?;
+            if position % 64 == 0 {
+                let context = format!("decode {position}");
+                // SAFETY: the alias keeps the padded weight's mapping and lives through the transfer.
+                let weight: qwen4_project::Dense<Hidden, IndexPadded> =
+                    unsafe { self.attentions[&layer].index_weight.view().alias() };
+                let mut weight = weight
+                    .to_host::<m![IndexPadded, Hidden]>(&mut device.pdma)
+                    .await
+                    .map_err(other)?
+                    .into_vec();
+                weight.truncate(640 * HIDDEN);
+                qwen4_indexer::check_projection(
+                    &context,
+                    &input,
+                    &weight,
+                    &projected,
+                    640,
+                );
+                let query = slot.index[0].query.alias(..4 * 128 * 4).map_err(other)?;
+                let query = qwen4_indexer::read_f32(device, &query).await?;
+                qwen4_indexer::check_queries(&context, &query, &expected);
+                let keys = pool
+                    .read_block_keys(device, 0, slot_index, (position + 1) / 4)
+                    .await?;
+                qwen4_indexer::check_keys(&context, &keys, slot.index[0].check.keys());
+            }
+        }
         Ok(())
     }
 
@@ -1804,7 +1850,8 @@ impl Qwen4 {
                     )
                 )
             }));
-            self.index_row(device, pool, slot, layer, work).await?;
+            self.index_row(device, pool, slot_index, slot, layer, work)
+                .await?;
             self.attention_device(device, pool, slot_index, slot, layer, false, work)
                 .await?;
             let attended: qwen4_tail::QHeadRows = tensor(&s.attended)?;
@@ -2896,7 +2943,8 @@ impl Qwen4 {
                                 &mut work,
                             )?;
                         }
-                        self.index_row(device, pool, slot, layer, &mut work).await?;
+                        self.index_row(device, pool, slot_index, slot, layer, &mut work)
+                            .await?;
                         if device_attn {
                             self.attention_device(
                                 device, pool, slot_index, slot, layer, true, &mut work,
