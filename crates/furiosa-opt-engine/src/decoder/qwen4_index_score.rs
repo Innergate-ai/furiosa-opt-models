@@ -11,8 +11,6 @@
 //! gather, query conversion and launch over 256 pages. Smaller tiles repeat those costs; a larger
 //! one needs more scratch without reducing the 256-gather tile's already small offset overhead.
 
-use furiosa_opt_models::Op;
-use furiosa_opt_models::ops::linear::{Affine, Unrounded};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
 use std::io;
@@ -57,6 +55,247 @@ fn gather(device: &mut Device, pool: &HbmBuffer, offsets: &PageOffsets) -> Keys 
         gathered.to_hbm(&mut device.tdma);
     // SAFETY: 256 pages of four contiguous keys are the matrix's 1,024 rows in the same order.
     unsafe { gathered.reshape::<Chip, m![Blocks, Dim]>() }
+}
+
+axes![BlockRows = 256, HalfRows = 128];
+
+#[derive(Clone, Debug)]
+struct IndexChunk;
+#[derive(Clone, Debug)]
+struct IndexSliceOutputs;
+#[derive(Clone, Debug)]
+struct IndexKeptOutputs;
+#[derive(Clone, Debug)]
+struct IndexPassOutputs;
+
+const fn index_tile(input: usize, output: usize) -> (usize, usize, usize) {
+    let mut passes = 1;
+    while passes <= output {
+        let mut parts = 16;
+        while parts <= 256 {
+            let chunk = input / parts;
+            let groups = parts / 16;
+            if input.is_multiple_of(parts)
+                && chunk.is_multiple_of(4)
+                && 128 * chunk <= 16_384
+                && output.is_multiple_of(256 / parts * passes)
+            {
+                let outputs = output / (256 / parts * passes);
+                if outputs.is_multiple_of(8 * groups) && outputs * chunk * 2 <= 131_072 {
+                    return (parts, outputs / groups, passes);
+                }
+            }
+            parts *= 2;
+        }
+        passes += 1;
+    }
+    panic!("no index-score row tile fits this projection")
+}
+
+impl AxisName for IndexChunk {
+    const NAME: Ident = Ident::new("IndexRowChunk");
+    const SIZE: usize = Dim::SIZE / index_tile(Dim::SIZE, Blocks::SIZE).0;
+}
+impl AxisName for IndexSliceOutputs {
+    const NAME: Ident = Ident::new("IndexRowSliceOutputs");
+    const SIZE: usize =
+        index_tile(Dim::SIZE, Blocks::SIZE).0 / 16 * index_tile(Dim::SIZE, Blocks::SIZE).1;
+}
+impl AxisName for IndexKeptOutputs {
+    const NAME: Ident = Ident::new("IndexRowKeptOutputs");
+    const SIZE: usize = index_tile(Dim::SIZE, Blocks::SIZE).1;
+}
+impl AxisName for IndexPassOutputs {
+    const NAME: Ident = Ident::new("IndexRowPassOutputs");
+    const SIZE: usize = 256 / index_tile(Dim::SIZE, Blocks::SIZE).0
+        * IndexSliceOutputs::SIZE
+        * index_tile(Dim::SIZE, Blocks::SIZE).2;
+}
+
+type IK = Symbol<IndexChunk>;
+type IN = Symbol<IndexSliceOutputs>;
+type IR = Symbol<IndexKeptOutputs>;
+type IP = Symbol<IndexPassOutputs>;
+type ICluster = m![BlockRows / HalfRows];
+type IBlocks = m![QueryRows / BlockRows];
+type ISlices = m![Blocks % ({ IP }) / ({ IN }), Dim / ({ IK })];
+type IWeight = DmTensor<bf16, Chip, ICluster, ISlices, m![Blocks % ({ IN }), Dim % ({ IK })]>;
+type IInput = DmTensor<bf16, Chip, ICluster, ISlices, m![BlockRows % HalfRows, Dim % ({ IK })]>;
+type IRegister = TrfTensor<
+    bf16,
+    Chip,
+    ICluster,
+    ISlices,
+    m![BlockRows % 8],
+    m![
+        Dim % ({ IK }) / 4,
+        BlockRows % HalfRows / 32,
+        BlockRows % 32 / 8,
+        Dim % 4
+    ],
+>;
+type IKept = m![
+    Blocks % ({ IP }) / ({ IN }),
+    Blocks % ({ IN }) / ({ IR }),
+    BlockRows % HalfRows / 8
+];
+type IFolded = m![
+    Blocks % ({ IN }) / ({ IR }),
+    Blocks % ({ IR }) / 8,
+    BlockRows % HalfRows / 8,
+    Blocks % 8
+];
+type IResult = DmTensor<f32, Chip, ICluster, IKept, m![1, BlockRows % 8, Blocks % ({ IR })]>;
+type IOffsets = VrfTensor<
+    f32,
+    Chip,
+    ICluster,
+    ISlices,
+    m![
+        Blocks % ({ IN }) / ({ IR }),
+        Blocks % ({ IR }) / 8,
+        Blocks % 8
+    ],
+>;
+type IInputF32 = DmTensor<f32, Chip, ICluster, ISlices, m![BlockRows % HalfRows, Dim % ({ IK })]>;
+
+fn convert_queries(device: &mut Device, queries: &Queries<R128>, block: usize) -> IInput {
+    // SAFETY: 128 rows of four heads are two 256-row matrix-input blocks in the same order.
+    let blocked: HbmTensorView<'_, f32, Chip, m![{ IBlocks }, BlockRows, Dim]> =
+        unsafe { queries.view().reshape() };
+    let queries: IInputF32 = blocked
+        .tile::<IBlocks, 1, m![{ IBlocks } = 1 # ({ IBlocks }), BlockRows, Dim]>(block)
+        .to_dm(&mut device.tdma);
+    device
+        .main
+        .begin(queries.view())
+        .fetch::<m![BlockRows % HalfRows, Dim % ({ IK }) / 8], m![Dim % 8]>()
+        .collect::<m![BlockRows % HalfRows, Dim % ({ IK }) / 8], m![Dim % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![BlockRows % HalfRows, Dim % ({ IK }) / 4], m![Dim % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 1.0f32)
+        .vector_widen_concat::<m![BlockRows % HalfRows, Dim % ({ IK }) / 8], m![Dim % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Dim % 8 # 16]>()
+        .commit_trim::<m![Dim % 8]>()
+        .commit()
+}
+
+fn query_register(device: &mut Device, landed: &IInput) -> IRegister {
+    device
+        .sub
+        .begin(landed.view())
+        .fetch::<m![
+            BlockRows % 8,
+            Dim % ({ IK }) / 4,
+            BlockRows % HalfRows / 32
+        ], m![BlockRows % 32 / 8, Dim % 4]>()
+        .collect::<m![
+            BlockRows % 8,
+            Dim % ({ IK }) / 4,
+            BlockRows % HalfRows / 32
+        ], m![BlockRows % 32 / 8, Dim % 4]>()
+        .to_trf()
+}
+
+fn query_offsets(device: &mut Device, bias: &Zeros) -> IOffsets {
+    type Group = m![Blocks % ({ IN }) / ({ IR }), Blocks % ({ IR }) / 8];
+    let in_dm: DmTensor<f32, Chip, ICluster, ISlices, m![Blocks % ({ IN })]> =
+        bias.to_dm(&mut device.tdma);
+    device
+        .main
+        .begin(in_dm.view())
+        .fetch::<Group, m![Blocks % 8]>()
+        .collect::<Group, m![Blocks % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![{ Group }, Blocks % 8 / 4 % 2], m![Blocks % 4]>()
+        .vector_fp_binary(
+            FpBinaryOp::MulF(FpMulAlu::Mul0),
+            const { 1.0 / index_tile(Dim::SIZE, Blocks::SIZE).0 as f32 },
+        )
+        .vector_widen_concat::<Group, m![Blocks % 8]>()
+        .vector_final()
+        .to_vrf(&mut device.sub)
+}
+
+fn query_block(
+    device: &mut Device,
+    slab: &IWeight,
+    offsets: &IOffsets,
+    register: &IRegister,
+    kept: &mut IResult,
+) {
+    device
+        .main
+        .begin(slab.view())
+        .fetch::<m![Blocks % ({ IN }) / 8, Dim % ({ IK }) / 4], m![Blocks % 8, Dim % 4]>()
+        .collect::<m![
+            (Blocks % ({ IN }) / 8, Dim % ({ IK }) / 4),
+            Blocks % 8 / (Blocks % 8 / 2)
+        ], m![Blocks % 8 % (Blocks % 8 / 2), Dim % 4]>()
+        .contract_outer::<m![
+            Blocks % ({ IN }) / 8,
+            Dim % ({ IK }) / 4,
+            BlockRows % HalfRows / 8
+        ], m![Blocks % 8, Dim % 4], _, _, _>(register)
+        .contract_packet::<m![Blocks % 8]>()
+        .contract_time::<m![Blocks % ({ IN }) / 8, BlockRows % HalfRows / 8]>()
+        .contract_lane::<IFolded, m![BlockRows % 8]>(LaneMode::Interleaved)
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_clip(ClipBinaryOpF32::Add, offsets)
+        .vector_inter_slice_reduce::<IKept, m![Blocks % ({ IR }) / 8, Blocks % 8]>(
+            InterSliceReduceOpF32::Add,
+        )
+        .vector_final()
+        .transpose::<m![Blocks % ({ IR }) / 2, BlockRows % 8], m![Blocks % 2 # 8]>()
+        .commit_trim::<m![Blocks % 2]>()
+        .commit_view(kept.view_mut());
+}
+
+fn store_block(
+    device: &mut Device,
+    kept: &IResult,
+    block: usize,
+    output: &mut HbmTensor<f32, Chip, m![QueryRows, Blocks]>,
+) {
+    // SAFETY: the two blocks split the 512 query-head rows in order.
+    let blocked: HbmTensorViewMut<'_, f32, Chip, m![{ IBlocks }, BlockRows, Blocks]> =
+        unsafe { output.view_mut().reshape() };
+    let target = blocked.tile::<IBlocks, 1, m![
+        { IBlocks } = 1 #{!} ({ IBlocks }),
+        BlockRows,
+        Blocks
+    ]>(block);
+    kept.view().to_hbm_view(&mut device.tdma, target);
+}
+
+fn project_queries(
+    device: &mut Device,
+    weight: &Keys,
+    bias: &Zeros,
+    queries: &Queries<R128>,
+) -> HbmTensor<f32, Chip, m![QueryRows, Blocks]> {
+    const {
+        assert!(index_tile(Dim::SIZE, Blocks::SIZE).2 == 1);
+        assert!(IBlocks::SIZE == 2);
+    }
+    let first = convert_queries(device, queries, 0);
+    let second = convert_queries(device, queries, 1);
+    let slab: IWeight = weight.to_dm(&mut device.tdma);
+    let offsets = query_offsets(device, bias);
+    let mut kept: IResult = DmTensor::new();
+    let mut held: IResult = DmTensor::new();
+    let mut output = HbmTensor::new();
+    let register = query_register(device, &first);
+    query_block(device, &slab, &offsets, &register, &mut kept);
+    let next = query_register(device, &second);
+    store_block(device, &kept, 0, &mut output);
+    query_block(device, &slab, &offsets, &next, &mut held);
+    store_block(device, &held, 1, &mut output);
+    output
 }
 
 fn positive(
@@ -240,33 +479,8 @@ pub fn index_scores128(
     offsets: &PageOffsets,
     zeros: &Zeros,
 ) -> Scores<R128> {
-    let queries: DmTensor<f32, Chip, Cl, m![R128 # 256], m![Heads, Dim]> =
-        queries.to_dm(&mut device.tdma);
-    let queries: DmTensor<bf16, Chip, Cl, m![R128 # 256], m![Heads, Dim]> = device
-        .main
-        .begin(queries.view())
-        .fetch::<m![Heads, Dim / 8], m![Dim % 8]>()
-        .collect::<m![Heads, Dim / 8], m![Dim % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Heads, Dim / 4], m![Dim % 4]>()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 1.0f32)
-        .vector_widen_concat::<m![Heads, Dim / 8], m![Dim % 8]>()
-        .vector_final()
-        .cast::<bf16, m![Dim % 8 # 16]>()
-        .commit_trim::<m![Dim % 8]>()
-        .commit();
-    let queries: HbmTensor<bf16, Chip, m![R128, Heads, Dim]> = queries.to_hbm(&mut device.tdma);
-    // SAFETY: each row's four heads are consecutive rows of the contraction's input.
-    let queries: HbmTensor<bf16, Chip, m![QueryRows, Dim]> =
-        unsafe { queries.reshape::<Chip, m![QueryRows, Dim]>() };
     let keys = gather(device, pool, offsets);
-    let dots: HbmTensor<f32, Chip, m![QueryRows, Blocks]> =
-        Unrounded::<Dim, Blocks, Chip, &Keys, &Zeros>(
-            Affine::new(&keys, zeros),
-            core::marker::PhantomData,
-        )
-        .forward(device, &queries);
+    let dots = project_queries(device, &keys, zeros, queries);
     // SAFETY: the contraction's 512 rows are 128 query rows of four heads in the same order.
     let dots: HbmTensor<f32, Chip, m![R128, Heads, Blocks]> =
         unsafe { dots.reshape::<Chip, m![R128, Heads, Blocks]>() };
