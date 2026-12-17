@@ -1044,10 +1044,11 @@ pub fn inject_rows(device: &mut Device, h: &mut StreamRows, y: &Rows<Hidden>, ga
     // SAFETY: 256 gates are 64 groups of 4 in order; the first group are the stream gates.
     let gv: HbmTensorView<'_, bf16, Chip, m![Chunk, G64, Streams]> =
         unsafe { gates.view().reshape() };
-    let mut g4: HbmTensor<bf16, Chip, m![Chunk, Streams]> = HbmTensor::new();
-    gv.tile::<m![G64], 1, m![Chunk, G64 = 1 # 64, Streams]>(0)
-        .to_hbm_view(&mut device.tdma, g4.view_mut());
-    let gd: DmTensor<bf16, Chip, SCl, SSl, m![1 # 8]> = g4.to_dm(&mut device.tdma);
+    // The stream gates straight into their lines (an HBM-to-HBM copy first was 41.8k cycles at ~0 util).
+    let gd: DmTensor<bf16, Chip, SCl, SSl, m![1 # 8]> = {
+        gv.tile::<m![G64], 1, m![Chunk, G64 = 1 # 64, Streams]>(0)
+            .to_dm(&mut device.tdma)
+    };
     let g2: VrfTensor<f32, Chip, SCl, SSl, m![1 # 8]> = device
         .sub
         .begin(gd.view())
@@ -1381,8 +1382,11 @@ pub fn gdn_back_rows_t(
     h: &mut StreamRows,
 ) {
     let core = gated_norm_rows_t(device, weight, o, z);
-    let y = project(device, out, &core);
-    inject_rows(device, h, &y, gates);
+    let core: Panel<Half, Rank> = rows_panel(device, &core);
+    let y = project_panel(device, out, &core);
+    let mut rows: Rows<Hidden> = HbmTensor::new();
+    store_panel_rows(device, &y, rows.view_mut());
+    inject_rows(device, h, &rows, gates);
 }
 
 /// A GDN layer's weights for a chunk.
@@ -1819,8 +1823,11 @@ pub fn out_inject_rows(
     gates: &Rows<Gates>,
     h: &mut StreamRows,
 ) {
-    let y = project(device, out, core);
-    inject_rows(device, h, &y, gates);
+    let core: Panel<Half, Rank> = rows_panel(device, core);
+    let y = project_panel(device, out, &core);
+    let mut rows: Rows<Hidden> = HbmTensor::new();
+    store_panel_rows(device, &y, rows.view_mut());
+    inject_rows(device, h, &rows, gates);
 }
 
 /// An attention layer's weights for a chunk.
