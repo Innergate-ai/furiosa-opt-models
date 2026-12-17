@@ -64,7 +64,7 @@ def main():
     scores.upload(bytes_of(pool))
     actual128 = torch.stack(
         [
-            torch.frombuffer(bytearray(scores.run(bytes_of(q), pages.tolist())), dtype=torch.float32)
+            torch.frombuffer(bytearray(scores.run(bytes_of(q), [p * 1024 for p in pages.tolist()])), dtype=torch.float32)
             for pages in tile_pages
         ]
     ).reshape(TILES, 128, TILE_BLOCKS)
@@ -83,7 +83,7 @@ def main():
             torch.stack(
                 [
                     torch.frombuffer(
-                        bytearray(scores.run(bytes_of(one), pages.tolist())), dtype=torch.float32
+                        bytearray(scores.run(bytes_of(one), [p * 1024 for p in pages.tolist()])), dtype=torch.float32
                     )
                     for pages in tile_pages
                 ]
