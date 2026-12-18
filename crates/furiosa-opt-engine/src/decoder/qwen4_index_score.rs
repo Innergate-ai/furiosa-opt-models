@@ -646,11 +646,19 @@ pub struct Selected {
     pub scores: Option<Vec<f32>>,
 }
 
+fn sparse_site<T, E: std::fmt::Display>(site: &str, result: Result<T, E>) -> io::Result<T> {
+    result.map_err(|error| io::Error::other(format!("{site}: {error}")))
+}
+
 fn alias<D: Scalar, A: M>(
     buffer: &HbmBuffer,
     range: std::ops::Range<usize>,
+    site: &str,
 ) -> io::Result<HbmTensor<D, Chip, A>> {
-    HbmTensor::try_from(buffer.alias(range).map_err(io::Error::other)?).map_err(io::Error::other)
+    sparse_site(
+        site,
+        HbmTensor::try_from(sparse_site(site, buffer.alias(range))?),
+    )
 }
 
 impl ScoreScratch {
@@ -696,7 +704,7 @@ impl ScoreScratch {
         if complete <= super::qwen4_kvpool::PICKED || complete > self.tiles * TILE_BLOCKS {
             return Err(invalid("sparse QSA block count out of range"));
         }
-        let table = pool.table(slot)?;
+        let table = sparse_site("sparse tile page table", pool.table(slot))?;
         if complete * super::qwen4_kvpool::QSA_BLOCK > table.capacity() {
             return Err(invalid("sparse QSA blocks exceed the slot's pages"));
         }
@@ -716,18 +724,18 @@ impl ScoreScratch {
             .into_iter()
             .flat_map(i32::to_le_bytes)
             .collect::<Vec<_>>();
-        let mut place = self
-            .offsets
-            .alias(..bytes.len())
-            .map_err(io::Error::other)?;
-        device
-            .pdma
-            .to_hbm(vec![(
-                bytes.as_slice(),
-                place.slice_mut(0, ..).map_err(io::Error::other)?,
-            )])
-            .await
-            .map_err(io::Error::other)?;
+        let mut place = sparse_site(
+            "sparse score tile offsets buffer view",
+            self.offsets.alias(..bytes.len()),
+        )?;
+        let target = sparse_site(
+            "sparse score tile offsets target slice",
+            place.slice_mut(0, ..),
+        )?;
+        sparse_site(
+            "sparse score tile offsets upload",
+            device.pdma.to_hbm(vec![(bytes.as_slice(), target)]).await,
+        )?;
         Ok(tiles)
     }
 
@@ -743,15 +751,21 @@ impl ScoreScratch {
         work: &mut Vec<super::qwen4_arena::Pending>,
     ) -> io::Result<()> {
         let tiles = self.write_offsets(device, pool, slot, complete).await?;
-        let query: Queries<R1> = alias(query, 0..query.size())?;
+        let query: Queries<R1> = alias(
+            query,
+            0..Queries::<R1>::size(),
+            "index_scores1 one-row query view",
+        )?;
         for tile in 0..tiles {
             let offsets: PageOffsets = alias(
                 &self.offsets,
                 tile * PageOffsets::size()..(tile + 1) * PageOffsets::size(),
+                &format!("index_scores1 tile {tile} offsets view"),
             )?;
             let mut scores: Scores1 = alias(
                 &self.scores1,
                 tile * Scores1::size()..(tile + 1) * Scores1::size(),
+                &format!("index_scores1 tile {tile} output view"),
             )?;
             work.push(super::qwen4_arena::pending(
                 launch(
@@ -774,20 +788,20 @@ impl ScoreScratch {
         check: bool,
     ) -> io::Result<Selected> {
         for pending in work {
-            pending.await?;
+            sparse_site("index_scores1 kernel", pending.await)?;
         }
         let tiles = complete.div_ceil(TILE_BLOCKS);
         let used = tiles * Scores1::size();
         let mut host = self.host.lock().await;
-        let scores = self.scores1.alias(..used).map_err(io::Error::other)?;
-        device
-            .pdma
-            .to_host(vec![(
-                scores.slice(0, ..).map_err(io::Error::other)?,
-                &mut host.bytes1[..used],
-            )])
-            .await
-            .map_err(io::Error::other)?;
+        let scores = sparse_site("index_scores1 read-back view", self.scores1.alias(..used))?;
+        let source = sparse_site("index_scores1 read-back slice", scores.slice(0, ..))?;
+        sparse_site(
+            "index_scores1 score download",
+            device
+                .pdma
+                .to_host(vec![(source, &mut host.bytes1[..used])])
+                .await,
+        )?;
         for tile in 0..tiles {
             for block in 0..TILE_BLOCKS {
                 let at = tile * Scores1::size() + block * 8 * 4;
@@ -819,17 +833,23 @@ impl ScoreScratch {
             return Ok(());
         }
         let tiles = self.write_offsets(device, pool, slot, complete).await?;
-        let query: Queries<R128> = alias(query, 0..query.size())?;
+        let query: Queries<R128> = alias(
+            query,
+            0..Queries::<R128>::size(),
+            "index_scores128 128-row query view",
+        )?;
         // SAFETY: this alias retains the zero bias's mapping through the queued launches.
         let zeros: Zeros = unsafe { self.zeros.view().alias() };
         for tile in 0..tiles {
             let offsets: PageOffsets = alias(
                 &self.offsets,
                 tile * PageOffsets::size()..(tile + 1) * PageOffsets::size(),
+                &format!("index_scores128 tile {tile} offsets view"),
             )?;
             let mut scores: Scores<R128> = alias(
                 &self.scores128,
                 tile * Scores::<R128>::size()..(tile + 1) * Scores::<R128>::size(),
+                &format!("index_scores128 tile {tile} output view"),
             )?;
             work.push(super::qwen4_arena::pending(
                 launch(
@@ -860,23 +880,26 @@ impl ScoreScratch {
         check: bool,
     ) -> io::Result<Selected> {
         for pending in work {
-            pending.await?;
+            sparse_site("index_scores128 kernel", pending.await)?;
         }
         let complete = (start + 128) / super::qwen4_kvpool::QSA_BLOCK;
         let tiles = complete.div_ceil(TILE_BLOCKS);
         let used = tiles * Scores::<R128>::size();
-        let table = pool.table(slot)?;
+        let table = sparse_site("sparse tile page table", pool.table(slot))?;
         let mut host = self.host.lock().await;
         if complete > super::qwen4_kvpool::PICKED {
-            let scores = self.scores128.alias(..used).map_err(io::Error::other)?;
-            device
-                .pdma
-                .to_host(vec![(
-                    scores.slice(0, ..).map_err(io::Error::other)?,
-                    &mut host.bytes128[..used],
-                )])
-                .await
-                .map_err(io::Error::other)?;
+            let scores = sparse_site(
+                "index_scores128 read-back view",
+                self.scores128.alias(..used),
+            )?;
+            let source = sparse_site("index_scores128 read-back slice", scores.slice(0, ..))?;
+            sparse_site(
+                "index_scores128 score download",
+                device
+                    .pdma
+                    .to_host(vec![(source, &mut host.bytes128[..used])])
+                    .await,
+            )?;
         }
         for row in 0..128 {
             let row_complete = (start + row + 1) / super::qwen4_kvpool::QSA_BLOCK;
@@ -927,23 +950,22 @@ impl ScoreScratch {
             }
         }
         let (mut tables, mut biases) = (
-            self.tables.alias(..).map_err(io::Error::other)?,
-            self.biases.alias(..).map_err(io::Error::other)?,
+            sparse_site("sparse prefill table upload view", self.tables.alias(..))?,
+            sparse_site("sparse prefill bias upload view", self.biases.alias(..))?,
         );
-        device
-            .pdma
-            .to_hbm(vec![
-                (
-                    host.tables.as_slice(),
-                    tables.slice_mut(0, ..).map_err(io::Error::other)?,
-                ),
-                (
-                    host.biases.as_slice(),
-                    biases.slice_mut(0, ..).map_err(io::Error::other)?,
-                ),
-            ])
-            .await
-            .map_err(io::Error::other)?;
+        let table_target =
+            sparse_site("sparse prefill table target slice", tables.slice_mut(0, ..))?;
+        let bias_target = sparse_site("sparse prefill bias target slice", biases.slice_mut(0, ..))?;
+        sparse_site(
+            "sparse prefill table and bias upload",
+            device
+                .pdma
+                .to_hbm(vec![
+                    (host.tables.as_slice(), table_target),
+                    (host.biases.as_slice(), bias_target),
+                ])
+                .await,
+        )?;
         let last = 127;
         let picked = host.picked[last];
         let row_complete = (start + 128) / super::qwen4_kvpool::QSA_BLOCK;
@@ -969,13 +991,21 @@ impl ScoreScratch {
     /// One prefill row's selected table.
     pub fn table(&self, row: usize) -> io::Result<super::qwen4_kvattn_decode::Table> {
         let size = super::qwen4_kvattn_decode::Table::size();
-        alias(&self.tables, row * size..(row + 1) * size)
+        alias(
+            &self.tables,
+            row * size..(row + 1) * size,
+            &format!("sparse prefill row {row} table view"),
+        )
     }
 
     /// One prefill row's selected bias.
     pub fn bias(&self, row: usize) -> io::Result<super::qwen4_kvattn_decode::Bias> {
         let size = super::qwen4_kvattn_decode::Bias::size();
-        alias(&self.biases, row * size..(row + 1) * size)
+        alias(
+            &self.biases,
+            row * size..(row + 1) * size,
+            &format!("sparse prefill row {row} bias view"),
+        )
     }
 }
 

@@ -106,6 +106,10 @@ fn other(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
 }
 
+fn sparse_context<T, E: std::fmt::Display>(site: &str, result: Result<T, E>) -> io::Result<T> {
+    result.map_err(|error| io::Error::other(format!("{site}: {error}")))
+}
+
 /// Physical pages in the shared pool, including its sink page.
 fn kv_pages(device: &Device) -> io::Result<usize> {
     const MARGIN: usize = 512 << 20;
@@ -1071,18 +1075,36 @@ impl Qwen4 {
         let slot = &mut slots[0];
         self.clear(device, pool, 0, slot).await?;
         for token in [0, 1] {
-            self.step_inner(device, pool, 0, slot, token, true).await?;
+            sparse_context(
+                "warm dense decode",
+                self.step_inner(device, pool, 0, slot, token, true).await,
+            )?;
         }
-        self.clear(device, pool, 0, slot).await?;
+        sparse_context(
+            "warm clear after decode",
+            self.clear(device, pool, 0, slot).await,
+        )?;
 
-        self.prefill_chunk(device, pool, 0, slot, &[0; 128], false)
-            .await?;
-        self.prefill_batch(device, pool, 0, slot, &[0; 2048], false)
-            .await?;
-        self.prefill_chunk(device, pool, 0, slot, &[0; 128], false)
-            .await?;
-        self.step_inner(device, pool, 0, slot, 0, false).await?;
-        self.clear(device, pool, 0, slot).await?;
+        sparse_context(
+            "warm dense prefill chunk",
+            self.prefill_chunk(device, pool, 0, slot, &[0; 128], false)
+                .await,
+        )?;
+        sparse_context(
+            "warm 16-chunk prefill batch",
+            self.prefill_batch(device, pool, 0, slot, &[0; 2048], false)
+                .await,
+        )?;
+        sparse_context(
+            "warm sparse per-row prefill chunk",
+            self.prefill_chunk(device, pool, 0, slot, &[0; 128], false)
+                .await,
+        )?;
+        sparse_context(
+            "warm sparse decode",
+            self.step_inner(device, pool, 0, slot, 0, false).await,
+        )?;
+        sparse_context("warm final clear", self.clear(device, pool, 0, slot).await)?;
         eprintln!(
             "qwen4: {} free HBM bytes after warming",
             device.memory().usage().available
@@ -1604,7 +1626,10 @@ impl Qwen4 {
         if complete <= qwen4_kvpool::PICKED {
             return Ok(());
         }
-        qwen4_arena::finish(device, std::mem::take(work), &[]).await?;
+        sparse_context(
+            "sparse decode pre-score wait",
+            qwen4_arena::finish(device, std::mem::take(work), &[]).await,
+        )?;
         let mut scoring = Vec::new();
         self.scratch
             .qsa
@@ -1617,20 +1642,31 @@ impl Qwen4 {
                 complete,
                 &mut scoring,
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                io::Error::other(format!("sparse decode score submission: {error}"))
+            })?;
         let check = layer == 3
             && std::env::var_os("QWEN4_QSA_CHECK").as_deref() == Some(std::ffi::OsStr::new("1"));
         let selected = self
             .scratch
             .qsa
             .select1(device, scoring, complete, check)
-            .await?;
+            .await
+            .map_err(|error| io::Error::other(format!("sparse decode score selection: {error}")))?;
         if check {
-            let query = slot.index[0].query.alias(..4 * 128 * 4).map_err(other)?;
-            let query = qwen4_indexer::read_f32(device, &query).await?;
-            let keys = pool
-                .read_block_keys(device, 0, slot_index, complete)
-                .await?;
+            let query = sparse_context(
+                "sparse decode QSA query view",
+                slot.index[0].query.alias(..4 * 128 * 4),
+            )?;
+            let query = sparse_context(
+                "sparse decode QSA query download",
+                qwen4_indexer::read_f32(device, &query).await,
+            )?;
+            let keys = sparse_context(
+                "sparse decode QSA block-key download",
+                pool.read_block_keys(device, 0, slot_index, complete).await,
+            )?;
             super::qwen4_index_score::qsa_check(
                 &format!("decode {}", slot.position),
                 &query,
@@ -1638,8 +1674,11 @@ impl Qwen4 {
                 &selected,
             );
         }
-        let entries =
-            qwen4_kvpool::sparse_entries(pool.table(slot_index)?, &selected.picked, slot.position);
+        let entries = qwen4_kvpool::sparse_entries(
+            sparse_context("sparse decode table page lookup", pool.table(slot_index))?,
+            &selected.picked,
+            slot.position,
+        );
         let table = qwen4_kvattn_decode::decode_table(&entries)
             .into_iter()
             .flat_map(i32::to_le_bytes)
@@ -1649,20 +1688,33 @@ impl Qwen4 {
             .flat_map(f32::to_le_bytes)
             .collect::<Vec<_>>();
         let (mut table_place, mut bias_place) = (
-            self.scratch.decode_table.alias(..).map_err(other)?,
-            self.scratch.decode_bias.alias(..).map_err(other)?,
+            sparse_context(
+                "sparse decode table upload view",
+                self.scratch.decode_table.alias(..),
+            )?,
+            sparse_context(
+                "sparse decode bias upload view",
+                self.scratch.decode_bias.alias(..),
+            )?,
         );
-        device
-            .pdma
-            .to_hbm(vec![
-                (
-                    table.as_slice(),
-                    table_place.slice_mut(0, ..).map_err(other)?,
-                ),
-                (bias.as_slice(), bias_place.slice_mut(0, ..).map_err(other)?),
-            ])
-            .await
-            .map_err(other)
+        let table_target = sparse_context(
+            "sparse decode table target slice",
+            table_place.slice_mut(0, ..),
+        )?;
+        let bias_target = sparse_context(
+            "sparse decode bias target slice",
+            bias_place.slice_mut(0, ..),
+        )?;
+        sparse_context(
+            "sparse decode table and bias upload",
+            device
+                .pdma
+                .to_hbm(vec![
+                    (table.as_slice(), table_target),
+                    (bias.as_slice(), bias_target),
+                ])
+                .await,
+        )
     }
 
     /// Projects the attention input into the QSA indexer's four queries and raw key, then prepares

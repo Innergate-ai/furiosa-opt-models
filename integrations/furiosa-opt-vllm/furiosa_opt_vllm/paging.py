@@ -124,8 +124,8 @@ def available(runner: Runner) -> int:
     config = runner.vllm_config.cache_config
     block_bytes = sum(layer.page_size_bytes for layer in spec.values())
     if model.model is not None and (count := slots(model.model.cache)) is not None:
-        # vLLM's hybrid allocator, and the engine's cache, share a block's slots among groups.
-        block_bytes = count * next(iter(spec.values())).page_size_bytes
+        # Match vLLM's largest hybrid group, without depending on which layer comes first.
+        block_bytes = count * max(layer.page_size_bytes for layer in spec.values())
     if (blocks := model.model.cache.blocks) is not None:
         # The decoder owns its pool and reports its fixed capacity; no second cache allocation fits.
         return runner.selection.capacity(blocks) * block_bytes
