@@ -7,6 +7,7 @@
 //! values convert exactly from E4M3 to BF16 and reduce over 256 slices.
 
 use super::qwen4_attn::{AttendedRows, Cache, D, G, Kv, Ps, Query};
+use super::qwen4_prefill::Chunk as UnionChunk;
 use super::qwen4_kvpool::{ATTN_LAYERS, ENTRIES, MAX_PAGES, PAGE_BYTES};
 use furiosa_opt_models::Op;
 use furiosa_opt_models::ops::pointwise::cast::Convert;
@@ -595,7 +596,7 @@ impl KvDecodeAttention {
         )
         .await?;
         Ok(out
-            .to_host::<m![R128, Kv, G, D]>(&mut device.pdma)
+            .to_host::<m![UnionChunk, Kv, G, D]>(&mut device.pdma)
             .await
             .map_err(io::Error::other)?
             .into_vec())

@@ -55,7 +55,7 @@ def run_case(device, windows, seed):
     tables = torch.empty((ROWS, ENTRIES), dtype=torch.int64)
     biases = torch.full((ROWS, ENTRIES, 4), -1e30, dtype=torch.float32)
     for row in range(ROWS):
-        if row % 3 == 0:
+        if row % 3 == 0 and union_size > 512:
             tail = int(torch.randint(union_size, (), generator=generator))
             picked = torch.randperm(union_size - 1, generator=generator)[:512]
             picked += picked >= tail
@@ -70,10 +70,12 @@ def run_case(device, windows, seed):
             biases[row, -1, : own + 1] = 0.0
 
     union = tables.flatten().unique().sort().values
-    assert union.numel() == union_size, (union.numel(), union_size)
+    # Random picks need not cover every block: the union is what the rows actually use.
+    union_size = union.numel()
+    assert (union_size + 511) // 512 == windows, (union_size, windows)
     offsets = union * BLOCK_BYTES
     offsets = torch.nn.functional.pad(offsets, (0, windows * 512 - union_size))
-    pages = union_size // 4 + 1
+    pages = int(union.max()) // 4 + 1
     keys = (
         torch.randn((pages, 16, 2, 256), generator=generator, dtype=torch.float32)
         * 0.1
@@ -82,7 +84,8 @@ def run_case(device, windows, seed):
         torch.randn((pages, 16, 2, 256), generator=generator, dtype=torch.float32)
         * 0.1
     ).to(torch.float8_e4m3fn)
-    q = torch.randn((ROWS, 2, 8, 256), generator=generator, dtype=torch.float32) * 0.05
+    # The model's queries come from BF16 projections; the union kernel rounds them to BF16.
+    q = (torch.randn((ROWS, 2, 8, 256), generator=generator, dtype=torch.float32) * 0.05).bfloat16().float()
 
     attention = engine.qwen4_moe.KvDecodeAttention(device, pages)
     attention.upload(0, bytes_of(keys.view(torch.uint8)), bytes_of(values.view(torch.uint8)))
