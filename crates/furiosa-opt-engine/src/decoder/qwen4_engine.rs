@@ -2053,17 +2053,16 @@ impl Qwen4 {
             work.push(pending(if let Some(d8) = self.dense8.get(&layer) {
                 // SAFETY: `d8.codes` holds this layer's q projection in block-FP8, row-major
                 // [Wide, Hidden] — the same bytes in the same order `WIDE8Codes`
-                // (m![Wide, B16, G], Hidden == B16 * G) describes. Both are `HbmTensor<f8e4m3,
-                // ..>` over one buffer, so the reference aliases the same memory, and `d8`
+                // (m![Wide, B16, G], Hidden == B16 * G) describes. The alias views `d8.codes`' buffer, and `d8`
                 // (in `self.dense8`) outlives the launch.
-                let c8: &qwen4_gemv8::WIDE8Codes = unsafe { std::mem::transmute(&d8.codes) };
+                let c8 = d8.decode_codes();
                 launch(
                     qwen4_fused::attn_front8,
                     (
                         &mut *device,
                         (norm, offset),
                         (down, up, inject),
-                        ((c8, &d8.decode_scales), wk, wv),
+                        ((&c8, &d8.decode_scales), wk, wv),
                         &h,
                         (&mut x, &mut gates),
                         (&mut q, &mut k, &mut v),
@@ -2112,17 +2111,16 @@ impl Qwen4 {
             work.push(pending(if let Some(d8) = self.dense8.get(&layer) {
                 // SAFETY: `d8.codes` holds this layer's in_proj_qkv in block-FP8, row-major
                 // [Wide, Hidden] — the same bytes in the same order `WIDE8Codes`
-                // (m![Wide, B16, G], Hidden == B16 * G) describes. Both are `HbmTensor<f8e4m3,
-                // ..>` over one buffer, so the reference aliases the same memory, and `d8`
+                // (m![Wide, B16, G], Hidden == B16 * G) describes. The alias views `d8.codes`' buffer, and `d8`
                 // (in `self.dense8`) outlives the launch.
-                let c8: &qwen4_gemv8::WIDE8Codes = unsafe { std::mem::transmute(&d8.codes) };
+                let c8 = d8.decode_codes();
                 launch(
                     qwen4_fused::gdn_front8,
                     (
                         &mut *device,
                         (norm, offset),
                         (down, up, inject),
-                        ((c8, &d8.decode_scales), wz, wab),
+                        ((&c8, &d8.decode_scales), wz, wab),
                         &h,
                         (&mut x, &mut gates),
                         (&mut qkv, &mut z, &mut ab),

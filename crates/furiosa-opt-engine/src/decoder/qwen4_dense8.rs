@@ -21,6 +21,17 @@ pub struct Dense8Layer {
     pub prefill_scales: Dense8Scales<Hidden, Wide>,
     pub decode_scales: qwen4_gemv8::WIDE8Scales,
 }
+
+impl Dense8Layer {
+    /// The codes as decode's `WIDE8Codes`: an alias of the same buffer.
+    pub fn decode_codes(&self) -> qwen4_gemv8::WIDE8Codes {
+        use qwen4_gemv8::{B16, G};
+        // SAFETY: row-major [Wide, Hidden] codes are [Wide, B16, G] with Hidden = B16 x G, the same
+        // bytes in the same order; the alias lives no longer than the launch that reads it, and
+        // `self` (in the engine's dense8 map) outlives both.
+        unsafe { self.codes.view().reshape::<Chip, m![Wide, B16, G]>().alias() }
+    }
+}
 /// FP32 scales for `Dense8`, one per output row and per 128-input block: `[O, I / 128]`.
 pub type Dense8Scales<I, O> = HbmTensor<f32, Chip, m![O, I / 128]>;
 
