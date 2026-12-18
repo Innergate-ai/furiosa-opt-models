@@ -1320,7 +1320,7 @@ fn flash_mask(device: &mut Device, scores: &FScore<f32>, bias: &FScore<f32>) -> 
             unsafe { bias.view().reshape() };
         let bias = bias.tile::<m![FScoreElements / 1024], 1, m![
             FScoreElements % 1024 # 8192
-        ]>(1024 * r);
+        ]>(r);
         let bias: VrfTensor<f32, Chip, FCluster, FSlices, m![FScoreElements % 1024]> = device
             .sub
             .begin(bias)
@@ -1336,7 +1336,7 @@ fn flash_mask(device: &mut Device, scores: &FScore<f32>, bias: &FScore<f32>) -> 
             .main
             .begin(scores.tile::<m![FScoreElements / 1024], 1, m![
                 FScoreElements % 1024 # 8192
-            ]>(1024 * r))
+            ]>(r))
             .fetch::<m![FScoreElements % 1024 / 8], m![FScoreElements % 8]>()
             .collect::<m![FScoreElements % 1024 / 8], m![FScoreElements % 8]>()
             .vector_init()
@@ -1348,7 +1348,7 @@ fn flash_mask(device: &mut Device, scores: &FScore<f32>, bias: &FScore<f32>) -> 
             .commit_trim::<m![FScoreElements % 8]>()
             .commit_view(target.tile::<m![FScoreElements / 1024], 1, m![
                 FScoreElements % 1024 #{!} 8192
-            ]>(1024 * r));
+            ]>(r));
     }
     masked
 }
@@ -1431,7 +1431,7 @@ fn flash_lo(device: &mut Device, e: &FScore<f32>, hi: &FScore<f32>) -> FScore<bf
             unsafe { hi.view().reshape() };
         let hi = hi.tile::<m![FScoreElements / 1024], 1, m![
             FScoreElements % 1024 # 8192
-        ]>(1024 * r);
+        ]>(r);
         let hi: VrfTensor<f32, Chip, FCluster, FSlices, m![FScoreElements % 1024]> = device
             .sub
             .begin(hi)
@@ -1447,7 +1447,7 @@ fn flash_lo(device: &mut Device, e: &FScore<f32>, hi: &FScore<f32>) -> FScore<bf
             .main
             .begin(e.tile::<m![FScoreElements / 1024], 1, m![
                 FScoreElements % 1024 # 8192
-            ]>(1024 * r))
+            ]>(r))
             .fetch::<m![FScoreElements % 1024 / 8], m![FScoreElements % 8]>()
             .collect::<m![FScoreElements % 1024 / 8], m![FScoreElements % 8]>()
             .vector_init()
@@ -1460,7 +1460,7 @@ fn flash_lo(device: &mut Device, e: &FScore<f32>, hi: &FScore<f32>) -> FScore<bf
             .commit_trim::<m![FScoreElements % 8]>()
             .commit_view(target.tile::<m![FScoreElements / 1024], 1, m![
                 FScoreElements % 1024 #{!} 8192
-            ]>(1024 * r));
+            ]>(r));
     }
     lo
 }
