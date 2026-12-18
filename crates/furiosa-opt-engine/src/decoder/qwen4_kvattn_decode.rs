@@ -199,8 +199,8 @@ fn attend_row(
     key_pool: &HbmBuffer,
     value_pool: &HbmBuffer,
     table: &Table,
-    query: HbmTensorView<'_, f32, Chip, m![Kv, G, D]>,
-    bias: HbmTensorView<'_, f32, Chip, m![Ps, P16]>,
+    query: Dm<m![G, D]>,
+    bias: Dm<m![P16]>,
     out: &mut AttendedRows,
 ) {
     let gathered: GatheredKeys<f8e4m3> =
@@ -217,11 +217,9 @@ fn attend_row(
     let gathered = Convert::<bf16>::default().forward(device, v);
     // SAFETY: the panel and position labels retain the gather's physical element mapping.
     let v: DmTensor<bf16, Chip, Cl, Sl, m![D / 32, P16, D % 32]> = unsafe { gathered.reshape() };
-    let q: Dm<m![G, D]> = query.to_dm(&mut device.tdma);
-    let b: Dm<m![P16]> = bias.to_dm(&mut device.tdma);
-    let b = bias_vrf(device, &b);
+    let b = bias_vrf(device, &bias);
     for g in 0..G::SIZE {
-        let qg = self::query(device, &q, g);
+        let qg = self::query(device, &query, g);
         let s = scores(device, &k, &qg, &b);
         let m = total(
             device,
@@ -257,15 +255,9 @@ pub fn attend_rows(
     bias: &Bias,
     out: &mut AttendedRows,
 ) {
-    attend_row(
-        device,
-        key_pool,
-        value_pool,
-        table,
-        query.view(),
-        bias.view(),
-        out,
-    );
+    let query = query.to_dm(&mut device.tdma);
+    let bias = bias.to_dm(&mut device.tdma);
+    attend_row(device, key_pool, value_pool, table, query, bias, out);
 }
 
 /// Attends 128 independent rows in one launch, preserving [`attend_rows`]' arithmetic and output
@@ -287,25 +279,21 @@ pub fn attend_rows128(
             .view()
             .tile::<m![R128], 1, m![R128 = 1 # R128, Ps, E4]>(row)
             .to_hbm_view(&mut device.tdma, table.view_mut());
+        let query: Dm<m![G, D]> = queries
+            .view()
+            .tile::<m![R128], 1, m![R128 = 1 # R128, Kv, G, D]>(row)
+            .to_dm(&mut device.tdma);
+        let bias: Dm<m![P16]> = biases
+            .view()
+            .tile::<m![R128], 1, m![R128 = 1 # R128, Ps, P16]>(row)
+            .to_dm(&mut device.tdma);
         attend_row(
             device,
             key_pool,
             value_pool,
             &table,
-            // SAFETY: selecting one leading row leaves the row's contiguous operands.
-            unsafe {
-                queries
-                    .view()
-                    .tile::<m![R128], 1, m![R128 = 1 # R128, Kv, G, D]>(row)
-                    .reshape()
-            },
-            // SAFETY: as for the query row.
-            unsafe {
-                biases
-                    .view()
-                    .tile::<m![R128], 1, m![R128 = 1 # R128, Ps, P16]>(row)
-                    .reshape()
-            },
+            query,
+            bias,
             &mut attended,
         );
         attended.view().to_hbm_view(

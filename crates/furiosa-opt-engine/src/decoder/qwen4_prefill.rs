@@ -2948,8 +2948,7 @@ pub async fn attn_half(
         for r in 0..128 {
             let att: super::qwen4_tail::QHeadRows = tensor(&al(&att_b, r * 8192, 8192)?)?;
             let qg: super::qwen4_tail::QRows = tensor(&al(&q_b, r * 16384, 16384)?)?;
-            let mut core: super::qwen4_tail::QHeadRows =
-                tensor(&al(&core_b, r * 8192, 8192)?)?;
+            let mut core: super::qwen4_tail::QHeadRows = tensor(&al(&core_b, r * 8192, 8192)?)?;
             work.push(super::qwen4_arena::pending(
                 launch(
                     super::qwen4_tail::gate_out,

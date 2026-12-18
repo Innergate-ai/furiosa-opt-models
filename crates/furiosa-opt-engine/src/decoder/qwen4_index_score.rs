@@ -938,21 +938,17 @@ impl ScoreScratch {
             let picked = host.picked.chunks_mut(16);
             let tables = host.tables.chunks_mut(16 * table_bytes);
             let biases = host.biases.chunks_mut(16 * bias_bytes);
-            for (worker, ((picked, tables), biases)) in
-                picked.zip(tables).zip(biases).enumerate()
-            {
+            for (worker, ((picked, tables), biases)) in picked.zip(tables).zip(biases).enumerate() {
                 scope.spawn(move || {
                     let mut row_scores = vec![0.0; tiles * TILE_BLOCKS];
                     for local in 0..picked.len() {
                         let row = worker * 16 + local;
                         let position = start + row;
-                        let row_complete =
-                            (position + 1) / super::qwen4_kvpool::QSA_BLOCK;
+                        let row_complete = (position + 1) / super::qwen4_kvpool::QSA_BLOCK;
                         if row_complete > super::qwen4_kvpool::PICKED {
                             decode_score_row(bytes, row, tiles, &mut row_scores);
-                            picked[local] = super::qwen4_kvpool::top_picked(
-                                &row_scores[..row_complete],
-                            );
+                            picked[local] =
+                                super::qwen4_kvpool::top_picked(&row_scores[..row_complete]);
                         }
                         let entries = if row_complete <= super::qwen4_kvpool::PICKED {
                             super::qwen4_kvpool::dense_entries(table, position)
@@ -964,8 +960,7 @@ impl ScoreScratch {
                         } else {
                             super::qwen4_kvpool::sparse_bias(position)
                         };
-                        let table_out =
-                            &mut tables[local * table_bytes..(local + 1) * table_bytes];
+                        let table_out = &mut tables[local * table_bytes..(local + 1) * table_bytes];
                         for (word, value) in table_out
                             .chunks_exact_mut(4)
                             .zip(super::qwen4_kvattn_decode::decode_table(&entries))
@@ -990,7 +985,8 @@ impl ScoreScratch {
             let mut union: std::collections::BTreeSet<usize> = (first..first + 32).collect();
             let mut sparse = 0;
             for row in 0..128 {
-                if (start + row + 1) / super::qwen4_kvpool::QSA_BLOCK > super::qwen4_kvpool::PICKED {
+                if (start + row + 1) / super::qwen4_kvpool::QSA_BLOCK > super::qwen4_kvpool::PICKED
+                {
                     union.extend(host.picked[row].iter().copied());
                     sparse += 1;
                 }
