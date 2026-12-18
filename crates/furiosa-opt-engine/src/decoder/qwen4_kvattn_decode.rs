@@ -17,7 +17,7 @@ use std::io;
 mod host;
 pub use host::{decode_bias, decode_table, reference};
 
-axes![P16 = 16, E4 = 4, B4 = 4];
+axes![P16 = 16, E4 = 4, B4 = 4, R128 = 128];
 
 type Chip = m![1];
 type Cl = m![Kv];
@@ -35,6 +35,14 @@ type BlockPayload = m![B4, Kv, D];
 pub type Table = HbmTensor<i32, Chip, m![Ps, E4]>;
 /// The kernel's `[256, 16]` additive position bias, built by [`decode_bias`].
 pub type Bias = HbmTensor<f32, Chip, m![Ps, P16]>;
+/// One launch's stacked per-row tables.
+pub type Tables<R> = HbmTensor<i32, Chip, m![R, Ps, E4]>;
+/// One launch's stacked per-row biases.
+pub type Biases<R> = HbmTensor<f32, Chip, m![R, Ps, P16]>;
+/// One launch's query rows in the same order as its tables and biases.
+pub type Queries<R> = HbmTensor<f32, Chip, m![R, Kv, G, D]>;
+/// One launch's BF16 outputs, each in the per-row kernel's head order.
+pub type AttendedMany<R> = HbmTensor<bf16, Chip, m![R, Kv, G, D]>;
 
 fn vrf_one(device: &mut Device, x: &Dm<One>) -> Vrf<One> {
     device
@@ -186,16 +194,13 @@ fn weighted_bf16(
         .commit()
 }
 
-/// Gathers one row's keys and values from the native FP8 pools and attends its query. The output
-/// is BF16 `[Kv, G, D]` in head order, ready for `qwen4_tail::gate_out`.
-#[device(chip = 1)]
-pub fn attend_rows(
+fn attend_row(
     device: &mut Device,
     key_pool: &HbmBuffer,
     value_pool: &HbmBuffer,
     table: &Table,
-    query: &Query,
-    bias: &Bias,
+    query: HbmTensorView<'_, f32, Chip, m![Kv, G, D]>,
+    bias: HbmTensorView<'_, f32, Chip, m![Ps, P16]>,
     out: &mut AttendedRows,
 ) {
     let gathered: GatheredKeys<f8e4m3> =
@@ -236,6 +241,77 @@ pub fn attend_rows(
         o.view().to_hbm_view(
             &mut device.tdma,
             out.view_mut().tile::<m![G], 1, m![Kv, 1 #{!} 8, D]>(g),
+        );
+    }
+}
+
+/// Gathers one row's keys and values from the native FP8 pools and attends its query. The output
+/// is BF16 `[Kv, G, D]` in head order, ready for `qwen4_tail::gate_out`.
+#[device(chip = 1)]
+pub fn attend_rows(
+    device: &mut Device,
+    key_pool: &HbmBuffer,
+    value_pool: &HbmBuffer,
+    table: &Table,
+    query: &Query,
+    bias: &Bias,
+    out: &mut AttendedRows,
+) {
+    attend_row(
+        device,
+        key_pool,
+        value_pool,
+        table,
+        query.view(),
+        bias.view(),
+        out,
+    );
+}
+
+/// Attends 128 independent rows in one launch, preserving [`attend_rows`]' arithmetic and output
+/// layout for each row. The static row count lets device code generation unroll the row loop.
+#[device(chip = 1)]
+pub fn attend_rows128(
+    device: &mut Device,
+    key_pool: &HbmBuffer,
+    value_pool: &HbmBuffer,
+    tables: &Tables<R128>,
+    queries: &Queries<R128>,
+    biases: &Biases<R128>,
+    out: &mut AttendedMany<R128>,
+) {
+    for row in 0..R128::SIZE {
+        let mut table = Table::new();
+        let mut attended = AttendedRows::new();
+        tables
+            .view()
+            .tile::<m![R128], 1, m![R128 = 1 # R128, Ps, E4]>(row)
+            .to_hbm_view(&mut device.tdma, table.view_mut());
+        attend_row(
+            device,
+            key_pool,
+            value_pool,
+            &table,
+            // SAFETY: selecting one leading row leaves the row's contiguous operands.
+            unsafe {
+                queries
+                    .view()
+                    .tile::<m![R128], 1, m![R128 = 1 # R128, Kv, G, D]>(row)
+                    .reshape()
+            },
+            // SAFETY: as for the query row.
+            unsafe {
+                biases
+                    .view()
+                    .tile::<m![R128], 1, m![R128 = 1 # R128, Ps, P16]>(row)
+                    .reshape()
+            },
+            &mut attended,
+        );
+        attended.view().to_hbm_view(
+            &mut device.tdma,
+            out.view_mut()
+                .tile::<m![R128], 1, m![R128 = 1 #{!} R128, Kv, G, D]>(row),
         );
     }
 }
@@ -363,6 +439,67 @@ impl KvDecodeAttention {
         .map_err(io::Error::other)?;
         Ok(out
             .to_host::<m![Kv, G, D]>(&mut device.pdma)
+            .await
+            .map_err(io::Error::other)?
+            .into_vec())
+    }
+
+    /// Runs 128 rows in one launch and returns BF16 `[R, Kv, G, D]` values in row-major order.
+    pub async fn run_many(
+        &self,
+        device: &mut Device,
+        layer: usize,
+        queries: Vec<f32>,
+        entries: Vec<i32>,
+        biases: Vec<f32>,
+    ) -> io::Result<Vec<bf16>> {
+        let rows = R128::SIZE;
+        if queries.len() != rows * Kv::SIZE * G::SIZE * D::SIZE
+            || entries.len() != rows * ENTRIES
+            || biases.len() != rows * ENTRIES * B4::SIZE
+        {
+            return Err(invalid(format!(
+                "expected {rows} rows of queries, 513 table entries and 513x4 biases"
+            )));
+        }
+        let key_pool = self
+            .keys
+            .get(layer)
+            .ok_or_else(|| invalid("layer out of range"))?;
+        let value_pool = self
+            .values
+            .get(layer)
+            .ok_or_else(|| invalid("layer out of range"))?;
+        let mut tables = Vec::with_capacity(rows * Table::size() / size_of::<i32>());
+        let mut decoded_biases = Vec::with_capacity(rows * Bias::size() / size_of::<f32>());
+        for (entries, bias) in entries
+            .chunks_exact(ENTRIES)
+            .zip(biases.chunks_exact(ENTRIES * B4::SIZE))
+        {
+            let entries: &[i32; ENTRIES] = entries.try_into().expect("exact table row");
+            tables.extend(decode_table(entries));
+            decoded_biases.extend(decode_bias(bias));
+        }
+        let queries: Queries<R128> = upload(device, queries).await?;
+        let tables: Tables<R128> = upload(device, tables).await?;
+        let biases: Biases<R128> = upload(device, decoded_biases).await?;
+        let mut out: AttendedMany<R128> = HbmTensor::alloc(device).map_err(io::Error::other)?;
+        launch(
+            attend_rows128,
+            (
+                &mut *device,
+                key_pool,
+                value_pool,
+                &tables,
+                &queries,
+                &biases,
+                &mut out,
+            ),
+        )
+        .await
+        .map_err(io::Error::other)?;
+        Ok(out
+            .to_host::<m![R128, Kv, G, D]>(&mut device.pdma)
             .await
             .map_err(io::Error::other)?
             .into_vec())

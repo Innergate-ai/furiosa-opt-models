@@ -880,6 +880,26 @@ impl KvDecodeAttention {
         })?;
         Ok(bytes(py, &out))
     }
+
+    /// Attends 128 rows in one launch. `q` is FP32 `[128, 2, 8, 256]`, `entries` is flattened I32
+    /// `[128, 513]`, and `bias` is FP32 `[128, 513, 4]`. Returns BF16 `[128, 2, 8, 256]` bytes.
+    fn run_many<'py>(
+        &self,
+        py: Python<'py>,
+        layer: usize,
+        q: &Bound<'_, PyBytes>,
+        entries: Vec<i32>,
+        bias: &Bound<'_, PyBytes>,
+    ) -> Result<Bound<'py, PyBytes>, Error> {
+        let (q, bias) = (floats(q.as_bytes())?, floats(bias.as_bytes())?);
+        let out = py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.block_on(inner.run_many(device, layer, q, entries, bias))
+        })?;
+        Ok(bytes(py, &out))
+    }
 }
 
 /// Host-transfer and launch micro-benchmarks: (name, mean microseconds) over `n` runs (innergate).
