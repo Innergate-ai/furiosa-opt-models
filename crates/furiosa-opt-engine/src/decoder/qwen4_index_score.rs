@@ -919,6 +919,25 @@ impl ScoreScratch {
             }
             host.picked[row] = super::qwen4_kvpool::top_picked(&host.row_scores[..row_complete]);
         }
+        // QWEN4_QSA_UNION=1: how many distinct blocks the chunk's sparse rows select together, plus the
+        // chunk's own 32 blocks (sizes the batched sparse attention windows).
+        if std::env::var_os("QWEN4_QSA_UNION").is_some() {
+            let first = start / super::qwen4_kvpool::QSA_BLOCK;
+            let mut union: std::collections::BTreeSet<usize> = (first..first + 32).collect();
+            let mut sparse = 0;
+            for row in 0..128 {
+                if (start + row + 1) / super::qwen4_kvpool::QSA_BLOCK > super::qwen4_kvpool::PICKED {
+                    union.extend(host.picked[row].iter().copied());
+                    sparse += 1;
+                }
+            }
+            let local = union.range(first.saturating_sub(512)..).count();
+            eprintln!(
+                "qwen4 qsa union: start {start} complete {complete} sparse rows {sparse} union {} blocks \
+                 ({local} within the last 512 blocks)",
+                union.len()
+            );
+        }
         for row in 0..128 {
             let position = start + row;
             let row_complete = (position + 1) / super::qwen4_kvpool::QSA_BLOCK;
