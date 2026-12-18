@@ -2790,6 +2790,9 @@ pub async fn attn_half(
         .await?;
     }
     let mut sparse = None;
+    let mut select_to_attn_start = std::time::Instant::now();
+    let mut union_plan_ms = 0.0;
+    let mut qsa_check_ms = 0.0;
     if !full_chunk {
         let sparse_start = std::time::Instant::now();
         let index_start = std::time::Instant::now();
@@ -2816,7 +2819,9 @@ pub async fn attn_half(
             .select128(device, pool, slot, start, std::mem::take(&mut work), check)
             .await?;
         timing.scores += score_submit;
-        if selected.scores.is_some() {
+        select_to_attn_start = std::time::Instant::now();
+        qsa_check_ms = if selected.scores.is_some() {
+            let t = std::time::Instant::now();
             let at = 127 * 4 * 128 * 4;
             let query = index_state
                 .query
@@ -2830,7 +2835,11 @@ pub async fn attn_half(
                 &keys,
                 &selected,
             );
-        }
+            ms(t)
+        } else {
+            0.0
+        };
+        let t = std::time::Instant::now();
         let union =
             if std::env::var_os("QWEN4_UNION_ATTN").as_deref() == Some(std::ffi::OsStr::new("0")) {
                 None
@@ -2857,6 +2866,7 @@ pub async fn attn_half(
                     max,
                 ))
             };
+        union_plan_ms = ms(t);
         sparse = Some((sparse_start, timing, index_prep, union));
     }
     let queries_b = scratch.queries.alias(..).map_err(other)?;
@@ -2972,6 +2982,7 @@ pub async fn attn_half(
             pending.await?;
         }
         let prologue = ms(prologue_start);
+        let t = std::time::Instant::now();
         let (tables, biases): (kd::Tables<kd::R128>, kd::Biases<kd::R128>) = if !full_chunk {
             (qsa.tables()?, qsa.biases()?)
         } else {
@@ -2983,9 +2994,15 @@ pub async fn attn_half(
                 .ok_or_else(|| io::Error::other("sparse attention has no decode operands"))?;
             (tensor(tables)?, tensor(biases)?)
         };
+        let decode_operands_ms = ms(t);
         let queries: kd::Queries<kd::R128> = tensor(&queries_b)?;
         let mut attended: kd::AttendedMany<kd::R128> = tensor(&att_b)?;
         let attention_start = std::time::Instant::now();
+        let select_to_attn_ms = ms(select_to_attn_start)
+            - union_plan_ms
+            - qsa_check_ms
+            - decode_operands_ms
+            - prologue;
         let mut union = sparse.as_mut().and_then(|(_, _, _, plan)| plan.take());
         let mut union_timing = super::qwen4_union_attn::UnionTiming::default();
         let run_union = union.as_ref().map_or(false, |plan| plan.bytes != 0);
@@ -3112,6 +3129,10 @@ pub async fn attn_half(
                 + timing.download
                 + timing.host
                 + timing.upload
+                + union_plan_ms
+                + qsa_check_ms
+                + decode_operands_ms
+                + select_to_attn_ms
                 + prologue
                 + attention
                 + gate;
@@ -3131,6 +3152,8 @@ pub async fn attn_half(
                      union {union_size} W {windows} union upload {union_upload:.1} \
                      gather {union_gather:.1} window attention {union_attention:.1} \
                      merge {union_merge:.1} union bias/offset {union_bytes} B \
+                     union plan {union_plan_ms:.1} qsa check {qsa_check_ms:.1} \
+                     decode operands {decode_operands_ms:.1} select to attention {select_to_attn_ms:.1} \
                      other {:.1} total {total:.1} ms",
                     timing.scores,
                     timing.download,
