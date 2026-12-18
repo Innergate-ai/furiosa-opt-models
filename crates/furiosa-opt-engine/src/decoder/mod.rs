@@ -26,6 +26,7 @@ pub mod qwen4_bank;
 pub mod qwen4_batch;
 pub mod qwen4_bench;
 pub mod qwen4_chunk_attn;
+pub mod qwen4_dense8;
 pub mod qwen4_engine;
 pub mod qwen4_fused;
 pub mod qwen4_gdn;

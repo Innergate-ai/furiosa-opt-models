@@ -1,0 +1,126 @@
+//! Block-FP8 dense weights for Qwen4 prefill row projections (innergate, 2026-12-18).
+//!
+//! Weights are stored in the same block-FP8 format as `qwen4_gemv8`: 128x128 blocks of
+//! E4M3 codes, one FP32 scale per block (largest magnitude / 448).  The prefill path
+//! dequantizes a whole-slice weight to BF16 on the device, then reuses the existing BF16
+//! chunk contraction.
+
+use super::qwen4_gemv8;
+use furiosa_opt_std::prelude::*;
+
+type Chip = m![1];
+
+/// Block-FP8 weight codes for a dense `[O, I]` projection, row-major.
+pub type Dense8<I, O> = HbmTensor<f8e4m3, Chip, m![O, I]>;
+/// FP32 scales for `Dense8`, one per output row and per 128-input block: `[O, I / 128]`.
+pub type Dense8Scales<I, O> = HbmTensor<f32, Chip, m![O, I / 128]>;
+
+/// Expand per-128-row-block scales `[rows / 128, cols / 128]` into `[rows, cols / 128]`
+/// by repeating each block row's scales for its 128 rows.
+pub fn row_block_scales(block: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let nb = cols / 128;
+    assert!(rows % 128 == 0, "rows must be a multiple of 128");
+    assert!(cols % 128 == 0, "cols must be a multiple of 128");
+    assert_eq!(block.len(), rows / 128 * nb, "block scale count mismatch");
+    let mut out = vec![0.0f32; rows * nb];
+    for rb in 0..rows / 128 {
+        for cb in 0..nb {
+            let scale = block[rb * nb + cb];
+            for r in 0..128 {
+                out[(rb * 128 + r) * nb + cb] = scale;
+            }
+        }
+    }
+    out
+}
+
+/// Quantize a row-major BF16 `[rows, cols]` weight into block-FP8 codes and the
+/// per-output-row, per-128-input-block scales used by the prefill dequantizer.
+pub fn quantize_host(w_bf16_bytes: &[u8], rows: usize, cols: usize) -> (Vec<f8e4m3>, Vec<f32>) {
+    assert_eq!(w_bf16_bytes.len(), rows * cols * 2, "weight byte size mismatch");
+    let (codes, block_scales) = qwen4_gemv8::quantize_host(w_bf16_bytes, cols, 128);
+    let scales = row_block_scales(&block_scales, rows, cols);
+    (codes, scales)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bf16_bytes(value: f32) -> [u8; 2] {
+        bf16::from_f32(value).to_bits().to_le_bytes()
+    }
+
+    #[test]
+    fn quantize_256x256_including_zero_block() {
+        let rows = 256;
+        let cols = 256;
+        let mut w = vec![0u8; rows * cols * 2];
+        for r in 0..rows {
+            for c in 0..cols {
+                // Make block (0, 0) all zeros, others a deterministic pseudo-random pattern.
+                let v = if r < 128 && c < 128 {
+                    0.0f32
+                } else {
+                    let x = ((r * 17 + c * 31) % 100) as f32 / 50.0 - 1.0;
+                    // Add some larger values to exercise saturation.
+                    if (r + c) % 7 == 0 {
+                        x * 8.0
+                    } else {
+                        x
+                    }
+                };
+                let at = (r * cols + c) * 2;
+                let bytes = bf16_bytes(v);
+                w[at] = bytes[0];
+                w[at + 1] = bytes[1];
+            }
+        }
+
+        let (codes, scales) = quantize_host(&w, rows, cols);
+        assert_eq!(codes.len(), rows * cols);
+        assert_eq!(scales.len(), rows * (cols / 128));
+
+        // Check expanded scales: every row in a 128-row block shares the block's scales.
+        for rb in 0..rows / 128 {
+            for cb in 0..cols / 128 {
+                let expected = scales[rb * 128 * (cols / 128) + cb];
+                for r in 0..128 {
+                    assert_eq!(scales[(rb * 128 + r) * (cols / 128) + cb], expected);
+                }
+            }
+        }
+
+        // Check reconstruction error per 128x128 block.
+        for rb in 0..rows / 128 {
+            for cb in 0..cols / 128 {
+                let mut block_max = 0.0f32;
+                for r in rb * 128..(rb + 1) * 128 {
+                    for c in cb * 128..(cb + 1) * 128 {
+                        let at = (r * cols + c) * 2;
+                        let v = bf16::from_bits(u16::from_le_bytes([w[at], w[at + 1]])).to_f32();
+                        block_max = block_max.max(v.abs());
+                    }
+                }
+                let tol = block_max / 16.0;
+                for r in rb * 128..(rb + 1) * 128 {
+                    for c in cb * 128..(cb + 1) * 128 {
+                        let at = (r * cols + c) * 2;
+                        let expected = bf16::from_bits(u16::from_le_bytes([w[at], w[at + 1]])).to_f32();
+                        let scale = scales[r * (cols / 128) + cb];
+                        let got = codes[r * cols + c].to_f32() * scale;
+                        let err = (got - expected).abs();
+                        assert!(
+                            err <= tol || (expected == 0.0 && got == 0.0),
+                            "reconstruction error {} exceeds tolerance {} at ({}, {})",
+                            err,
+                            tol,
+                            r,
+                            c
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

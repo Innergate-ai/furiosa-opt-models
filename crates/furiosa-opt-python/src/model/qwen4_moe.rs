@@ -30,6 +30,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(trace_start, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(tail_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(gemv_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(dense8_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(mix_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(route_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(trace_stop, module)?)?;
@@ -954,6 +955,17 @@ fn gemv_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, 
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_gemv::check(device, n))
+    })?)
+}
+
+/// The block-FP8 prefill row projection against FP32 host and the BF16 projection (innergate).
+#[pyo3::pyfunction]
+fn dense8_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_prefill::dense8_check(device, n))
     })?)
 }
 

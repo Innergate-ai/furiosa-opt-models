@@ -8,6 +8,7 @@
 //!   DMA moves whole 4 KB lines (fom's row-wise norm moved 32-byte pieces: 740k of 1.35M cycles).
 
 use super::qwen4_arena::tensor;
+use super::qwen4_dense8::{Dense8, Dense8Scales};
 use super::qwen4_gdn::{GdnSequence, GdnWeights, OutputChunkT, Vc, Vr};
 use super::qwen4_hc::{Gates, Norm, Rank, Streams};
 use super::qwen4_kvcommit::KvPool;
@@ -133,6 +134,23 @@ type FKS<I, O> = m![
 ];
 type FWeight<I, O> =
     DmTensor<bf16, Chip, FCl, FS<I, O>, m![O % ({ FN<I, O> }), I % ({ FK<I, O> })]>;
+type FWeight8<I, O> =
+    DmTensor<f8e4m3, Chip, FCl, FS<I, O>, m![O % ({ FN<I, O> }), I % ({ FK<I, O> })]>;
+/// A slice's 128-input-block scales of its outputs, one half (128 outputs) at a time: blocks in time.
+type FScales<I, O> = DmTensor<
+    f32,
+    Chip,
+    FCl,
+    FS<I, O>,
+    m![O % ({ FN<I, O> }) / 128, O % 128, I % ({ FK<I, O> }) / 128],
+>;
+/// [`FWeight8`] and [`FWeight`] with the outputs split into halves of 128 and the inputs into blocks.
+type FBlocked<I, O> = m![
+    O % ({ FN<I, O> }) / 128,
+    O % 128,
+    I % ({ FK<I, O> }) / 128,
+    I % 128
+];
 type FIn<I, O, H> = DmTensor<
     bf16,
     Chip,
@@ -252,6 +270,84 @@ fn project_landed_into<I: AxisName, O: AxisName, LE: M, E: M>(
     output: &mut HbmTensor<bf16, Chip, E>,
 ) {
     let slab: FWeight<I, O> = weight.to_dm(&mut device.tdma);
+    contract_landed_into(device, &slab, landed, output);
+}
+
+/// One half (128 outputs) of a slice's FP8 weight to BF16: `bf16(code x block scale)`.
+fn dequant_half<I: AxisName, O: AxisName>(
+    device: &mut Device,
+    codes: &DmTensor<f8e4m3, Chip, FCl, FS<I, O>, FBlocked<I, O>>,
+    scales: &FScales<I, O>,
+    slab: &mut DmTensor<bf16, Chip, FCl, FS<I, O>, FBlocked<I, O>>,
+    half: usize,
+) {
+    type H<I, O> = m![O % ({ FN<I, O> }) / 128];
+    let scale: VrfTensor<
+        f32,
+        Chip,
+        FCl,
+        FS<I, O>,
+        m![O % 128, I % ({ FK<I, O> }) / 128, 1 # 8],
+    > = device
+        .sub
+        .begin(scales.view().tile::<H<I, O>, 1, m![
+            O % ({ FN<I, O> }) / 128 = 1 # 2,
+            O % 128,
+            I % ({ FK<I, O> }) / 128
+        ]>(half))
+        .fetch::<m![O % 128, I % ({ FK<I, O> }) / 128], m![1 # 8]>()
+        .collect::<m![O % 128, I % ({ FK<I, O> }) / 128], m![1 # 8]>()
+        .to_vrf();
+    device
+        .main
+        .begin(codes.view().tile::<H<I, O>, 1, m![
+            O % ({ FN<I, O> }) / 128 = 1 # 2,
+            O % 128,
+            I % ({ FK<I, O> }) / 128,
+            I % 128
+        ]>(half))
+        .fetch::<m![O % 128, I % ({ FK<I, O> }) / 128, I % 128 / 8], m![I % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![O % 128, I % ({ FK<I, O> }) / 128, I % 128 / 8], m![I % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![O % 128, I % ({ FK<I, O> }) / 128, I % 128 / 4], m![I % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &scale)
+        .vector_widen_concat::<m![O % 128, I % ({ FK<I, O> }) / 128, I % 128 / 8], m![I % 8]>()
+        .vector_final()
+        .cast::<bf16, m![I % 8 # 16]>()
+        .commit_trim::<m![I % 8]>()
+        .commit_view(slab.view_mut().tile::<H<I, O>, 1, m![
+            O % ({ FN<I, O> }) / 128 = 1 #{!} 2,
+            O % 128,
+            I % ({ FK<I, O> }) / 128,
+            I % 128
+        ]>(half));
+}
+
+/// [`project_landed_into`] for a block-FP8 weight (`qwen4_dense8`): the codes and block scales are
+/// loaded, widened to BF16 on the device as `bf16(code x scale)`, and contracted unchanged.
+fn project_landed8_into<I: AxisName, O: AxisName, LE: M, E: M>(
+    device: &mut Device,
+    codes: &Dense8<I, O>,
+    scales: &Dense8Scales<I, O>,
+    landed: &DmTensor<bf16, Chip, FCl, FS<I, O>, LE>,
+    output: &mut HbmTensor<bf16, Chip, E>,
+) {
+    const {
+        assert!(front_tile(I::SIZE, O::SIZE).2 == 1);
+        assert!(FrontChunk::<I, O>::SIZE % 128 == 0);
+        assert!(FrontSliceOutputs::<I, O>::SIZE == 256);
+    };
+    let codes8: FWeight8<I, O> = codes.to_dm(&mut device.tdma);
+    // SAFETY: the same elements in the same order, the axes split into halves and 128-input blocks.
+    let codes8: DmTensor<f8e4m3, Chip, FCl, FS<I, O>, FBlocked<I, O>> = unsafe { codes8.reshape() };
+    let scales: FScales<I, O> = scales.to_dm(&mut device.tdma);
+    let mut slab: DmTensor<bf16, Chip, FCl, FS<I, O>, FBlocked<I, O>> = DmTensor::new();
+    dequant_half(device, &codes8, &scales, &mut slab, 0);
+    dequant_half(device, &codes8, &scales, &mut slab, 1);
+    // SAFETY: as above, back to the contraction's layout.
+    let slab: FWeight<I, O> = unsafe { slab.reshape() };
     contract_landed_into(device, &slab, landed, output);
 }
 
@@ -1349,6 +1445,150 @@ pub fn gdn_front_rows_t(
     project_panel_into(device, wqkv, &mixed_panel, qkv);
     project_panel_into(device, wz, &mixed_panel, z);
     project_panel_into(device, wab, &mixed_panel, ab);
+}
+
+/// Check kernel for block-FP8 dense row projection: dequantize `codes` with `scales`, then
+/// contract with the landed panel exactly like `project_panel_into` does for BF16 weights.
+#[device(chip = 1)]
+pub fn dense8_rows_check(
+    device: &mut Device,
+    input: &Panel<Hidden, Rank>,
+    codes: &Dense8<Hidden, Wide>,
+    scales: &Dense8Scales<Hidden, Wide>,
+    out: &mut Rows<Wide>,
+) {
+    let landed = land_panel::<Hidden, Wide, Rank>(device, input);
+    project_landed8_into(device, codes, scales, &landed, out);
+}
+
+/// [`dense8_rows_check`] with the BF16 weight, as the front projects `wqkv` today.
+#[device(chip = 1)]
+pub fn dense_rows_check(
+    device: &mut Device,
+    input: &Panel<Hidden, Rank>,
+    weight: &Dense<Hidden, Wide>,
+    out: &mut Rows<Wide>,
+) {
+    project_panel_into(device, weight, input, out);
+}
+
+/// The block-FP8 row projection ([`dense8_rows_check`]) on random rows and weights against an
+/// FP32 host product of the dequantized weight and against the BF16 projection of the original
+/// weight: (name, value) pairs, and the microseconds a launch takes over `n` runs (innergate).
+pub async fn dense8_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
+    use std::time::Instant;
+    let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+    let (rows, ins, outs) = (Chunk::SIZE, Hidden::SIZE, Wide::SIZE);
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut random = |count: usize, scale: f32| -> Vec<f32> {
+        (0..count)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let u = (seed >> 40) as f32 / (1u64 << 24) as f32;
+                // A heavier tail than uniform: some blocks get outliers, as real weights do.
+                let v = 2.0 * u - 1.0;
+                bf16::from_f32(scale * v * v * v * 4.0 + scale * v).to_f32()
+            })
+            .collect()
+    };
+    let w = random(outs * ins, 0.02);
+    let x = random(rows * ins, 1.0);
+    let w_bytes: Vec<u8> = w.iter().flat_map(|v| bf16::from_f32(*v).to_bits().to_le_bytes()).collect();
+    let (codes, scales) = super::qwen4_dense8::quantize_host(&w_bytes, outs, ins);
+    // The panel layout [Hidden / Rank, Chunk, Hidden % Rank].
+    let r = Rank::SIZE;
+    let mut panel = vec![bf16::from_f32(0.0); rows * ins];
+    for row in 0..rows {
+        for i in 0..ins {
+            panel[(i / r) * rows * r + row * r + i % r] = bf16::from_f32(x[row * ins + i]);
+        }
+    }
+    let input: Panel<Hidden, Rank> =
+        HostTensor::<bf16, m![Hidden / ({ Symbol<Rank> }), Chunk, Hidden % ({ Symbol<Rank> })]>::from_vec(panel)
+            .to_hbm(&mut device.pdma)
+            .await
+            .map_err(other)?;
+    let weight: Dense<Hidden, Wide> =
+        HostTensor::<bf16, m![Wide, Hidden]>::from_vec(w.iter().map(|v| bf16::from_f32(*v)).collect::<Vec<bf16>>())
+            .to_hbm(&mut device.pdma)
+            .await
+            .map_err(other)?;
+    let codes_d: Dense8<Hidden, Wide> = HostTensor::<f8e4m3, m![Wide, Hidden]>::from_vec(codes.clone())
+        .to_hbm(&mut device.pdma)
+        .await
+        .map_err(other)?;
+    let scales_d: Dense8Scales<Hidden, Wide> =
+        HostTensor::<f32, m![Wide, Hidden / 128]>::from_vec(scales.clone())
+            .to_hbm(&mut device.pdma)
+            .await
+            .map_err(other)?;
+    let mut fp8: Rows<Wide> = HbmTensor::new();
+    launch(dense8_rows_check, (&mut *device, &input, &codes_d, &scales_d, &mut fp8))
+        .await
+        .map_err(other)?;
+    let mut base: Rows<Wide> = HbmTensor::new();
+    launch(dense_rows_check, (&mut *device, &input, &weight, &mut base))
+        .await
+        .map_err(other)?;
+    let fp8 = fp8.to_host::<m![Chunk, Wide]>(&mut device.pdma).await.map_err(other)?.into_vec();
+    let base = base.to_host::<m![Chunk, Wide]>(&mut device.pdma).await.map_err(other)?.into_vec();
+    // Host references in FP32: the dequantized weight (what the FP8 kernel should compute,
+    // up to its BF16 weight rounding and output rounding) and the original weight.
+    let nb = ins / 128;
+    let deq: Vec<f32> = (0..outs * ins)
+        .map(|k| {
+            let (o, i) = (k / ins, k % ins);
+            bf16::from_f32(codes[k].to_f32() * scales[o * nb + i / 128]).to_f32()
+        })
+        .collect();
+    let mut worst_deq = 0f32;
+    let mut worst_orig = 0f32;
+    let mut worst_base = 0f32;
+    let mut sq_err = 0f64;
+    let mut sq_ref = 0f64;
+    for row in (0..rows).step_by(7) {
+        let xr = &x[row * ins..(row + 1) * ins];
+        for o in 0..outs {
+            let (mut a, mut b) = (0f32, 0f32);
+            for i in 0..ins {
+                a += xr[i] * deq[o * ins + i];
+                b += xr[i] * w[o * ins + i];
+            }
+            let got = fp8[row * outs + o].to_f32();
+            let bb = base[row * outs + o].to_f32();
+            let tol = |r: f32| r.abs().max(0.5);
+            worst_deq = worst_deq.max((got - a).abs() / tol(a));
+            worst_orig = worst_orig.max((got - b).abs() / tol(b));
+            worst_base = worst_base.max((bb - b).abs() / tol(b));
+            sq_err += ((got - b) as f64).powi(2);
+            sq_ref += (b as f64).powi(2);
+        }
+    }
+    let mut out = vec![
+        ("fp8 vs dequantized host: worst relative".to_string(), worst_deq as f64),
+        ("fp8 vs original host: worst relative".to_string(), worst_orig as f64),
+        ("bf16 kernel vs original host: worst relative".to_string(), worst_base as f64),
+        ("fp8 vs original host: relative rms".to_string(), (sq_err / sq_ref).sqrt()),
+    ];
+    for (name, fp8_kernel) in [("bf16 rows us", false), ("fp8 rows us", true)] {
+        let t = Instant::now();
+        for _ in 0..n {
+            let mut o: Rows<Wide> = HbmTensor::new();
+            if fp8_kernel {
+                launch(dense8_rows_check, (&mut *device, &input, &codes_d, &scales_d, &mut o))
+                    .await
+                    .map_err(other)?;
+            } else {
+                launch(dense_rows_check, (&mut *device, &input, &weight, &mut o))
+                    .await
+                    .map_err(other)?;
+            }
+        }
+        out.push((name.to_string(), t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64));
+    }
+    Ok(out)
 }
 
 /// The original HBM-round-tripping front, retained for `QWEN4_FRONTS_CHECK`.
