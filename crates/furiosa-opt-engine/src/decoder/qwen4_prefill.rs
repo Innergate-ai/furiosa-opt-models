@@ -2005,7 +2005,7 @@ impl AttnScratch {
 /// An attention layer's weights for a chunk.
 /// The chunk attention's constant operands, uploaded once and shared by every chunk and layer.
 pub struct AttnConsts {
-    scratch: AttnScratch,
+    scratch: [AttnScratch; 2],
     starts: Vec<usize>,
     angles_valid: bool,
     identity: super::qwen4_chunk_attn::Identity,
@@ -2073,7 +2073,7 @@ impl AttnConsts {
             (buffer(device, bytes)?, buffer(device, bytes)?)
         };
         let mut c = Self {
-            scratch: AttnScratch::new(device)?,
+            scratch: [AttnScratch::new(device)?, AttnScratch::new(device)?],
             starts: Vec::new(),
             angles_valid: false,
             identity: upload(device, eye).await?,
@@ -2496,6 +2496,190 @@ async fn check_index_chunk(
     Ok(())
 }
 
+#[derive(Default)]
+pub struct AttnPipeline {
+    pending: Option<PendingSelection>,
+    prepared: Option<PreparedSelection>,
+}
+
+struct PendingSelection {
+    start: usize,
+    work: Vec<super::qwen4_arena::Pending>,
+    index_prep: f64,
+    score_submit: f64,
+}
+
+struct PreparedSelection {
+    timing: super::qwen4_index_score::SelectTiming,
+    index_prep: f64,
+    union: Option<super::qwen4_union_attn::UnionPlan>,
+    union_plan_ms: f64,
+}
+
+async fn plan_union(
+    qsa: &super::qwen4_index_score::ScoreScratch,
+    pool: &KvPool,
+    slot: usize,
+    start: usize,
+) -> io::Result<(Option<super::qwen4_union_attn::UnionPlan>, f64)> {
+    let t = std::time::Instant::now();
+    let union = if std::env::var_os("QWEN4_UNION_ATTN").as_deref()
+        == Some(std::ffi::OsStr::new("0"))
+    {
+        None
+    } else {
+        let max = std::env::var("QWEN4_UNION_WINDOWS_MAX")
+            .ok()
+            .map(|value| {
+                value.parse::<usize>().map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("QWEN4_UNION_WINDOWS_MAX: {error}"),
+                    )
+                })
+            })
+            .transpose()?
+            .unwrap_or(24);
+        let picked = qsa.picked128().await;
+        let table = pool.table(slot)?;
+        Some(super::qwen4_union_attn::UnionPlan::new(
+            start,
+            &picked,
+            table,
+            pool.sink_offset(),
+            max,
+        ))
+    };
+    Ok((union, t.elapsed().as_secs_f64() * 1e3))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_next(
+    device: &mut Device,
+    parts: &AttnParts<'_>,
+    pool: &KvPool,
+    slot: usize,
+    layer: usize,
+    start: usize,
+    state: &mut super::qwen4_indexer::IndexSlot,
+    qsa: &super::qwen4_index_score::ScoreScratch,
+    offsets: &Rows<Wide>,
+    input: &mut StreamRows,
+    consts: &AttnConsts,
+    pipeline: &mut AttnPipeline,
+) -> io::Result<()> {
+    let scratch = &consts.scratch[(start / 128) % 2];
+    let whole = |buffer: &HbmBuffer| buffer.alias(..).map_err(other);
+    let index_b = whole(&scratch.index)?;
+    let mut projected: Rows<IndexPadded> = tensor(&index_b)?;
+    let mut gates: Rows<Gates> = tensor(&scratch.gates)?;
+    let (mut q, mut k, mut v): (Rows<Wide>, Rows<Narrow>, Rows<Narrow>) = (
+        tensor(&whole(&scratch.q)?)?,
+        tensor(&whole(&scratch.k)?)?,
+        tensor(&whole(&scratch.v)?)?,
+    );
+    let index_start = std::time::Instant::now();
+    let mut work = Vec::new();
+    work.push(super::qwen4_arena::pending(
+        launch(
+            attn_front_rows,
+            (
+                &mut *device,
+                offsets,
+                parts.mixer,
+                parts.inputs,
+                parts.index,
+                &*input,
+                &mut gates,
+                (&mut q, &mut k, &mut v),
+                &mut projected,
+            ),
+        )
+        .submit(),
+    ));
+    // SAFETY: 640 BF16 outputs a row are five adjacent 128-value heads in the same allocation.
+    let packed: super::qwen4_indexer::ProjectedRows = unsafe { projected.view().alias() };
+    let angles = &consts
+        .index
+        .iter()
+        .find(|(at, _)| *at == start)
+        .ok_or_else(|| io::Error::other("pipelined indexer chunk has no angle tables"))?
+        .1;
+    submit_index_chunk(
+        device, parts, pool, slot, layer, start, state, scratch, &packed, angles, &mut work,
+    )
+    .await?;
+    let index_prep = index_start.elapsed().as_secs_f64() * 1e3;
+    let score_start = std::time::Instant::now();
+    let complete = (start + 128) / super::qwen4_kvpool::QSA_BLOCK;
+    qsa.score128(
+        device,
+        pool,
+        slot,
+        layer,
+        &state.query,
+        complete,
+        &mut work,
+    )
+    .await?;
+    // QSA scores read block keys, not the FP8 K/V committed by the attention prologue. Chunk c+1's
+    // front, index prep and scoring are queued after chunk c's scoring, hence after every earlier
+    // chunk's block-key commit; its own index prep commits its 32 blocks before its scoring. The
+    // shared IndexSlot query is safe in that same order: c scoring reads it before c+1 prep writes
+    // it, and c+1 scoring reads it afterwards. Alternating AttnScratch keeps the two fronts apart.
+    pipeline.pending = Some(PendingSelection {
+        start,
+        work,
+        index_prep,
+        score_submit: score_start.elapsed().as_secs_f64() * 1e3,
+    });
+    Ok(())
+}
+
+async fn finish_next(
+    device: &mut Device,
+    pool: &KvPool,
+    slot: usize,
+    qsa: &super::qwen4_index_score::ScoreScratch,
+    pipeline: &mut AttnPipeline,
+) -> io::Result<()> {
+    let pending = pipeline
+        .pending
+        .take()
+        .ok_or_else(|| io::Error::other("no pipelined QSA selection"))?;
+    let (selected, mut timing) = qsa
+        .select128(device, pool, slot, pending.start, pending.work, false)
+        .await?;
+    debug_assert!(selected.scores.is_none());
+    timing.scores += pending.score_submit;
+    let (union, union_plan_ms) = plan_union(qsa, pool, slot, pending.start).await?;
+    pipeline.prepared = Some(PreparedSelection {
+        timing,
+        index_prep: pending.index_prep,
+        union,
+        union_plan_ms,
+    });
+    Ok(())
+}
+
+struct SelectionOverlap<'a> {
+    pool: &'a KvPool,
+    slot: usize,
+    qsa: &'a super::qwen4_index_score::ScoreScratch,
+    pipeline: &'a mut AttnPipeline,
+}
+
+impl super::qwen4_union_attn::DeviceOverlap for SelectionOverlap<'_> {
+    fn call<'a>(
+        &'a mut self,
+        device: &'a mut Device,
+    ) -> super::qwen4_union_attn::DeviceFuture<'a> {
+        Box::pin(async move {
+            finish_next(device, self.pool, self.slot, self.qsa, self.pipeline).await
+        })
+    }
+}
+
 /// An attention layer's mixer half over a chunk of 128 rows at positions `start..start + 128`:
 /// the chunk front and back, with the prologue, attention and gate between them. The prologue is
 /// one batched launch unless a row-wise fallback is selected; its keys and values enter staging and
@@ -2527,6 +2711,7 @@ pub async fn attn_half_rows(
         &mut input,
         None,
         None,
+        None,
     )
     .await?;
     fetch(device, input).await
@@ -2547,10 +2732,24 @@ pub async fn attn_half(
     input: &mut StreamRows,
     consts: Option<&AttnConsts>,
     defer: Option<&mut Vec<super::qwen4_arena::Pending>>,
+    next: Option<(
+        Option<&mut StreamRows>,
+        &super::qwen4_index_score::ScoreScratch,
+        &mut AttnPipeline,
+    )>,
 ) -> io::Result<()> {
+    let (next_rows, next_qsa, mut pipeline) = match next {
+        Some((rows, qsa, pipeline)) => (rows, Some(qsa), Some(pipeline)),
+        None => (None, None, None),
+    };
+    let prepared = pipeline
+        .as_mut()
+        .and_then(|pipeline| pipeline.prepared.take());
+    let pipelined = pipeline.is_some();
     // With `defer`, the default path awaits nothing: its launches go to `defer` (see `gdn_half`).
     let defer = defer.filter(|_| {
-        start <= super::qwen4_attn::POSITIONS - 128
+        !pipelined
+            && start <= super::qwen4_attn::POSITIONS - 128
             && consts.is_some_and(|c| c.biases.iter().any(|(at, _)| *at == start))
             && [
                 "QWEN4_ATTN_PER_ROW",
@@ -2590,7 +2789,7 @@ pub async fn attn_half(
             &local_consts
         }
     };
-    let scratch = &consts.scratch;
+    let scratch = &consts.scratch[if pipelined { (start / 128) % 2 } else { 0 }];
     let whole = |buffer: &HbmBuffer| buffer.alias(..).map_err(other);
     let (q_b, k_b, v_b, keys_b, values_b, att_b, core_b) = (
         whole(&scratch.q)?,
@@ -2676,6 +2875,7 @@ pub async fn attn_half(
     let (mut q, mut k, mut v): (Rows<Wide>, Rows<Narrow>, Rows<Narrow>) =
         (tensor(&q_b)?, tensor(&k_b)?, tensor(&v_b)?);
     let t = std::time::Instant::now();
+    if prepared.is_none() {
     let front_launch = if let Some(index_input) = index_input.as_mut() {
         super::qwen4_arena::pending(
             launch(
@@ -2743,10 +2943,12 @@ pub async fn attn_half(
         fronts_check(device, "attn_front_rows", "k", &k, ref_k).await?;
         fronts_check(device, "attn_front_rows", "v", &v, ref_v).await?;
     }
+    }
     let front = ms(t);
     let t = std::time::Instant::now();
     let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
     let al = |b: &HbmBuffer, at: usize, bytes: usize| b.alias(at..at + bytes).map_err(other);
+    if prepared.is_none() {
     // SAFETY: 640 BF16 outputs a row are five adjacent 128-value heads in the same allocation.
     let packed_index: super::qwen4_indexer::ProjectedRows =
         unsafe { index_projected.view().alias() };
@@ -2764,12 +2966,13 @@ pub async fn attn_half(
         index,
         start,
         index_state,
-        &consts.scratch,
+        scratch,
         &packed_index,
         index_angles,
         &mut work,
     )
     .await?;
+    }
     if index_check {
         for pending in std::mem::take(&mut front_work) {
             pending.await?;
@@ -2789,11 +2992,21 @@ pub async fn attn_half(
         )
         .await?;
     }
+    let selection_pipelined = prepared.is_some();
     let mut sparse = None;
     let mut select_to_attn_start = std::time::Instant::now();
     let mut union_plan_ms = 0.0;
     let mut qsa_check_ms = 0.0;
     if !full_chunk {
+        if let Some(prepared) = prepared {
+        union_plan_ms = prepared.union_plan_ms;
+        sparse = Some((
+            std::time::Instant::now(),
+            prepared.timing,
+            prepared.index_prep,
+            prepared.union,
+        ));
+        } else {
         let sparse_start = std::time::Instant::now();
         let index_start = std::time::Instant::now();
         for pending in std::mem::take(&mut work) {
@@ -2839,35 +3052,29 @@ pub async fn attn_half(
         } else {
             0.0
         };
-        let t = std::time::Instant::now();
-        let union =
-            if std::env::var_os("QWEN4_UNION_ATTN").as_deref() == Some(std::ffi::OsStr::new("0")) {
-                None
-            } else {
-                let max = std::env::var("QWEN4_UNION_WINDOWS_MAX")
-                    .ok()
-                    .map(|value| {
-                        value.parse::<usize>().map_err(|error| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                format!("QWEN4_UNION_WINDOWS_MAX: {error}"),
-                            )
-                        })
-                    })
-                    .transpose()?
-                    .unwrap_or(24);
-                let picked = qsa.picked128().await;
-                let table = pool.table(slot)?;
-                Some(super::qwen4_union_attn::UnionPlan::new(
-                    start,
-                    &picked,
-                    table,
-                    pool.sink_offset(),
-                    max,
-                ))
-            };
-        union_plan_ms = ms(t);
+        let (union, plan_ms) = plan_union(qsa, pool, slot, start).await?;
+        union_plan_ms = plan_ms;
         sparse = Some((sparse_start, timing, index_prep, union));
+        }
+        if let (Some(rows), Some(next_qsa), Some(pipeline)) =
+            (next_rows, next_qsa, pipeline.as_deref_mut())
+        {
+            prepare_next(
+                device,
+                parts,
+                pool,
+                slot,
+                index,
+                start + 128,
+                index_state,
+                next_qsa,
+                offsets,
+                rows,
+                consts,
+                pipeline,
+            )
+            .await?;
+        }
     }
     let queries_b = scratch.queries.alias(..).map_err(other)?;
     let batched = std::env::var_os("QWEN4_PROLOGUE_PER_ROW").is_none();
@@ -3006,6 +3213,17 @@ pub async fn attn_half(
         let mut union = sparse.as_mut().and_then(|(_, _, _, plan)| plan.take());
         let mut union_timing = super::qwen4_union_attn::UnionTiming::default();
         let run_union = union.as_ref().map_or(false, |plan| plan.bytes != 0);
+        let has_next = pipeline
+            .as_ref()
+            .is_some_and(|pipeline| pipeline.pending.is_some());
+        let mut overlap = pipeline.as_deref_mut().zip(next_qsa).map(|(pipeline, qsa)| {
+            SelectionOverlap {
+                pool,
+                slot,
+                qsa,
+                pipeline,
+            }
+        });
         if run_union {
             let plan = union.as_mut().unwrap();
             let (window_keys, window_values) = &consts.window;
@@ -3014,7 +3232,7 @@ pub async fn attn_half(
             let mut union_scratch = scratch.union.lock().await;
             let union_queries: super::qwen4_chunk_attn::Queries = tensor(&queries_b)?;
             let mut union_attended: super::qwen4_chunk_attn::ChunkAttended = tensor(&att_b)?;
-            union_timing = super::qwen4_union_attn::attend(
+            union_timing = super::qwen4_union_attn::attend_overlapped(
                 device,
                 plan,
                 pool.key_pool(index)?,
@@ -3027,6 +3245,9 @@ pub async fn attn_half(
                 &mut values,
                 &mut union_scratch,
                 &mut union_attended,
+                overlap
+                    .as_mut()
+                    .map(|overlap| overlap as &mut dyn super::qwen4_union_attn::DeviceOverlap),
             )
             .await?;
             drop(union_scratch);
@@ -3076,7 +3297,7 @@ pub async fn attn_half(
                 );
             }
         } else {
-            launch(
+            let attention_work = launch(
                 kd::attend_rows128,
                 (
                     &mut *device,
@@ -3088,8 +3309,15 @@ pub async fn attn_half(
                     &mut attended,
                 ),
             )
-            .await
-            .map_err(other)?;
+            .submit();
+            if has_next {
+                overlap
+                    .as_mut()
+                    .expect("pipelined selection callback")
+                    .call(device)
+                    .await?;
+            }
+            attention_work.await.map_err(other)?;
         }
         let attention = ms(attention_start);
         let gate_start = std::time::Instant::now();
@@ -3124,18 +3352,22 @@ pub async fn attn_half(
         let gate = ms(gate_start);
         if let Some((sparse_start, timing, index_prep, _)) = sparse.take() {
             let total = ms(sparse_start);
-            let accounted = index_prep
-                + timing.scores
-                + timing.download
-                + timing.host
-                + timing.upload
-                + union_plan_ms
-                + qsa_check_ms
-                + decode_operands_ms
-                + select_to_attn_ms
-                + prologue
-                + attention
-                + gate;
+            let accounted = if selection_pipelined {
+                decode_operands_ms + select_to_attn_ms + prologue + attention + gate
+            } else {
+                index_prep
+                    + timing.scores
+                    + timing.download
+                    + timing.host
+                    + timing.upload
+                    + union_plan_ms
+                    + qsa_check_ms
+                    + decode_operands_ms
+                    + select_to_attn_ms
+                    + prologue
+                    + attention
+                    + gate
+            };
             let (union_size, windows, union_bytes) = union
                 .as_ref()
                 .map_or((0, 0, 0), |plan| (plan.union, plan.windows(), plan.bytes));
@@ -3154,6 +3386,7 @@ pub async fn attn_half(
                      merge {union_merge:.1} union bias/offset {union_bytes} B \
                      union plan {union_plan_ms:.1} qsa check {qsa_check_ms:.1} \
                      decode operands {decode_operands_ms:.1} select to attention {select_to_attn_ms:.1} \
+                     selection overlapped with previous attention {selection_pipelined} \
                      other {:.1} total {total:.1} ms",
                     timing.scores,
                     timing.download,

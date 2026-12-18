@@ -722,6 +722,13 @@ fn submit_merge(
     )
 }
 
+pub type DeviceFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>>;
+
+pub trait DeviceOverlap {
+    fn call<'a>(&'a mut self, device: &'a mut Device) -> DeviceFuture<'a>;
+}
+
 /// Runs every window and returns its merged BF16 output in the row path's layout.
 #[allow(clippy::too_many_arguments)]
 pub async fn attend(
@@ -737,6 +744,30 @@ pub async fn attend(
     values: &mut Cache,
     scratch: &mut UnionScratch,
     out: &mut ChunkAttended,
+) -> io::Result<UnionTiming> {
+    attend_overlapped(
+        device, plan, key_pool, value_pool, queries, identity, zeros, zeros_d, keys, values,
+        scratch, out, None,
+    )
+    .await
+}
+
+/// The overlap callback runs after window 0's gather and attention are queued, before their waits.
+#[allow(clippy::too_many_arguments)]
+pub async fn attend_overlapped(
+    device: &mut Device,
+    plan: &mut UnionPlan,
+    key_pool: &HbmBuffer,
+    value_pool: &HbmBuffer,
+    queries: &Queries,
+    identity: &Identity,
+    zeros: &Zeros,
+    zeros_d: &ZerosD,
+    keys: &mut Cache,
+    values: &mut Cache,
+    scratch: &mut UnionScratch,
+    out: &mut ChunkAttended,
+    mut overlap: Option<&mut dyn DeviceOverlap>,
 ) -> io::Result<UnionTiming> {
     let mut timing = UnionTiming::default();
     let windows = &mut plan.windows;
@@ -909,6 +940,12 @@ pub async fn attend(
                     &mut scratch.bias[next_slot],
                 )
                 .await?;
+            }
+
+            if w == 0 {
+                if let Some(callback) = overlap.as_deref_mut() {
+                    callback.call(device).await?;
+                }
             }
 
             // Wait for window w's device work in queue order and record submit-to-complete times.
