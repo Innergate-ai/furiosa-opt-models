@@ -534,8 +534,8 @@ impl UnionPlan {
 
 /// Reused device operands and two running merge states.
 pub struct UnionScratch {
-    offsets: BlockOffsets,
-    bias: WindowBias,
+    offsets: [BlockOffsets; 2],
+    bias: [WindowBias; 2],
     partial_accum: WindowAccum,
     partial_peak: WindowStats,
     partial_mass: WindowStats,
@@ -551,8 +551,8 @@ fn alloc<D: MaterializableScalar, A: M>(device: &mut Device) -> io::Result<HbmTe
 impl UnionScratch {
     pub fn new(device: &mut Device) -> io::Result<Self> {
         Ok(Self {
-            offsets: alloc(device)?,
-            bias: alloc(device)?,
+            offsets: [alloc(device)?, alloc(device)?],
+            bias: [alloc(device)?, alloc(device)?],
             partial_accum: alloc(device)?,
             partial_peak: alloc(device)?,
             partial_mass: alloc(device)?,
@@ -600,36 +600,51 @@ pub async fn attend(
 ) -> io::Result<UnionTiming> {
     let elapsed = |at: std::time::Instant| at.elapsed().as_secs_f64() * 1e3;
     let mut timing = UnionTiming::default();
-    for (w, window) in plan.windows.iter().enumerate() {
-        let stage = std::time::Instant::now();
-        HostTensor::<i32, m![UnionPages, E2]>::from_vec(window.offsets.clone())
-            .to_hbm::<Chip, m![UnionPages, E2]>(&mut device.pdma)
-            .output(&mut scratch.offsets)
-            .await
-            .map_err(io::Error::other)?;
-        HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(window.bias.clone())
-            .to_hbm::<Chip, m![Chunk, Hidden]>(&mut device.pdma)
-            .output(&mut scratch.bias)
-            .await
-            .map_err(io::Error::other)?;
-        timing.upload += elapsed(stage);
-        let stage = std::time::Instant::now();
-        launch(
+    let windows = &plan.windows;
+    assert!(!windows.is_empty(), "union attention requires at least one window");
+
+    // Upload window 0 into slot 0 before any device work starts.
+    let stage = std::time::Instant::now();
+    HostTensor::<i32, m![UnionPages, E2]>::from_vec(windows[0].offsets.clone())
+        .to_hbm::<Chip, m![UnionPages, E2]>(&mut device.pdma)
+        .output(&mut scratch.offsets[0])
+        .await
+        .map_err(io::Error::other)?;
+    HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(windows[0].bias.clone())
+        .to_hbm::<Chip, m![Chunk, Hidden]>(&mut device.pdma)
+        .output(&mut scratch.bias[0])
+        .await
+        .map_err(io::Error::other)?;
+    timing.upload += elapsed(stage);
+
+    // Timing note: gather/attention/merge are submitted back-to-back on one device queue,
+    // so their measured intervals overlap. Each value is the submit-to-completion latency
+    // observed when its pending future is awaited; later stages naturally include earlier
+    // execution because the queue drains in order. Uploads are measured separately as the
+    // wall time of the host-to-device copies, now overlapped with the previous window's
+    // device work.
+    for (w, _window) in windows.iter().enumerate() {
+        let slot = w % 2;
+        let mut pending: Vec<super::qwen4_arena::Pending> = Vec::with_capacity(3);
+
+        // Submit gather for window w into the dense cache.
+        let gather_start = std::time::Instant::now();
+        let gather = launch(
             gather_blocks,
             (
                 &mut *device,
                 key_pool,
                 value_pool,
-                &scratch.offsets,
+                &scratch.offsets[slot],
                 keys,
                 values,
             ),
-        )
-        .await
-        .map_err(io::Error::other)?;
-        timing.gather += elapsed(stage);
-        let stage = std::time::Instant::now();
-        if w == 0 {
+        );
+        pending.push(super::qwen4_arena::pending(gather.submit()));
+
+        // Submit attention for window w.
+        let attention_start = std::time::Instant::now();
+        let attention = if w == 0 {
             launch(
                 super::qwen4_chunk_attn::attn_window,
                 (
@@ -637,7 +652,7 @@ pub async fn attend(
                     keys,
                     values,
                     queries,
-                    &scratch.bias,
+                    &scratch.bias[slot],
                     identity,
                     zeros,
                     zeros_d,
@@ -646,8 +661,6 @@ pub async fn attend(
                     &mut scratch.mass[0],
                 ),
             )
-            .await
-            .map_err(io::Error::other)?;
         } else {
             launch(
                 super::qwen4_chunk_attn::attn_window,
@@ -656,7 +669,7 @@ pub async fn attend(
                     keys,
                     values,
                     queries,
-                    &scratch.bias,
+                    &scratch.bias[slot],
                     identity,
                     zeros,
                     zeros_d,
@@ -665,18 +678,18 @@ pub async fn attend(
                     &mut scratch.partial_mass,
                 ),
             )
-            .await
-            .map_err(io::Error::other)?;
-        }
-        timing.attention += elapsed(stage);
-        if w > 0 {
-            let stage = std::time::Instant::now();
+        };
+        pending.push(super::qwen4_arena::pending(attention.submit()));
+
+        // Submit the running-state merge for window w if there is a previous window.
+        let merge_start = if w > 0 {
             let old = (w - 1) % 2;
-            let new = w % 2;
+            let new = slot;
             let (old_accum, out_accum) = two(&mut scratch.accum, old, new);
             let (old_peak, out_peak) = two(&mut scratch.peak, old, new);
             let (old_mass, out_mass) = two(&mut scratch.mass, old, new);
-            launch(
+            let start = std::time::Instant::now();
+            let merge = launch(
                 merge_windows,
                 (
                     &mut *device,
@@ -690,14 +703,43 @@ pub async fn attend(
                     out_peak,
                     out_mass,
                 ),
-            )
-            .await
-            .map_err(io::Error::other)?;
-            timing.merge += elapsed(stage);
+            );
+            pending.push(super::qwen4_arena::pending(merge.submit()));
+            Some(start)
+        } else {
+            None
+        };
+
+        // Start uploading window w+1 into the other slot while window w computes.
+        if w + 1 < windows.len() {
+            let next_slot = (w + 1) % 2;
+            let stage = std::time::Instant::now();
+            HostTensor::<i32, m![UnionPages, E2]>::from_vec(windows[w + 1].offsets.clone())
+                .to_hbm::<Chip, m![UnionPages, E2]>(&mut device.pdma)
+                .output(&mut scratch.offsets[next_slot])
+                .await
+                .map_err(io::Error::other)?;
+            HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(windows[w + 1].bias.clone())
+                .to_hbm::<Chip, m![Chunk, Hidden]>(&mut device.pdma)
+                .output(&mut scratch.bias[next_slot])
+                .await
+                .map_err(io::Error::other)?;
+            timing.upload += elapsed(stage);
+        }
+
+        // Wait for window w's device work in queue order and record submit-to-complete times.
+        let mut pending = pending.into_iter();
+        pending.next().unwrap().await.map_err(io::Error::other)?;
+        timing.gather += elapsed(gather_start);
+        pending.next().unwrap().await.map_err(io::Error::other)?;
+        timing.attention += elapsed(attention_start);
+        if let Some(start) = merge_start {
+            pending.next().unwrap().await.map_err(io::Error::other)?;
+            timing.merge += elapsed(start);
         }
     }
     let stage = std::time::Instant::now();
-    let state = (plan.windows.len() - 1) % 2;
+    let state = (windows.len() - 1) % 2;
     launch(
         normalize_windows,
         (
