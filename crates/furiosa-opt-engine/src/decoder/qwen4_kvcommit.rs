@@ -188,11 +188,30 @@ async fn upload<D: MaterializableScalar, A: M>(
         .map_err(io::Error::other)
 }
 
+async fn write_i32(device: &mut Device, buffer: &HbmBuffer, values: &[i32]) -> io::Result<()> {
+    let bytes = values
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect::<Vec<_>>();
+    let mut place = buffer.alias(..bytes.len()).map_err(io::Error::other)?;
+    device
+        .pdma
+        .to_hbm(vec![(
+            bytes.as_slice(),
+            place.slice_mut(0, ..).map_err(io::Error::other)?,
+        )])
+        .await
+        .map_err(io::Error::other)
+}
+
 /// The shared physical pages and each sequence slot's logical-to-physical table.
 pub struct KvPool {
     keys: Vec<HbmBuffer>,
     values: Vec<HbmBuffer>,
     block_keys: Vec<HbmBuffer>,
+    chunk_offsets: Vec<HbmBuffer>,
+    row_offsets: Vec<HbmBuffer>,
+    window_offsets: Vec<HbmBuffer>,
     pages: PagePool,
     tables: Vec<PageTable>,
     sink_offset: i32,
@@ -200,6 +219,22 @@ pub struct KvPool {
 }
 
 impl KvPool {
+    /// A host-only placeholder used between dropping the warm-up pool and allocating the real pool.
+    pub fn empty(slots: usize) -> Self {
+        Self {
+            keys: Vec::new(),
+            values: Vec::new(),
+            block_keys: Vec::new(),
+            chunk_offsets: Vec::new(),
+            row_offsets: Vec::new(),
+            window_offsets: Vec::new(),
+            pages: PagePool::new(1).expect("one host page"),
+            tables: vec![PageTable::default(); slots],
+            sink_offset: 0,
+            block_key_sink_offset: 0,
+        }
+    }
+
     /// Allocates all ten attention layers with `pages - 1` usable pages; the last page is the row-padding
     /// sink, which the allocator never hands out. Every pool is zeroed, including every sink page.
     pub async fn new(device: &mut Device, pages: usize, slots: usize) -> io::Result<Self> {
@@ -211,11 +246,23 @@ impl KvPool {
         let mut keys = Vec::with_capacity(ATTN_LAYERS);
         let mut values = Vec::with_capacity(ATTN_LAYERS);
         let mut block_keys = Vec::with_capacity(ATTN_LAYERS);
+        let mut chunk_offsets = Vec::with_capacity(ATTN_LAYERS);
+        let mut row_offsets = Vec::with_capacity(ATTN_LAYERS);
+        let mut window_offsets = Vec::with_capacity(ATTN_LAYERS);
         for _ in 0..ATTN_LAYERS {
             keys.push(HbmBuffer::alloc(device, pages * PAGE_BYTES).map_err(io::Error::other)?);
             values.push(HbmBuffer::alloc(device, pages * PAGE_BYTES).map_err(io::Error::other)?);
             block_keys
                 .push(HbmBuffer::alloc(device, pages * PAGE_KEY_BYTES).map_err(io::Error::other)?);
+            for _ in 0..16 {
+                chunk_offsets.push(HbmBuffer::alloc(device, 8 * 4).map_err(io::Error::other)?);
+                window_offsets.push(
+                    HbmBuffer::alloc(device, WindowOffsets::size()).map_err(io::Error::other)?,
+                );
+                for _ in 0..128 {
+                    row_offsets.push(HbmBuffer::alloc(device, 4).map_err(io::Error::other)?);
+                }
+            }
         }
         let zeros = vec![0u8; pages * PAGE_BYTES];
         let pairs = keys
@@ -238,6 +285,9 @@ impl KvPool {
             keys,
             values,
             block_keys,
+            chunk_offsets,
+            row_offsets,
+            window_offsets,
             pages: pool,
             tables: vec![PageTable::default(); slots],
             sink_offset,
@@ -352,8 +402,10 @@ impl KvPool {
         }
         let offsets = (0..8)
             .map(|page| table.page_offset(start / PAGE_TOKENS + page))
-            .collect();
-        let offsets = upload::<i32, m![ChunkPages]>(device, offsets).await?;
+            .collect::<Vec<_>>();
+        let control = layer * 16 + (start / 128) % 16;
+        write_i32(device, &self.chunk_offsets[control], &offsets).await?;
+        let offsets: PageOffsets = super::qwen4_arena::tensor(&self.chunk_offsets[control])?;
         let mut key_pool = key_pool.alias(..).map_err(io::Error::other)?;
         let mut value_pool = value_pool.alias(..).map_err(io::Error::other)?;
         Ok(super::qwen4_arena::pending(
@@ -379,6 +431,7 @@ impl KvPool {
         device: &mut Device,
         layer: usize,
         slot: usize,
+        start: usize,
         keys: &mut Cache,
         values: &mut Cache,
     ) -> io::Result<super::qwen4_arena::Pending> {
@@ -391,8 +444,10 @@ impl KvPool {
                     .get(page)
                     .map_or(self.sink_offset, |_| table.page_offset(page))
             })
-            .collect();
-        let offsets = upload::<i32, m![WindowPages]>(device, offsets).await?;
+            .collect::<Vec<_>>();
+        let control = layer * 16 + (start / 128) % 16;
+        write_i32(device, &self.window_offsets[control], &offsets).await?;
+        let offsets: WindowOffsets = super::qwen4_arena::tensor(&self.window_offsets[control])?;
         let key_pool = key_pool.alias(..).map_err(io::Error::other)?;
         let value_pool = value_pool.alias(..).map_err(io::Error::other)?;
         Ok(super::qwen4_arena::pending(
@@ -420,7 +475,10 @@ impl KvPool {
         if position >= table.capacity() {
             return Err(invalid("row position out of range"));
         }
-        let offset = upload::<i32, m![1]>(device, vec![table.token_offset(position)]).await?;
+        let offset_value = [table.token_offset(position)];
+        let control = (layer * 16 + (position / 128) % 16) * 128 + position % 128;
+        write_i32(device, &self.row_offsets[control], &offset_value).await?;
+        let offset: RowOffset = super::qwen4_arena::tensor(&self.row_offsets[control])?;
         let mut key_pool = key_pool.alias(..).map_err(io::Error::other)?;
         let mut value_pool = value_pool.alias(..).map_err(io::Error::other)?;
         Ok(super::qwen4_arena::pending(

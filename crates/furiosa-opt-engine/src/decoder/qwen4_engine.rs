@@ -375,6 +375,7 @@ struct PrefillCache {
 pub struct Qwen4 {
     /// Chunk-prefill tensors made on first use (`prefill_chunk`).
     prefill_cache: std::sync::Mutex<PrefillCache>,
+    prefill: tokio::sync::Mutex<super::qwen4_prefill::PrefillWorkspace>,
     projections: Projections,
     greedy: qwen4_project::Greedy,
     /// Our LM head (`qwen4_gemv::lm_head`) and its tail fill, unless QWEN4_FOM_HEAD.
@@ -405,7 +406,7 @@ pub struct Qwen4 {
     ple: PleHost,
     rotary: Vec<f32>,
     positions: usize,
-    cache_blocks: usize,
+    cache_blocks: std::sync::atomic::AtomicUsize,
     zeros: Zeros,
     slots: tokio::sync::Mutex<Slots>,
     scratch: Scratch,
@@ -446,6 +447,8 @@ struct Scratch {
     shared: HbmBuffer,
     /// The greedy token, [1 # 4] i32.
     token: HbmBuffer,
+    /// A call's token output, [Calls] i32.
+    output: HbmBuffer,
     /// The chip's routing: picked experts ([8, 1 # 2] i32), weights ([8, 1 # 8] FP32), the shared gate.
     picked: HbmBuffer,
     pick_weights: HbmBuffer,
@@ -485,6 +488,7 @@ impl Scratch {
             attended: arena.take(16 * 256 * 2)?,
             shared: arena.take(HIDDEN * 2)?,
             token: arena.take(16)?,
+            output: arena.take(Calls::SIZE * 4)?,
             picked: arena.take(64)?,
             pick_weights: arena.take(256)?,
             shared_gate: arena.take(8)?,
@@ -908,14 +912,20 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
         ))
         .map_err(fail)?;
         let tail_norm = qwen4_tail::Norm::new((), epsilon);
-        let pages = kv_pages(device).map_err(fail)?;
-        let cache_blocks = (pages - 1) * qwen4_kvpool::PAGE_TOKENS / CACHE_BLOCK;
-        let pool = block_on(KvPool::new(device, pages, SLOTS)).map_err(fail)?;
+        let prefill =
+            block_on(super::qwen4_prefill::PrefillWorkspace::new(device)).map_err(fail)?;
+        let pool = block_on(KvPool::new(
+            device,
+            4096 / qwen4_kvpool::PAGE_TOKENS + 1,
+            SLOTS,
+        ))
+        .map_err(fail)?;
         eprintln!("qwen4: {SLOTS} sequence slots on the chip");
         // Every checkpoint name not read through the context: the load reads what it serves.
         context.ignore("");
         let engine = Self {
             prefill_cache: Default::default(),
+            prefill: tokio::sync::Mutex::new(prefill),
             projections,
             greedy,
             head,
@@ -932,7 +942,7 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
             ple,
             rotary,
             positions,
-            cache_blocks,
+            cache_blocks: std::sync::atomic::AtomicUsize::new(0),
             zeros,
             slots: tokio::sync::Mutex::new(Slots {
                 slots,
@@ -943,6 +953,7 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
             tail_norm,
         };
         block_on(engine.warm(context.device())).map_err(fail)?;
+        block_on(engine.install_pool(context.device())).map_err(fail)?;
         Ok(engine)
     }
 }
@@ -1049,9 +1060,12 @@ impl Qwen4 {
         }
     }
 
-    /// Runs two tokens through slot 0 and clears it: every kernel image's first use happens at load
-    /// (a fresh process can miscompute one, furiosa-kernel-validation).
+    /// Exercises every serving path through a small temporary pool and discards all outputs and state.
     async fn warm(&self, device: &mut Device) -> io::Result<()> {
+        eprintln!(
+            "qwen4: {} free HBM bytes before warming",
+            device.memory().usage().available
+        );
         let mut slots = self.slots.lock().await;
         let Slots { slots, pool, .. } = &mut *slots;
         let slot = &mut slots[0];
@@ -1059,7 +1073,37 @@ impl Qwen4 {
         for token in [0, 1] {
             self.step_inner(device, pool, 0, slot, token, true).await?;
         }
-        self.clear(device, pool, 0, slot).await
+        self.clear(device, pool, 0, slot).await?;
+
+        self.prefill_chunk(device, pool, 0, slot, &[0; 128], false)
+            .await?;
+        self.prefill_batch(device, pool, 0, slot, &[0; 2048], false)
+            .await?;
+        self.prefill_chunk(device, pool, 0, slot, &[0; 128], false)
+            .await?;
+        self.step_inner(device, pool, 0, slot, 0, false).await?;
+        self.clear(device, pool, 0, slot).await?;
+        eprintln!(
+            "qwen4: {} free HBM bytes after warming",
+            device.memory().usage().available
+        );
+        Ok(())
+    }
+
+    /// Drops the temporary pool, measures the remaining HBM, and installs the serving pool.
+    async fn install_pool(&self, device: &mut Device) -> io::Result<()> {
+        let temporary = {
+            let mut slots = self.slots.lock().await;
+            std::mem::replace(&mut slots.pool, KvPool::empty(SLOTS))
+        };
+        drop(temporary);
+        let pages = kv_pages(device)?;
+        let tokens = (pages - 1) * qwen4_kvpool::PAGE_TOKENS;
+        self.cache_blocks
+            .store(tokens / CACHE_BLOCK, std::sync::atomic::Ordering::Relaxed);
+        let pool = KvPool::new(device, pages, SLOTS).await?;
+        self.slots.lock().await.pool = pool;
+        Ok(())
     }
 
     async fn clear(
@@ -2066,8 +2110,11 @@ impl Qwen4 {
         }
         pool.reserve(slot_index, slot.position + 128)?;
         let start = slot.position;
-        let consts =
-            pf::AttnConsts::with_biases(device, pool, slot_index, start, 1, &self.rotary).await?;
+        let mut workspace = self.prefill.lock().await;
+        workspace
+            .attn
+            .update(device, pool, slot_index, start, 1, &self.rotary)
+            .await?;
         let mut h: Vec<bf16> = Vec::with_capacity(128 * STREAMS * HIDDEN);
         for &token in tokens {
             let embedding = to_bf16(&bf16_row(&self.embed, token as usize, HIDDEN));
@@ -2075,7 +2122,9 @@ impl Qwen4 {
                 h.extend_from_slice(&embedding);
             }
         }
-        let mut rows: pf::StreamRows = pf::upload::<m![PfLines, Hidden]>(device, h).await?;
+        let mut rows = pf::upload_rows(device, vec![h], &workspace.rows)
+            .await?
+            .remove(0);
         let p = &self.projections;
         for layer in 0..LAYERS {
             if layer == PLE_LAYER {
@@ -2091,6 +2140,7 @@ impl Qwen4 {
                     p.wide(&format!("{at}.key_proj"))?,
                     p.square(&format!("{at}.value_proj"))?,
                     embeddings.clone(),
+                    &workspace.ple,
                 )
                 .await?;
                 if std::env::var_os("QWEN4_PLE_CHECK").is_some() {
@@ -2135,7 +2185,9 @@ impl Qwen4 {
                     }
                     out.extend(to_bf16(&hr));
                 }
-                rows = pf::upload::<m![PfLines, Hidden]>(device, out).await?;
+                rows = pf::upload_rows(device, vec![out], &workspace.rows)
+                    .await?
+                    .remove(0);
                 profile::note(
                     "prefill.ple",
                     format!("{:.1} ms", t.elapsed().as_secs_f64() * 1e3),
@@ -2177,7 +2229,7 @@ impl Qwen4 {
                     &self.scratch.qsa,
                     &offsets,
                     &mut rows,
-                    Some(&consts),
+                    Some(&workspace.attn),
                     None,
                 )
                 .await?;
@@ -2198,7 +2250,16 @@ impl Qwen4 {
                     out: p.from_half(&format!("{l}.out_proj"))?,
                 };
                 let seq = &mut slot.deltas[layer - layer / 4];
-                pf::gdn_half(device, &parts, seq, &offsets, &mut rows, None).await?;
+                pf::gdn_half(
+                    device,
+                    &parts,
+                    seq,
+                    &offsets,
+                    &mut rows,
+                    &workspace.gdn,
+                    None,
+                )
+                .await?;
                 profile::record("prefill.gdn", t);
             }
             let t = Instant::now();
@@ -2217,7 +2278,7 @@ impl Qwen4 {
                 bank,
                 tables: self.projections.scale_tables(layer),
             };
-            pf::moe_half_rows2(device, &parts, &offsets, &mut rows).await?;
+            pf::moe_half_rows2(device, &parts, &offsets, &mut rows, &workspace.moe).await?;
             profile::record("prefill.moe", t);
         }
         slot.position += 128;
@@ -2267,13 +2328,15 @@ impl Qwen4 {
             std::thread::spawn(move || table.batch_rows(context, &owned))
         });
 
-        let mut consts =
-            pf::AttnConsts::with_biases(device, pool, slot_index, start, chunks, &self.rotary)
-                .await?;
+        let mut workspace = self.prefill.lock().await;
+        workspace
+            .attn
+            .update(device, pool, slot_index, start, chunks, &self.rotary)
+            .await?;
         if std::env::var_os("QWEN4_ANGLES_PER_LAYER").is_none() {
-            consts.add_angles(device, &self.rotary).await?;
+            workspace.attn.add_angles(device, &self.rotary).await?;
         }
-        let scratch = pf::BatchScratch::new(device)?;
+        let scratch = &workspace.batch;
         let mut all_rows: Vec<pf::StreamRows> = Vec::with_capacity(chunks);
         // The last MoE half's combines, pending until the next host read (QWEN4_MOE_WAIT=1: awaited in the half).
         let carry_moe = std::env::var_os("QWEN4_MOE_WAIT").is_none()
@@ -2295,7 +2358,16 @@ impl Qwen4 {
         // Every chunk's rows in one transfer: the embeddings, copied into the four streams on the device
         // (QWEN4_UPLOAD_STREAMS=1: the streams themselves).
         if expand {
-            all_rows.extend(pf::upload_embeddings(device, first_rows, &mut carry).await?);
+            all_rows.extend(
+                pf::upload_embeddings(
+                    device,
+                    first_rows,
+                    &mut carry,
+                    &workspace.ple,
+                    &workspace.rows,
+                )
+                .await?,
+            );
             // The checks read rows back on the host before layer 0's MoE half awaits the copies.
             if std::env::vars_os().any(|(k, _)| {
                 k.to_string_lossy().starts_with("QWEN4_") && k.to_string_lossy().ends_with("_CHECK")
@@ -2305,7 +2377,7 @@ impl Qwen4 {
                 }
             }
         } else {
-            all_rows.extend(pf::upload_rows(device, first_rows).await?);
+            all_rows.extend(pf::upload_rows(device, first_rows, &workspace.rows).await?);
         }
         let p = &self.projections;
         for layer in 0..LAYERS {
@@ -2338,6 +2410,7 @@ impl Qwen4 {
                         &embeddings,
                         &mut all_rows,
                         &slot.conv,
+                        &workspace.ple,
                     )
                     .await?;
                     profile::note(
@@ -2373,6 +2446,7 @@ impl Qwen4 {
                         p.square(&format!("{at}.value_proj"))?,
                         &embeddings,
                         rows_in,
+                        &workspace.ple,
                     )
                     .await?;
                     let t_io = t.elapsed();
@@ -2419,6 +2493,7 @@ impl Qwen4 {
                             &embeddings,
                             &mut device_rows,
                             &conv_before,
+                            &workspace.ple,
                         )
                         .await?;
                         let mut device_out = Vec::with_capacity(out.len());
@@ -2454,7 +2529,7 @@ impl Qwen4 {
                     if !device_selected {
                         let chunks_out: Vec<Vec<bf16>> =
                             out.chunks(128 * WIDE).map(|c| c.to_vec()).collect();
-                        all_rows = pf::upload_rows(device, chunks_out).await?;
+                        all_rows = pf::upload_rows(device, chunks_out, &workspace.rows).await?;
                     }
                     let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
                     profile::note(
@@ -2473,10 +2548,8 @@ impl Qwen4 {
             } else if layer == PLE_LAYER {
                 for (c, rows) in all_rows.iter_mut().enumerate() {
                     let tokens = &tokens[c * 128..(c + 1) * 128];
-                    let rows_in = std::mem::replace(
-                        rows,
-                        HbmTensor::alloc(device).map_err(io::Error::other)?,
-                    );
+                    // SAFETY: the read-only alias retains the resident stream row's mapping.
+                    let rows_in: pf::StreamRows = unsafe { rows.view().alias() };
                     let t = Instant::now();
                     let all = pf::fetch(device, rows_in).await?;
                     let t_fetch = t.elapsed();
@@ -2526,6 +2599,7 @@ impl Qwen4 {
                         p.wide(&format!("{at}.key_proj"))?,
                         p.square(&format!("{at}.value_proj"))?,
                         embeddings.clone(),
+                        &workspace.ple,
                     )
                     .await?;
                     if std::env::var_os("QWEN4_PLE_CHECK").is_some() {
@@ -2587,7 +2661,9 @@ impl Qwen4 {
                         );
                     }
                     let t_tail = t.elapsed();
-                    *rows = pf::upload::<m![PfLines, Hidden]>(device, out).await?;
+                    *rows = pf::upload_rows(device, vec![out], &workspace.rows[c..c + 1])
+                        .await?
+                        .remove(0);
                     let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
                     profile::note(
                         "prefill.ple.parts",
@@ -2654,7 +2730,7 @@ impl Qwen4 {
                         &self.scratch.qsa,
                         &offsets,
                         rows,
-                        Some(&consts),
+                        Some(&workspace.attn),
                         attn_defer.as_mut(),
                     )
                     .await?;
@@ -2675,7 +2751,16 @@ impl Qwen4 {
                         out: p.from_half(&format!("{l}.out_proj"))?,
                     };
                     let seq = &mut slot.deltas[layer - layer / 4];
-                    pf::gdn_half(device, &parts, seq, &offsets, rows, defer.as_mut()).await?;
+                    pf::gdn_half(
+                        device,
+                        &parts,
+                        seq,
+                        &offsets,
+                        rows,
+                        &workspace.gdn,
+                        defer.as_mut(),
+                    )
+                    .await?;
                     profile::record("prefill.gdn", t);
                 }
             }
@@ -2732,7 +2817,8 @@ impl Qwen4 {
                     let got = pf::fetch(device, taken).await?;
                     all_rows[c] = pf::upload::<m![PfLines, Hidden]>(device, got.clone()).await?;
                     let mut reference = pf::upload::<m![PfLines, Hidden]>(device, host).await?;
-                    pf::moe_half_rows2(device, &parts, &offsets, &mut reference).await?;
+                    pf::moe_half_rows2(device, &parts, &offsets, &mut reference, &workspace.moe)
+                        .await?;
                     let want = pf::fetch(device, reference).await?;
                     let (mut n, mut worst, mut rows_hit) =
                         (0usize, 0f32, std::collections::BTreeSet::new());
@@ -3881,7 +3967,7 @@ impl Decoder for Qwen4 {
             window: self.positions,
             rows: Calls::SIZE,
             prompt_slots: None,
-            cache: cache_with_blocks(self.cache_blocks),
+            cache: cache_with_blocks(self.cache_blocks.load(std::sync::atomic::Ordering::Relaxed)),
             adapters: 0,
         }
     }
@@ -4017,8 +4103,14 @@ impl Decoder for Qwen4 {
                 }
             }
             drop(slots);
-            let out: HbmTensor<i32, m![1], m![Calls]> = put(device, tokens_out).await?;
-            Rows::new(&out.into_buffer(), 0..kept.len())
+            let mut out: HbmTensor<i32, m![1], m![Calls]> =
+                qwen4_arena::tensor(&self.scratch.output)?;
+            (HostTensor::<i32, m![Calls]>::from_vec(tokens_out)
+                .to_hbm::<m![1], m![Calls]>(&mut device.pdma))
+            .output(&mut out)
+            .await
+            .map_err(io::Error::other)?;
+            Rows::new(&self.scratch.output, 0..kept.len())
         }
     }
 }

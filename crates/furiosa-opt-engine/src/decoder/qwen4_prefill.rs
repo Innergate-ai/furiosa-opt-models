@@ -764,6 +764,27 @@ pub async fn upload<A: M>(
     Ok(t)
 }
 
+async fn write_into<D: MaterializableScalar, A: M>(
+    device: &mut Device,
+    values: Vec<D>,
+    output: &mut HbmTensor<D, Chip, A>,
+) -> io::Result<()> {
+    if values.len() != A::SIZE {
+        return Err(invalid_len::<A>(values.len()));
+    }
+    (HostTensor::<D, A>::from_vec(values).to_hbm::<Chip, A>(&mut device.pdma))
+        .output(output)
+        .await
+        .map_err(other)
+}
+
+fn invalid_len<A: M>(actual: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("expected {} values, not {actual}", A::SIZE),
+    )
+}
+
 async fn upload_f32<A: M>(
     device: &mut Device,
     values: Vec<f32>,
@@ -1392,6 +1413,29 @@ pub fn gdn_back_rows_t(
     inject_rows(device, h, &rows, gates);
 }
 
+/// A GDN chunk's front, recurrence and back buffers, reused by every layer.
+pub struct GdnScratch {
+    ext: HbmBuffer,
+    z: HbmBuffer,
+    ab: HbmBuffer,
+    o: HbmBuffer,
+    abt: HbmBuffer,
+    gates: HbmBuffer,
+}
+
+impl GdnScratch {
+    fn new(device: &mut Device) -> io::Result<Self> {
+        Ok(Self {
+            ext: buffer(device, 131 * 8192 * 2)?,
+            z: buffer(device, 128 * 4096 * 2)?,
+            ab: buffer(device, 128 * 256 * 2)?,
+            o: buffer(device, 128 * 4096 * 2)?,
+            abt: buffer(device, 128 * 256 * 2)?,
+            gates: buffer(device, 128 * Gates::SIZE * 2)?,
+        })
+    }
+}
+
 /// A GDN layer's weights for a chunk.
 pub struct GdnParts<'a> {
     pub offset: &'a Row<Wide>,
@@ -1521,7 +1565,8 @@ pub async fn gdn_half_rows(
 ) -> io::Result<Vec<bf16>> {
     let offsets = row_offsets(device, parts.offset).await?;
     let mut input: StreamRows = upload::<m![Lines, Hidden]>(device, h).await?;
-    gdn_half(device, parts, seq, &offsets, &mut input, None).await?;
+    let scratch = GdnScratch::new(device)?;
+    gdn_half(device, parts, seq, &offsets, &mut input, &scratch, None).await?;
     fetch(device, input).await
 }
 
@@ -1534,19 +1579,20 @@ pub async fn gdn_half(
     seq: &mut GdnSequence,
     offsets: &Rows<Wide>,
     input: &mut StreamRows,
+    scratch: &GdnScratch,
     defer: Option<&mut Vec<super::qwen4_arena::Pending>>,
 ) -> io::Result<()> {
     let t0 = std::time::Instant::now();
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
     // The projected rows from row 3 of `ext`; rows 0-2 take the conv history (`submit_rows`).
-    let ext = buffer(device, 131 * 8192 * 2)?;
+    let ext = scratch.ext.alias(..).map_err(other)?;
     let qkv_b = ext.alias(3 * 16384..).map_err(other)?;
     let (z_b, ab_b, o_b) = (
-        buffer(device, 128 * 4096 * 2)?,
-        buffer(device, 128 * 256 * 2)?,
-        buffer(device, 128 * 4096 * 2)?,
+        scratch.z.alias(..).map_err(other)?,
+        scratch.ab.alias(..).map_err(other)?,
+        scratch.o.alias(..).map_err(other)?,
     );
-    let mut gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
+    let mut gates: Rows<Gates> = tensor(&scratch.gates)?;
     let mut qkv: Rows<Wide> = tensor(&qkv_b)?;
     let mut z: Rows<Half> = tensor(&z_b)?;
     let mut ab: Rows<Experts> = tensor(&ab_b)?;
@@ -1560,7 +1606,7 @@ pub async fn gdn_half(
     // The split path's prep reads `ab` as a [Kh, Vg, row, Gab] panel; the others read it row-major.
     let split_only = !per_row && split && !t_check && !split_check;
     let panel_ab = split_check || (split && !per_row);
-    let abt_b = buffer(device, 128 * 256 * 2)?;
+    let abt_b = scratch.abt.alias(..).map_err(other)?;
     // The default path submits front, recurrence and back in order and waits once (the device runs one
     // queue in order); QWEN4_GDN_AWAIT_EACH=1 waits after each stage, as before.
     let chained = split_only && transposed && std::env::var_os("QWEN4_GDN_AWAIT_EACH").is_none();
@@ -1909,9 +1955,57 @@ pub fn out_inject_rows(
     inject_rows(device, h, &rows, gates);
 }
 
+/// Attention's row buffers, shared by every chunk and layer.
+pub struct AttnScratch {
+    q: HbmBuffer,
+    k: HbmBuffer,
+    v: HbmBuffer,
+    keys: HbmBuffer,
+    values: HbmBuffer,
+    attended: HbmBuffer,
+    core: HbmBuffer,
+    index: HbmBuffer,
+    queries: HbmBuffer,
+    gates: HbmBuffer,
+    split_q: HbmBuffer,
+    split_raw: HbmBuffer,
+    index_controls: Vec<(HbmBuffer, HbmBuffer, HbmBuffer)>,
+}
+
+impl AttnScratch {
+    fn new(device: &mut Device) -> io::Result<Self> {
+        let mut index_controls = Vec::with_capacity(16);
+        for _ in 0..16 {
+            index_controls.push((
+                buffer(device, super::qwen4_indexer::PageOffsets::size())?,
+                buffer(device, 128 * 4)?,
+                buffer(device, 128 * 4)?,
+            ));
+        }
+        Ok(Self {
+            q: buffer(device, 128 * 8192 * 2)?,
+            k: buffer(device, 128 * 512 * 2)?,
+            v: buffer(device, 128 * 512 * 2)?,
+            keys: buffer(device, super::qwen4_attn::CacheChunk::size())?,
+            values: buffer(device, super::qwen4_attn::CacheChunk::size())?,
+            attended: buffer(device, 128 * 4096 * 2)?,
+            core: buffer(device, 128 * 4096 * 2)?,
+            index: buffer(device, 128 * IndexPadded::SIZE * 2)?,
+            queries: buffer(device, 128 * 16384)?,
+            gates: buffer(device, 128 * Gates::SIZE * 2)?,
+            split_q: buffer(device, super::qwen4_indexer::SplitQueryRows::size())?,
+            split_raw: buffer(device, super::qwen4_indexer::SplitRawRows::size())?,
+            index_controls,
+        })
+    }
+}
+
 /// An attention layer's weights for a chunk.
 /// The chunk attention's constant operands, uploaded once and shared by every chunk and layer.
 pub struct AttnConsts {
+    scratch: AttnScratch,
+    starts: Vec<usize>,
+    angles_valid: bool,
     identity: super::qwen4_chunk_attn::Identity,
     zeros: super::qwen4_chunk_attn::Zeros,
     zeros_d: super::qwen4_chunk_attn::ZerosD,
@@ -1976,86 +2070,97 @@ impl AttnConsts {
             let bytes = super::qwen4_attn::Cache::size();
             (buffer(device, bytes)?, buffer(device, bytes)?)
         };
-        Ok(Self {
+        let mut c = Self {
+            scratch: AttnScratch::new(device)?,
+            starts: Vec::new(),
+            angles_valid: false,
             identity: upload(device, eye).await?,
             zeros: upload_f32(device, vec![0f32; super::qwen4_attn::POSITIONS]).await?,
             zeros_d: upload_f32(device, vec![0f32; 256]).await?,
-            biases: Vec::new(),
-            angles: Vec::new(),
-            index: Vec::new(),
+            biases: Vec::with_capacity(16),
+            angles: Vec::with_capacity(16),
+            index: Vec::with_capacity(16),
             window,
-            decode: Vec::new(),
-        })
+            decode: Vec::with_capacity(16),
+        };
+        let index_sizes = [65_536, 65_536, 4_096, 4_096, 16_384, 16_384];
+        for _ in 0..16 {
+            c.biases.push((
+                0,
+                upload(device, vec![bf16::from_bits(0); 128 * 2048]).await?,
+            ));
+            c.angles.push((
+                0,
+                [
+                    buffer(device, 128 * 16 * 32 * 4)?,
+                    buffer(device, 128 * 16 * 32 * 4)?,
+                    buffer(device, 128 * 2 * 32 * 4)?,
+                    buffer(device, 128 * 2 * 32 * 4)?,
+                ],
+            ));
+            let mut tables = Vec::with_capacity(6);
+            for bytes in index_sizes {
+                tables.push(buffer(device, bytes)?);
+            }
+            c.index
+                .push((0, tables.try_into().expect("six indexer angle tables")));
+            c.decode.push((
+                0,
+                buffer(device, 128 * super::qwen4_kvattn_decode::Table::size())?,
+                buffer(device, 128 * super::qwen4_kvattn_decode::Bias::size())?,
+            ));
+        }
+        Ok(c)
     }
 
     /// Also the rotary tables of every chunk with a bias, in one transfer.
     pub async fn add_angles(&mut self, device: &mut Device, rotary: &[f32]) -> io::Result<()> {
-        let starts: Vec<usize> = self.biases.iter().map(|(at, _)| *at).collect();
-        let tables: Vec<[Vec<u8>; 4]> = starts.iter().map(|&at| chunk_angles(at, rotary)).collect();
-        let mut bufs = Vec::with_capacity(starts.len());
-        for t in &tables {
-            bufs.push([
-                buffer(device, t[0].len())?,
-                buffer(device, t[1].len())?,
-                buffer(device, t[2].len())?,
-                buffer(device, t[3].len())?,
-            ]);
-        }
-        {
-            let mut slices = Vec::new();
-            for b in &bufs {
-                for x in b {
-                    slices.push(x.alias(..).map_err(other)?);
-                }
+        let tables: Vec<[Vec<u8>; 4]> = self
+            .starts
+            .iter()
+            .map(|&at| chunk_angles(at, rotary))
+            .collect();
+        let mut slices = Vec::new();
+        for (_, buffers) in self.angles.iter().take(self.starts.len()) {
+            for buffer in buffers {
+                slices.push(buffer.alias(..).map_err(other)?);
             }
-            let pairs = tables
-                .iter()
-                .flat_map(|t| t.iter())
-                .zip(slices.iter_mut())
-                .map(|(b, s)| Ok((b.as_slice(), s.slice_mut(0, ..).map_err(other)?)))
-                .collect::<io::Result<Vec<_>>>()?;
-            device.pdma.to_hbm(pairs).await.map_err(other)?;
         }
-        self.angles = starts.into_iter().zip(bufs).collect();
+        let pairs = tables
+            .iter()
+            .flat_map(|t| t.iter())
+            .zip(slices.iter_mut())
+            .map(|(b, s)| Ok((b.as_slice(), s.slice_mut(0, ..).map_err(other)?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        device.pdma.to_hbm(pairs).await.map_err(other)?;
+        self.angles_valid = true;
         Ok(())
     }
 
     /// Uploads every chunk's indexer angle tables once, for all attention layers to share.
     async fn add_index_angles(&mut self, device: &mut Device, rotary: &[f32]) -> io::Result<()> {
-        let starts: Vec<usize> = self.biases.iter().map(|(at, _)| *at).collect();
-        let tables: Vec<[Vec<f32>; 6]> =
-            starts.iter().map(|&at| index_angles(at, rotary)).collect();
-        let mut bufs: Vec<[HbmBuffer; 6]> = Vec::with_capacity(starts.len());
-        for table in &tables {
-            let mut buffers = Vec::with_capacity(6);
-            for values in table {
-                buffers.push(buffer(device, values.len() * 4)?);
+        let tables: Vec<[Vec<f32>; 6]> = self
+            .starts
+            .iter()
+            .map(|&at| index_angles(at, rotary))
+            .collect();
+        let bytes: Vec<Vec<u8>> = tables
+            .iter()
+            .flat_map(|table| table.iter())
+            .map(|values| values.iter().flat_map(|v| v.to_le_bytes()).collect())
+            .collect();
+        let mut slices = Vec::new();
+        for (_, buffers) in self.index.iter().take(self.starts.len()) {
+            for buffer in buffers {
+                slices.push(buffer.alias(..).map_err(other)?);
             }
-            bufs.push(buffers.try_into().expect("six indexer angle tables"));
         }
-        {
-            let bytes: Vec<Vec<u8>> = tables
-                .iter()
-                .flat_map(|table| table.iter())
-                .map(|values| values.iter().flat_map(|v| v.to_le_bytes()).collect())
-                .collect();
-            let mut slices = Vec::new();
-            for buffers in &bufs {
-                for buffer in buffers {
-                    slices.push(buffer.alias(..).map_err(other)?);
-                }
-            }
-            let pairs = bytes
-                .iter()
-                .zip(slices.iter_mut())
-                .map(|(bytes, slice)| {
-                    Ok((bytes.as_slice(), slice.slice_mut(0, ..).map_err(other)?))
-                })
-                .collect::<io::Result<Vec<_>>>()?;
-            device.pdma.to_hbm(pairs).await.map_err(other)?;
-        }
-        self.index = starts.into_iter().zip(bufs).collect();
-        Ok(())
+        let pairs = bytes
+            .iter()
+            .zip(slices.iter_mut())
+            .map(|(bytes, slice)| Ok((bytes.as_slice(), slice.slice_mut(0, ..).map_err(other)?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        device.pdma.to_hbm(pairs).await.map_err(other)
     }
 
     /// Also the biases and per-row decode operands of `chunks` chunks from `start`.
@@ -2068,15 +2173,39 @@ impl AttnConsts {
         rotary: &[f32],
     ) -> io::Result<Self> {
         let mut c = Self::new(device).await?;
-        for i in 0..chunks {
-            let at = start + i * 128;
-            c.biases.push((at, upload(device, chunk_bias(at)).await?));
+        c.update(device, pool, slot, start, chunks, rotary).await?;
+        Ok(c)
+    }
+
+    /// Rewrites a resident chunk set's position-dependent operands without allocating device storage.
+    pub async fn update(
+        &mut self,
+        device: &mut Device,
+        pool: &KvPool,
+        slot: usize,
+        start: usize,
+        chunks: usize,
+        rotary: &[f32],
+    ) -> io::Result<()> {
+        if chunks == 0 || chunks > 16 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "attention constants hold 1 to 16 chunks",
+            ));
+        }
+        self.starts = (0..chunks).map(|chunk| start + chunk * 128).collect();
+        self.angles_valid = false;
+        for (chunk, &at) in self.starts.iter().enumerate() {
+            self.biases[chunk].0 = at;
+            self.angles[chunk].0 = at;
+            self.index[chunk].0 = at;
+            self.decode[chunk].0 = at;
+            write_into(device, chunk_bias(at), &mut self.biases[chunk].1).await?;
         }
         if std::env::var_os("QWEN4_ATTN_PER_ROW").is_some() {
-            c.add_decode(device, pool, slot, start, chunks).await?;
+            self.add_decode(device, pool, slot, start, chunks).await?;
         }
-        c.add_index_angles(device, rotary).await?;
-        Ok(c)
+        self.add_index_angles(device, rotary).await
     }
 
     /// Uploads every row's decode table and bias once for all attention layers of this prefill pass.
@@ -2114,7 +2243,7 @@ impl AttnConsts {
                     biases.resize(biases.len() + kd::Bias::size(), 0);
                 }
             }
-            let (table, bias) = (buffer(device, tables.len())?, buffer(device, biases.len())?);
+            let (_, table, bias) = &self.decode[chunk];
             let (mut table_place, mut bias_place) = (
                 table.alias(..).map_err(other)?,
                 bias.alias(..).map_err(other)?,
@@ -2133,7 +2262,6 @@ impl AttnConsts {
                 ])
                 .await
                 .map_err(other)?;
-            self.decode.push((at, table, bias));
         }
         Ok(())
     }
@@ -2203,11 +2331,13 @@ async fn submit_index_chunk(
     layer: usize,
     start: usize,
     state: &mut super::qwen4_indexer::IndexSlot,
+    scratch: &AttnScratch,
     projected: &super::qwen4_indexer::ProjectedRows,
     angles: &[HbmBuffer; 6],
     work: &mut Vec<super::qwen4_arena::Pending>,
 ) -> io::Result<()> {
     use super::qwen4_indexer as ix;
+    let control = &scratch.index_controls[(start / 128) % 16];
     let q_cos: ix::AngleRows = tensor(&angles[0])?;
     let q_sin: ix::AngleRows = tensor(&angles[1])?;
     let mut block_key_pool = pool.block_key_pool(layer)?.alias(..).map_err(other)?;
@@ -2215,10 +2345,15 @@ async fn submit_index_chunk(
     if start % super::qwen4_kvpool::PAGE_TOKENS == 0 {
         let k_cos: ix::BlockAngles = tensor(&angles[2])?;
         let k_sin: ix::BlockAngles = tensor(&angles[3])?;
-        let offsets: ix::PageOffsets =
-            upload_i32(device, pool.block_key_chunk_offsets(slot, start)?).await?;
-        let mut split_q: ix::SplitQueryRows = HbmTensor::alloc(device).map_err(other)?;
-        let mut split_raw: ix::SplitRawRows = HbmTensor::alloc(device).map_err(other)?;
+        let mut offsets: ix::PageOffsets = tensor(&control.0)?;
+        write_into(
+            device,
+            pool.block_key_chunk_offsets(slot, start)?,
+            &mut offsets,
+        )
+        .await?;
+        let mut split_q: ix::SplitQueryRows = tensor(&scratch.split_q)?;
+        let mut split_raw: ix::SplitRawRows = tensor(&scratch.split_raw)?;
         work.push(super::qwen4_arena::pending(
             launch(
                 ix::split_index_chunk,
@@ -2268,12 +2403,12 @@ async fn submit_index_chunk(
             }
         })
         .collect::<io::Result<_>>()?;
-    let ring_slots = upload_i32::<m![Chunk]>(device, positions)
-        .await?
-        .into_buffer();
-    let key_offsets = upload_i32::<m![Chunk]>(device, offsets)
-        .await?
-        .into_buffer();
+    let mut ring: HbmTensor<i32, Chip, m![Chunk]> = tensor(&control.1)?;
+    write_into(device, positions, &mut ring).await?;
+    let mut keys: HbmTensor<i32, Chip, m![Chunk]> = tensor(&control.2)?;
+    write_into(device, offsets, &mut keys).await?;
+    let ring_slots = ring.into_buffer();
+    let key_offsets = keys.into_buffer();
     // SAFETY: the row launches hold read-only aliases of the live projection allocation.
     let projected: ix::ProjectedRows = unsafe { projected.view().alias() };
     let projected = projected.into_buffer();
@@ -2433,18 +2568,8 @@ pub async fn attn_half(
     use super::qwen4_rope::{Angles, Kh, Qh};
     let t0 = std::time::Instant::now();
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
-    let (q_b, k_b, v_b, keys_b, values_b, att_b, core_b) = (
-        buffer(device, 128 * 8192 * 2)?,
-        buffer(device, 128 * 512 * 2)?,
-        buffer(device, 128 * 512 * 2)?,
-        buffer(device, super::qwen4_attn::CacheChunk::size())?,
-        buffer(device, super::qwen4_attn::CacheChunk::size())?,
-        buffer(device, 128 * 4096 * 2)?,
-        buffer(device, 128 * 4096 * 2)?,
-    );
     let index_check = index == 0
         && std::env::var_os("QWEN4_INDEX_CHECK").as_deref() == Some(std::ffi::OsStr::new("1"));
-    let index_b = buffer(device, 128 * IndexPadded::SIZE * 2)?;
     let index_input_b = index_check
         .then(|| buffer(device, 128 * Hidden::SIZE * 2))
         .transpose()?;
@@ -2452,7 +2577,6 @@ pub async fn attn_half(
         Some(buffer) => Some(tensor(buffer)?),
         None => None,
     };
-    let mut index_projected: Rows<IndexPadded> = tensor(&index_b)?;
     let full_chunk = start <= POSITIONS - 128;
     let per_row = std::env::var_os("QWEN4_ATTN_PER_ROW").is_some() || !full_chunk;
     let local_consts;
@@ -2464,10 +2588,23 @@ pub async fn attn_half(
             &local_consts
         }
     };
+    let scratch = &consts.scratch;
+    let whole = |buffer: &HbmBuffer| buffer.alias(..).map_err(other);
+    let (q_b, k_b, v_b, keys_b, values_b, att_b, core_b) = (
+        whole(&scratch.q)?,
+        whole(&scratch.k)?,
+        whole(&scratch.v)?,
+        whole(&scratch.keys)?,
+        whole(&scratch.values)?,
+        whole(&scratch.attended)?,
+        whole(&scratch.core)?,
+    );
+    let index_b = whole(&scratch.index)?;
+    let mut index_projected: Rows<IndexPadded> = tensor(&index_b)?;
     // Four contiguous rotary tables per row.
     const Q_ANGLES: usize = 16 * 32 * 4;
     const K_ANGLES: usize = 2 * 32 * 4;
-    let cached_angles = if per_row {
+    let cached_angles = if per_row || !consts.angles_valid {
         None
     } else {
         consts
@@ -2483,12 +2620,15 @@ pub async fn attn_half(
             c.alias(..).map_err(other)?,
             d.alias(..).map_err(other)?,
         ),
-        None => (
-            buffer(device, 128 * Q_ANGLES)?,
-            buffer(device, 128 * Q_ANGLES)?,
-            buffer(device, 128 * K_ANGLES)?,
-            buffer(device, 128 * K_ANGLES)?,
-        ),
+        None => {
+            let (_, angles) = &consts.angles[(start / 128) % 16];
+            (
+                angles[0].alias(..).map_err(other)?,
+                angles[1].alias(..).map_err(other)?,
+                angles[2].alias(..).map_err(other)?,
+                angles[3].alias(..).map_err(other)?,
+            )
+        }
     };
     if cached_angles.is_none() {
         let floats =
@@ -2530,7 +2670,7 @@ pub async fn attn_half(
         ];
         device.pdma.to_hbm(pairs).await.map_err(other)?;
     }
-    let mut gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
+    let mut gates: Rows<Gates> = tensor(&scratch.gates)?;
     let (mut q, mut k, mut v): (Rows<Wide>, Rows<Narrow>, Rows<Narrow>) =
         (tensor(&q_b)?, tensor(&k_b)?, tensor(&v_b)?);
     let t = std::time::Instant::now();
@@ -2622,6 +2762,7 @@ pub async fn attn_half(
         index,
         start,
         index_state,
+        &consts.scratch,
         &packed_index,
         index_angles,
         &mut work,
@@ -2679,7 +2820,7 @@ pub async fn attn_half(
             );
         }
     }
-    let queries_b = buffer(device, 128 * 16384)?;
+    let queries_b = scratch.queries.alias(..).map_err(other)?;
     let batched = !per_row && full_chunk && std::env::var_os("QWEN4_PROLOGUE_PER_ROW").is_none();
     let prologue_check = batched && std::env::var_os("QWEN4_PROLOGUE_CHECK").is_some();
     let legacy = !batched || prologue_check;
@@ -2892,7 +3033,7 @@ pub async fn attn_half(
         let mut keys: super::qwen4_attn::Cache = tensor(window_keys)?;
         let mut values: super::qwen4_attn::Cache = tensor(window_values)?;
         work.push(
-            pool.submit_gather_window(device, index, slot, &mut keys, &mut values)
+            pool.submit_gather_window(device, index, slot, start, &mut keys, &mut values)
                 .await?,
         );
         let queries: ca::Queries = tensor(&queries_b)?;
@@ -3475,6 +3616,47 @@ pub fn moe_combine_batch(
     inject_rows(device, h, &y, gates);
 }
 
+/// One chunk MoE half's buffers, sized for the maximum routing table.
+pub struct MoeScratch {
+    x: HbmBuffer,
+    gates: HbmBuffer,
+    logits: HbmBuffer,
+    shared: HbmBuffer,
+    sgl: HbmBuffer,
+    xc: HbmBuffer,
+    xs: HbmBuffer,
+    table: HbmBuffer,
+    src: HbmBuffer,
+    csrc: HbmBuffer,
+    ssrc: HbmBuffer,
+    ws: HbmBuffer,
+    picks: HbmBuffer,
+    terms: HbmBuffer,
+}
+
+impl MoeScratch {
+    fn new(device: &mut Device) -> io::Result<Self> {
+        const ROW: usize = 2048 * 2;
+        let items = TermRows::SIZE / 8;
+        Ok(Self {
+            x: buffer(device, 128 * ROW)?,
+            gates: buffer(device, 128 * Gates::SIZE * 2)?,
+            logits: buffer(device, 128 * Experts::SIZE * 2)?,
+            shared: buffer(device, 128 * ROW)?,
+            sgl: buffer(device, 128 * G16::SIZE * 2)?,
+            xc: buffer(device, ChunkCodes::size())?,
+            xs: buffer(device, ChunkScales::size())?,
+            table: buffer(device, items * 8)?,
+            src: buffer(device, items * 32)?,
+            csrc: buffer(device, items * 32)?,
+            ssrc: buffer(device, items * 32)?,
+            ws: buffer(device, items * 256)?,
+            picks: buffer(device, PickOffsets::size())?,
+            terms: buffer(device, TermRows::SIZE * ROW)?,
+        })
+    }
+}
+
 /// A MoE layer's weights for a chunk (v1).
 pub struct MoeParts2<'a> {
     pub offset: &'a Row<Wide>,
@@ -3513,14 +3695,15 @@ pub async fn moe_half_rows2(
     parts: &MoeParts2<'_>,
     offsets: &Rows<Wide>,
     h: &mut StreamRows,
+    scratch: &MoeScratch,
 ) -> io::Result<()> {
     let t0 = std::time::Instant::now();
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
-    let mut x: Rows<Hidden> = HbmTensor::alloc(device).map_err(other)?;
-    let mut gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
-    let mut logits: Rows<Experts> = HbmTensor::alloc(device).map_err(other)?;
-    let mut shared: Rows<Hidden> = HbmTensor::alloc(device).map_err(other)?;
-    let mut sgl: Rows<G16> = HbmTensor::alloc(device).map_err(other)?;
+    let mut x: Rows<Hidden> = tensor(&scratch.x)?;
+    let mut gates: Rows<Gates> = tensor(&scratch.gates)?;
+    let mut logits: Rows<Experts> = tensor(&scratch.logits)?;
+    let mut shared: Rows<Hidden> = tensor(&scratch.shared)?;
+    let mut sgl: Rows<G16> = tensor(&scratch.sgl)?;
     launch(
         moe_front_rows2,
         (
@@ -3538,7 +3721,10 @@ pub async fn moe_half_rows2(
     .map_err(other)?;
     // v4 experts (default): the chunk's rows quantized once.
     let v4 = std::env::var_os("QWEN4_EXPERTS_V3").is_none();
-    let (xc_b, xs_b) = (buffer(device, 128 * 2048)?, buffer(device, 128 * 512)?);
+    let (xc_b, xs_b) = (
+        scratch.xc.alias(..).map_err(other)?,
+        scratch.xs.alias(..).map_err(other)?,
+    );
     if v4 {
         let mut xc: ChunkCodes = tensor(&xc_b)?;
         let mut xs: ChunkScales = tensor(&xs_b)?;
@@ -3584,11 +3770,11 @@ pub async fn moe_half_rows2(
             picks[k * 128 + r] = ((i * 8 + j) * ROW) as i32;
         }
     }
-    let table_b = buffer(device, n * 8)?;
-    let src_b = buffer(device, n * 32)?;
-    let csrc_b = buffer(device, n * 32)?;
-    let ssrc_b = buffer(device, n * 32)?;
-    let ws_b = buffer(device, n * 256)?;
+    let table_b = scratch.table.alias(..n * 8).map_err(other)?;
+    let src_b = scratch.src.alias(..n * 32).map_err(other)?;
+    let csrc_b = scratch.csrc.alias(..n * 32).map_err(other)?;
+    let ssrc_b = scratch.ssrc.alias(..n * 32).map_err(other)?;
+    let ws_b = scratch.ws.alias(..n * 256).map_err(other)?;
     {
         let bytes = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let (tb, sb, wb) = (
@@ -3622,8 +3808,10 @@ pub async fn moe_half_rows2(
     let routes: Vec<([usize; 8], [f32; 8])> = (0..128)
         .map(|r| route_row(&logits[r * 256..(r + 1) * 256]))
         .collect();
-    let picks: PickOffsets = upload_i32::<m![Picks, Chunk]>(device, picks).await?;
-    let terms_b = buffer(device, TermRows::SIZE * ROW)?;
+    let mut picked: PickOffsets = tensor(&scratch.picks)?;
+    write_into(device, picks, &mut picked).await?;
+    let picks = picked;
+    let terms_b = scratch.terms.alias(..).map_err(other)?;
     let route = ms(t1);
     let t2 = std::time::Instant::now();
     let mut work = Vec::new();
@@ -3793,7 +3981,8 @@ pub async fn moe_half_rows2_host(
 ) -> io::Result<Vec<bf16>> {
     let offsets = row_offsets(device, parts.offset).await?;
     let mut input: StreamRows = upload::<m![Lines, Hidden]>(device, h).await?;
-    moe_half_rows2(device, parts, &offsets, &mut input).await?;
+    let scratch = MoeScratch::new(device)?;
+    moe_half_rows2(device, parts, &offsets, &mut input, &scratch).await?;
     fetch(device, input).await
 }
 
@@ -3883,6 +4072,36 @@ pub fn experts_rows3(
 
 // ---- PLE: the n-gram key and value projections of a chunk's rows at once ----
 
+/// PLE and upload buffers for a 16-chunk batch.
+pub struct PleScratch {
+    embeddings: Vec<HbmBuffer>,
+    keys: Vec<HbmBuffer>,
+    values: Vec<HbmBuffer>,
+    gated: Vec<HbmBuffer>,
+    history: HbmBuffer,
+}
+
+impl PleScratch {
+    fn new(device: &mut Device) -> io::Result<Self> {
+        let mut make = |bytes| buffer(device, bytes);
+        Ok(Self {
+            embeddings: (0..16)
+                .map(|_| make(Chunk::SIZE * Hidden::SIZE * 2))
+                .collect::<io::Result<_>>()?,
+            keys: (0..16)
+                .map(|_| make(Chunk::SIZE * Wide::SIZE * 2))
+                .collect::<io::Result<_>>()?,
+            values: (0..16)
+                .map(|_| make(Chunk::SIZE * super::qwen4_project::Square::SIZE * 2))
+                .collect::<io::Result<_>>()?,
+            gated: (0..16)
+                .map(|_| make(Chunk::SIZE * Wide::SIZE * 2))
+                .collect::<io::Result<_>>()?,
+            history: make((9 + 16 * Chunk::SIZE) * Wide::SIZE * 2)?,
+        })
+    }
+}
+
 /// The PLE key (all streams) and value projections of 128 n-gram embedding rows.
 #[device(chip = 1)]
 pub fn ple_proj_rows(
@@ -3905,10 +4124,12 @@ pub async fn ple_rows(
     key_w: &Dense<Hidden, Wide>,
     value_w: &Dense<Hidden, super::qwen4_project::Square>,
     embeddings: Vec<bf16>,
+    scratch: &PleScratch,
 ) -> io::Result<(Vec<bf16>, Vec<bf16>)> {
-    let e: Rows<Hidden> = upload::<m![Chunk, Hidden]>(device, embeddings).await?;
-    let mut key: Rows<Wide> = HbmTensor::alloc(device).map_err(other)?;
-    let mut value: Rows<super::qwen4_project::Square> = HbmTensor::alloc(device).map_err(other)?;
+    let mut e: Rows<Hidden> = tensor(&scratch.embeddings[0])?;
+    write_into(device, embeddings, &mut e).await?;
+    let mut key: Rows<Wide> = tensor(&scratch.keys[0])?;
+    let mut value: Rows<super::qwen4_project::Square> = tensor(&scratch.values[0])?;
     launch(
         ple_proj_rows,
         (&mut *device, key_w, value_w, &e, &mut key, &mut value),
@@ -3927,11 +4148,10 @@ pub async fn ple_batch(
     value_w: &Dense<Hidden, super::qwen4_project::Square>,
     embeddings: &[Vec<bf16>],
     rows: Vec<StreamRows>,
+    scratch: &PleScratch,
 ) -> io::Result<Vec<(Vec<bf16>, Vec<bf16>, Vec<bf16>)>> {
     let n = embeddings.len();
-    let ebufs = (0..n)
-        .map(|_| buffer(device, Chunk::SIZE * Hidden::SIZE * 2))
-        .collect::<io::Result<Vec<_>>>()?;
+    let ebufs = &scratch.embeddings[..n];
     {
         let bytes: Vec<Vec<u8>> = embeddings
             .iter()
@@ -3951,9 +4171,9 @@ pub async fn ple_batch(
     let mut work = Vec::with_capacity(n);
     let mut kbufs = Vec::with_capacity(n);
     let mut vbufs = Vec::with_capacity(n);
-    for e_b in &ebufs {
-        let k_b = buffer(device, Chunk::SIZE * Wide::SIZE * 2)?;
-        let v_b = buffer(device, Chunk::SIZE * super::qwen4_project::Square::SIZE * 2)?;
+    for (chunk, e_b) in ebufs.iter().enumerate() {
+        let k_b = scratch.keys[chunk].alias(..).map_err(other)?;
+        let v_b = scratch.values[chunk].alias(..).map_err(other)?;
         let e: Rows<Hidden> = tensor(e_b)?;
         let mut key: Rows<Wide> = tensor(&k_b)?;
         let mut value: Rows<super::qwen4_project::Square> = tensor(&v_b)?;
@@ -3992,6 +4212,7 @@ pub async fn ple_device(
     embeddings: &[Vec<bf16>],
     rows: &mut [StreamRows],
     history_init: &[Vec<f32>],
+    scratch: &PleScratch,
 ) -> io::Result<Vec<Vec<f32>>> {
     let n = embeddings.len();
     let row_bytes = Wide::SIZE * 2;
@@ -4009,10 +4230,11 @@ pub async fn ple_device(
             "PLE device expects 1 to 16 chunks and nine history rows",
         ));
     }
-    let ebufs = (0..n)
-        .map(|_| buffer(device, Chunk::SIZE * Hidden::SIZE * 2))
-        .collect::<io::Result<Vec<_>>>()?;
-    let history = buffer(device, (9 + n * Chunk::SIZE) * row_bytes)?;
+    let ebufs = &scratch.embeddings[..n];
+    let history = scratch
+        .history
+        .alias(..(9 + n * Chunk::SIZE) * row_bytes)
+        .map_err(other)?;
     {
         let mut sources: Vec<Vec<u8>> = embeddings
             .iter()
@@ -4040,17 +4262,17 @@ pub async fn ple_device(
         device.pdma.to_hbm(pairs).await.map_err(other)?;
     }
     let owned = rows
-        .iter_mut()
+        .iter()
         .map(|row| -> io::Result<HbmBuffer> {
-            Ok(std::mem::replace(row, HbmTensor::alloc(device).map_err(other)?).into_buffer())
+            // SAFETY: the alias retains the row mapping and shares its existing allocation.
+            Ok(unsafe { row.view().alias::<Chip, m![Lines, Hidden]>() }.into_buffer())
         })
         .collect::<io::Result<Vec<_>>>()?;
     let mut work = Vec::with_capacity(3 * n);
-    let mut scratch = Vec::with_capacity(n);
     for (c, (e_b, h_b)) in ebufs.iter().zip(&owned).enumerate() {
-        let key_b = buffer(device, Chunk::SIZE * Wide::SIZE * 2)?;
-        let value_b = buffer(device, Chunk::SIZE * super::qwen4_project::Square::SIZE * 2)?;
-        let gated_b = buffer(device, Chunk::SIZE * Wide::SIZE * 2)?;
+        let key_b = scratch.keys[c].alias(..).map_err(other)?;
+        let value_b = scratch.values[c].alias(..).map_err(other)?;
+        let gated_b = scratch.gated[c].alias(..).map_err(other)?;
         let e: Rows<Hidden> = tensor(e_b)?;
         let mut key: Rows<Wide> = tensor(&key_b)?;
         let mut value: Rows<super::qwen4_project::Square> = tensor(&value_b)?;
@@ -4095,7 +4317,6 @@ pub async fn ple_device(
             )
             .submit(),
         ));
-        scratch.push((key_b, value_b, gated_b));
     }
     let tail = history
         .alias(n * Chunk::SIZE * row_bytes..(n * Chunk::SIZE + 9) * row_bytes)
@@ -4104,7 +4325,6 @@ pub async fn ple_device(
     for (row, buffer) in rows.iter_mut().zip(owned.iter()) {
         *row = tensor(buffer)?;
     }
-    drop(scratch);
     Ok(got[0]
         .chunks_exact(Wide::SIZE)
         .map(|row| row.iter().map(|v| v.to_f32()).collect())
@@ -4132,11 +4352,10 @@ pub async fn upload_embeddings(
     device: &mut Device,
     chunks: Vec<Vec<bf16>>,
     work: &mut Vec<super::qwen4_arena::Pending>,
+    scratch: &PleScratch,
+    outputs: &[HbmBuffer],
 ) -> io::Result<Vec<StreamRows>> {
-    let ebufs = chunks
-        .iter()
-        .map(|_| buffer(device, Chunk::SIZE * Hidden::SIZE * 2))
-        .collect::<io::Result<Vec<_>>>()?;
+    let ebufs = &scratch.embeddings[..chunks.len()];
     {
         let bytes: Vec<Vec<u8>> = chunks
             .iter()
@@ -4154,9 +4373,9 @@ pub async fn upload_embeddings(
         device.pdma.to_hbm(pairs).await.map_err(other)?;
     }
     let mut rows = Vec::with_capacity(ebufs.len());
-    for e_b in &ebufs {
+    for (chunk, e_b) in ebufs.iter().enumerate() {
         let e: Rows<Hidden> = tensor(e_b)?;
-        let mut out: StreamRows = HbmTensor::alloc(device).map_err(other)?;
+        let mut out: StreamRows = tensor(&outputs[chunk])?;
         work.push(super::qwen4_arena::pending(
             launch(expand_streams, (&mut *device, &e, &mut out)).submit(),
         ));
@@ -4169,11 +4388,9 @@ pub async fn upload_embeddings(
 pub async fn upload_rows(
     device: &mut Device,
     chunks: Vec<Vec<bf16>>,
+    outputs: &[HbmBuffer],
 ) -> io::Result<Vec<StreamRows>> {
-    let bufs = chunks
-        .iter()
-        .map(|_| buffer(device, Lines::SIZE * Hidden::SIZE * 2))
-        .collect::<io::Result<Vec<_>>>()?;
+    let bufs = &outputs[..chunks.len()];
     {
         let bytes: Vec<Vec<u8>> = chunks
             .iter()
@@ -4191,6 +4408,31 @@ pub async fn upload_rows(
         device.pdma.to_hbm(pairs).await.map_err(other)?;
     }
     bufs.iter().map(tensor).collect()
+}
+
+/// Device storage shared by warm-up and every prefill request.
+pub struct PrefillWorkspace {
+    pub attn: AttnConsts,
+    pub gdn: GdnScratch,
+    pub moe: MoeScratch,
+    pub batch: BatchScratch,
+    pub ple: PleScratch,
+    pub rows: Vec<HbmBuffer>,
+}
+
+impl PrefillWorkspace {
+    pub async fn new(device: &mut Device) -> io::Result<Self> {
+        Ok(Self {
+            attn: AttnConsts::new(device).await?,
+            gdn: GdnScratch::new(device)?,
+            moe: MoeScratch::new(device)?,
+            batch: BatchScratch::new(device)?,
+            ple: PleScratch::new(device)?,
+            rows: (0..16)
+                .map(|_| buffer(device, StreamRows::size()))
+                .collect::<io::Result<_>>()?,
+        })
+    }
 }
 
 // ---- MoE experts v3: the chunk's rows quantized once a layer ----
@@ -4460,6 +4702,7 @@ pub fn experts_rows6(
 
 /// `moe_half_batch`'s device buffers, made once a batch and reused by every layer.
 pub struct BatchScratch {
+    fronts: HbmBuffer,
     pass: HbmBuffer,
     terms: HbmBuffer,
     table: HbmBuffer,
@@ -4479,7 +4722,9 @@ impl BatchScratch {
         for _ in 0..items / 8 {
             partials.push(buffer(device, 2 * 64 * ROW * 2)?);
         }
+        let front = 128 * (Gates::SIZE + Experts::SIZE + Hidden::SIZE + G16::SIZE) * 2;
         Ok(Self {
+            fronts: buffer(device, 16 * front)?,
             pass: buffer(device, qb::Tok::SIZE * ROW)?,
             terms: buffer(device, TermRowsB::SIZE * ROW)?,
             table: buffer(device, items * 8)?,
@@ -4527,10 +4772,30 @@ pub async fn moe_half_batch(
                 .alias(c * 128 * ROW..(c + 1) * 128 * ROW)
                 .map_err(other)?,
         )?;
-        let gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
-        let logits: Rows<Experts> = HbmTensor::alloc(device).map_err(other)?;
-        let shared: Rows<Hidden> = HbmTensor::alloc(device).map_err(other)?;
-        let sgl: Rows<G16> = HbmTensor::alloc(device).map_err(other)?;
+        let front = 128 * (Gates::SIZE + Experts::SIZE + Hidden::SIZE + G16::SIZE) * 2;
+        let part = scratch
+            .fronts
+            .alias(c * front..(c + 1) * front)
+            .map_err(other)?;
+        let gates_size = 128 * Gates::SIZE * 2;
+        let logits_size = 128 * Experts::SIZE * 2;
+        let shared_size = 128 * Hidden::SIZE * 2;
+        let gates: Rows<Gates> = tensor(&part.alias(..gates_size).map_err(other)?)?;
+        let logits: Rows<Experts> = tensor(
+            &part
+                .alias(gates_size..gates_size + logits_size)
+                .map_err(other)?,
+        )?;
+        let shared: Rows<Hidden> = tensor(
+            &part
+                .alias(gates_size + logits_size..gates_size + logits_size + shared_size)
+                .map_err(other)?,
+        )?;
+        let sgl: Rows<G16> = tensor(
+            &part
+                .alias(gates_size + logits_size + shared_size..)
+                .map_err(other)?,
+        )?;
         xs.push(x);
         fronts.push((gates, shared, sgl));
         logits_tensors.push(logits);
@@ -4842,7 +5107,19 @@ pub async fn moe_half_batch(
                     .map_err(other)?,
             )?
         } else {
-            upload_i32::<m![Picks, Chunk]>(device, picks[c * 1024..(c + 1) * 1024].to_vec()).await?
+            let mut picked: PickOffsets = tensor(
+                &scratch
+                    .picks
+                    .alias(c * 1024 * 4..(c + 1) * 1024 * 4)
+                    .map_err(other)?,
+            )?;
+            write_into(
+                device,
+                picks[c * 1024..(c + 1) * 1024].to_vec(),
+                &mut picked,
+            )
+            .await?;
+            picked
         };
         pick_offsets.push(pc);
     }
