@@ -12,7 +12,7 @@ use furiosa_opt_models::Op;
 use furiosa_opt_models::ops::pointwise::cast::Convert;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::io;
 use std::time::Instant;
 
@@ -375,6 +375,31 @@ pub struct UnionPlan {
     windows: Vec<WindowPlan>,
 }
 
+fn union_blocks(start: usize, picked: &[[usize; super::qwen4_kvpool::PICKED]]) -> Vec<usize> {
+    const ROWS: usize = 128;
+    let first = start / QSA_BLOCK;
+    let mut max_dense_complete = 0usize;
+    for row in 0..ROWS {
+        let complete = (start + row + 1) / QSA_BLOCK;
+        if complete <= super::qwen4_kvpool::PICKED {
+            max_dense_complete = max_dense_complete.max(complete);
+        }
+    }
+    let mut union =
+        Vec::with_capacity(32 + ROWS * super::qwen4_kvpool::PICKED + max_dense_complete);
+    union.extend(first..first + 32);
+    union.extend(0..max_dense_complete);
+    for row in 0..ROWS {
+        let complete = (start + row + 1) / QSA_BLOCK;
+        if complete > super::qwen4_kvpool::PICKED {
+            union.extend(picked[row].iter().copied());
+        }
+    }
+    union.sort_unstable();
+    union.dedup();
+    union
+}
+
 impl UnionPlan {
     /// Builds the sorted picked-block union plus the chunk's own 32 blocks and all per-row masks.
     pub fn new(
@@ -384,17 +409,7 @@ impl UnionPlan {
         sink_offset: i32,
         max_windows: usize,
     ) -> Self {
-        let first = start / QSA_BLOCK;
-        let mut union: BTreeSet<usize> = (first..first + 32).collect();
-        for row in 0..128 {
-            let complete = (start + row + 1) / QSA_BLOCK;
-            if complete > super::qwen4_kvpool::PICKED {
-                union.extend(picked[row].iter().copied());
-            } else {
-                union.extend(0..complete);
-            }
-        }
-        let union: Vec<usize> = union.into_iter().collect();
+        let union = union_blocks(start, picked);
         let union_size = union.len();
         let mut windows: Vec<WindowPlan> = union
             .chunks(UnionBlocks::SIZE)
@@ -419,38 +434,50 @@ impl UnionPlan {
                 windows,
             };
         }
+        const ROWS: usize = 128;
+        const ROW_GROUP_SIZE: usize = 32;
+        for window in &mut windows {
+            window.bias = vec![bf16::from_f32(-1e30); ROWS * 2048];
+        }
         std::thread::scope(|scope| {
             for window in &mut windows {
-                scope.spawn(move || {
-                    window.bias = vec![bf16::from_f32(-1e30); 128 * 2048];
-                    for row in 0..128 {
-                        let position = start + row;
-                        let complete = (position + 1) / QSA_BLOCK;
-                        let tail = position / QSA_BLOCK;
-                        let incomplete = (position + 1) % QSA_BLOCK != 0;
-                        let mut picked_i = 0;
-                        for at in 0..window.valid {
-                            let block = window.blocks[at];
-                            let selected = if complete > super::qwen4_kvpool::PICKED {
-                                let row_picked = &picked[row];
-                                while picked_i < row_picked.len() && row_picked[picked_i] < block {
-                                    picked_i += 1;
+                let blocks = &window.blocks;
+                let valid = window.valid;
+                for (group, bias_chunk) in window.bias.chunks_mut(ROW_GROUP_SIZE * 2048).enumerate() {
+                    scope.spawn(move || {
+                        let base_row = group * ROW_GROUP_SIZE;
+                        for row in base_row..base_row + ROW_GROUP_SIZE {
+                            if row >= ROWS {
+                                break;
+                            }
+                            let position = start + row;
+                            let complete = (position + 1) / QSA_BLOCK;
+                            let tail = position / QSA_BLOCK;
+                            let incomplete = (position + 1) % QSA_BLOCK != 0;
+                            let mut picked_i = 0;
+                            let row_offset = row - base_row;
+                            for at in 0..valid {
+                                let block = blocks[at];
+                                let selected = if complete > super::qwen4_kvpool::PICKED {
+                                    let row_picked = &picked[row];
+                                    while picked_i < row_picked.len() && row_picked[picked_i] < block {
+                                        picked_i += 1;
+                                    }
+                                    picked_i < row_picked.len() && row_picked[picked_i] == block
+                                } else {
+                                    block < complete
+                                };
+                                let base = row_offset * 2048 + at * 4;
+                                if selected {
+                                    bias_chunk[base..base + 4].fill(bf16::from_f32(0.0));
+                                } else if incomplete && block == tail {
+                                    bias_chunk[base..base + position % QSA_BLOCK + 1]
+                                        .fill(bf16::from_f32(0.0));
                                 }
-                                picked_i < row_picked.len() && row_picked[picked_i] == block
-                            } else {
-                                block < complete
-                            };
-                            if selected {
-                                window.bias[row * 2048 + at * 4..row * 2048 + at * 4 + 4]
-                                    .fill(bf16::from_f32(0.0));
-                            } else if incomplete && block == tail {
-                                window.bias[row * 2048 + at * 4
-                                    ..row * 2048 + at * 4 + position % QSA_BLOCK + 1]
-                                    .fill(bf16::from_f32(0.0));
                             }
                         }
-                    }
-                });
+                    });
+                }
             }
         });
         let bytes = windows.len() * (BlockOffsets::size() + WindowBias::size());
@@ -911,4 +938,39 @@ pub async fn attend(
     .map_err(io::Error::other)?;
     timing.merge += elapsed(stage);
     Ok(timing)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::super::qwen4_kvpool::{PICKED, QSA_BLOCK};
+    use super::union_blocks;
+
+    fn union_blocks_btree(start: usize, picked: &[[usize; PICKED]]) -> Vec<usize> {
+        let first = start / QSA_BLOCK;
+        let mut union: BTreeSet<usize> = (first..first + 32).collect();
+        for row in 0..128 {
+            let complete = (start + row + 1) / QSA_BLOCK;
+            if complete > PICKED {
+                union.extend(picked[row].iter().copied());
+            } else {
+                union.extend(0..complete);
+            }
+        }
+        union.into_iter().collect()
+    }
+
+    #[test]
+    fn union_matches_btree() {
+        let start = 20_000 * 4;
+        let mut picked = [[0usize; PICKED]; 128];
+        for row in 0..128 {
+            for i in 0..PICKED {
+                picked[row][i] = (row * 71 + i * 39) % 20_000;
+            }
+            picked[row].sort_unstable();
+        }
+        assert_eq!(union_blocks(start, &picked), union_blocks_btree(start, &picked));
+    }
 }
