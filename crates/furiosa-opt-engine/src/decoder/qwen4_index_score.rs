@@ -7,9 +7,10 @@
 //! 32 times. Both divide the head sum by `sqrt(128)` as an FP32 division. Entries past a slot's
 //! complete blocks are left for the host to mask.
 //!
-//! The 1,024-block tile is retained: it fills the row projection's output width and amortizes the
-//! gather, query conversion and launch over 256 pages. Smaller tiles repeat those costs; a larger
-//! one needs more scratch without reducing the 256-gather tile's already small offset overhead.
+//! The 1,024-block tile fills the row projection's output width. Sparse prefill launches four tiles
+//! together, gathering their pages and converting the queries once while retaining the tile-major
+//! score layout. Smaller tiles repeat those costs; larger individual tiles need more scratch without
+//! reducing the 256-gather tile's already small offset overhead.
 
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
@@ -23,7 +24,8 @@ axes![
     TilePages = 256,
     PageBlocks = 4,
     Blocks = 1024,
-    QueryRows = 512
+    QueryRows = 512,
+    ScoreTiles = 4
 ];
 
 type Chip = m![1];
@@ -40,8 +42,12 @@ type Zeros = HbmTensor<f32, Chip, m![Blocks]>;
 pub type Queries<R> = HbmTensor<f32, Chip, m![R, Heads, Dim]>;
 /// A tile's 256 page byte offsets in its layer's block-key pool.
 pub type PageOffsets = HbmTensor<i32, Chip, m![TilePages]>;
+/// Four tiles' page byte offsets, with sink pages padding the last group.
+type PageOffsetsMany = HbmTensor<i32, Chip, m![ScoreTiles, TilePages]>;
 /// FP32 indexer scores, `[R, 1024]`.
 pub type Scores<R> = HbmTensor<f32, Chip, m![R, Blocks]>;
+/// Four score tiles in the same tile-major layout as separate launches.
+type ScoresMany = HbmTensor<f32, Chip, m![ScoreTiles, R128, Blocks]>;
 /// Decode scores in the gather's page and block axes (one flat row of 1,024 values).
 pub type Scores1 = HbmTensor<f32, Chip, m![TilePages, PageBlocks, 1 # 8]>;
 
@@ -50,6 +56,8 @@ const BLOCK_SCALE: f32 = 11.3137085;
 pub const TILE_BLOCKS: usize = Blocks::SIZE;
 /// Block-key pages one score tile covers.
 pub const TILE_PAGES: usize = TilePages::SIZE;
+/// Tiles scored by one sparse-prefill launch.
+pub const SCORE_TILE_GROUP: usize = ScoreTiles::SIZE;
 
 fn gather(device: &mut Device, pool: &HbmBuffer, offsets: &PageOffsets) -> Keys {
     let gathered: Gathered = HbmTensorView::<bf16, Chip, PagePayload>::gather_buffer(pool)
@@ -122,6 +130,7 @@ type IR = Symbol<IndexKeptOutputs>;
 type IP = Symbol<IndexPassOutputs>;
 type ICluster = m![BlockRows / HalfRows];
 type IBlocks = m![QueryRows / BlockRows];
+type IDotBlocks = m![2048 / BlockRows];
 type ISlices = m![Blocks % ({ IP }) / ({ IN }), Dim / ({ IK })];
 type IWeight = DmTensor<bf16, Chip, ICluster, ISlices, m![Blocks % ({ IN }), Dim % ({ IK })]>;
 type IInput = DmTensor<bf16, Chip, ICluster, ISlices, m![BlockRows % HalfRows, Dim % ({ IK })]>;
@@ -276,6 +285,23 @@ fn store_block(
     kept.view().to_hbm_view(&mut device.tdma, target);
 }
 
+fn store_block_many(
+    device: &mut Device,
+    kept: &IResult,
+    block: usize,
+    output: &mut HbmTensor<f32, Chip, m![ScoreTiles, QueryRows, Blocks]>,
+) {
+    // SAFETY: four tiles' two row blocks are eight adjacent 256-row blocks in the same order.
+    let blocked: HbmTensorViewMut<'_, f32, Chip, m![{ IDotBlocks }, BlockRows, Blocks]> =
+        unsafe { output.view_mut().reshape() };
+    let target = blocked.tile::<IDotBlocks, 1, m![
+        { IDotBlocks } = 1 #{!} ({ IDotBlocks }),
+        BlockRows,
+        Blocks
+    ]>(block);
+    kept.view().to_hbm_view(&mut device.tdma, target);
+}
+
 fn project_queries(
     device: &mut Device,
     weight: &Keys,
@@ -402,10 +428,10 @@ pub fn index_scores1(
     scaled.to_hbm(&mut device.tdma)
 }
 
-type RowDots<R> = DmTensor<f32, Chip, Cl, m![R # 256], m![Heads, Blocks]>;
-type RowScores<R> = DmTensor<f32, Chip, Cl, m![R # 256], m![Blocks]>;
+type RowDots<S> = DmTensor<f32, Chip, Cl, S, m![Heads, Blocks]>;
+type RowScores<S> = DmTensor<f32, Chip, Cl, S, m![Blocks]>;
 
-fn positive_row<R: AxisName>(device: &mut Device, dots: &RowDots<R>, head: usize) -> RowScores<R> {
+fn positive_row<S: M>(device: &mut Device, dots: &RowDots<S>, head: usize) -> RowScores<S> {
     device
         .main
         .begin(
@@ -422,12 +448,8 @@ fn positive_row<R: AxisName>(device: &mut Device, dots: &RowDots<R>, head: usize
         .commit()
 }
 
-fn add_row<R: AxisName>(
-    device: &mut Device,
-    sum: &RowScores<R>,
-    term: &RowScores<R>,
-) -> RowScores<R> {
-    let term: VrfTensor<f32, Chip, Cl, m![R # 256], m![Blocks]> = device
+fn add_row<S: M>(device: &mut Device, sum: &RowScores<S>, term: &RowScores<S>) -> RowScores<S> {
+    let term: VrfTensor<f32, Chip, Cl, S, m![Blocks]> = device
         .sub
         .begin(term.view())
         .fetch::<m![Blocks / 8], m![Blocks % 8]>()
@@ -448,17 +470,53 @@ fn add_row<R: AxisName>(
         .commit()
 }
 
-fn reduce_rows<R: AxisName>(
+fn reduce_rows_into<R: AxisName, O: M>(
     device: &mut Device,
-    dots: &HbmTensor<f32, Chip, m![R, Heads, Blocks]>,
-) -> Scores<R> {
-    let dots: RowDots<R> = dots.to_dm(&mut device.tdma);
+    dots: HbmTensorView<'_, f32, Chip, m![R, Heads, Blocks]>,
+    output: HbmTensorViewMut<'_, f32, Chip, O>,
+) {
+    let dots: RowDots<m![R # 256]> = dots.to_dm(&mut device.tdma);
     let mut sum = positive_row(device, &dots, 0);
     for head in 1..Heads::SIZE {
         let term = positive_row(device, &dots, head);
         sum = add_row(device, &sum, &term);
     }
-    let scores: RowScores<R> = device
+    let scores: RowScores<m![R # 256]> = device
+        .main
+        .begin(sum.view())
+        .fetch::<m![Blocks / 8], m![Blocks % 8]>()
+        .collect::<m![Blocks / 8], m![Blocks % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Blocks / 4], m![Blocks % 4]>()
+        .vector_fp_div(BLOCK_SCALE)
+        .vector_widen_concat::<m![Blocks / 8], m![Blocks % 8]>()
+        .vector_final()
+        .commit_trim::<m![Blocks % 8]>()
+        .commit();
+    scores.view().to_hbm_view(&mut device.tdma, output);
+}
+
+fn reduce_rows<R: AxisName>(
+    device: &mut Device,
+    dots: &HbmTensor<f32, Chip, m![R, Heads, Blocks]>,
+) -> Scores<R> {
+    let mut scores = HbmTensor::new();
+    reduce_rows_into(device, dots.view(), scores.view_mut());
+    scores
+}
+
+fn reduce_rows_many(
+    device: &mut Device,
+    dots: &HbmTensor<f32, Chip, m![ScoreTiles, R128, Heads, Blocks]>,
+) -> ScoresMany {
+    let dots: RowDots<m![ScoreTiles / 4, R128 # 256]> = dots.to_dm(&mut device.tdma);
+    let mut sum = positive_row(device, &dots, 0);
+    for head in 1..Heads::SIZE {
+        let term = positive_row(device, &dots, head);
+        sum = add_row(device, &sum, &term);
+    }
+    let scores: RowScores<m![ScoreTiles / 4, R128 # 256]> = device
         .main
         .begin(sum.view())
         .fetch::<m![Blocks / 8], m![Blocks % 8]>()
@@ -489,6 +547,104 @@ pub fn index_scores128(
     let dots: HbmTensor<f32, Chip, m![R128, Heads, Blocks]> =
         unsafe { dots.reshape::<Chip, m![R128, Heads, Blocks]>() };
     reduce_rows(device, &dots)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_tile_many(
+    device: &mut Device,
+    pool: &HbmBuffer,
+    offsets: &PageOffsetsMany,
+    bias_offsets: &IOffsets,
+    register: &IRegister,
+    next: &IRegister,
+    kept: &mut IResult,
+    held: &mut IResult,
+    dots: &mut HbmTensor<f32, Chip, m![ScoreTiles, QueryRows, Blocks]>,
+    tile: usize,
+) {
+    let tile_offsets = offsets.view().tile::<m![ScoreTiles], 1, m![
+        ScoreTiles = 1 # 4,
+        TilePages
+    ]>(tile);
+    // SAFETY: the selected offset view retains its allocation through the gather.
+    let tile_offsets: PageOffsets =
+        unsafe { tile_offsets.reshape::<Chip, m![TilePages]>().alias() };
+    let keys = gather(device, pool, &tile_offsets);
+    let slab: IWeight = keys.to_dm(&mut device.tdma);
+    query_block(device, &slab, bias_offsets, register, kept);
+    store_block_many(device, kept, tile * 2, dots);
+    query_block(device, &slab, bias_offsets, next, held);
+    store_block_many(device, held, tile * 2 + 1, dots);
+}
+
+/// Four independent score tiles with one query conversion, register load and launch.
+#[device(chip = 1)]
+pub fn index_scores128x4(
+    device: &mut Device,
+    queries: &Queries<R128>,
+    pool: &HbmBuffer,
+    offsets: &PageOffsetsMany,
+    zeros: &Zeros,
+) -> ScoresMany {
+    let first = convert_queries(device, queries, 0);
+    let second = convert_queries(device, queries, 1);
+    let bias_offsets = query_offsets(device, zeros);
+    let register = query_register(device, &first);
+    let next = query_register(device, &second);
+    let mut kept: IResult = DmTensor::new();
+    let mut held: IResult = DmTensor::new();
+    let mut dots: HbmTensor<f32, Chip, m![ScoreTiles, QueryRows, Blocks]> = HbmTensor::new();
+    project_tile_many(
+        device,
+        pool,
+        offsets,
+        &bias_offsets,
+        &register,
+        &next,
+        &mut kept,
+        &mut held,
+        &mut dots,
+        0,
+    );
+    project_tile_many(
+        device,
+        pool,
+        offsets,
+        &bias_offsets,
+        &register,
+        &next,
+        &mut kept,
+        &mut held,
+        &mut dots,
+        1,
+    );
+    project_tile_many(
+        device,
+        pool,
+        offsets,
+        &bias_offsets,
+        &register,
+        &next,
+        &mut kept,
+        &mut held,
+        &mut dots,
+        2,
+    );
+    project_tile_many(
+        device,
+        pool,
+        offsets,
+        &bias_offsets,
+        &register,
+        &next,
+        &mut kept,
+        &mut held,
+        &mut dots,
+        3,
+    );
+    // SAFETY: each tile's 512 contraction rows are 128 query rows of four heads in the same order.
+    let dots: HbmTensor<f32, Chip, m![ScoreTiles, R128, Heads, Blocks]> = unsafe { dots.reshape() };
+    reduce_rows_many(device, &dots)
 }
 
 /// Host oracle: FP32 `[R, 4, 128]` queries against raw BF16 pool bytes and 256 page byte offsets.
@@ -690,9 +846,10 @@ impl ScoreScratch {
         if tiles == 0 {
             return Err(invalid("QSA scratch needs at least one score tile"));
         }
-        let offsets_bytes = tiles * PageOffsets::size();
+        let score_tiles = tiles.next_multiple_of(SCORE_TILE_GROUP);
+        let offsets_bytes = score_tiles * PageOffsets::size();
         let scores1_bytes = tiles * Scores1::size();
-        let scores128_bytes = tiles * Scores::<R128>::size();
+        let scores128_bytes = score_tiles * Scores::<R128>::size();
         let table_bytes = 128 * super::qwen4_kvattn_decode::Table::size();
         let bias_bytes = 128 * super::qwen4_kvattn_decode::Bias::size();
         Ok(Self {
@@ -740,6 +897,10 @@ impl ScoreScratch {
                 });
             }
         }
+        offsets.resize(
+            tiles.next_multiple_of(SCORE_TILE_GROUP) * TILE_PAGES,
+            pool.block_key_sink_offset(),
+        );
         let bytes = offsets
             .into_iter()
             .flat_map(i32::to_le_bytes)
@@ -860,20 +1021,20 @@ impl ScoreScratch {
         )?;
         // SAFETY: this alias retains the zero bias's mapping through the queued launches.
         let zeros: Zeros = unsafe { self.zeros.view().alias() };
-        for tile in 0..tiles {
-            let offsets: PageOffsets = alias(
+        for group in 0..tiles.div_ceil(SCORE_TILE_GROUP) {
+            let offsets: PageOffsetsMany = alias(
                 &self.offsets,
-                tile * PageOffsets::size()..(tile + 1) * PageOffsets::size(),
-                &format!("index_scores128 tile {tile} offsets view"),
+                group * PageOffsetsMany::size()..(group + 1) * PageOffsetsMany::size(),
+                &format!("index_scores128x4 group {group} offsets view"),
             )?;
-            let mut scores: Scores<R128> = alias(
+            let mut scores: ScoresMany = alias(
                 &self.scores128,
-                tile * Scores::<R128>::size()..(tile + 1) * Scores::<R128>::size(),
-                &format!("index_scores128 tile {tile} output view"),
+                group * ScoresMany::size()..(group + 1) * ScoresMany::size(),
+                &format!("index_scores128x4 group {group} output view"),
             )?;
             work.push(super::qwen4_arena::pending(
                 launch(
-                    index_scores128,
+                    index_scores128x4,
                     (
                         &mut *device,
                         &query,
