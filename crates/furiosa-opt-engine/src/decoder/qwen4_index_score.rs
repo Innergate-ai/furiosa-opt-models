@@ -559,15 +559,25 @@ fn project_tile_many(
     next: &IRegister,
     kept: &mut IResult,
     held: &mut IResult,
-    dots: &mut HbmTensor<f32, Chip, m![ScoreTiles, QueryRows, Blocks]>,
+    scores: &mut ScoresMany,
     tile: usize,
 ) {
     let keys = gather(device, pool, tile_offsets);
     let slab: IWeight = keys.to_dm(&mut device.tdma);
     query_block(device, &slab, bias_offsets, register, kept);
-    store_block_many(device, kept, tile * 2, dots);
+    let mut dots: HbmTensor<f32, Chip, m![QueryRows, Blocks]> = HbmTensor::new();
+    store_block(device, kept, 0, &mut dots);
     query_block(device, &slab, bias_offsets, next, held);
-    store_block_many(device, held, tile * 2 + 1, dots);
+    store_block(device, held, 1, &mut dots);
+    // SAFETY: the contraction's 512 rows are 128 query rows of four heads in the same order.
+    let dots: HbmTensor<f32, Chip, m![R128, Heads, Blocks]> =
+        unsafe { dots.reshape::<Chip, m![R128, Heads, Blocks]>() };
+    let target = scores.view_mut().tile::<m![ScoreTiles], 1, m![
+        ScoreTiles = 1 #{!} 4,
+        R128,
+        Blocks
+    ]>(tile);
+    reduce_rows_into(device, dots.view(), target);
 }
 
 /// Four independent score tiles with one query conversion, register load and launch.
@@ -589,7 +599,7 @@ pub fn index_scores128x4(
     let next = query_register(device, &second);
     let mut kept: IResult = DmTensor::new();
     let mut held: IResult = DmTensor::new();
-    let mut dots: HbmTensor<f32, Chip, m![ScoreTiles, QueryRows, Blocks]> = HbmTensor::new();
+    let mut scores: ScoresMany = HbmTensor::new();
     project_tile_many(
         device,
         pool,
@@ -599,7 +609,7 @@ pub fn index_scores128x4(
         &next,
         &mut kept,
         &mut held,
-        &mut dots,
+        &mut scores,
         0,
     );
     project_tile_many(
@@ -611,7 +621,7 @@ pub fn index_scores128x4(
         &next,
         &mut kept,
         &mut held,
-        &mut dots,
+        &mut scores,
         1,
     );
     project_tile_many(
@@ -623,7 +633,7 @@ pub fn index_scores128x4(
         &next,
         &mut kept,
         &mut held,
-        &mut dots,
+        &mut scores,
         2,
     );
     project_tile_many(
@@ -635,12 +645,10 @@ pub fn index_scores128x4(
         &next,
         &mut kept,
         &mut held,
-        &mut dots,
+        &mut scores,
         3,
     );
-    // SAFETY: each tile's 512 contraction rows are 128 query rows of four heads in the same order.
-    let dots: HbmTensor<f32, Chip, m![ScoreTiles, R128, Heads, Blocks]> = unsafe { dots.reshape() };
-    reduce_rows_many(device, &dots)
+    scores
 }
 
 /// Host oracle: FP32 `[R, 4, 128]` queries against raw BF16 pool bytes and 256 page byte offsets.
