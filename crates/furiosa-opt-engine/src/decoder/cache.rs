@@ -133,10 +133,11 @@ impl Cache {
     /// `j * page..(j + 1) * page`. Decoder-owned specs check their fixed capacity and allocate none.
     pub fn new(device: &Device, spec: &CacheSpec, blocks: usize) -> io::Result<Self> {
         if let Some(capacity) = spec.blocks {
-            if blocks != capacity {
+            // The scheduler may use fewer blocks than the decoder holds (e.g. an override), never more.
+            if blocks > capacity {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("decoder-owned cache holds {capacity} blocks, not {blocks}"),
+                    format!("decoder-owned cache holds {capacity} blocks, fewer than {blocks}"),
                 ));
             }
             return Ok(Self {
