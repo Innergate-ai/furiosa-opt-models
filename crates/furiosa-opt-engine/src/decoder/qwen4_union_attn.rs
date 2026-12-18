@@ -679,8 +679,9 @@ fn submit_attention(
     peak: &mut WindowStats,
     mass: &mut WindowStats,
 ) -> super::qwen4_arena::Pending {
-    // V2 (on-chip flash intermediates) by default; QWEN4_ATTN_WINDOW_V1=1 selects the original kernel.
-    if std::env::var_os("QWEN4_ATTN_WINDOW_V1").is_some() {
+    // V2 (on-chip flash intermediates) only with QWEN4_ATTN_WINDOW_V2=1: on RNGD it is fast but
+    // numerically wrong (row-relative error ~2 vs the per-row kernel, 2026-12-18), under investigation.
+    if std::env::var_os("QWEN4_ATTN_WINDOW_V2").as_deref() != Some(std::ffi::OsStr::new("1")) {
         super::qwen4_arena::pending(
             launch(
                 super::qwen4_chunk_attn::attn_window,
