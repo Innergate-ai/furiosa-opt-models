@@ -427,10 +427,15 @@ impl UnionPlan {
                         let complete = (position + 1) / QSA_BLOCK;
                         let tail = position / QSA_BLOCK;
                         let incomplete = (position + 1) % QSA_BLOCK != 0;
+                        let mut picked_i = 0;
                         for at in 0..window.valid {
                             let block = window.blocks[at];
                             let selected = if complete > super::qwen4_kvpool::PICKED {
-                                picked[row].binary_search(&block).is_ok()
+                                let row_picked = &picked[row];
+                                while picked_i < row_picked.len() && row_picked[picked_i] < block {
+                                    picked_i += 1;
+                                }
+                                picked_i < row_picked.len() && row_picked[picked_i] == block
                             } else {
                                 block < complete
                             };
@@ -586,7 +591,7 @@ fn two<T>(values: &mut [T; 2], old: usize, _new: usize) -> (&T, &mut T) {
 #[allow(clippy::too_many_arguments)]
 pub async fn attend(
     device: &mut Device,
-    plan: &UnionPlan,
+    plan: &mut UnionPlan,
     key_pool: &HbmBuffer,
     value_pool: &HbmBuffer,
     queries: &Queries,
@@ -600,17 +605,17 @@ pub async fn attend(
 ) -> io::Result<UnionTiming> {
     let elapsed = |at: std::time::Instant| at.elapsed().as_secs_f64() * 1e3;
     let mut timing = UnionTiming::default();
-    let windows = &plan.windows;
+    let windows = &mut plan.windows;
     assert!(!windows.is_empty(), "union attention requires at least one window");
 
     // Upload window 0 into slot 0 before any device work starts.
     let stage = std::time::Instant::now();
-    HostTensor::<i32, m![UnionPages, E2]>::from_vec(windows[0].offsets.clone())
+    HostTensor::<i32, m![UnionPages, E2]>::from_vec(std::mem::take(&mut windows[0].offsets))
         .to_hbm::<Chip, m![UnionPages, E2]>(&mut device.pdma)
         .output(&mut scratch.offsets[0])
         .await
         .map_err(io::Error::other)?;
-    HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(windows[0].bias.clone())
+    HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(std::mem::take(&mut windows[0].bias))
         .to_hbm::<Chip, m![Chunk, Hidden]>(&mut device.pdma)
         .output(&mut scratch.bias[0])
         .await
@@ -623,7 +628,7 @@ pub async fn attend(
     // execution because the queue drains in order. Uploads are measured separately as the
     // wall time of the host-to-device copies, now overlapped with the previous window's
     // device work.
-    for (w, _window) in windows.iter().enumerate() {
+    for w in 0..windows.len() {
         let slot = w % 2;
         let mut pending: Vec<super::qwen4_arena::Pending> = Vec::with_capacity(3);
 
@@ -714,12 +719,12 @@ pub async fn attend(
         if w + 1 < windows.len() {
             let next_slot = (w + 1) % 2;
             let stage = std::time::Instant::now();
-            HostTensor::<i32, m![UnionPages, E2]>::from_vec(windows[w + 1].offsets.clone())
+            HostTensor::<i32, m![UnionPages, E2]>::from_vec(std::mem::take(&mut windows[w + 1].offsets))
                 .to_hbm::<Chip, m![UnionPages, E2]>(&mut device.pdma)
                 .output(&mut scratch.offsets[next_slot])
                 .await
                 .map_err(io::Error::other)?;
-            HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(windows[w + 1].bias.clone())
+            HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(std::mem::take(&mut windows[w + 1].bias))
                 .to_hbm::<Chip, m![Chunk, Hidden]>(&mut device.pdma)
                 .output(&mut scratch.bias[next_slot])
                 .await
