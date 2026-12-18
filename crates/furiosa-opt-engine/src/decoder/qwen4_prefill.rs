@@ -2604,7 +2604,7 @@ pub async fn attn_half(
     // Four contiguous rotary tables per row.
     const Q_ANGLES: usize = 16 * 32 * 4;
     const K_ANGLES: usize = 2 * 32 * 4;
-    let cached_angles = if per_row || !consts.angles_valid {
+    let cached_angles = if !consts.angles_valid {
         None
     } else {
         consts
@@ -2790,9 +2790,11 @@ pub async fn attn_half(
     let mut sparse = None;
     if !full_chunk {
         let sparse_start = std::time::Instant::now();
+        let index_start = std::time::Instant::now();
         for pending in std::mem::take(&mut work) {
             pending.await?;
         }
+        let index_prep = ms(index_start);
         let score_start = std::time::Instant::now();
         let complete = (start + 128) / super::qwen4_kvpool::QSA_BLOCK;
         qsa.score128(
@@ -2812,7 +2814,7 @@ pub async fn attn_half(
             .select128(device, pool, slot, start, std::mem::take(&mut work), check)
             .await?;
         timing.scores += score_submit;
-        sparse = Some((sparse_start, timing));
+        sparse = Some((sparse_start, timing, index_prep));
         if selected.scores.is_some() {
             let at = 127 * 4 * 128 * 4;
             let query = index_state
@@ -2830,7 +2832,7 @@ pub async fn attn_half(
         }
     }
     let queries_b = scratch.queries.alias(..).map_err(other)?;
-    let batched = !per_row && full_chunk && std::env::var_os("QWEN4_PROLOGUE_PER_ROW").is_none();
+    let batched = std::env::var_os("QWEN4_PROLOGUE_PER_ROW").is_none();
     let prologue_check = batched && std::env::var_os("QWEN4_PROLOGUE_CHECK").is_some();
     let legacy = !batched || prologue_check;
     let (ref_queries_b, ref_keys_b, ref_values_b) = if prologue_check {
@@ -2896,68 +2898,6 @@ pub async fn attn_half(
             }
         }
     }
-    if per_row {
-        use super::qwen4_kvattn_decode as kd;
-        for pending in std::mem::take(&mut work) {
-            pending.await?;
-        }
-        let (tables, biases): (kd::Tables<kd::R128>, kd::Biases<kd::R128>) = if !full_chunk {
-            (qsa.tables()?, qsa.biases()?)
-        } else {
-            let (tables, biases) = consts
-                .decode
-                .iter()
-                .find(|(at, _, _)| *at == start)
-                .map(|(_, tables, biases)| (tables, biases))
-                .ok_or_else(|| io::Error::other("sparse attention has no decode operands"))?;
-            (tensor(tables)?, tensor(biases)?)
-        };
-        let queries: kd::Queries<kd::R128> = tensor(&queries_b)?;
-        let mut attended: kd::AttendedMany<kd::R128> = tensor(&att_b)?;
-        let attention_start = std::time::Instant::now();
-        launch(
-            kd::attend_rows128,
-            (
-                &mut *device,
-                pool.key_pool(index)?,
-                pool.value_pool(index)?,
-                &tables,
-                &queries,
-                &biases,
-                &mut attended,
-            ),
-        )
-        .await
-        .map_err(other)?;
-        let attention = ms(attention_start);
-        if let Some((sparse_start, timing)) = sparse.take() {
-            super::qwen4_profile::note(
-                "prefill.sparse",
-                format!(
-                    "start {start} layer {index} score launches {:.1} score download {:.1} \
-                     host selection {:.1} table/bias upload {:.1} attention {attention:.1} \
-                     total {:.1} ms",
-                    timing.scores,
-                    timing.download,
-                    timing.host,
-                    timing.upload,
-                    ms(sparse_start),
-                ),
-            );
-        }
-        for r in 0..128 {
-            let att: super::qwen4_tail::QHeadRows = tensor(&al(&att_b, r * 8192, 8192)?)?;
-            let qg: super::qwen4_tail::QRows = tensor(&al(&q_b, r * 16384, 16384)?)?;
-            let mut core: super::qwen4_tail::QHeadRows = tensor(&al(&core_b, r * 8192, 8192)?)?;
-            work.push(super::qwen4_arena::pending(
-                launch(
-                    super::qwen4_tail::gate_out,
-                    (&mut *device, &att, &qg, &mut core),
-                )
-                .submit(),
-            ));
-        }
-    }
     if batched {
         let q: super::qwen4_rope::QChunk = tensor(&q_b)?;
         let k: super::qwen4_rope::KChunk = tensor(&k_b)?;
@@ -2996,6 +2936,98 @@ pub async fn attn_half(
             pool.submit_commit_chunk(device, index, slot, start, &keys, &values)
                 .await?,
         );
+    }
+    if per_row {
+        use super::qwen4_kvattn_decode as kd;
+        let prologue_start = std::time::Instant::now();
+        for pending in std::mem::take(&mut work) {
+            pending.await?;
+        }
+        let prologue = ms(prologue_start);
+        let (tables, biases): (kd::Tables<kd::R128>, kd::Biases<kd::R128>) = if !full_chunk {
+            (qsa.tables()?, qsa.biases()?)
+        } else {
+            let (tables, biases) = consts
+                .decode
+                .iter()
+                .find(|(at, _, _)| *at == start)
+                .map(|(_, tables, biases)| (tables, biases))
+                .ok_or_else(|| io::Error::other("sparse attention has no decode operands"))?;
+            (tensor(tables)?, tensor(biases)?)
+        };
+        let queries: kd::Queries<kd::R128> = tensor(&queries_b)?;
+        let mut attended: kd::AttendedMany<kd::R128> = tensor(&att_b)?;
+        let attention_start = std::time::Instant::now();
+        launch(
+            kd::attend_rows128,
+            (
+                &mut *device,
+                pool.key_pool(index)?,
+                pool.value_pool(index)?,
+                &tables,
+                &queries,
+                &biases,
+                &mut attended,
+            ),
+        )
+        .await
+        .map_err(other)?;
+        let attention = ms(attention_start);
+        let gate_start = std::time::Instant::now();
+        if std::env::var_os("QWEN4_GATE_PER_ROW").is_some() {
+            for r in 0..128 {
+                let att: super::qwen4_tail::QHeadRows = tensor(&al(&att_b, r * 8192, 8192)?)?;
+                let qg: super::qwen4_tail::QRows = tensor(&al(&q_b, r * 16384, 16384)?)?;
+                let mut core: super::qwen4_tail::QHeadRows = tensor(&al(&core_b, r * 8192, 8192)?)?;
+                work.push(super::qwen4_arena::pending(
+                    launch(
+                        super::qwen4_tail::gate_out,
+                        (&mut *device, &att, &qg, &mut core),
+                    )
+                    .submit(),
+                ));
+            }
+        } else {
+            let att: super::qwen4_tail::ChunkHeadRows = tensor(&att_b)?;
+            let qg: super::qwen4_tail::ChunkQRows = tensor(&q_b)?;
+            let mut core: super::qwen4_tail::ChunkHeadRows = tensor(&core_b)?;
+            work.push(super::qwen4_arena::pending(
+                launch(
+                    super::qwen4_tail::gate_out_rows2,
+                    (&mut *device, &att, &qg, &mut core),
+                )
+                .submit(),
+            ));
+        }
+        for pending in std::mem::take(&mut work) {
+            pending.await?;
+        }
+        let gate = ms(gate_start);
+        if let Some((sparse_start, timing, index_prep)) = sparse.take() {
+            let total = ms(sparse_start);
+            let accounted = index_prep
+                + timing.scores
+                + timing.download
+                + timing.host
+                + timing.upload
+                + prologue
+                + attention
+                + gate;
+            super::qwen4_profile::note(
+                "prefill.sparse",
+                format!(
+                    "start {start} layer {index} index prep {index_prep:.1} score launches {:.1} \
+                     score download {:.1} host selection {:.1} table/bias upload {:.1} \
+                     prologue/commit {prologue:.1} attention {attention:.1} gate {gate:.1} \
+                     other {:.1} total {total:.1} ms",
+                    timing.scores,
+                    timing.download,
+                    timing.host,
+                    timing.upload,
+                    total - accounted,
+                ),
+            );
+        }
     }
     if prologue_check {
         for w in std::mem::take(&mut work) {

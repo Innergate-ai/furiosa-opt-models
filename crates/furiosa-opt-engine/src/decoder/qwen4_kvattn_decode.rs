@@ -194,33 +194,49 @@ fn weighted_bf16(
         .commit()
 }
 
-fn attend_row(
+struct LoadedRow {
+    keys: GatheredKeys<f8e4m3>,
+    values: GatheredValues<f8e4m3>,
+    query: Dm<m![G, D]>,
+    bias: Dm<m![P16]>,
+}
+
+fn load_row(
     device: &mut Device,
     key_pool: &HbmBuffer,
     value_pool: &HbmBuffer,
     table: &Table,
     query: Dm<m![G, D]>,
     bias: Dm<m![P16]>,
-    out: &mut AttendedRows,
-) {
-    let gathered: GatheredKeys<f8e4m3> =
+) -> LoadedRow {
+    let keys: GatheredKeys<f8e4m3> =
         HbmTensorView::<f8e4m3, Chip, BlockPayload>::gather_buffer(key_pool)
             .by_byte_offsets(table)
             .to_dm(&mut device.tdma);
-    let gathered = Convert::<bf16>::default().forward(device, gathered);
-    // SAFETY: four gathered blocks define every one of the slice's 16 positions.
-    let k: DmTensor<bf16, Chip, Cl, Sl, m![P16, D]> = unsafe { gathered.reshape() };
-    let v: GatheredValues<f8e4m3> =
+    let values: GatheredValues<f8e4m3> =
         HbmTensorView::<f8e4m3, Chip, BlockPayload>::gather_buffer(value_pool)
             .by_byte_offsets(table)
             .to_dm(&mut device.tdma);
-    let gathered = Convert::<bf16>::default().forward(device, v);
+    LoadedRow {
+        keys,
+        values,
+        query,
+        bias,
+    }
+}
+
+fn attend_loaded_row(device: &mut Device, row: LoadedRow, out: &mut AttendedRows) {
+    let gathered = Convert::<bf16>::default().forward(device, row.keys);
+    // SAFETY: four gathered blocks define every one of the slice's 16 positions.
+    let keys: DmTensor<bf16, Chip, Cl, Sl, m![P16, D]> = unsafe { gathered.reshape() };
+    let gathered = Convert::<bf16>::default().forward(device, row.values);
     // SAFETY: the panel and position labels retain the gather's physical element mapping.
-    let v: DmTensor<bf16, Chip, Cl, Sl, m![D / 32, P16, D % 32]> = unsafe { gathered.reshape() };
-    let b = bias_vrf(device, &bias);
+    let values: DmTensor<bf16, Chip, Cl, Sl, m![D / 32, P16, D % 32]> =
+        unsafe { gathered.reshape() };
+    let b = bias_vrf(device, &row.bias);
     for g in 0..G::SIZE {
-        let qg = self::query(device, &query, g);
-        let s = scores(device, &k, &qg, &b);
+        let qg = self::query(device, &row.query, g);
+        let s = scores(device, &keys, &qg, &b);
         let m = total(
             device,
             &s,
@@ -235,7 +251,7 @@ fn attend_row(
             InterSliceReduceOpF32::Add,
         );
         let w = weights(device, &e, &l);
-        let o = weighted_bf16(device, &v, &w);
+        let o = weighted_bf16(device, &values, &w);
         o.view().to_hbm_view(
             &mut device.tdma,
             out.view_mut().tile::<m![G], 1, m![Kv, 1 #{!} 8, D]>(g),
@@ -257,11 +273,47 @@ pub fn attend_rows(
 ) {
     let query = query.to_dm(&mut device.tdma);
     let bias = bias.to_dm(&mut device.tdma);
-    attend_row(device, key_pool, value_pool, table, query, bias, out);
+    let row = load_row(device, key_pool, value_pool, table, query, bias);
+    attend_loaded_row(device, row, out);
+}
+
+fn load_many_row(
+    device: &mut Device,
+    key_pool: &HbmBuffer,
+    value_pool: &HbmBuffer,
+    tables: &Tables<R128>,
+    queries: &Queries<R128>,
+    biases: &Biases<R128>,
+    row: usize,
+) -> LoadedRow {
+    let mut table = Table::new();
+    tables
+        .view()
+        .tile::<m![R128], 1, m![R128 = 1 # R128, Ps, E4]>(row)
+        .to_hbm_view(&mut device.tdma, table.view_mut());
+    let query: Dm<m![G, D]> = queries
+        .view()
+        .tile::<m![R128], 1, m![R128 = 1 # R128, Kv, G, D]>(row)
+        .to_dm(&mut device.tdma);
+    let bias: Dm<m![P16]> = biases
+        .view()
+        .tile::<m![R128], 1, m![R128 = 1 # R128, Ps, P16]>(row)
+        .to_dm(&mut device.tdma);
+    load_row(device, key_pool, value_pool, &table, query, bias)
+}
+
+fn store_many_row(device: &mut Device, row: LoadedRow, out: &mut AttendedMany<R128>, at: usize) {
+    let mut attended = AttendedRows::new();
+    attend_loaded_row(device, row, &mut attended);
+    attended.view().to_hbm_view(
+        &mut device.tdma,
+        out.view_mut()
+            .tile::<m![R128], 1, m![R128 = 1 #{!} R128, Kv, G, D]>(at),
+    );
 }
 
 /// Attends 128 independent rows in one launch, preserving [`attend_rows`]' arithmetic and output
-/// layout for each row. The static row count lets device code generation unroll the row loop.
+/// layout for each row. Two live row buffers let each row's compute overlap the next row's DMA.
 #[device(chip = 1)]
 pub fn attend_rows128(
     device: &mut Device,
@@ -272,36 +324,33 @@ pub fn attend_rows128(
     biases: &Biases<R128>,
     out: &mut AttendedMany<R128>,
 ) {
-    for row in 0..R128::SIZE {
-        let mut table = Table::new();
-        let mut attended = AttendedRows::new();
-        tables
-            .view()
-            .tile::<m![R128], 1, m![R128 = 1 # R128, Ps, E4]>(row)
-            .to_hbm_view(&mut device.tdma, table.view_mut());
-        let query: Dm<m![G, D]> = queries
-            .view()
-            .tile::<m![R128], 1, m![R128 = 1 # R128, Kv, G, D]>(row)
-            .to_dm(&mut device.tdma);
-        let bias: Dm<m![P16]> = biases
-            .view()
-            .tile::<m![R128], 1, m![R128 = 1 # R128, Ps, P16]>(row)
-            .to_dm(&mut device.tdma);
-        attend_row(
+    let mut a = load_many_row(device, key_pool, value_pool, tables, queries, biases, 0);
+    let mut b = load_many_row(device, key_pool, value_pool, tables, queries, biases, 1);
+    for pair in 0..R128::SIZE / 2 - 1 {
+        let row = pair * 2;
+        store_many_row(device, a, out, row);
+        a = load_many_row(
             device,
             key_pool,
             value_pool,
-            &table,
-            query,
-            bias,
-            &mut attended,
+            tables,
+            queries,
+            biases,
+            row + 2,
         );
-        attended.view().to_hbm_view(
-            &mut device.tdma,
-            out.view_mut()
-                .tile::<m![R128], 1, m![R128 = 1 #{!} R128, Kv, G, D]>(row),
+        store_many_row(device, b, out, row + 1);
+        b = load_many_row(
+            device,
+            key_pool,
+            value_pool,
+            tables,
+            queries,
+            biases,
+            row + 3,
         );
     }
+    store_many_row(device, a, out, R128::SIZE - 2);
+    store_many_row(device, b, out, R128::SIZE - 1);
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
