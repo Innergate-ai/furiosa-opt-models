@@ -31,6 +31,11 @@ pub type Identity = HbmTensor<bf16, Chip, m![Dr, D]>;
 pub type Zeros = HbmTensor<f32, Chip, m![Hidden]>;
 /// FP32 zeros, the weighted sums' (absent) bias.
 pub type ZerosD = HbmTensor<f32, Chip, m![D]>;
+type StatWidth = m![1 # 8];
+/// One union window's unnormalized FP32 accumulators, KV-head and group major.
+pub type WindowAccum = HbmTensor<f32, Chip, m![Kv, Half2, Lines, D]>;
+/// One union window's per-row/head max and exponential sum, padded for vector loads.
+pub type WindowStats = HbmTensor<f32, Chip, m![Kv, Half2, Lines, { StatWidth }]>;
 
 type LCl = m![Lines / 256];
 type LSl = m![Lines % 256];
@@ -213,6 +218,88 @@ fn softmax_lines(device: &mut Device, scores: &Line<f32>, bias: &Line) -> (Line,
         half_bf16(device, &w, &hv, FpBinaryOp::SubF, &mut lo, h);
     }
     (hi, lo)
+}
+
+/// Unnormalized exponentials and their statistics for a union window. Hidden positions subtract
+/// infinity rather than the running peak, so an entirely hidden row has zero weights and zero mass.
+fn softmax_window(
+    device: &mut Device,
+    scores: &Line<f32>,
+    bias: &Line,
+) -> (Line, Line, Scalar1, Scalar1) {
+    const EMPTY: TagGuard =
+        TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
+    const VISIBLE: TagGuard =
+        TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
+    let mut masked: Line<f32> = DmTensor::new();
+    for h in 0..2 {
+        let b = half_vrf(device, bias, h);
+        half_f32(device, scores, &b, FpBinaryOp::AddF, &mut masked, h);
+    }
+    let peak: Scalar1 = device
+        .main
+        .begin(masked.view())
+        .fetch::<m![Hidden / 8], m![Hidden % 8]>()
+        .collect::<m![Hidden / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hidden / 4], m![Hidden % 4]>()
+        .vector_intra_slice_reduce::<Hidden, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Max)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+    let peak_v = scalar_vrf(device, &peak);
+    let e: Line<f32> = device
+        .main
+        .begin(masked.view())
+        .fetch::<m![Hidden / 8], m![Hidden % 8]>()
+        .collect::<m![Hidden / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Comparison([Cmp::Less(-1e29f32); 4]))
+        .vector_narrow_split::<m![Hidden / 4], m![Hidden % 4]>()
+        .vector_fp_binary(
+            FpBinaryOp::SubF,
+            Branched::imm(EMPTY, f32::INFINITY).rf(VISIBLE, &peak_v),
+        )
+        .vector_fp_unary(FpUnaryOp::Exp)
+        .vector_widen_concat::<m![Hidden / 8], m![Hidden % 8]>()
+        .vector_final()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit();
+    let mass: Scalar1 = device
+        .main
+        .begin(e.view())
+        .fetch::<m![Hidden / 8], m![Hidden % 8]>()
+        .collect::<m![Hidden / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hidden / 4], m![Hidden % 4]>()
+        .vector_intra_slice_reduce::<Hidden, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+    let hi: Line = device
+        .main
+        .begin(e.view())
+        .fetch::<m![Hidden / 8], m![Hidden % 8]>()
+        .collect::<m![Hidden / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hidden / 4], m![Hidden % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 1.0f32)
+        .vector_widen_concat::<m![Hidden / 8], m![Hidden % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Hidden % 8 # 16]>()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit();
+    let mut lo: Line = DmTensor::new();
+    for h in 0..2 {
+        let hv = half_vrf(device, &hi, h);
+        half_bf16(device, &e, &hv, FpBinaryOp::SubF, &mut lo, h);
+    }
+    (hi, lo, peak, mass)
 }
 
 #[derive(Clone, Debug)]
@@ -640,6 +727,177 @@ fn head(
     );
 }
 
+/// KV head `h` of one union window, retaining the unnormalized FP32 products and LSE statistics.
+#[allow(clippy::too_many_arguments)]
+fn head_window(
+    device: &mut Device,
+    keys: &Cache,
+    values: &Cache,
+    q: &HbmTensor<bf16, Chip, m![Kv, G, Chunk, D]>,
+    bias: &Line,
+    identity: &Identity,
+    (zeros, zeros_d): (&Zeros, &ZerosD),
+    h: usize,
+    out: &mut WindowAccum,
+    peak_out: &mut WindowStats,
+    mass_out: &mut WindowStats,
+) {
+    let mut kh: HbmTensor<bf16, Chip, m![Hidden, D]> = HbmTensor::new();
+    let mut vh: HbmTensor<bf16, Chip, m![Hidden, D]> = HbmTensor::new();
+    {
+        // SAFETY: 2048 positions are [256, 8] in order.
+        let kv: HbmTensorViewMut<'_, bf16, Chip, m![Ps, P8, D]> =
+            unsafe { kh.view_mut().reshape() };
+        keys.view()
+            .tile::<m![Kv], 1, m![Ps, P8, Kv = 1 # 2, D]>(h)
+            .to_hbm_view(&mut device.tdma, kv);
+        // SAFETY: as above.
+        let vv: HbmTensorViewMut<'_, bf16, Chip, m![Ps, P8, D]> =
+            unsafe { vh.view_mut().reshape() };
+        values
+            .view()
+            .tile::<m![Kv], 1, m![Ps, P8, Kv = 1 # 2, D]>(h)
+            .to_hbm_view(&mut device.tdma, vv);
+    }
+    let vt: HbmTensor<bf16, Chip, m![Dr, Hidden]> =
+        Linear::<D, Hidden, Chip, &HbmTensor<bf16, Chip, m![Hidden, D]>>::new(Weight::new(&vh))
+            .forward(device, identity);
+    // SAFETY: Dr and D are both the 256 channels.
+    let vt: HbmTensor<bf16, Chip, m![D, Hidden]> = unsafe { vt.reshape::<Chip, m![D, Hidden]>() };
+    let mut qh: HbmTensor<bf16, Chip, m![QRows, D]> = HbmTensor::new();
+    {
+        // SAFETY: [8, 128] rows are 1024 in order.
+        let dst: HbmTensorViewMut<'_, bf16, Chip, m![G, Chunk, D]> =
+            unsafe { qh.view_mut().reshape() };
+        q.view()
+            .tile::<m![Kv], 1, m![Kv = 1 # 2, G, Chunk, D]>(h)
+            .to_hbm_view(&mut device.tdma, dst);
+    }
+    let scores = project_attend(device, &kh, zeros, &qh);
+    let mut w_hi: HbmTensor<bf16, Chip, m![QRows, Hidden]> = HbmTensor::new();
+    let mut w_lo: HbmTensor<bf16, Chip, m![QRows, Hidden]> = HbmTensor::new();
+    for half in 0..2 {
+        let mut lines: Line<f32> = DmTensor::new();
+        for group in 0..ScorePanels::SIZE {
+            scores
+                .view()
+                .tile::<m![Half2], 1, m![
+                    { ScorePanels },
+                    Half2 = 1 # 2,
+                    Lines,
+                    { ScoreWidth }
+                ]>(half)
+                .tile::<ScorePanels, 1, m![
+                    { ScorePanels } = 1 # ({ ScorePanels }),
+                    Lines # QRows,
+                    { ScoreWidth }
+                ]>(group)
+                .to_dm_view(
+                    &mut device.tdma,
+                    lines
+                        .view_mut()
+                        .tile::<ScorePanels, 1, m![{ ScoreWidth } #{!} Hidden]>(group),
+                );
+        }
+        let (hi, lo, peak, mass) = softmax_window(device, &lines, bias);
+        // SAFETY: as in the normalized kernel.
+        let dh: HbmTensorViewMut<'_, bf16, Chip, m![Half2, Lines, Hidden]> =
+            unsafe { w_hi.view_mut().reshape() };
+        hi.view().to_hbm_view(
+            &mut device.tdma,
+            dh.tile::<m![Half2], 1, m![Half2 = 1 #{!} 2, Lines, Hidden]>(half),
+        );
+        // SAFETY: as above.
+        let dl: HbmTensorViewMut<'_, bf16, Chip, m![Half2, Lines, Hidden]> =
+            unsafe { w_lo.view_mut().reshape() };
+        lo.view().to_hbm_view(
+            &mut device.tdma,
+            dl.tile::<m![Half2], 1, m![Half2 = 1 #{!} 2, Lines, Hidden]>(half),
+        );
+        peak.view().to_hbm_view(
+            &mut device.tdma,
+            peak_out
+                .view_mut()
+                .tile::<m![Kv], 1, m![Kv = 1 #{!} 2, Half2, Lines, { StatWidth }]>(h)
+                .tile::<m![Half2], 1, m![Half2 = 1 #{!} 2, Lines #{!} 1024, { StatWidth }]>(half),
+        );
+        mass.view().to_hbm_view(
+            &mut device.tdma,
+            mass_out
+                .view_mut()
+                .tile::<m![Kv], 1, m![Kv = 1 #{!} 2, Half2, Lines, { StatWidth }]>(h)
+                .tile::<m![Half2], 1, m![Half2 = 1 #{!} 2, Lines #{!} 1024, { StatWidth }]>(half),
+        );
+    }
+    let o_hi = project_attend(device, &vt, zeros_d, &w_hi);
+    let o_lo = project_attend(device, &vt, zeros_d, &w_lo);
+    for half in 0..2 {
+        let mut ah: DmTensor<f32, Chip, LCl, LSl, m![D]> = DmTensor::new();
+        let mut bh: DmTensor<f32, Chip, LCl, LSl, m![D]> = DmTensor::new();
+        for group in 0..ProductPanels::SIZE {
+            o_hi.view()
+                .tile::<m![Half2], 1, m![
+                    { ProductPanels },
+                    Half2 = 1 # 2,
+                    Lines,
+                    { ProductWidth }
+                ]>(half)
+                .tile::<ProductPanels, 1, m![
+                    { ProductPanels } = 1 # ({ ProductPanels }),
+                    Lines # QRows,
+                    { ProductWidth }
+                ]>(group)
+                .to_dm_view(
+                    &mut device.tdma,
+                    ah.view_mut()
+                        .tile::<ProductPanels, 1, m![{ ProductWidth } #{!} D]>(group),
+                );
+            o_lo.view()
+                .tile::<m![Half2], 1, m![
+                    { ProductPanels },
+                    Half2 = 1 # 2,
+                    Lines,
+                    { ProductWidth }
+                ]>(half)
+                .tile::<ProductPanels, 1, m![
+                    { ProductPanels } = 1 # ({ ProductPanels }),
+                    Lines # QRows,
+                    { ProductWidth }
+                ]>(group)
+                .to_dm_view(
+                    &mut device.tdma,
+                    bh.view_mut()
+                        .tile::<ProductPanels, 1, m![{ ProductWidth } #{!} D]>(group),
+                );
+        }
+        let bv: VrfTensor<f32, Chip, LCl, LSl, m![D]> = device
+            .sub
+            .begin(bh.view())
+            .fetch::<m![D / 8], m![D % 8]>()
+            .collect::<m![D / 8], m![D % 8]>()
+            .to_vrf();
+        let sum: DmTensor<f32, Chip, LCl, LSl, m![D]> = device
+            .main
+            .begin(ah.view())
+            .fetch::<m![D / 8], m![D % 8]>()
+            .collect::<m![D / 8], m![D % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![D / 4], m![D % 4]>()
+            .vector_fp_binary(FpBinaryOp::AddF, &bv)
+            .vector_widen_concat::<m![D / 8], m![D % 8]>()
+            .vector_final()
+            .commit_trim::<m![D % 8]>()
+            .commit();
+        sum.view().to_hbm_view(
+            &mut device.tdma,
+            out.view_mut()
+                .tile::<m![Kv], 1, m![Kv = 1 #{!} 2, Half2, Lines, D]>(h)
+                .tile::<m![Half2], 1, m![Half2 = 1 #{!} 2, Lines #{!} 1024, D]>(half),
+        );
+    }
+}
+
 /// KV head `h` of a layer's chunk attention: its queries (group-major) to its attended rows.
 #[allow(clippy::too_many_arguments)]
 fn head_ref(
@@ -897,4 +1155,67 @@ pub fn attn_chunk_ref(
         1,
         out,
     );
+}
+
+/// One union window's batched chunk attention, with unnormalized outputs for an exact LSE merge.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_window(
+    device: &mut Device,
+    keys: &Cache,
+    values: &Cache,
+    queries: &Queries,
+    bias: &ChunkBias,
+    identity: &Identity,
+    zeros: &Zeros,
+    zeros_d: &ZerosD,
+    out: &mut WindowAccum,
+    peak: &mut WindowStats,
+    mass: &mut WindowStats,
+) {
+    let qf: DmTensor<f32, Chip, m![Kv], m![G, Chunk % 32], m![Chunk / 32, D]> =
+        queries.to_dm(&mut device.tdma);
+    let qb: DmTensor<bf16, Chip, m![Kv], m![G, Chunk % 32], m![Chunk / 32, D]> = device
+        .main
+        .begin(qf.view())
+        .fetch::<m![Chunk / 32, D / 8], m![D % 8]>()
+        .collect::<m![Chunk / 32, D / 8], m![D % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Chunk / 32, D / 4], m![D % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 1.0f32)
+        .vector_widen_concat::<m![Chunk / 32, D / 8], m![D % 8]>()
+        .vector_final()
+        .cast::<bf16, m![D % 8 # 16]>()
+        .commit_trim::<m![D % 8]>()
+        .commit();
+    let q: HbmTensor<bf16, Chip, m![Kv, G, Chunk, D]> = qb.to_hbm(&mut device.tdma);
+    let mut copies: HbmTensor<bf16, Chip, m![Quad, Chunk, Hidden]> = HbmTensor::new();
+    for j in 0..4 {
+        bias.view().to_hbm_view(
+            &mut device.tdma,
+            copies
+                .view_mut()
+                .tile::<m![Quad], 1, m![Quad = 1 #{!} 4, Chunk, Hidden]>(j),
+        );
+    }
+    // SAFETY: [4, 128] rows are 512 lines in order.
+    let copies: HbmTensor<bf16, Chip, m![Lines, Hidden]> =
+        unsafe { copies.reshape::<Chip, m![Lines, Hidden]>() };
+    let lines: Line = copies.to_dm(&mut device.tdma);
+    for h in 0..2 {
+        head_window(
+            device,
+            keys,
+            values,
+            &q,
+            &lines,
+            identity,
+            (zeros, zeros_d),
+            h,
+            out,
+            peak,
+            mass,
+        );
+    }
 }

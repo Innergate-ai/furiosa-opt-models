@@ -1,0 +1,706 @@
+//! Sparse prefill attention over the union of a chunk's selected QSA blocks. Each 512-block
+//! window uses the matrix-engine chunk attention, and FP32 log-sum-exp merges join the windows.
+
+use super::qwen4_attn::{Cache, D, G, Kv};
+use super::qwen4_chunk_attn::{
+    ChunkAttended, Half2, Identity, Queries, WindowAccum, WindowStats, Zeros, ZerosD,
+};
+use super::qwen4_kvpool::{PageTable, QSA_BLOCK};
+use super::qwen4_prefill::{Chunk, Lines};
+use super::qwen4_project::Hidden;
+use furiosa_opt_models::Op;
+use furiosa_opt_models::ops::pointwise::cast::Convert;
+use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::{HbmBuffer, launch};
+use std::collections::{BTreeSet, HashMap};
+use std::io;
+
+axes![UnionBlocks = 512, UnionPages = 256, E2 = 2, B4 = 4];
+
+type Chip = m![1];
+type Cl = m![Kv];
+type Sl = m![UnionPages];
+type MCl = m![Lines / 256];
+type MSl = m![Lines % 256];
+type One = m![1 # 8];
+type BlockPayload = m![B4, Kv, D];
+type Positions = m![E2, B4];
+type Gathered<T> = DmTensor<T, Chip, Cl, Sl, m![{ Positions }, D]>;
+type Stat = DmTensor<f32, Chip, MCl, MSl, One>;
+type StatV = VrfTensor<f32, Chip, MCl, MSl, One>;
+type Values = DmTensor<f32, Chip, MCl, MSl, m![D]>;
+type ValuesV = VrfTensor<f32, Chip, MCl, MSl, m![D]>;
+
+/// The 512 block byte offsets of one union window.
+pub type BlockOffsets = HbmTensor<i32, Chip, m![UnionPages, E2]>;
+/// One window's BF16 row-by-position additive mask.
+pub type WindowBias = super::qwen4_chunk_attn::ChunkBias;
+
+/// Gathers 512 four-token blocks from the native FP8 pools into dense BF16 cache windows.
+#[device(chip = 1)]
+pub fn gather_blocks(
+    device: &mut Device,
+    key_pool: &HbmBuffer,
+    value_pool: &HbmBuffer,
+    offsets: &BlockOffsets,
+    keys: &mut Cache,
+    values: &mut Cache,
+) {
+    let gathered: Gathered<f8e4m3> =
+        HbmTensorView::<f8e4m3, Chip, BlockPayload>::gather_buffer(key_pool)
+            .by_byte_offsets(offsets)
+            .to_dm(&mut device.tdma);
+    // SAFETY: 512 blocks of four rows are the dense cache's 2,048 rows in offset order.
+    let out: HbmTensorViewMut<'_, bf16, Chip, m![UnionPages, E2, B4, Kv, D]> =
+        unsafe { keys.view_mut().reshape() };
+    Convert::<bf16>::default()
+        .forward(device, gathered)
+        .view()
+        .to_hbm_view(&mut device.tdma, out);
+    let gathered: Gathered<f8e4m3> =
+        HbmTensorView::<f8e4m3, Chip, BlockPayload>::gather_buffer(value_pool)
+            .by_byte_offsets(offsets)
+            .to_dm(&mut device.tdma);
+    // SAFETY: the value window has the key window's layout.
+    let out: HbmTensorViewMut<'_, bf16, Chip, m![UnionPages, E2, B4, Kv, D]> =
+        unsafe { values.view_mut().reshape() };
+    Convert::<bf16>::default()
+        .forward(device, gathered)
+        .view()
+        .to_hbm_view(&mut device.tdma, out);
+}
+
+fn stat_view(device: &mut Device, stats: &WindowStats, h: usize, half: usize) -> Stat {
+    stats
+        .view()
+        .tile::<m![Kv], 1, m![Kv = 1 # 2, Half2, Lines, { One }]>(h)
+        .tile::<m![Half2], 1, m![Half2 = 1 # 2, Lines # 1024, { One }]>(half)
+        .to_dm(&mut device.tdma)
+}
+
+fn values_view(device: &mut Device, values: &WindowAccum, h: usize, half: usize) -> Values {
+    values
+        .view()
+        .tile::<m![Kv], 1, m![Kv = 1 # 2, Half2, Lines, D]>(h)
+        .tile::<m![Half2], 1, m![Half2 = 1 # 2, Lines # 1024, D]>(half)
+        .to_dm(&mut device.tdma)
+}
+
+fn stat_vrf(device: &mut Device, x: &Stat) -> StatV {
+    device
+        .sub
+        .begin(x.view())
+        .fetch::<m![1], One>()
+        .collect::<m![1], One>()
+        .to_vrf()
+}
+
+fn values_vrf(device: &mut Device, x: &Values) -> ValuesV {
+    device
+        .sub
+        .begin(x.view())
+        .fetch::<m![D / 8], m![D % 8]>()
+        .collect::<m![D / 8], m![D % 8]>()
+        .to_vrf()
+}
+
+fn present(device: &mut Device, mass: &Stat) -> Stat {
+    const EMPTY: TagGuard =
+        TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
+    device
+        .main
+        .begin(mass.view())
+        .fetch::<m![1], One>()
+        .collect::<m![1], One>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(0.0f32); 4]))
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0f32)
+        .vector_fp_binary(
+            FpBinaryOp::AddF,
+            Branched::imm(EMPTY, 0.0f32).imm(TagGuard::all(), 1.0f32),
+        )
+        .vector_widen_pad::<One>()
+        .vector_final()
+        .commit_trim::<One>()
+        .commit()
+}
+
+fn scale(device: &mut Device, peak: &Stat, mass: &Stat, top: &StatV) -> Stat {
+    let present = present(device, mass);
+    let present = stat_vrf(device, &present);
+    device
+        .main
+        .begin(peak.view())
+        .fetch::<m![1], One>()
+        .collect::<m![1], One>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_binary(FpBinaryOp::SubF, top)
+        .vector_fp_unary(FpUnaryOp::Exp)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &present)
+        .vector_widen_pad::<One>()
+        .vector_final()
+        .commit_trim::<One>()
+        .commit()
+}
+
+fn weighted_stat(device: &mut Device, mass: &Stat, share: &StatV) -> Stat {
+    device
+        .main
+        .begin(mass.view())
+        .fetch::<m![1], One>()
+        .collect::<m![1], One>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), share)
+        .vector_widen_pad::<One>()
+        .vector_final()
+        .commit_trim::<One>()
+        .commit()
+}
+
+fn weighted_values(device: &mut Device, values: &Values, share: &StatV) -> Values {
+    device
+        .main
+        .begin(values.view())
+        .fetch::<m![D / 8], m![D % 8]>()
+        .collect::<m![D / 8], m![D % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![D / 4], m![D % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), share)
+        .vector_widen_concat::<m![D / 8], m![D % 8]>()
+        .vector_final()
+        .commit_trim::<m![D % 8]>()
+        .commit()
+}
+
+fn merge_window_half(
+    device: &mut Device,
+    old: (&WindowAccum, &WindowStats, &WindowStats),
+    new: (&WindowAccum, &WindowStats, &WindowStats),
+    out: (&mut WindowAccum, &mut WindowStats, &mut WindowStats),
+    h: usize,
+    half: usize,
+) {
+    let old_peak = stat_view(device, old.1, h, half);
+    let new_peak = stat_view(device, new.1, h, half);
+    let new_peak_v = stat_vrf(device, &new_peak);
+    let top: Stat = device
+        .main
+        .begin(old_peak.view())
+        .fetch::<m![1], One>()
+        .collect::<m![1], One>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_clip(ClipBinaryOpF32::Max, &new_peak_v)
+        .vector_final()
+        .commit_trim::<One>()
+        .commit();
+    let top_v = stat_vrf(device, &top);
+    let old_mass = stat_view(device, old.2, h, half);
+    let new_mass = stat_view(device, new.2, h, half);
+    let old_scale = scale(device, &old_peak, &old_mass, &top_v);
+    let new_scale = scale(device, &new_peak, &new_mass, &top_v);
+    let old_scale_v = stat_vrf(device, &old_scale);
+    let new_scale_v = stat_vrf(device, &new_scale);
+    let old_weighted = weighted_stat(device, &old_mass, &old_scale_v);
+    let new_weighted = weighted_stat(device, &new_mass, &new_scale_v);
+    let new_weighted_v = stat_vrf(device, &new_weighted);
+    let mass: Stat = device
+        .main
+        .begin(old_weighted.view())
+        .fetch::<m![1], One>()
+        .collect::<m![1], One>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_clip(ClipBinaryOpF32::Add, &new_weighted_v)
+        .vector_final()
+        .commit_trim::<One>()
+        .commit();
+    let old_values = values_view(device, old.0, h, half);
+    let new_values = values_view(device, new.0, h, half);
+    let old_weighted = weighted_values(device, &old_values, &old_scale_v);
+    let new_weighted = weighted_values(device, &new_values, &new_scale_v);
+    let new_weighted_v = values_vrf(device, &new_weighted);
+    let accum: Values = device
+        .main
+        .begin(old_weighted.view())
+        .fetch::<m![D / 8], m![D % 8]>()
+        .collect::<m![D / 8], m![D % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_clip(ClipBinaryOpF32::Add, &new_weighted_v)
+        .vector_final()
+        .commit_trim::<m![D % 8]>()
+        .commit();
+    top.view().to_hbm_view(
+        &mut device.tdma,
+        out.1
+            .view_mut()
+            .tile::<m![Kv], 1, m![Kv = 1 #{!} 2, Half2, Lines, { One }]>(h)
+            .tile::<m![Half2], 1, m![Half2 = 1 #{!} 2, Lines #{!} 1024, { One }]>(half),
+    );
+    mass.view().to_hbm_view(
+        &mut device.tdma,
+        out.2
+            .view_mut()
+            .tile::<m![Kv], 1, m![Kv = 1 #{!} 2, Half2, Lines, { One }]>(h)
+            .tile::<m![Half2], 1, m![Half2 = 1 #{!} 2, Lines #{!} 1024, { One }]>(half),
+    );
+    accum.view().to_hbm_view(
+        &mut device.tdma,
+        out.0
+            .view_mut()
+            .tile::<m![Kv], 1, m![Kv = 1 #{!} 2, Half2, Lines, D]>(h)
+            .tile::<m![Half2], 1, m![Half2 = 1 #{!} 2, Lines #{!} 1024, D]>(half),
+    );
+}
+
+/// Merges one unnormalized union window into a running state, at the running maximum's scale.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn merge_windows(
+    device: &mut Device,
+    old_accum: &WindowAccum,
+    old_peak: &WindowStats,
+    old_mass: &WindowStats,
+    new_accum: &WindowAccum,
+    new_peak: &WindowStats,
+    new_mass: &WindowStats,
+    out_accum: &mut WindowAccum,
+    out_peak: &mut WindowStats,
+    out_mass: &mut WindowStats,
+) {
+    for h in 0..2 {
+        for half in 0..2 {
+            merge_window_half(
+                device,
+                (old_accum, old_peak, old_mass),
+                (new_accum, new_peak, new_mass),
+                (out_accum, out_peak, out_mass),
+                h,
+                half,
+            );
+        }
+    }
+}
+
+/// Normalizes a merged union state and stores the row-major BF16 layout the gate reads.
+#[device(chip = 1)]
+pub fn normalize_windows(
+    device: &mut Device,
+    accum: &WindowAccum,
+    mass: &WindowStats,
+    out: &mut ChunkAttended,
+) {
+    for h in 0..2 {
+        let mut o: HbmTensor<bf16, Chip, m![1024, D]> = HbmTensor::new();
+        for half in 0..2 {
+            let mass = stat_view(device, mass, h, half);
+            let positive: Stat = device
+                .main
+                .begin(mass.view())
+                .fetch::<m![1], One>()
+                .collect::<m![1], One>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_clip(ClipBinaryOpF32::Max, 1e-30f32)
+                .vector_final()
+                .commit_trim::<One>()
+                .commit();
+            let inverse: StatV = device
+                .main
+                .begin(positive.view())
+                .fetch::<m![1], One>()
+                .collect::<m![1], One>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_trim::<m![1 # 4]>()
+                .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0f32)
+                .vector_widen_pad::<One>()
+                .vector_final()
+                .to_vrf(&mut device.sub);
+            let values = values_view(device, accum, h, half);
+            let normalized: DmTensor<bf16, Chip, MCl, MSl, m![D]> = device
+                .main
+                .begin(values.view())
+                .fetch::<m![D / 8], m![D % 8]>()
+                .collect::<m![D / 8], m![D % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![D / 4], m![D % 4]>()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inverse)
+                .vector_widen_concat::<m![D / 8], m![D % 8]>()
+                .vector_final()
+                .cast::<bf16, m![D % 8 # 16]>()
+                .commit_trim::<m![D % 8]>()
+                .commit();
+            let normalized: HbmTensor<bf16, Chip, m![Lines, D]> =
+                normalized.to_hbm(&mut device.tdma);
+            // SAFETY: the two 512-line halves are 1,024 rows in order.
+            let oh: HbmTensorViewMut<'_, bf16, Chip, m![Half2, Lines, D]> =
+                unsafe { o.view_mut().reshape() };
+            normalized.view().to_hbm_view(
+                &mut device.tdma,
+                oh.tile::<m![Half2], 1, m![Half2 = 1 #{!} 2, Lines, D]>(half),
+            );
+        }
+        // SAFETY: 1,024 rows are [8, 128] in group-major order.
+        let o: HbmTensorView<'_, bf16, Chip, m![G, Chunk, D]> = unsafe { o.view().reshape() };
+        o.to_hbm_view(
+            &mut device.tdma,
+            out.view_mut()
+                .tile::<m![Kv], 1, m![Chunk, Kv = 1 #{!} 2, G, D]>(h),
+        );
+    }
+}
+
+/// Host offsets and masks for one 512-block window.
+pub struct WindowPlan {
+    blocks: Vec<usize>,
+    offsets: Vec<i32>,
+    valid: usize,
+    bias: Vec<bf16>,
+}
+
+/// The sorted union and all of its windows for one sparse chunk-layer.
+pub struct UnionPlan {
+    pub union: usize,
+    pub bytes: usize,
+    windows: Vec<WindowPlan>,
+}
+
+impl UnionPlan {
+    /// Builds the sorted picked-block union plus the chunk's own 32 blocks and all per-row masks.
+    pub fn new(
+        start: usize,
+        picked: &[[usize; super::qwen4_kvpool::PICKED]],
+        table: &PageTable,
+        sink_offset: i32,
+    ) -> Self {
+        let first = start / QSA_BLOCK;
+        let mut union: BTreeSet<usize> = (first..first + 32).collect();
+        for row in 0..128 {
+            let complete = (start + row + 1) / QSA_BLOCK;
+            if complete > super::qwen4_kvpool::PICKED {
+                union.extend(picked[row].iter().copied());
+            } else {
+                union.extend(0..complete);
+            }
+        }
+        let union: Vec<usize> = union.into_iter().collect();
+        let union_size = union.len();
+        let mut windows: Vec<WindowPlan> = union
+            .chunks(UnionBlocks::SIZE)
+            .map(|blocks| {
+                let valid = blocks.len();
+                let mut all_blocks = blocks.to_vec();
+                all_blocks.resize(UnionBlocks::SIZE, usize::MAX);
+                let mut offsets: Vec<i32> = blocks.iter().map(|&b| table.block_offset(b)).collect();
+                offsets.resize(UnionBlocks::SIZE, sink_offset);
+                WindowPlan {
+                    blocks: all_blocks,
+                    offsets,
+                    valid,
+                    bias: Vec::new(),
+                }
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            for window in &mut windows {
+                scope.spawn(move || {
+                    window.bias = vec![bf16::from_f32(-1e30); 128 * 2048];
+                    for row in 0..128 {
+                        let position = start + row;
+                        let complete = (position + 1) / QSA_BLOCK;
+                        let tail = position / QSA_BLOCK;
+                        let incomplete = (position + 1) % QSA_BLOCK != 0;
+                        for at in 0..window.valid {
+                            let block = window.blocks[at];
+                            let selected = if complete > super::qwen4_kvpool::PICKED {
+                                picked[row].binary_search(&block).is_ok()
+                            } else {
+                                block < complete
+                            };
+                            if selected {
+                                window.bias[row * 2048 + at * 4..row * 2048 + at * 4 + 4]
+                                    .fill(bf16::from_f32(0.0));
+                            } else if incomplete && block == tail {
+                                window.bias[row * 2048 + at * 4
+                                    ..row * 2048 + at * 4 + position % QSA_BLOCK + 1]
+                                    .fill(bf16::from_f32(0.0));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let bytes = windows.len() * (BlockOffsets::size() + WindowBias::size());
+        Self {
+            union: union_size,
+            bytes,
+            windows,
+        }
+    }
+
+    /// Builds union operands from raw per-row tables for the device binding's differential check.
+    pub fn from_tables(
+        entries: &[i32],
+        biases: &[f32],
+        offsets: Vec<i32>,
+        union: usize,
+    ) -> io::Result<Self> {
+        let entries_per_row = super::qwen4_kvpool::ENTRIES;
+        if entries.len() != 128 * entries_per_row
+            || biases.len() != 128 * entries_per_row * QSA_BLOCK
+            || union == 0
+            || offsets.len() != union.div_ceil(UnionBlocks::SIZE) * UnionBlocks::SIZE
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "union tables, biases, offsets or union size have the wrong shape",
+            ));
+        }
+        let mut visible = Vec::with_capacity(128);
+        for row in 0..128 {
+            let mut map = HashMap::with_capacity(entries_per_row);
+            for entry in 0..entries_per_row {
+                let at = (row * entries_per_row + entry) * QSA_BLOCK;
+                let mut bias = [0.0f32; QSA_BLOCK];
+                bias.copy_from_slice(&biases[at..at + QSA_BLOCK]);
+                map.entry(entries[row * entries_per_row + entry])
+                    .and_modify(|old: &mut [f32; QSA_BLOCK]| {
+                        for (old, new) in old.iter_mut().zip(bias) {
+                            *old = old.max(new);
+                        }
+                    })
+                    .or_insert(bias);
+            }
+            visible.push(map);
+        }
+        let windows_len = offsets.len() / UnionBlocks::SIZE;
+        let mut windows: Vec<WindowPlan> = offsets
+            .chunks_exact(UnionBlocks::SIZE)
+            .enumerate()
+            .map(|(w, offsets)| WindowPlan {
+                blocks: vec![usize::MAX; UnionBlocks::SIZE],
+                offsets: offsets.to_vec(),
+                valid: (union - w * UnionBlocks::SIZE).min(UnionBlocks::SIZE),
+                bias: Vec::new(),
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            for window in &mut windows {
+                let visible = &visible;
+                scope.spawn(move || {
+                    window.bias = vec![bf16::from_f32(-1e30); 128 * 2048];
+                    for row in 0..128 {
+                        for at in 0..window.valid {
+                            if let Some(bias) = visible[row].get(&window.offsets[at]) {
+                                for token in 0..QSA_BLOCK {
+                                    window.bias[row * 2048 + at * 4 + token] =
+                                        bf16::from_f32(bias[token]);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let bytes = windows_len * (BlockOffsets::size() + WindowBias::size());
+        Ok(Self {
+            union,
+            bytes,
+            windows,
+        })
+    }
+
+    pub fn windows(&self) -> usize {
+        self.windows.len()
+    }
+}
+
+/// Reused device operands and two running merge states.
+pub struct UnionScratch {
+    offsets: BlockOffsets,
+    bias: WindowBias,
+    partial_accum: WindowAccum,
+    partial_peak: WindowStats,
+    partial_mass: WindowStats,
+    accum: [WindowAccum; 2],
+    peak: [WindowStats; 2],
+    mass: [WindowStats; 2],
+}
+
+fn alloc<D: MaterializableScalar, A: M>(device: &mut Device) -> io::Result<HbmTensor<D, Chip, A>> {
+    HbmTensor::alloc(device).map_err(io::Error::other)
+}
+
+impl UnionScratch {
+    pub fn new(device: &mut Device) -> io::Result<Self> {
+        Ok(Self {
+            offsets: alloc(device)?,
+            bias: alloc(device)?,
+            partial_accum: alloc(device)?,
+            partial_peak: alloc(device)?,
+            partial_mass: alloc(device)?,
+            accum: [alloc(device)?, alloc(device)?],
+            peak: [alloc(device)?, alloc(device)?],
+            mass: [alloc(device)?, alloc(device)?],
+        })
+    }
+}
+
+/// Wall time of one union chunk-layer's device stages, in milliseconds.
+#[derive(Default)]
+pub struct UnionTiming {
+    pub upload: f64,
+    pub gather: f64,
+    pub attention: f64,
+    pub merge: f64,
+}
+
+fn two<T>(values: &mut [T; 2], old: usize, _new: usize) -> (&T, &mut T) {
+    if old == 0 {
+        let (a, b) = values.split_at_mut(1);
+        (&a[0], &mut b[0])
+    } else {
+        let (a, b) = values.split_at_mut(1);
+        (&b[0], &mut a[0])
+    }
+}
+
+/// Runs every window and returns its merged BF16 output in the row path's layout.
+#[allow(clippy::too_many_arguments)]
+pub async fn attend(
+    device: &mut Device,
+    plan: &UnionPlan,
+    key_pool: &HbmBuffer,
+    value_pool: &HbmBuffer,
+    queries: &Queries,
+    identity: &Identity,
+    zeros: &Zeros,
+    zeros_d: &ZerosD,
+    keys: &mut Cache,
+    values: &mut Cache,
+    scratch: &mut UnionScratch,
+    out: &mut ChunkAttended,
+) -> io::Result<UnionTiming> {
+    let elapsed = |at: std::time::Instant| at.elapsed().as_secs_f64() * 1e3;
+    let mut timing = UnionTiming::default();
+    for (w, window) in plan.windows.iter().enumerate() {
+        let stage = std::time::Instant::now();
+        HostTensor::<i32, m![UnionPages, E2]>::from_vec(window.offsets.clone())
+            .to_hbm::<Chip, m![UnionPages, E2]>(&mut device.pdma)
+            .output(&mut scratch.offsets)
+            .await
+            .map_err(io::Error::other)?;
+        HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(window.bias.clone())
+            .to_hbm::<Chip, m![Chunk, Hidden]>(&mut device.pdma)
+            .output(&mut scratch.bias)
+            .await
+            .map_err(io::Error::other)?;
+        timing.upload += elapsed(stage);
+        let stage = std::time::Instant::now();
+        launch(
+            gather_blocks,
+            (
+                &mut *device,
+                key_pool,
+                value_pool,
+                &scratch.offsets,
+                keys,
+                values,
+            ),
+        )
+        .await
+        .map_err(io::Error::other)?;
+        timing.gather += elapsed(stage);
+        let stage = std::time::Instant::now();
+        if w == 0 {
+            launch(
+                super::qwen4_chunk_attn::attn_window,
+                (
+                    &mut *device,
+                    keys,
+                    values,
+                    queries,
+                    &scratch.bias,
+                    identity,
+                    zeros,
+                    zeros_d,
+                    &mut scratch.accum[0],
+                    &mut scratch.peak[0],
+                    &mut scratch.mass[0],
+                ),
+            )
+            .await
+            .map_err(io::Error::other)?;
+        } else {
+            launch(
+                super::qwen4_chunk_attn::attn_window,
+                (
+                    &mut *device,
+                    keys,
+                    values,
+                    queries,
+                    &scratch.bias,
+                    identity,
+                    zeros,
+                    zeros_d,
+                    &mut scratch.partial_accum,
+                    &mut scratch.partial_peak,
+                    &mut scratch.partial_mass,
+                ),
+            )
+            .await
+            .map_err(io::Error::other)?;
+        }
+        timing.attention += elapsed(stage);
+        if w > 0 {
+            let stage = std::time::Instant::now();
+            let old = (w - 1) % 2;
+            let new = w % 2;
+            let (old_accum, out_accum) = two(&mut scratch.accum, old, new);
+            let (old_peak, out_peak) = two(&mut scratch.peak, old, new);
+            let (old_mass, out_mass) = two(&mut scratch.mass, old, new);
+            launch(
+                merge_windows,
+                (
+                    &mut *device,
+                    old_accum,
+                    old_peak,
+                    old_mass,
+                    &scratch.partial_accum,
+                    &scratch.partial_peak,
+                    &scratch.partial_mass,
+                    out_accum,
+                    out_peak,
+                    out_mass,
+                ),
+            )
+            .await
+            .map_err(io::Error::other)?;
+            timing.merge += elapsed(stage);
+        }
+    }
+    let stage = std::time::Instant::now();
+    let state = (plan.windows.len() - 1) % 2;
+    launch(
+        normalize_windows,
+        (
+            &mut *device,
+            &scratch.accum[state],
+            &scratch.mass[state],
+            out,
+        ),
+    )
+    .await
+    .map_err(io::Error::other)?;
+    timing.merge += elapsed(stage);
+    Ok(timing)
+}

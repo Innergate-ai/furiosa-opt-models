@@ -49,6 +49,7 @@ pub mod qwen4_rope;
 pub mod qwen4_route;
 pub mod qwen4_rows8;
 pub mod qwen4_tail;
+pub mod qwen4_union_attn;
 
 pub use adapters::{Adapter, Binding, Loader, SLOTS};
 pub use batch::{Batch, Rows, Sequence, Staged, Table};
