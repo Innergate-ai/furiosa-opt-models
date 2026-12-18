@@ -553,7 +553,7 @@ pub fn index_scores128(
 fn project_tile_many(
     device: &mut Device,
     pool: &HbmBuffer,
-    offsets: &PageOffsetsMany,
+    tile_offsets: &PageOffsets,
     bias_offsets: &IOffsets,
     register: &IRegister,
     next: &IRegister,
@@ -562,14 +562,7 @@ fn project_tile_many(
     dots: &mut HbmTensor<f32, Chip, m![ScoreTiles, QueryRows, Blocks]>,
     tile: usize,
 ) {
-    let tile_offsets = offsets.view().tile::<m![ScoreTiles], 1, m![
-        ScoreTiles = 1 # 4,
-        TilePages
-    ]>(tile);
-    // SAFETY: the selected offset view retains its allocation through the gather.
-    let tile_offsets: PageOffsets =
-        unsafe { tile_offsets.reshape::<Chip, m![TilePages]>().alias() };
-    let keys = gather(device, pool, &tile_offsets);
+    let keys = gather(device, pool, tile_offsets);
     let slab: IWeight = keys.to_dm(&mut device.tdma);
     query_block(device, &slab, bias_offsets, register, kept);
     store_block_many(device, kept, tile * 2, dots);
@@ -583,7 +576,10 @@ pub fn index_scores128x4(
     device: &mut Device,
     queries: &Queries<R128>,
     pool: &HbmBuffer,
-    offsets: &PageOffsetsMany,
+    offsets0: &PageOffsets,
+    offsets1: &PageOffsets,
+    offsets2: &PageOffsets,
+    offsets3: &PageOffsets,
     zeros: &Zeros,
 ) -> ScoresMany {
     let first = convert_queries(device, queries, 0);
@@ -597,7 +593,7 @@ pub fn index_scores128x4(
     project_tile_many(
         device,
         pool,
-        offsets,
+        offsets0,
         &bias_offsets,
         &register,
         &next,
@@ -609,7 +605,7 @@ pub fn index_scores128x4(
     project_tile_many(
         device,
         pool,
-        offsets,
+        offsets1,
         &bias_offsets,
         &register,
         &next,
@@ -621,7 +617,7 @@ pub fn index_scores128x4(
     project_tile_many(
         device,
         pool,
-        offsets,
+        offsets2,
         &bias_offsets,
         &register,
         &next,
@@ -633,7 +629,7 @@ pub fn index_scores128x4(
     project_tile_many(
         device,
         pool,
-        offsets,
+        offsets3,
         &bias_offsets,
         &register,
         &next,
@@ -1022,11 +1018,18 @@ impl ScoreScratch {
         // SAFETY: this alias retains the zero bias's mapping through the queued launches.
         let zeros: Zeros = unsafe { self.zeros.view().alias() };
         for group in 0..tiles.div_ceil(SCORE_TILE_GROUP) {
-            let offsets: PageOffsetsMany = alias(
-                &self.offsets,
-                group * PageOffsetsMany::size()..(group + 1) * PageOffsetsMany::size(),
-                &format!("index_scores128x4 group {group} offsets view"),
-            )?;
+            // One tile's 256 page offsets per operand: a tiled view of a [4, 256] tensor cannot be
+            // reshaped to one tile's offsets (its padded element is four tiles).
+            let tile_offsets = |t: usize| -> io::Result<PageOffsets> {
+                let at = group * PageOffsetsMany::size() + t * PageOffsets::size();
+                alias(
+                    &self.offsets,
+                    at..at + PageOffsets::size(),
+                    &format!("index_scores128x4 group {group} tile {t} offsets view"),
+                )
+            };
+            let (offsets0, offsets1, offsets2, offsets3) =
+                (tile_offsets(0)?, tile_offsets(1)?, tile_offsets(2)?, tile_offsets(3)?);
             let mut scores: ScoresMany = alias(
                 &self.scores128,
                 group * ScoresMany::size()..(group + 1) * ScoresMany::size(),
@@ -1039,7 +1042,10 @@ impl ScoreScratch {
                         &mut *device,
                         &query,
                         pool.block_key_pool(layer)?,
-                        &offsets,
+                        &offsets0,
+                        &offsets1,
+                        &offsets2,
+                        &offsets3,
                         &zeros,
                     ),
                 )
