@@ -606,7 +606,10 @@ pub async fn attend(
     let elapsed = |at: std::time::Instant| at.elapsed().as_secs_f64() * 1e3;
     let mut timing = UnionTiming::default();
     let windows = &mut plan.windows;
-    assert!(!windows.is_empty(), "union attention requires at least one window");
+    assert!(
+        !windows.is_empty(),
+        "union attention requires at least one window"
+    );
 
     // Upload window 0 into slot 0 before any device work starts.
     let stage = std::time::Instant::now();
@@ -649,42 +652,84 @@ pub async fn attend(
 
         // Submit attention for window w.
         let attention_start = std::time::Instant::now();
-        let attention = if w == 0 {
-            launch(
-                super::qwen4_chunk_attn::attn_window,
-                (
-                    &mut *device,
-                    keys,
-                    values,
-                    queries,
-                    &scratch.bias[slot],
-                    identity,
-                    zeros,
-                    zeros_d,
-                    &mut scratch.accum[0],
-                    &mut scratch.peak[0],
-                    &mut scratch.mass[0],
-                ),
-            )
+        let v1 = std::env::var_os("QWEN4_ATTN_WINDOW_V1").is_some();
+        if w == 0 {
+            if v1 {
+                let attention = launch(
+                    super::qwen4_chunk_attn::attn_window,
+                    (
+                        &mut *device,
+                        keys,
+                        values,
+                        queries,
+                        &scratch.bias[slot],
+                        identity,
+                        zeros,
+                        zeros_d,
+                        &mut scratch.accum[0],
+                        &mut scratch.peak[0],
+                        &mut scratch.mass[0],
+                    ),
+                );
+                pending.push(super::qwen4_arena::pending(attention.submit()));
+            } else {
+                let attention = launch(
+                    super::qwen4_chunk_attn::attn_window_v2,
+                    (
+                        &mut *device,
+                        keys,
+                        values,
+                        queries,
+                        &scratch.bias[slot],
+                        identity,
+                        zeros,
+                        zeros_d,
+                        &mut scratch.accum[0],
+                        &mut scratch.peak[0],
+                        &mut scratch.mass[0],
+                    ),
+                );
+                pending.push(super::qwen4_arena::pending(attention.submit()));
+            }
         } else {
-            launch(
-                super::qwen4_chunk_attn::attn_window,
-                (
-                    &mut *device,
-                    keys,
-                    values,
-                    queries,
-                    &scratch.bias[slot],
-                    identity,
-                    zeros,
-                    zeros_d,
-                    &mut scratch.partial_accum,
-                    &mut scratch.partial_peak,
-                    &mut scratch.partial_mass,
-                ),
-            )
-        };
-        pending.push(super::qwen4_arena::pending(attention.submit()));
+            if v1 {
+                let attention = launch(
+                    super::qwen4_chunk_attn::attn_window,
+                    (
+                        &mut *device,
+                        keys,
+                        values,
+                        queries,
+                        &scratch.bias[slot],
+                        identity,
+                        zeros,
+                        zeros_d,
+                        &mut scratch.partial_accum,
+                        &mut scratch.partial_peak,
+                        &mut scratch.partial_mass,
+                    ),
+                );
+                pending.push(super::qwen4_arena::pending(attention.submit()));
+            } else {
+                let attention = launch(
+                    super::qwen4_chunk_attn::attn_window_v2,
+                    (
+                        &mut *device,
+                        keys,
+                        values,
+                        queries,
+                        &scratch.bias[slot],
+                        identity,
+                        zeros,
+                        zeros_d,
+                        &mut scratch.partial_accum,
+                        &mut scratch.partial_peak,
+                        &mut scratch.partial_mass,
+                    ),
+                );
+                pending.push(super::qwen4_arena::pending(attention.submit()));
+            }
+        }
 
         // Submit the running-state merge for window w if there is a previous window.
         let merge_start = if w > 0 {
@@ -719,16 +764,20 @@ pub async fn attend(
         if w + 1 < windows.len() {
             let next_slot = (w + 1) % 2;
             let stage = std::time::Instant::now();
-            HostTensor::<i32, m![UnionPages, E2]>::from_vec(std::mem::take(&mut windows[w + 1].offsets))
-                .to_hbm::<Chip, m![UnionPages, E2]>(&mut device.pdma)
-                .output(&mut scratch.offsets[next_slot])
-                .await
-                .map_err(io::Error::other)?;
-            HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(std::mem::take(&mut windows[w + 1].bias))
-                .to_hbm::<Chip, m![Chunk, Hidden]>(&mut device.pdma)
-                .output(&mut scratch.bias[next_slot])
-                .await
-                .map_err(io::Error::other)?;
+            HostTensor::<i32, m![UnionPages, E2]>::from_vec(std::mem::take(
+                &mut windows[w + 1].offsets,
+            ))
+            .to_hbm::<Chip, m![UnionPages, E2]>(&mut device.pdma)
+            .output(&mut scratch.offsets[next_slot])
+            .await
+            .map_err(io::Error::other)?;
+            HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(std::mem::take(
+                &mut windows[w + 1].bias,
+            ))
+            .to_hbm::<Chip, m![Chunk, Hidden]>(&mut device.pdma)
+            .output(&mut scratch.bias[next_slot])
+            .await
+            .map_err(io::Error::other)?;
             timing.upload += elapsed(stage);
         }
 

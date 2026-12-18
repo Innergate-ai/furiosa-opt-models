@@ -3262,6 +3262,8 @@ pub async fn attn_half(
             work.push(super::qwen4_arena::pending(
                 if std::env::var_os("QWEN4_ATTN_REF").is_some() {
                     launch(ca::attn_chunk_ref, args).submit()
+                } else if std::env::var_os("QWEN4_ATTN_CHUNK_V2").is_some() {
+                    launch(ca::attn_chunk_v2, args).submit()
                 } else {
                     launch(ca::attn_chunk, args).submit()
                 },

@@ -8,6 +8,10 @@
 //! slice holds a row of 2048 positions), the weights as BF16 high and low parts, `O = W V` as
 //! the FP32 sum of both parts' products, rounded once. `V^T` comes from a product with the
 //! identity (exact).
+//!
+//! `attn_window_v2` and opt-in `attn_chunk_v2` instead keep both KV heads' scores, probabilities,
+//! transposed values, and products on chip. Eight 128-row query groups fill the 256 slices, values
+//! transpose directly on the vector engine, and inter-slice reductions join each row's key slices.
 use super::qwen4_attn::{Cache, D, G, Kv, P8, Ps};
 use super::qwen4_prefill::{Chunk, Lines};
 use super::qwen4_project::Hidden;
@@ -16,7 +20,14 @@ use furiosa_opt_models::ops::linear::{Affine, Linear, Unrounded};
 use furiosa_opt_models::tensor::form::Weight;
 use furiosa_opt_std::prelude::*;
 
-axes![QRows = 1024, Dr = 256, Half2 = 2, Quad = 4, Part2 = 2];
+axes![
+    QRows = 1024,
+    Dr = 256,
+    Half2 = 2,
+    Quad = 4,
+    Part2 = 2,
+    FScoreElements = 8192
+];
 
 type Chip = m![1];
 /// The queries of a chunk, FP32 as the prologue writes them (scaled by 1/16).
@@ -403,6 +414,27 @@ type AOffsets<I, O> = VrfTensor<
 >;
 type Projected<I, O> =
     HbmTensor<f32, Chip, m![O / ({ AR<I, O> }), Half2, Lines, O % ({ AR<I, O> })]>;
+type FCluster = m![Kv];
+type FSlices = m![G, Hidden / 64];
+type FQuerySlices = m![G, Chunk / 4];
+type FQuery = DmTensor<bf16, Chip, FCluster, FQuerySlices, m![Chunk % 4, D]>;
+type FKey = DmTensor<bf16, Chip, FCluster, FSlices, m![Hidden % 64, D]>;
+type FKeyRegister = TrfTensor<
+    bf16,
+    Chip,
+    FCluster,
+    FSlices,
+    m![Hidden % 8],
+    m![Hidden % 64 / 16, D / 16, Hidden % 16 / 8, D % 16],
+>;
+type FScore<T> = DmTensor<T, Chip, FCluster, FSlices, m![Chunk, Hidden % 64]>;
+type FPeak = DmTensor<f32, Chip, FCluster, FSlices, m![Chunk]>;
+type FTransposed = DmTensor<bf16, Chip, FCluster, FSlices, m![D, Hidden % 64]>;
+type FValueRegister =
+    TrfTensor<bf16, Chip, FCluster, FSlices, m![D % 8], m![Hidden % 64 / 16, D / 8, Hidden % 16]>;
+type FProduct = DmTensor<f32, Chip, FCluster, FQuerySlices, m![Chunk % 4, D]>;
+type FStat = DmTensor<f32, Chip, FCluster, FQuerySlices, m![Chunk % 4, { StatWidth }]>;
+type FAttended = DmTensor<bf16, Chip, FCluster, FQuerySlices, m![Chunk % 4, D]>;
 
 fn land_attend<I: AxisName, O: AxisName, R: AxisName>(
     device: &mut Device,
@@ -1218,4 +1250,494 @@ pub fn attn_window(
             mass,
         );
     }
+}
+
+fn flash_score(device: &mut Device, keys: FKeyRegister, query: &FQuery) -> FScore<f32> {
+    type Stream = m![
+        Chunk % 4 / 2,
+        Hidden % 64 / 16,
+        D / 32,
+        Chunk / 4,
+        D / 16 % 2
+    ];
+    type Steps = m![{ Stream }, Hidden % 16 / 8];
+    type Sums = m![Chunk % 4 / 2, Hidden % 64 / 16, Chunk / 4, Hidden % 16 / 8];
+    let mut scores = FScore::new();
+    device
+        .main
+        .begin(query.view())
+        .fetch::<m![Chunk % 4 / 2, Hidden % 64 / 16, D / 16], m![Chunk % 2, D % 16]>()
+        .switch::<FSlices, Stream>(SwitchConfig::Broadcast01 {
+            slice1: 32,
+            slice0: 1,
+            time0: 2,
+        })
+        .collect::<m![{ Stream }, Chunk % 2], m![D % 16]>()
+        .contract_outer::<Steps, m![Chunk % 2, D % 16], _, _, _>(&keys)
+        .contract_packet::<m![Chunk % 2]>()
+        .contract_time::<Sums>()
+        .contract_lane::<m![{ Sums }, Chunk % 2], m![Hidden % 8]>(LaneMode::Interleaved)
+        .commit_trim::<m![Hidden % 8]>()
+        .commit_view(scores.view_mut());
+    scores
+}
+
+fn flash_values(device: &mut Device, values: &FKey) -> FTransposed {
+    let mut transposed = FTransposed::new();
+    device
+        .sub
+        .begin(values.view())
+        .fetch::<m![D / 16, Hidden % 64], m![D % 16]>()
+        .collect::<m![D / 16, Hidden % 64], m![D % 16]>()
+        .transpose::<m![D / 16, Hidden % 64 / 4, D % 16], m![Hidden % 4 # 16]>()
+        .commit_trim::<m![Hidden % 4]>()
+        .commit_view(transposed.view_mut());
+    transposed
+}
+
+fn flash_upcast(device: &mut Device, input: &FScore<bf16>) -> FScore<f32> {
+    device
+        .sub
+        .begin(input.view())
+        .fetch::<m![Chunk, Hidden % 64 / 16], m![Hidden % 16]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Chunk, Hidden % 64 / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Chunk, Hidden % 64 / 4], m![Hidden % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 1.0f32)
+        .vector_widen_concat::<m![Chunk, Hidden % 64 / 8], m![Hidden % 8]>()
+        .vector_final()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit()
+}
+
+fn flash_mask(device: &mut Device, scores: &FScore<f32>, bias: &FScore<f32>) -> FScore<f32> {
+    let mut masked = FScore::new();
+    for r in 0..8 {
+        // SAFETY: mask addition is elementwise; the flat element axis has the same wire order.
+        let bias: DmTensorView<'_, f32, Chip, FCluster, FSlices, m![FScoreElements]> =
+            unsafe { bias.view().reshape() };
+        let bias = bias.tile::<m![FScoreElements / 1024], 1, m![
+            FScoreElements % 1024 # 8192
+        ]>(1024 * r);
+        let bias: VrfTensor<f32, Chip, FCluster, FSlices, m![FScoreElements % 1024]> = device
+            .sub
+            .begin(bias)
+            .fetch::<m![FScoreElements % 1024 / 8], m![FScoreElements % 8]>()
+            .collect::<m![FScoreElements % 1024 / 8], m![FScoreElements % 8]>()
+            .to_vrf();
+        // SAFETY: as for the bias.
+        let scores: DmTensorView<'_, f32, Chip, FCluster, FSlices, m![FScoreElements]> =
+            unsafe { scores.view().reshape() };
+        let target: DmTensorViewMut<'_, f32, Chip, FCluster, FSlices, m![FScoreElements]> =
+            unsafe { masked.view_mut().reshape() };
+        device
+            .main
+            .begin(scores.tile::<m![FScoreElements / 1024], 1, m![
+                FScoreElements % 1024 # 8192
+            ]>(1024 * r))
+            .fetch::<m![FScoreElements % 1024 / 8], m![FScoreElements % 8]>()
+            .collect::<m![FScoreElements % 1024 / 8], m![FScoreElements % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![FScoreElements % 1024 / 4], m![FScoreElements % 4]>()
+            .vector_fp_binary(FpBinaryOp::AddF, &bias)
+            .vector_widen_concat::<m![FScoreElements % 1024 / 8], m![FScoreElements % 8]>()
+            .vector_final()
+            .commit_trim::<m![FScoreElements % 8]>()
+            .commit_view(target.tile::<m![FScoreElements / 1024], 1, m![
+                FScoreElements % 1024 #{!} 8192
+            ]>(1024 * r));
+    }
+    masked
+}
+
+fn flash_reduce(
+    device: &mut Device,
+    scores: &FScore<f32>,
+    op: IntraSliceReduceOpF32,
+    inter: InterSliceReduceOpF32,
+) -> FPeak {
+    device
+        .main
+        .begin(scores.view())
+        .fetch::<m![Chunk, Hidden % 64 / 8], m![Hidden % 8]>()
+        .collect::<m![Chunk, Hidden % 64 / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Chunk, Hidden % 64 / 4], m![Hidden % 4]>()
+        .vector_intra_slice_reduce::<Hidden, m![Chunk], m![1 # 4]>(op)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_inter_slice_reduce::<FSlices, m![Chunk]>(inter)
+        .vector_final()
+        .transpose::<m![Chunk / 2], m![Chunk % 2 # 8]>()
+        .commit_trim::<m![Chunk % 2]>()
+        .commit()
+}
+
+fn flash_exp(device: &mut Device, scores: &FScore<f32>, peak: &FPeak) -> FScore<f32> {
+    const EMPTY: TagGuard =
+        TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
+    const VISIBLE: TagGuard =
+        TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
+    let peak: VrfTensor<f32, Chip, FCluster, FSlices, m![Chunk]> = device
+        .sub
+        .begin(peak.view())
+        .fetch::<m![Chunk / 8], m![Chunk % 8]>()
+        .collect::<m![Chunk / 8], m![Chunk % 8]>()
+        .to_vrf();
+    device
+        .main
+        .begin(scores.view())
+        .fetch::<m![Chunk, Hidden % 64 / 8], m![Hidden % 8]>()
+        .collect::<m![Chunk, Hidden % 64 / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Comparison([Cmp::Less(-1e29f32); 4]))
+        .vector_narrow_split::<m![Chunk, Hidden % 64 / 4], m![Hidden % 4]>()
+        .vector_fp_binary(
+            FpBinaryOp::SubF,
+            Branched::imm(EMPTY, f32::INFINITY).rf(VISIBLE, &peak),
+        )
+        .vector_fp_unary(FpUnaryOp::Exp)
+        .vector_widen_concat::<m![Chunk, Hidden % 64 / 8], m![Hidden % 8]>()
+        .vector_final()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit()
+}
+
+fn flash_hi(device: &mut Device, e: &FScore<f32>) -> FScore<bf16> {
+    device
+        .main
+        .begin(e.view())
+        .fetch::<m![Chunk, Hidden % 64 / 8], m![Hidden % 8]>()
+        .collect::<m![Chunk, Hidden % 64 / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Chunk, Hidden % 64 / 4], m![Hidden % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 1.0f32)
+        .vector_widen_concat::<m![Chunk, Hidden % 64 / 8], m![Hidden % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Hidden % 8 # 16]>()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit()
+}
+
+fn flash_lo(device: &mut Device, e: &FScore<f32>, hi: &FScore<f32>) -> FScore<bf16> {
+    let mut lo = FScore::new();
+    for r in 0..8 {
+        // SAFETY: the residual subtraction is elementwise; the flat element order is unchanged.
+        let hi: DmTensorView<'_, f32, Chip, FCluster, FSlices, m![FScoreElements]> =
+            unsafe { hi.view().reshape() };
+        let hi = hi.tile::<m![FScoreElements / 1024], 1, m![
+            FScoreElements % 1024 # 8192
+        ]>(1024 * r);
+        let hi: VrfTensor<f32, Chip, FCluster, FSlices, m![FScoreElements % 1024]> = device
+            .sub
+            .begin(hi)
+            .fetch::<m![FScoreElements % 1024 / 8], m![FScoreElements % 8]>()
+            .collect::<m![FScoreElements % 1024 / 8], m![FScoreElements % 8]>()
+            .to_vrf();
+        // SAFETY: as for the high probabilities.
+        let e: DmTensorView<'_, f32, Chip, FCluster, FSlices, m![FScoreElements]> =
+            unsafe { e.view().reshape() };
+        let target: DmTensorViewMut<'_, bf16, Chip, FCluster, FSlices, m![FScoreElements]> =
+            unsafe { lo.view_mut().reshape() };
+        device
+            .main
+            .begin(e.tile::<m![FScoreElements / 1024], 1, m![
+                FScoreElements % 1024 # 8192
+            ]>(1024 * r))
+            .fetch::<m![FScoreElements % 1024 / 8], m![FScoreElements % 8]>()
+            .collect::<m![FScoreElements % 1024 / 8], m![FScoreElements % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![FScoreElements % 1024 / 4], m![FScoreElements % 4]>()
+            .vector_fp_binary(FpBinaryOp::SubF, &hi)
+            .vector_widen_concat::<m![FScoreElements % 1024 / 8], m![FScoreElements % 8]>()
+            .vector_final()
+            .cast::<bf16, m![FScoreElements % 8 # 16]>()
+            .commit_trim::<m![FScoreElements % 8]>()
+            .commit_view(target.tile::<m![FScoreElements / 1024], 1, m![
+                FScoreElements % 1024 #{!} 8192
+            ]>(1024 * r));
+    }
+    lo
+}
+
+fn flash_product(device: &mut Device, weights: &FScore<bf16>, values: &FValueRegister) -> FProduct {
+    type Fetch = m![Chunk % 4 / 2, Chunk / 4, Hidden % 64 / 16];
+    type Steps = m![{ Fetch }, D / 8];
+    type Sums = m![Chunk % 4 / 2, Chunk / 4, D / 8];
+    let mut product = FProduct::new();
+    device
+        .main
+        .begin(weights.view())
+        .fetch::<Fetch, m![Chunk % 2, Hidden % 16]>()
+        .collect::<m![{ Fetch }, Chunk % 2], m![Hidden % 16]>()
+        .contract_outer::<Steps, m![Chunk % 2, Hidden % 16], _, _, _>(values)
+        .contract_packet::<m![Chunk % 2]>()
+        .contract_time::<Sums>()
+        .contract_lane::<m![{ Sums }, Chunk % 2], m![D % 8]>(LaneMode::Interleaved)
+        .vector_init()
+        .vector_inter_slice_reduce::<FQuerySlices, m![Chunk % 4 / 2, D / 8, Chunk % 2]>(
+            InterSliceReduceOpF32::Add,
+        )
+        .vector_final()
+        .commit_trim::<m![D % 8]>()
+        .commit_view(product.view_mut());
+    product
+}
+
+fn flash_sum(device: &mut Device, hi: &FProduct, lo: &FProduct) -> FProduct {
+    device
+        .main
+        .begin_interleaved::<Half2, _, _, _, _, _>(hi.view(), lo.view())
+        .fetch::<m![Chunk % 4, Half2, D / 8], m![D % 8]>()
+        .collect::<m![Chunk % 4, Half2, D / 8], m![D % 8]>()
+        .vector_init()
+        .vector_intra_slice_unzip::<Half2, m![Chunk % 4, D / 8]>()
+        .vector_narrow_split::<m![Chunk % 4, D / 8, D % 8 / 4], m![D % 4]>()
+        .vector_fp_zip(FpBinaryOp::AddF)
+        .vector_widen_concat::<m![Chunk % 4, D / 8], m![D % 8]>()
+        .vector_final()
+        .commit_trim::<m![D % 8]>()
+        .commit()
+}
+
+fn flash_normalize(device: &mut Device, e: &FScore<f32>, mass: &FPeak) -> FScore<f32> {
+    let inverse: VrfTensor<f32, Chip, FCluster, FSlices, m![Chunk]> = device
+        .sub
+        .begin(mass.view())
+        .fetch::<m![Chunk / 8], m![Chunk % 8]>()
+        .collect::<m![Chunk / 8], m![Chunk % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Chunk / 4], m![Chunk % 4]>()
+        .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0f32)
+        .vector_widen_concat::<m![Chunk / 8], m![Chunk % 8]>()
+        .vector_final()
+        .to_vrf();
+    device
+        .main
+        .begin(e.view())
+        .fetch::<m![Chunk, Hidden % 64 / 8], m![Hidden % 8]>()
+        .collect::<m![Chunk, Hidden % 64 / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Chunk, Hidden % 64 / 4], m![Hidden % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inverse)
+        .vector_widen_concat::<m![Chunk, Hidden % 64 / 8], m![Hidden % 8]>()
+        .vector_final()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit()
+}
+
+fn flash_round(device: &mut Device, values: &FProduct) -> FAttended {
+    device
+        .main
+        .begin(values.view())
+        .fetch::<m![Chunk % 4, D / 8], m![D % 8]>()
+        .collect::<m![Chunk % 4, D / 8], m![D % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Chunk % 4, D / 4], m![D % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 1.0f32)
+        .vector_widen_concat::<m![Chunk % 4, D / 8], m![D % 8]>()
+        .vector_final()
+        .cast::<bf16, m![D % 8 # 16]>()
+        .commit_trim::<m![D % 8]>()
+        .commit()
+}
+
+fn flash_stat(device: &mut Device, stat: &FPeak, op: InterSliceReduceOpF32) -> FStat {
+    device
+        .sub
+        .begin(stat.view())
+        .fetch::<m![Chunk], m![1 # 8]>()
+        .collect::<m![Chunk], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_inter_slice_reduce::<FQuerySlices, m![Chunk % 4]>(op)
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit()
+}
+
+/// One union window using key-stationary contractions and on-chip intermediates.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_window_v2(
+    device: &mut Device,
+    keys: &Cache,
+    values: &Cache,
+    queries: &Queries,
+    bias: &ChunkBias,
+    identity: &Identity,
+    zeros: &Zeros,
+    zeros_d: &ZerosD,
+    out: &mut WindowAccum,
+    peak: &mut WindowStats,
+    mass: &mut WindowStats,
+) {
+    let qf: DmTensor<f32, Chip, m![Kv], m![G, Chunk % 32], m![Chunk / 32, D]> =
+        queries.to_dm(&mut device.tdma);
+    let qb: DmTensor<bf16, Chip, m![Kv], m![G, Chunk % 32], m![Chunk / 32, D]> = device
+        .main
+        .begin(qf.view())
+        .fetch::<m![Chunk / 32, D / 8], m![D % 8]>()
+        .collect::<m![Chunk / 32, D / 8], m![D % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Chunk / 32, D / 4], m![D % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 1.0f32)
+        .vector_widen_concat::<m![Chunk / 32, D / 8], m![D % 8]>()
+        .vector_final()
+        .cast::<bf16, m![D % 8 # 16]>()
+        .commit_trim::<m![D % 8]>()
+        .commit();
+    let q: HbmTensor<bf16, Chip, m![Kv, G, Chunk, D]> = qb.to_hbm(&mut device.tdma);
+    let query: FQuery = q.to_dm(&mut device.tdma);
+    // SAFETY: [256, 8] positions are the dense window's 2,048 positions in order.
+    let keys: HbmTensorView<'_, bf16, Chip, m![Kv, Hidden, D]> = unsafe { keys.view().reshape() };
+    let keys: FKey = keys.to_dm(&mut device.tdma);
+    let key_register: FKeyRegister = device
+        .sub
+        .begin(keys.view())
+        .fetch::<m![Hidden % 8, Hidden % 64 / 16, D / 16, Hidden % 16 / 8], m![D % 16]>()
+        .collect::<m![Hidden % 8, Hidden % 64 / 16, D / 16, Hidden % 16 / 8], m![D % 16]>()
+        .to_trf();
+    // SAFETY: as for the keys.
+    let values: HbmTensorView<'_, bf16, Chip, m![Kv, Hidden, D]> =
+        unsafe { values.view().reshape() };
+    let values: FKey = values.to_dm(&mut device.tdma);
+    let transposed = flash_values(device, &values);
+    let value_register: FValueRegister = device
+        .main
+        .begin(transposed.view())
+        .fetch::<m![D % 8, Hidden % 64 / 16, D / 8], m![Hidden % 16]>()
+        .collect::<m![D % 8, Hidden % 64 / 16, D / 8], m![Hidden % 16]>()
+        .to_trf();
+
+    let bias: FScore<bf16> = bias.to_dm(&mut device.tdma);
+    let bias = flash_upcast(device, &bias);
+
+    let scores = flash_score(device, key_register, &query);
+    let masked = flash_mask(device, &scores, &bias);
+    let peak_local = flash_reduce(
+        device,
+        &masked,
+        IntraSliceReduceOpF32::Max,
+        InterSliceReduceOpF32::Max,
+    );
+    let e = flash_exp(device, &masked, &peak_local);
+    let mass_local = flash_reduce(
+        device,
+        &e,
+        IntraSliceReduceOpF32::Add,
+        InterSliceReduceOpF32::Add,
+    );
+    let hi = flash_hi(device, &e);
+    let hi_rounded = flash_upcast(device, &hi);
+    let lo = flash_lo(device, &e, &hi_rounded);
+    let hi = flash_product(device, &hi, &value_register);
+    let lo = flash_product(device, &lo, &value_register);
+    let accum = flash_sum(device, &hi, &lo);
+    let peak_rows = flash_stat(device, &peak_local, InterSliceReduceOpF32::Max);
+    let mass_rows = flash_stat(device, &mass_local, InterSliceReduceOpF32::Add);
+    // SAFETY: group-major rows and statistics already match the public output layout.
+    let accum_out: HbmTensorViewMut<'_, f32, Chip, m![Kv, G, Chunk, D]> =
+        unsafe { out.view_mut().reshape() };
+    accum.view().to_hbm_view(&mut device.tdma, accum_out);
+    let peak_out: HbmTensorViewMut<'_, f32, Chip, m![Kv, G, Chunk, { StatWidth }]> =
+        unsafe { peak.view_mut().reshape() };
+    peak_rows.view().to_hbm_view(&mut device.tdma, peak_out);
+    let mass_out: HbmTensorViewMut<'_, f32, Chip, m![Kv, G, Chunk, { StatWidth }]> =
+        unsafe { mass.view_mut().reshape() };
+    mass_rows.view().to_hbm_view(&mut device.tdma, mass_out);
+}
+
+/// Dense chunk attention with key-stationary contractions; opt-in because its reduction order differs.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_chunk_v2(
+    device: &mut Device,
+    keys: &Cache,
+    values: &Cache,
+    queries: &Queries,
+    bias: &ChunkBias,
+    identity: &Identity,
+    zeros: &Zeros,
+    zeros_d: &ZerosD,
+    out: &mut ChunkAttended,
+) {
+    let qf: DmTensor<f32, Chip, m![Kv], m![G, Chunk % 32], m![Chunk / 32, D]> =
+        queries.to_dm(&mut device.tdma);
+    let qb: DmTensor<bf16, Chip, m![Kv], m![G, Chunk % 32], m![Chunk / 32, D]> = device
+        .main
+        .begin(qf.view())
+        .fetch::<m![Chunk / 32, D / 8], m![D % 8]>()
+        .collect::<m![Chunk / 32, D / 8], m![D % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Chunk / 32, D / 4], m![D % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 1.0f32)
+        .vector_widen_concat::<m![Chunk / 32, D / 8], m![D % 8]>()
+        .vector_final()
+        .cast::<bf16, m![D % 8 # 16]>()
+        .commit_trim::<m![D % 8]>()
+        .commit();
+    let q: HbmTensor<bf16, Chip, m![Kv, G, Chunk, D]> = qb.to_hbm(&mut device.tdma);
+    let query: FQuery = q.to_dm(&mut device.tdma);
+    // SAFETY: [256, 8] positions are the dense cache's 2,048 positions in order.
+    let keys: HbmTensorView<'_, bf16, Chip, m![Kv, Hidden, D]> = unsafe { keys.view().reshape() };
+    let keys: FKey = keys.to_dm(&mut device.tdma);
+    let key_register: FKeyRegister = device
+        .sub
+        .begin(keys.view())
+        .fetch::<m![Hidden % 8, Hidden % 64 / 16, D / 16, Hidden % 16 / 8], m![D % 16]>()
+        .collect::<m![Hidden % 8, Hidden % 64 / 16, D / 16, Hidden % 16 / 8], m![D % 16]>()
+        .to_trf();
+    // SAFETY: as for the keys.
+    let values: HbmTensorView<'_, bf16, Chip, m![Kv, Hidden, D]> =
+        unsafe { values.view().reshape() };
+    let values: FKey = values.to_dm(&mut device.tdma);
+    let transposed = flash_values(device, &values);
+    let value_register: FValueRegister = device
+        .main
+        .begin(transposed.view())
+        .fetch::<m![D % 8, Hidden % 64 / 16, D / 8], m![Hidden % 16]>()
+        .collect::<m![D % 8, Hidden % 64 / 16, D / 8], m![Hidden % 16]>()
+        .to_trf();
+    let bias: FScore<bf16> = bias.to_dm(&mut device.tdma);
+    let bias = flash_upcast(device, &bias);
+
+    let scores = flash_score(device, key_register, &query);
+    let masked = flash_mask(device, &scores, &bias);
+    let peak = flash_reduce(
+        device,
+        &masked,
+        IntraSliceReduceOpF32::Max,
+        InterSliceReduceOpF32::Max,
+    );
+    let e = flash_exp(device, &masked, &peak);
+    let mass = flash_reduce(
+        device,
+        &e,
+        IntraSliceReduceOpF32::Add,
+        InterSliceReduceOpF32::Add,
+    );
+    let w = flash_normalize(device, &e, &mass);
+    let hi = flash_hi(device, &w);
+    let hi_rounded = flash_upcast(device, &hi);
+    let lo = flash_lo(device, &w, &hi_rounded);
+    let hi = flash_product(device, &hi, &value_register);
+    let lo = flash_product(device, &lo, &value_register);
+    let sum = flash_sum(device, &hi, &lo);
+    let attended = flash_round(device, &sum);
+    attended
+        .view()
+        .to_hbm_view(&mut device.tdma, out.view_mut());
 }
