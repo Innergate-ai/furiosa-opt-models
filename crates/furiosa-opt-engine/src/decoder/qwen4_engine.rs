@@ -110,7 +110,7 @@ fn other(error: impl std::fmt::Display) -> io::Error {
 fn kv_pages(device: &Device) -> io::Result<usize> {
     const MARGIN: usize = 512 << 20;
     if let Some(value) = std::env::var_os("QWEN4_KV_PAGES") {
-        return value
+        let pages = value
             .into_string()
             .ok()
             .and_then(|value| value.parse().ok())
@@ -120,7 +120,12 @@ fn kv_pages(device: &Device) -> io::Result<usize> {
                     io::ErrorKind::InvalidInput,
                     "QWEN4_KV_PAGES is not a positive page count",
                 )
-            });
+            })?;
+        eprintln!(
+            "qwen4: KV pool {pages} pages, {} tokens (QWEN4_KV_PAGES)",
+            (pages - 1) * qwen4_kvpool::PAGE_TOKENS,
+        );
+        return Ok(pages);
     }
     let available = device.memory().usage().available;
     let bytes = available.checked_sub(MARGIN).ok_or_else(|| {
