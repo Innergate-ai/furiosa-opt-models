@@ -1455,10 +1455,11 @@ pub fn dense8_rows_check(
     input: &Panel<Hidden, Rank>,
     codes: &Dense8<Hidden, Wide>,
     scales: &Dense8Scales<Hidden, Wide>,
-    out: &mut Rows<Wide>,
-) {
+) -> Rows<Wide> {
+    let mut out: Rows<Wide> = HbmTensor::new();
     let landed = land_panel::<Hidden, Wide, Rank>(device, input);
-    project_landed8_into(device, codes, scales, &landed, out);
+    project_landed8_into(device, codes, scales, &landed, &mut out);
+    out
 }
 
 /// [`dense8_rows_check`] with the BF16 weight, as the front projects `wqkv` today.
@@ -1467,9 +1468,10 @@ pub fn dense_rows_check(
     device: &mut Device,
     input: &Panel<Hidden, Rank>,
     weight: &Dense<Hidden, Wide>,
-    out: &mut Rows<Wide>,
-) {
-    project_panel_into(device, weight, input, out);
+) -> Rows<Wide> {
+    let mut out: Rows<Wide> = HbmTensor::new();
+    project_panel_into(device, weight, input, &mut out);
+    out
 }
 
 /// The block-FP8 row projection ([`dense8_rows_check`]) on random rows and weights against an
@@ -1524,12 +1526,10 @@ pub async fn dense8_check(device: &mut Device, n: usize) -> io::Result<Vec<(Stri
             .to_hbm(&mut device.pdma)
             .await
             .map_err(other)?;
-    let mut fp8: Rows<Wide> = HbmTensor::new();
-    launch(dense8_rows_check, (&mut *device, &input, &codes_d, &scales_d, &mut fp8))
+    let fp8: Rows<Wide> = launch(dense8_rows_check, (&mut *device, &input, &codes_d, &scales_d))
         .await
         .map_err(other)?;
-    let mut base: Rows<Wide> = HbmTensor::new();
-    launch(dense_rows_check, (&mut *device, &input, &weight, &mut base))
+    let base: Rows<Wide> = launch(dense_rows_check, (&mut *device, &input, &weight))
         .await
         .map_err(other)?;
     let fp8 = fp8.to_host::<m![Chunk, Wide]>(&mut device.pdma).await.map_err(other)?.into_vec();
@@ -1575,13 +1575,12 @@ pub async fn dense8_check(device: &mut Device, n: usize) -> io::Result<Vec<(Stri
     for (name, fp8_kernel) in [("bf16 rows us", false), ("fp8 rows us", true)] {
         let t = Instant::now();
         for _ in 0..n {
-            let mut o: Rows<Wide> = HbmTensor::new();
             if fp8_kernel {
-                launch(dense8_rows_check, (&mut *device, &input, &codes_d, &scales_d, &mut o))
+                launch(dense8_rows_check, (&mut *device, &input, &codes_d, &scales_d))
                     .await
                     .map_err(other)?;
             } else {
-                launch(dense_rows_check, (&mut *device, &input, &weight, &mut o))
+                launch(dense_rows_check, (&mut *device, &input, &weight))
                     .await
                     .map_err(other)?;
             }
