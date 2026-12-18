@@ -2750,7 +2750,7 @@ impl Qwen4 {
             let qsa_pipeline = is_attention(layer)
                 && start >= qwen4_attn::POSITIONS
                 && std::env::var_os("QWEN4_QSA_PIPELINE").as_deref()
-                    != Some(std::ffi::OsStr::new("0"))
+                    == Some(std::ffi::OsStr::new("1"))
                 && std::env::vars_os().any(|(key, _)| {
                     key.to_string_lossy().starts_with("QWEN4_")
                         && key.to_string_lossy().ends_with("_CHECK")
@@ -2790,10 +2790,14 @@ impl Qwen4 {
                         rotary: &self.rotary,
                         out: p.from_half(&format!("{a}.o_proj"))?,
                     };
-                    let (qsa, qsa_next) = if c % 2 == 0 {
-                        (&self.scratch.qsa, &self.scratch.qsa_next)
+                    let (qsa, qsa_next) = if qsa_pipeline {
+                        if c % 2 == 0 {
+                            (&self.scratch.qsa, &self.scratch.qsa_next)
+                        } else {
+                            (&self.scratch.qsa_next, &self.scratch.qsa)
+                        }
                     } else {
-                        (&self.scratch.qsa_next, &self.scratch.qsa)
+                        (&self.scratch.qsa, &self.scratch.qsa)
                     };
                     pf::attn_half(
                         device,

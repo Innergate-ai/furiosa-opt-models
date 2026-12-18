@@ -2669,14 +2669,18 @@ struct SelectionOverlap<'a> {
     pipeline: &'a mut AttnPipeline,
 }
 
+impl<'a> SelectionOverlap<'a> {
+    async fn run(&mut self, device: &mut Device) -> io::Result<()> {
+        finish_next(device, self.pool, self.slot, self.qsa, self.pipeline).await
+    }
+}
+
 impl super::qwen4_union_attn::DeviceOverlap for SelectionOverlap<'_> {
     fn call<'a>(
         &'a mut self,
         device: &'a mut Device,
     ) -> super::qwen4_union_attn::DeviceFuture<'a> {
-        Box::pin(async move {
-            finish_next(device, self.pool, self.slot, self.qsa, self.pipeline).await
-        })
+        Box::pin(self.run(device))
     }
 }
 
@@ -3314,7 +3318,7 @@ pub async fn attn_half(
                 overlap
                     .as_mut()
                     .expect("pipelined selection callback")
-                    .call(device)
+                    .run(device)
                     .await?;
             }
             attention_work.await.map_err(other)?;

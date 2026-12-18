@@ -725,7 +725,7 @@ fn submit_merge(
 pub type DeviceFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>>;
 
-pub trait DeviceOverlap {
+pub trait DeviceOverlap: Send {
     fn call<'a>(&'a mut self, device: &'a mut Device) -> DeviceFuture<'a>;
 }
 
