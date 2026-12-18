@@ -5,7 +5,7 @@
 //! BF16 model rounds, so the reference it is checked against is that model.
 //!
 //! - A sequence's recurrent and attention state lives in one of `SLOTS` slots on the chip, held
-//!   from load (vLLM sizes its cache from what the load leaves). A slot is keyed by the request's
+//!   from load (vLLM schedules against the shared pool's fixed capacity). A slot is keyed by the request's
 //!   first block of the first delta-net group, which vLLM keeps for the request's life; a request
 //!   with nothing cached clears its slot. Attention reads the shared paged FP8 cache.
 //! - Dense attention: below the QSA indexer's 2048 budget the sparse attention attends every key.

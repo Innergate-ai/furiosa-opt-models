@@ -2,7 +2,8 @@
 //!
 //! - A `Request` appends token IDs to one sequence, in the cache blocks its `rows` name.
 //! - A loaded decoder describes its cache as a `CacheSpec` on its device; `Cache(spec, blocks)`
-//!   allocates `blocks` blocks of every layer there, which the framework assigns to sequences.
+//!   allocates `blocks` blocks of every layer there, which the framework assigns to sequences. A
+//!   decoder-owned spec has fixed capacity and allocates no layer storage.
 //! - A decoder whose projections take LoRA adapters describes them as an `AdapterSpec`;
 //!   `Adapter(spec, checkpoint)` loads a PEFT checkpoint onto its device as one.
 //! - A decoder's `forward(requests, cache, adapters)` takes a list of requests, the cache they

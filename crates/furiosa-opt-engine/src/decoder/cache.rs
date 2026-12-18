@@ -4,6 +4,7 @@
 //! - A spec lists pools, each the tokens a block holds and the bytes a block of one layer spans
 //!   (its page), and groups, each layers of one kind whose blocks come from one pool.
 //! - A `Cache` holds `blocks` pages of every layer of every group. Paged layers in a group occupy consecutive memory.
+//!   A fixed-capacity decoder-owned spec instead gives calls no layer buffers.
 //! - A cache serves the decoders whose spec it was allocated for. A decoder's first call builds
 //!   its views of the layers; every later call borrows them, one call at a time.
 
@@ -129,7 +130,7 @@ enum Views {
 
 impl Cache {
     /// `blocks` blocks of every layer `spec` lists, on `device`; block `j` of a layer is its bytes
-    /// `j * page..(j + 1) * page`.
+    /// `j * page..(j + 1) * page`. Decoder-owned specs check their fixed capacity and allocate none.
     pub fn new(device: &Device, spec: &CacheSpec, blocks: usize) -> io::Result<Self> {
         if let Some(capacity) = spec.blocks {
             if blocks != capacity {
