@@ -45,6 +45,13 @@ pub type Rows<W> = HbmTensor<bf16, Chip, m![Chunk, W]>;
 /// A chunk's residual streams, `[Chunk, Streams]` as 512 lines.
 pub type StreamRows = HbmTensor<bf16, Chip, m![Lines, Hidden]>;
 
+/// A wide qkv/q projection, either BF16 or block-FP8 with prefill scales.
+#[derive(Clone, Copy)]
+pub enum WideWeight<'a> {
+    Bf16(&'a Dense<Hidden, Wide>),
+    Fp8(&'a Dense8<Hidden, Wide>, &'a Dense8Scales<Hidden, Wide>),
+}
+
 /// `x . W^T` of every row, by fom's row projection.
 fn project<I: AxisName, O: AxisName>(
     device: &mut Device,
@@ -377,6 +384,17 @@ fn project_panel_into<I: AxisName, O: AxisName, H: AxisName, E: M>(
 ) {
     let landed = land_panel(device, input);
     project_landed_into(device, weight, &landed, output);
+}
+
+fn project_panel8_into<I: AxisName, O: AxisName, H: AxisName, E: M>(
+    device: &mut Device,
+    codes: &Dense8<I, O>,
+    scales: &Dense8Scales<I, O>,
+    input: &Panel<I, H>,
+    output: &mut HbmTensor<bf16, Chip, E>,
+) {
+    let landed = land_panel(device, input);
+    project_landed8_into(device, codes, scales, &landed, output);
 }
 
 fn project_pair<I: AxisName, A: AxisName, B: AxisName, H: AxisName>(
@@ -1411,6 +1429,38 @@ pub fn gdn_front_rows(
     store_panel_rows(device, &o, ab.view_mut());
 }
 
+/// [`gdn_front_rows`] with the qkv projection in block FP8.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_front_rows8(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wqkv_c, wqkv_s, wz, wab): (
+        &Dense8<Hidden, Wide>,
+        &Dense8Scales<Hidden, Wide>,
+        &Dense<Hidden, Half>,
+        &Dense<Hidden, Experts>,
+    ),
+    input: &StreamRows,
+    gates: &mut Rows<Gates>,
+    (qkv, z, ab): (&mut Rows<Wide>, &mut Rows<Half>, &mut Rows<Experts>),
+) {
+    let (down, up, inject) = mixer;
+    let normed = hc_norm_rows(device, offsets, input);
+    let (low, injected) = project_two_rows(device, (down, inject), &normed);
+    let low = Silu.forward(device, &low);
+    let weights = project_panel_rows(device, up, &low);
+    let mixed = mix_tail_rows(device, &weights, &normed);
+    let mixed_panel: Panel<Hidden, Rank> = rows_panel(device, &mixed);
+    let g = Sigmoid.forward(device, &injected);
+    store_panel_rows(device, &g, gates.view_mut());
+    project_panel8_into(device, wqkv_c, wqkv_s, &mixed_panel, qkv);
+    project_panel_into(device, wz, &mixed_panel, z);
+    let o = project_panel(device, wab, &mixed_panel);
+    store_panel_rows(device, &o, ab.view_mut());
+}
+
 /// [`gdn_front_rows`] with `ab` as a panel, `[Kh, Vg, row, Gab]` (innergate 2026-12-16): the split path's prep
 /// then loads each (Kh, Vg) slice's 32 rows of gate inputs as one 512-byte run (row-major they were 16-byte runs
 /// copied to 16 slices, 4 x 100k cycles). The same arithmetic; only the `ab` store differs.
@@ -1443,6 +1493,41 @@ pub fn gdn_front_rows_t(
     let g = Sigmoid.forward(device, &injected);
     store_panel_rows(device, &g, gates.view_mut());
     project_panel_into(device, wqkv, &mixed_panel, qkv);
+    project_panel_into(device, wz, &mixed_panel, z);
+    project_panel_into(device, wab, &mixed_panel, ab);
+}
+
+/// [`gdn_front_rows_t`] with the qkv projection in block FP8.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_front_rows_t8(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wqkv_c, wqkv_s, wz, wab): (
+        &Dense8<Hidden, Wide>,
+        &Dense8Scales<Hidden, Wide>,
+        &Dense<Hidden, Half>,
+        &Dense<Hidden, Experts>,
+    ),
+    input: &StreamRows,
+    gates: &mut Rows<Gates>,
+    (qkv, z, ab): (
+        &mut Rows<Wide>,
+        &mut Rows<Half>,
+        &mut Panel<Experts, FrontKeptOutputs<Hidden, Experts>>,
+    ),
+) {
+    let (down, up, inject) = mixer;
+    let normed = hc_norm_rows(device, offsets, input);
+    let (low, injected) = project_two_rows(device, (down, inject), &normed);
+    let low = Silu.forward(device, &low);
+    let weights = project_panel_rows(device, up, &low);
+    let mixed = mix_tail_rows(device, &weights, &normed);
+    let mixed_panel: Panel<Hidden, Rank> = rows_panel(device, &mixed);
+    let g = Sigmoid.forward(device, &injected);
+    store_panel_rows(device, &g, gates.view_mut());
+    project_panel8_into(device, wqkv_c, wqkv_s, &mixed_panel, qkv);
     project_panel_into(device, wz, &mixed_panel, z);
     project_panel_into(device, wab, &mixed_panel, ab);
 }
@@ -1684,7 +1769,7 @@ pub struct GdnParts<'a> {
         &'a Dense<Wide, Gates>,
     ),
     pub inputs: (
-        &'a Dense<Hidden, Wide>,
+        WideWeight<'a>,
         &'a Dense<Hidden, Half>,
         &'a Dense<Hidden, Experts>,
     ),
@@ -1851,65 +1936,148 @@ pub async fn gdn_half(
     let chained = split_only && transposed && std::env::var_os("QWEN4_GDN_AWAIT_EACH").is_none();
     let mut chain: Vec<super::qwen4_arena::Pending> = Vec::new();
     let t = std::time::Instant::now();
+    let (wqkv, wz, wab) = parts.inputs;
     if !split_only {
-        launch(
-            gdn_front_rows,
-            (
-                &mut *device,
-                offsets,
-                parts.mixer,
-                parts.inputs,
-                &*input,
-                &mut gates,
-                (&mut qkv, &mut z, &mut ab),
-            ),
-        )
-        .await
-        .map_err(other)?;
+        match wqkv {
+            WideWeight::Bf16(wqkv) => {
+                launch(
+                    gdn_front_rows,
+                    (
+                        &mut *device,
+                        offsets,
+                        parts.mixer,
+                        (wqkv, wz, wab),
+                        &*input,
+                        &mut gates,
+                        (&mut qkv, &mut z, &mut ab),
+                    ),
+                )
+                .await
+                .map_err(other)?;
+            }
+            WideWeight::Fp8(codes, scales) => {
+                launch(
+                    gdn_front_rows8,
+                    (
+                        &mut *device,
+                        offsets,
+                        parts.mixer,
+                        (codes, scales, wz, wab),
+                        &*input,
+                        &mut gates,
+                        (&mut qkv, &mut z, &mut ab),
+                    ),
+                )
+                .await
+                .map_err(other)?;
+            }
+        }
     }
     if panel_ab {
         let mut abt: Panel<Experts, FrontKeptOutputs<Hidden, Experts>> = tensor(&abt_b)?;
-        let front = launch(
-            gdn_front_rows_t,
-            (
-                &mut *device,
-                offsets,
-                parts.mixer,
-                parts.inputs,
-                &*input,
-                &mut gates,
-                (&mut qkv, &mut z, &mut abt),
-            ),
-        );
+        // The two kernels are different types, so each arm submits or awaits on its own.
         if chained {
-            chain.push(super::qwen4_arena::pending(front.submit()));
+            match wqkv {
+                WideWeight::Bf16(wqkv) => chain.push(super::qwen4_arena::pending(
+                    launch(
+                        gdn_front_rows_t,
+                        (
+                            &mut *device,
+                            offsets,
+                            parts.mixer,
+                            (wqkv, wz, wab),
+                            &*input,
+                            &mut gates,
+                            (&mut qkv, &mut z, &mut abt),
+                        ),
+                    )
+                    .submit(),
+                )),
+                WideWeight::Fp8(codes, scales) => chain.push(super::qwen4_arena::pending(
+                    launch(
+                        gdn_front_rows_t8,
+                        (
+                            &mut *device,
+                            offsets,
+                            parts.mixer,
+                            (codes, scales, wz, wab),
+                            &*input,
+                            &mut gates,
+                            (&mut qkv, &mut z, &mut abt),
+                        ),
+                    )
+                    .submit(),
+                )),
+            }
         } else {
-            front.await.map_err(other)?;
+            match wqkv {
+                WideWeight::Bf16(wqkv) => {
+                    launch(
+                        gdn_front_rows_t,
+                        (
+                            &mut *device,
+                            offsets,
+                            parts.mixer,
+                            (wqkv, wz, wab),
+                            &*input,
+                            &mut gates,
+                            (&mut qkv, &mut z, &mut abt),
+                        ),
+                    )
+                    .await
+                    .map_err(other)?;
+                }
+                WideWeight::Fp8(codes, scales) => {
+                    launch(
+                        gdn_front_rows_t8,
+                        (
+                            &mut *device,
+                            offsets,
+                            parts.mixer,
+                            (codes, scales, wz, wab),
+                            &*input,
+                            &mut gates,
+                            (&mut qkv, &mut z, &mut abt),
+                        ),
+                    )
+                    .await
+                    .map_err(other)?;
+                }
+            }
         }
     }
     if std::env::var_os("QWEN4_FRONTS_CHECK").is_some() && !split_only {
-        let mut ref_gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
-        let mut ref_qkv: Rows<Wide> = HbmTensor::alloc(device).map_err(other)?;
-        let mut ref_z: Rows<Half> = HbmTensor::alloc(device).map_err(other)?;
-        let mut ref_ab: Rows<Experts> = HbmTensor::alloc(device).map_err(other)?;
-        launch(
-            gdn_front_rows_ref,
-            (
-                &mut *device,
-                offsets,
-                parts.mixer,
-                parts.inputs,
-                &*input,
-                &mut ref_gates,
-                (&mut ref_qkv, &mut ref_z, &mut ref_ab),
-            ),
-        )
-        .await
-        .map_err(other)?;
-        fronts_check(device, "gdn_front_rows", "gates", &gates, ref_gates).await?;
-        fronts_check(device, "gdn_front_rows", "qkv", &qkv, ref_qkv).await?;
-        fronts_check(device, "gdn_front_rows", "z", &z, ref_z).await?;
-        fronts_check(device, "gdn_front_rows", "ab", &ab, ref_ab).await?;
+        match wqkv {
+            WideWeight::Fp8(_, _) => {
+                return Err(io::Error::other(
+                    "QWEN4_FRONTS_CHECK not supported with QWEN4_FP8_DENSE",
+                ));
+            }
+            WideWeight::Bf16(wqkv) => {
+                let mut ref_gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
+                let mut ref_qkv: Rows<Wide> = HbmTensor::alloc(device).map_err(other)?;
+                let mut ref_z: Rows<Half> = HbmTensor::alloc(device).map_err(other)?;
+                let mut ref_ab: Rows<Experts> = HbmTensor::alloc(device).map_err(other)?;
+                launch(
+                    gdn_front_rows_ref,
+                    (
+                        &mut *device,
+                        offsets,
+                        parts.mixer,
+                        (wqkv, wz, wab),
+                        &*input,
+                        &mut ref_gates,
+                        (&mut ref_qkv, &mut ref_z, &mut ref_ab),
+                    ),
+                )
+                .await
+                .map_err(other)?;
+                fronts_check(device, "gdn_front_rows", "gates", &gates, ref_gates).await?;
+                fronts_check(device, "gdn_front_rows", "qkv", &qkv, ref_qkv).await?;
+                fronts_check(device, "gdn_front_rows", "z", &z, ref_z).await?;
+                fronts_check(device, "gdn_front_rows", "ab", &ab, ref_ab).await?;
+            }
+        }
     }
     let front = ms(t);
     let t = std::time::Instant::now();
@@ -2147,6 +2315,115 @@ fn attn_front_rows_body(
     projected
         .view()
         .to_hbm_view(&mut device.tdma, index.view_mut());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attn_front_rows_body8(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wq_c, wq_s, wk, wv): (
+        &Dense8<Hidden, Wide>,
+        &Dense8Scales<Hidden, Wide>,
+        &Dense<Hidden, Narrow>,
+        &Dense<Hidden, Narrow>,
+    ),
+    windex: &Dense<Hidden, IndexPadded>,
+    input: &StreamRows,
+    gates: &mut Rows<Gates>,
+    (q, k, v): (&mut Rows<Wide>, &mut Rows<Narrow>, &mut Rows<Narrow>),
+    index: &mut Rows<IndexPadded>,
+    mut index_input: Option<&mut Rows<Hidden>>,
+) {
+    let (down, up, inject) = mixer;
+    let normed = hc_norm_rows(device, offsets, input);
+    let (low, injected) = project_two_rows(device, (down, inject), &normed);
+    let low = Silu.forward(device, &low);
+    let weights = project_panel_rows(device, up, &low);
+    let mixed = mix_tail_rows(device, &weights, &normed);
+    if let Some(output) = index_input.as_deref_mut() {
+        mixed
+            .view()
+            .to_hbm_view(&mut device.tdma, output.view_mut());
+    }
+    let mixed_panel: Panel<Hidden, Rank> = rows_panel(device, &mixed);
+    let g = Sigmoid.forward(device, &injected);
+    store_panel_rows(device, &g, gates.view_mut());
+    project_panel8_into(device, wq_c, wq_s, &mixed_panel, q);
+    let kv = project_pair(device, (wk, wv), &mixed_panel);
+    store_panel_rows(device, &panel_first(&kv), k.view_mut());
+    store_panel_rows(device, &panel_second(&kv), v.view_mut());
+    let projected = project(device, windex, &mixed);
+    projected
+        .view()
+        .to_hbm_view(&mut device.tdma, index.view_mut());
+}
+
+/// An attention layer's chunk front with the q projection in block FP8.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_front_rows8(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wq_c, wq_s, wk, wv): (
+        &Dense8<Hidden, Wide>,
+        &Dense8Scales<Hidden, Wide>,
+        &Dense<Hidden, Narrow>,
+        &Dense<Hidden, Narrow>,
+    ),
+    windex: &Dense<Hidden, IndexPadded>,
+    input: &StreamRows,
+    gates: &mut Rows<Gates>,
+    (q, k, v): (&mut Rows<Wide>, &mut Rows<Narrow>, &mut Rows<Narrow>),
+    index: &mut Rows<IndexPadded>,
+) {
+    attn_front_rows_body8(
+        device,
+        offsets,
+        mixer,
+        (wq_c, wq_s, wk, wv),
+        windex,
+        input,
+        gates,
+        (q, k, v),
+        index,
+        None,
+    );
+}
+
+/// [`attn_front_rows8`] that also saves the exact attention-input rows for `QWEN4_INDEX_CHECK`.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_front_rows_checked8(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wq_c, wq_s, wk, wv): (
+        &Dense8<Hidden, Wide>,
+        &Dense8Scales<Hidden, Wide>,
+        &Dense<Hidden, Narrow>,
+        &Dense<Hidden, Narrow>,
+    ),
+    windex: &Dense<Hidden, IndexPadded>,
+    input: &StreamRows,
+    gates: &mut Rows<Gates>,
+    (q, k, v): (&mut Rows<Wide>, &mut Rows<Narrow>, &mut Rows<Narrow>),
+    index: &mut Rows<IndexPadded>,
+    index_input: &mut Rows<Hidden>,
+) {
+    attn_front_rows_body8(
+        device,
+        offsets,
+        mixer,
+        (wq_c, wq_s, wk, wv),
+        windex,
+        input,
+        gates,
+        (q, k, v),
+        index,
+        Some(index_input),
+    );
 }
 
 /// The original HBM-round-tripping front, retained for `QWEN4_FRONTS_CHECK`.
@@ -2516,7 +2793,7 @@ pub struct AttnParts<'a> {
         &'a Dense<Wide, Gates>,
     ),
     pub inputs: (
-        &'a Dense<Hidden, Wide>,
+        WideWeight<'a>,
         &'a Dense<Hidden, Narrow>,
         &'a Dense<Hidden, Narrow>,
     ),
@@ -2914,44 +3191,89 @@ pub async fn attn_half(
     let mut gates: Rows<Gates> = tensor(&scratch.gates)?;
     let (mut q, mut k, mut v): (Rows<Wide>, Rows<Narrow>, Rows<Narrow>) =
         (tensor(&q_b)?, tensor(&k_b)?, tensor(&v_b)?);
+    let (wq, wk, wv) = parts.inputs;
     let t = std::time::Instant::now();
-    let front_launch = if let Some(index_input) = index_input.as_mut() {
-        super::qwen4_arena::pending(
-            launch(
-                attn_front_rows_checked,
-                (
-                    &mut *device,
-                    offsets,
-                    parts.mixer,
-                    parts.inputs,
-                    parts.index,
-                    &*input,
-                    &mut gates,
-                    (&mut q, &mut k, &mut v),
-                    &mut index_projected,
-                    index_input,
-                ),
-            )
-            .submit(),
-        )
-    } else {
-        super::qwen4_arena::pending(
-            launch(
-                attn_front_rows,
-                (
-                    &mut *device,
-                    offsets,
-                    parts.mixer,
-                    parts.inputs,
-                    parts.index,
-                    &*input,
-                    &mut gates,
-                    (&mut q, &mut k, &mut v),
-                    &mut index_projected,
-                ),
-            )
-            .submit(),
-        )
+    let front_launch = match wq {
+        WideWeight::Bf16(wq) => {
+            if let Some(index_input) = index_input.as_mut() {
+                super::qwen4_arena::pending(
+                    launch(
+                        attn_front_rows_checked,
+                        (
+                            &mut *device,
+                            offsets,
+                            parts.mixer,
+                            (wq, wk, wv),
+                            parts.index,
+                            &*input,
+                            &mut gates,
+                            (&mut q, &mut k, &mut v),
+                            &mut index_projected,
+                            index_input,
+                        ),
+                    )
+                    .submit(),
+                )
+            } else {
+                super::qwen4_arena::pending(
+                    launch(
+                        attn_front_rows,
+                        (
+                            &mut *device,
+                            offsets,
+                            parts.mixer,
+                            (wq, wk, wv),
+                            parts.index,
+                            &*input,
+                            &mut gates,
+                            (&mut q, &mut k, &mut v),
+                            &mut index_projected,
+                        ),
+                    )
+                    .submit(),
+                )
+            }
+        }
+        WideWeight::Fp8(codes, scales) => {
+            if let Some(index_input) = index_input.as_mut() {
+                super::qwen4_arena::pending(
+                    launch(
+                        attn_front_rows_checked8,
+                        (
+                            &mut *device,
+                            offsets,
+                            parts.mixer,
+                            (codes, scales, wk, wv),
+                            parts.index,
+                            &*input,
+                            &mut gates,
+                            (&mut q, &mut k, &mut v),
+                            &mut index_projected,
+                            index_input,
+                        ),
+                    )
+                    .submit(),
+                )
+            } else {
+                super::qwen4_arena::pending(
+                    launch(
+                        attn_front_rows8,
+                        (
+                            &mut *device,
+                            offsets,
+                            parts.mixer,
+                            (codes, scales, wk, wv),
+                            parts.index,
+                            &*input,
+                            &mut gates,
+                            (&mut q, &mut k, &mut v),
+                            &mut index_projected,
+                        ),
+                    )
+                    .submit(),
+                )
+            }
+        }
     };
     if defer.is_some() {
         front_work.push(front_launch);
@@ -2959,28 +3281,37 @@ pub async fn attn_half(
         front_launch.await?;
     }
     if std::env::var_os("QWEN4_FRONTS_CHECK").is_some() {
-        let mut ref_gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
-        let mut ref_q: Rows<Wide> = HbmTensor::alloc(device).map_err(other)?;
-        let mut ref_k: Rows<Narrow> = HbmTensor::alloc(device).map_err(other)?;
-        let mut ref_v: Rows<Narrow> = HbmTensor::alloc(device).map_err(other)?;
-        launch(
-            attn_front_rows_ref,
-            (
-                &mut *device,
-                offsets,
-                parts.mixer,
-                parts.inputs,
-                &*input,
-                &mut ref_gates,
-                (&mut ref_q, &mut ref_k, &mut ref_v),
-            ),
-        )
-        .await
-        .map_err(other)?;
-        fronts_check(device, "attn_front_rows", "gates", &gates, ref_gates).await?;
-        fronts_check(device, "attn_front_rows", "q", &q, ref_q).await?;
-        fronts_check(device, "attn_front_rows", "k", &k, ref_k).await?;
-        fronts_check(device, "attn_front_rows", "v", &v, ref_v).await?;
+        match wq {
+            WideWeight::Fp8(_, _) => {
+                return Err(io::Error::other(
+                    "QWEN4_FRONTS_CHECK not supported with QWEN4_FP8_DENSE",
+                ));
+            }
+            WideWeight::Bf16(wq) => {
+                let mut ref_gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
+                let mut ref_q: Rows<Wide> = HbmTensor::alloc(device).map_err(other)?;
+                let mut ref_k: Rows<Narrow> = HbmTensor::alloc(device).map_err(other)?;
+                let mut ref_v: Rows<Narrow> = HbmTensor::alloc(device).map_err(other)?;
+                launch(
+                    attn_front_rows_ref,
+                    (
+                        &mut *device,
+                        offsets,
+                        parts.mixer,
+                        (wq, wk, wv),
+                        &*input,
+                        &mut ref_gates,
+                        (&mut ref_q, &mut ref_k, &mut ref_v),
+                    ),
+                )
+                .await
+                .map_err(other)?;
+                fronts_check(device, "attn_front_rows", "gates", &gates, ref_gates).await?;
+                fronts_check(device, "attn_front_rows", "q", &q, ref_q).await?;
+                fronts_check(device, "attn_front_rows", "k", &k, ref_k).await?;
+                fronts_check(device, "attn_front_rows", "v", &v, ref_v).await?;
+            }
+        }
     }
     let front = ms(t);
     let t = std::time::Instant::now();

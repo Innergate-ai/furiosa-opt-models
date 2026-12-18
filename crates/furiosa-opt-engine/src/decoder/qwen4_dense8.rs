@@ -6,12 +6,21 @@
 //! chunk contraction.
 
 use super::qwen4_gemv8;
+use super::qwen4_project::{Hidden, Wide};
 use furiosa_opt_std::prelude::*;
 
 type Chip = m![1];
 
 /// Block-FP8 weight codes for a dense `[O, I]` projection, row-major.
 pub type Dense8<I, O> = HbmTensor<f8e4m3, Chip, m![O, I]>;
+
+/// One shared set of FP8 codes for a layer's qkv/q projection, plus the two scale layouts
+/// needed by prefill and decode.
+pub struct Dense8Layer {
+    pub codes: Dense8<Hidden, Wide>,
+    pub prefill_scales: Dense8Scales<Hidden, Wide>,
+    pub decode_scales: qwen4_gemv8::WIDE8Scales,
+}
 /// FP32 scales for `Dense8`, one per output row and per 128-input block: `[O, I / 128]`.
 pub type Dense8Scales<I, O> = HbmTensor<f32, Chip, m![O, I / 128]>;
 
@@ -34,6 +43,26 @@ pub fn row_block_scales(block: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     out
 }
 
+/// Expand per-128-row-block scales `[rows / 128, cols / 128]` into `[rows / 16, cols / 128]`
+/// by repeating each block row's scales for its eight 16-row groups, as the decode GEMV
+/// path expects.
+pub fn decode_block_scales(block: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let nb = cols / 128;
+    assert!(rows % 128 == 0, "rows must be a multiple of 128");
+    assert!(cols % 128 == 0, "cols must be a multiple of 128");
+    assert_eq!(block.len(), rows / 128 * nb, "block scale count mismatch");
+    let mut out = vec![0.0f32; rows / 16 * nb];
+    for rb in 0..rows / 128 {
+        for cb in 0..nb {
+            let scale = block[rb * nb + cb];
+            for g in 0..8 {
+                out[(rb * 8 + g) * nb + cb] = scale;
+            }
+        }
+    }
+    out
+}
+
 /// Quantize a row-major BF16 `[rows, cols]` weight into block-FP8 codes and the
 /// per-output-row, per-128-input-block scales used by the prefill dequantizer.
 pub fn quantize_host(w_bf16_bytes: &[u8], rows: usize, cols: usize) -> (Vec<f8e4m3>, Vec<f32>) {
@@ -41,6 +70,20 @@ pub fn quantize_host(w_bf16_bytes: &[u8], rows: usize, cols: usize) -> (Vec<f8e4
     let (codes, block_scales) = qwen4_gemv8::quantize_host(w_bf16_bytes, cols, 128);
     let scales = row_block_scales(&block_scales, rows, cols);
     (codes, scales)
+}
+
+/// Quantize a row-major BF16 `[rows, cols]` weight into block-FP8 codes and both scale
+/// layouts needed by prefill and decode, sharing one codes buffer.
+pub fn quantize_host_dual(
+    w_bf16_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+) -> (Vec<f8e4m3>, Vec<f32>, Vec<f32>) {
+    assert_eq!(w_bf16_bytes.len(), rows * cols * 2, "weight byte size mismatch");
+    let (codes, block_scales) = qwen4_gemv8::quantize_host(w_bf16_bytes, cols, 128);
+    let prefill_scales = row_block_scales(&block_scales, rows, cols);
+    let decode_scales = decode_block_scales(&block_scales, rows, cols);
+    (codes, prefill_scales, decode_scales)
 }
 
 #[cfg(test)]
@@ -122,5 +165,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn decode_scales_match_gemv8_quantize() {
+        // The decode path must see exactly the bytes and scales it saw before QWEN4_FP8_DENSE
+        // shared one codes buffer with prefill: same codes as `qwen4_gemv8::quantize_host`,
+        // and decode scales equal to that function's own `r = 16` scale layout.
+        let rows = 256;
+        let cols = 256;
+        let mut w = vec![0u8; rows * cols * 2];
+        for r in 0..rows {
+            for c in 0..cols {
+                let v = ((r * 17 + c * 31) % 100) as f32 / 50.0 - 1.0;
+                let at = (r * cols + c) * 2;
+                let bytes = bf16_bytes(if (r + c) % 7 == 0 { v * 8.0 } else { v });
+                w[at] = bytes[0];
+                w[at + 1] = bytes[1];
+            }
+        }
+
+        let (codes, _, decode_scales) = quantize_host_dual(&w, rows, cols);
+        let (gemv_codes, gemv_scales) = qwen4_gemv8::quantize_host(&w, cols, 16);
+        assert_eq!(codes, gemv_codes, "codes must be byte-identical to the decode path's");
+        assert_eq!(decode_scales, gemv_scales, "decode scales must match quantize_host r=16");
+
+        // And the prefill scales expand the same block scales per row.
+        let (block_codes, block_scales) = qwen4_gemv8::quantize_host(&w, cols, 128);
+        assert_eq!(codes, block_codes, "codes must not depend on the scale grouping");
+        let (_, prefill_scales, _) = quantize_host_dual(&w, rows, cols);
+        assert_eq!(prefill_scales, row_block_scales(&block_scales, rows, cols));
     }
 }

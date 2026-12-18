@@ -12,6 +12,7 @@
 
 use super::qwen4_arena;
 use super::qwen4_attn;
+use super::qwen4_dense8::{self, Dense8Layer};
 use super::qwen4_fused;
 use super::qwen4_gdn::{self, GdnSequence, GdnWeights};
 use super::qwen4_gemv;
@@ -393,7 +394,7 @@ pub struct Qwen4 {
         (qwen4_gemv8::FROM_HALF8Codes, qwen4_gemv8::FROM_HALF8Scales),
     )>,
     /// Each layer's qkv (GDN) or q (attention) projection in block FP8, under QWEN4_FP8_DENSE.
-    dense8: HashMap<usize, (qwen4_gemv8::WIDE8Codes, qwen4_gemv8::WIDE8Scales)>,
+    dense8: HashMap<usize, Dense8Layer>,
     head8: Option<(
         qwen4_head8::HeadCodes,
         qwen4_head8::HeadScales,
@@ -826,6 +827,8 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
         let mut dense8 = HashMap::new();
         if std::env::var_os("QWEN4_FP8_DENSE").is_some() {
             // Quantized on the host, a thread a layer, then uploaded in order.
+            // The codes tensor is shared between prefill and decode; the two paths keep their
+            // own small scale tensors.
             let names: Vec<String> = (0..LAYERS)
                 .map(|layer| match is_attention(layer) {
                     true => format!("{P}.layers.{layer}.self_attn.q_proj.weight"),
@@ -836,19 +839,32 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
                 .iter()
                 .map(|n| hold(checkpoint, n))
                 .collect::<Result<Vec<_>, _>>()?;
-            let quantized: Vec<(Vec<f8e4m3>, Vec<f32>)> = std::thread::scope(|scope| {
+            let quantized: Vec<(Vec<f8e4m3>, Vec<f32>, Vec<f32>)> = std::thread::scope(|scope| {
                 let jobs: Vec<_> = held
                     .iter()
-                    .map(|h| scope.spawn(move || qwen4_gemv8::quantize_host(h.bytes(), 2048, 16)))
+                    .map(|h| {
+                        scope.spawn(move || {
+                            qwen4_dense8::quantize_host_dual(h.bytes(), 8192, 2048)
+                        })
+                    })
                     .collect();
                 jobs.into_iter()
                     .map(|j| j.join().expect("quantize"))
                     .collect()
             });
-            for (layer, (codes, scales)) in quantized.into_iter().enumerate() {
+            for (layer, (codes, prefill_scales, decode_scales)) in quantized.into_iter().enumerate()
+            {
                 let codes = block_on(put(device, codes)).map_err(fail)?;
-                let scales = block_on(put(device, scales)).map_err(fail)?;
-                dense8.insert(layer, (codes, scales));
+                let prefill_scales = block_on(put(device, prefill_scales)).map_err(fail)?;
+                let decode_scales = block_on(put(device, decode_scales)).map_err(fail)?;
+                dense8.insert(
+                    layer,
+                    Dense8Layer {
+                        codes,
+                        prefill_scales,
+                        decode_scales,
+                    },
+                );
             }
         }
         let fp8_head = std::env::var_os("QWEN4_FP8_HEAD").is_some();
@@ -1991,6 +2007,17 @@ impl Qwen4 {
         (chosen.iter().map(|(e, _)| *e).collect(), weights)
     }
 
+    /// The layer's qkv/q projection for prefill: the shared FP8 codes when QWEN4_FP8_DENSE
+    /// loaded them in place of the BF16 leaf, else the BF16 leaf itself.
+    fn wide_weight(&self, layer: usize, name: &str) -> io::Result<super::qwen4_prefill::WideWeight<'_>> {
+        match self.dense8.get(&layer) {
+            Some(d8) => Ok(super::qwen4_prefill::WideWeight::Fp8(&d8.codes, &d8.prefill_scales)),
+            None => Ok(super::qwen4_prefill::WideWeight::Bf16(
+                self.projections.wide(name)?,
+            )),
+        }
+    }
+
     /// Submits layer `layer`'s mixer half fused: the read and input projections, the GDN token or
     /// the attention, then the output projection and inject (`qwen4_fused`).
     async fn mixer_half(
@@ -2016,22 +2043,27 @@ impl Qwen4 {
         let mut gates: Row<Gates> = tensor(&s.hc.gates)?;
         if is_attention(layer) {
             let a = format!("{at}.self_attn");
-            let (wq, wk, wv) = (
-                p.wide(&format!("{a}.q_proj"))?,
+            let (wk, wv) = (
                 p.narrow(&format!("{a}.k_proj"))?,
                 p.narrow(&format!("{a}.v_proj"))?,
             );
             let mut q: Row<qwen4_project::Wide> = tensor(&s.q)?;
             let mut k: Row<qwen4_project::Narrow> = tensor(&s.k)?;
             let mut v: Row<qwen4_project::Narrow> = tensor(&s.v)?;
-            work.push(pending(if let Some((c8, s8)) = self.dense8.get(&layer) {
+            work.push(pending(if let Some(d8) = self.dense8.get(&layer) {
+                // SAFETY: `d8.codes` holds this layer's q projection in block-FP8, row-major
+                // [Wide, Hidden] — the same bytes in the same order `WIDE8Codes`
+                // (m![Wide, B16, G], Hidden == B16 * G) describes. Both are `HbmTensor<f8e4m3,
+                // ..>` over one buffer, so the reference aliases the same memory, and `d8`
+                // (in `self.dense8`) outlives the launch.
+                let c8: &qwen4_gemv8::WIDE8Codes = unsafe { std::mem::transmute(&d8.codes) };
                 launch(
                     qwen4_fused::attn_front8,
                     (
                         &mut *device,
                         (norm, offset),
                         (down, up, inject),
-                        ((c8, s8), wk, wv),
+                        ((c8, &d8.decode_scales), wk, wv),
                         &h,
                         (&mut x, &mut gates),
                         (&mut q, &mut k, &mut v),
@@ -2039,6 +2071,7 @@ impl Qwen4 {
                 )
                 .submit()
             } else {
+                let wq = p.wide(&format!("{a}.q_proj"))?;
                 fused_launch!(
                     attn_front,
                     attn_front_exact,
@@ -2069,22 +2102,27 @@ impl Qwen4 {
             )));
         } else {
             let l = format!("{at}.linear_attn");
-            let (wqkv, wz, wab) = (
-                p.wide(&format!("{l}.in_proj_qkv"))?,
+            let (wz, wab) = (
                 p.half(&format!("{l}.in_proj_z"))?,
                 p.experts_leaf(&format!("{l}.in_proj_ab"))?,
             );
             let mut qkv: Row<qwen4_project::Wide> = tensor(&s.qkv)?;
             let mut z: Row<Half> = tensor(&s.z)?;
             let mut ab: Row<qwen4_project::Experts> = tensor(&s.ab)?;
-            work.push(pending(if let Some((c8, s8)) = self.dense8.get(&layer) {
+            work.push(pending(if let Some(d8) = self.dense8.get(&layer) {
+                // SAFETY: `d8.codes` holds this layer's in_proj_qkv in block-FP8, row-major
+                // [Wide, Hidden] — the same bytes in the same order `WIDE8Codes`
+                // (m![Wide, B16, G], Hidden == B16 * G) describes. Both are `HbmTensor<f8e4m3,
+                // ..>` over one buffer, so the reference aliases the same memory, and `d8`
+                // (in `self.dense8`) outlives the launch.
+                let c8: &qwen4_gemv8::WIDE8Codes = unsafe { std::mem::transmute(&d8.codes) };
                 launch(
                     qwen4_fused::gdn_front8,
                     (
                         &mut *device,
                         (norm, offset),
                         (down, up, inject),
-                        ((c8, s8), wz, wab),
+                        ((c8, &d8.decode_scales), wz, wab),
                         &h,
                         (&mut x, &mut gates),
                         (&mut qkv, &mut z, &mut ab),
@@ -2092,6 +2130,7 @@ impl Qwen4 {
                 )
                 .submit()
             } else {
+                let wqkv = p.wide(&format!("{l}.in_proj_qkv"))?;
                 fused_launch!(
                     gdn_front,
                     gdn_front_exact,
@@ -2256,7 +2295,7 @@ impl Qwen4 {
                     offset,
                     mixer: (down, up, inject),
                     inputs: (
-                        p.wide(&format!("{a}.q_proj"))?,
+                        self.wide_weight(layer, &format!("{a}.q_proj"))?,
                         p.narrow(&format!("{a}.k_proj"))?,
                         p.narrow(&format!("{a}.v_proj"))?,
                     ),
@@ -2290,7 +2329,7 @@ impl Qwen4 {
                     offset,
                     mixer: (down, up, inject),
                     inputs: (
-                        p.wide(&format!("{l}.in_proj_qkv"))?,
+                        self.wide_weight(layer, &format!("{l}.in_proj_qkv"))?,
                         p.half(&format!("{l}.in_proj_z"))?,
                         p.experts_leaf(&format!("{l}.in_proj_ab"))?,
                     ),
@@ -2757,7 +2796,7 @@ impl Qwen4 {
                         offset,
                         mixer: (down, up, inject),
                         inputs: (
-                            p.wide(&format!("{a}.q_proj"))?,
+                            self.wide_weight(layer, &format!("{a}.q_proj"))?,
                             p.narrow(&format!("{a}.k_proj"))?,
                             p.narrow(&format!("{a}.v_proj"))?,
                         ),
@@ -2791,7 +2830,7 @@ impl Qwen4 {
                         offset,
                         mixer: (down, up, inject),
                         inputs: (
-                            p.wide(&format!("{l}.in_proj_qkv"))?,
+                            self.wide_weight(layer, &format!("{l}.in_proj_qkv"))?,
                             p.half(&format!("{l}.in_proj_z"))?,
                             p.experts_leaf(&format!("{l}.in_proj_ab"))?,
                         ),
@@ -2992,7 +3031,7 @@ impl Qwen4 {
                 offset,
                 mixer: (down, up, inject),
                 inputs: (
-                    p.wide(&format!("{a}.q_proj"))?,
+                    self.wide_weight(layer, &format!("{a}.q_proj"))?,
                     p.narrow(&format!("{a}.k_proj"))?,
                     p.narrow(&format!("{a}.v_proj"))?,
                 ),
@@ -3026,7 +3065,7 @@ impl Qwen4 {
             offset,
             mixer: (down, up, inject),
             inputs: (
-                p.wide(&format!("{l}.in_proj_qkv"))?,
+                self.wide_weight(layer, &format!("{l}.in_proj_qkv"))?,
                 p.half(&format!("{l}.in_proj_z"))?,
                 p.experts_leaf(&format!("{l}.in_proj_ab"))?,
             ),

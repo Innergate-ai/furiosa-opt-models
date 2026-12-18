@@ -250,6 +250,11 @@ impl Projections {
         let mut leaves = HashMap::new();
         let mut experts = Vec::new();
         let mut banks = Vec::with_capacity(LAYERS);
+        let skip_fp8_dense = |name: &str| -> bool {
+            std::env::var_os("QWEN4_FP8_DENSE").is_some()
+                && (name.ends_with(".self_attn.q_proj")
+                    || name.ends_with(".linear_attn.in_proj_qkv"))
+        };
         let mut put = |cx: &mut Context<'_>, name: String, kind: &str| -> Result<(), LoadError> {
             let leaf = load_dense(cx, checkpoint, &name, kind)?;
             leaves.insert(name, leaf);
@@ -258,7 +263,10 @@ impl Projections {
         for layer in 0..LAYERS {
             let at = format!("{PREFIX}.layers.{layer}");
             if layer % 4 == 3 {
-                put(&mut context, format!("{at}.self_attn.q_proj"), "wide")?;
+                let q_proj = format!("{at}.self_attn.q_proj");
+                if !skip_fp8_dense(&q_proj) {
+                    put(&mut context, q_proj, "wide")?;
+                }
                 put(&mut context, format!("{at}.self_attn.k_proj"), "narrow")?;
                 put(&mut context, format!("{at}.self_attn.v_proj"), "narrow")?;
                 put(
@@ -267,11 +275,14 @@ impl Projections {
                     "hidden_half",
                 )?;
             } else {
-                put(
-                    &mut context,
-                    format!("{at}.linear_attn.in_proj_qkv"),
-                    "wide",
-                )?;
+                let in_proj_qkv = format!("{at}.linear_attn.in_proj_qkv");
+                if !skip_fp8_dense(&in_proj_qkv) {
+                    put(
+                        &mut context,
+                        in_proj_qkv,
+                        "wide",
+                    )?;
+                }
                 put(&mut context, format!("{at}.linear_attn.in_proj_z"), "half")?;
                 put(
                     &mut context,
