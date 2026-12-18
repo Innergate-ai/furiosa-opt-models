@@ -3220,14 +3220,17 @@ pub async fn attn_half(
         let has_next = pipeline
             .as_ref()
             .is_some_and(|pipeline| pipeline.pending.is_some());
-        let mut overlap = pipeline.as_deref_mut().zip(next_qsa).map(|(pipeline, qsa)| {
-            SelectionOverlap {
+        // Only when this chunk queued the next chunk's selection (not for a step's last chunk).
+        let mut overlap = pipeline
+            .as_deref_mut()
+            .zip(next_qsa)
+            .filter(|_| has_next)
+            .map(|(pipeline, qsa)| SelectionOverlap {
                 pool,
                 slot,
                 qsa,
                 pipeline,
-            }
-        });
+            });
         if run_union {
             let plan = union.as_mut().unwrap();
             let (window_keys, window_values) = &consts.window;
