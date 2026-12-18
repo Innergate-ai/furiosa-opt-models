@@ -900,6 +900,28 @@ impl KvDecodeAttention {
         })?;
         Ok(bytes(py, &out))
     }
+
+    /// Attends the same rows through 512-block union windows. `offsets` is `[W, 512]` I32 block
+    /// byte offsets, sink-padded in the last window; `union` is the number of valid offsets.
+    fn run_union<'py>(
+        &self,
+        py: Python<'py>,
+        layer: usize,
+        q: &Bound<'_, PyBytes>,
+        entries: Vec<i32>,
+        bias: &Bound<'_, PyBytes>,
+        offsets: Vec<i32>,
+        union: usize,
+    ) -> Result<Bound<'py, PyBytes>, Error> {
+        let (q, bias) = (floats(q.as_bytes())?, floats(bias.as_bytes())?);
+        let out = py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { device, runtime } = &mut *shared;
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.block_on(inner.run_union(device, layer, q, entries, bias, offsets, union))
+        })?;
+        Ok(bytes(py, &out))
+    }
 }
 
 /// Host-transfer and launch micro-benchmarks: (name, mean microseconds) over `n` runs (innergate).

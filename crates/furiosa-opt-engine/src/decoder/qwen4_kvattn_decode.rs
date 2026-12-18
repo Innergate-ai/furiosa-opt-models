@@ -6,7 +6,7 @@
 //! fourth block defines every key and value, so hidden positions cannot introduce NaNs. Keys and
 //! values convert exactly from E4M3 to BF16 and reduce over 256 slices.
 
-use super::qwen4_attn::{AttendedRows, D, G, Kv, Ps, Query};
+use super::qwen4_attn::{AttendedRows, Cache, D, G, Kv, Ps, Query};
 use super::qwen4_kvpool::{ATTN_LAYERS, ENTRIES, MAX_PAGES, PAGE_BYTES};
 use furiosa_opt_models::Op;
 use furiosa_opt_models::ops::pointwise::cast::Convert;
@@ -535,6 +535,65 @@ impl KvDecodeAttention {
         )
         .await
         .map_err(io::Error::other)?;
+        Ok(out
+            .to_host::<m![R128, Kv, G, D]>(&mut device.pdma)
+            .await
+            .map_err(io::Error::other)?
+            .into_vec())
+    }
+
+    /// Runs the same 128 rows through union windows of 512 block offsets, for differential checks.
+    pub async fn run_union(
+        &self,
+        device: &mut Device,
+        layer: usize,
+        queries: Vec<f32>,
+        entries: Vec<i32>,
+        biases: Vec<f32>,
+        offsets: Vec<i32>,
+        union: usize,
+    ) -> io::Result<Vec<bf16>> {
+        if queries.len() != R128::SIZE * Kv::SIZE * G::SIZE * D::SIZE || union.div_ceil(512) > 24 {
+            return Err(invalid("union queries or window count out of range"));
+        }
+        let key_pool = self
+            .keys
+            .get(layer)
+            .ok_or_else(|| invalid("layer out of range"))?;
+        let value_pool = self
+            .values
+            .get(layer)
+            .ok_or_else(|| invalid("layer out of range"))?;
+        let plan =
+            super::qwen4_union_attn::UnionPlan::from_tables(&entries, &biases, offsets, union)?;
+        let queries: super::qwen4_chunk_attn::Queries = upload(device, queries).await?;
+        let mut eye = vec![bf16::from_f32(0.0); 256 * 256];
+        for i in 0..256 {
+            eye[i * 257] = bf16::from_f32(1.0);
+        }
+        let identity: super::qwen4_chunk_attn::Identity = upload(device, eye).await?;
+        let zeros: super::qwen4_chunk_attn::Zeros = upload(device, vec![0.0; 2048]).await?;
+        let zeros_d: super::qwen4_chunk_attn::ZerosD = upload(device, vec![0.0; 256]).await?;
+        let mut keys: Cache = HbmTensor::alloc(device).map_err(io::Error::other)?;
+        let mut values: Cache = HbmTensor::alloc(device).map_err(io::Error::other)?;
+        let mut scratch = super::qwen4_union_attn::UnionScratch::new(device)?;
+        let mut out: super::qwen4_chunk_attn::ChunkAttended =
+            HbmTensor::alloc(device).map_err(io::Error::other)?;
+        super::qwen4_union_attn::attend(
+            device,
+            &plan,
+            key_pool,
+            value_pool,
+            &queries,
+            &identity,
+            &zeros,
+            &zeros_d,
+            &mut keys,
+            &mut values,
+            &mut scratch,
+            &mut out,
+        )
+        .await?;
         Ok(out
             .to_host::<m![R128, Kv, G, D]>(&mut device.pdma)
             .await

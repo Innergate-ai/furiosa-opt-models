@@ -353,6 +353,11 @@ impl KvPool {
             .ok_or_else(|| invalid("layer out of range"))
     }
 
+    /// The key/value pool's zeroed sink byte offset, shared by every layer.
+    pub fn sink_offset(&self) -> i32 {
+        self.sink_offset
+    }
+
     /// The block-key pool's sink byte offset, shared by every layer.
     pub fn block_key_sink_offset(&self) -> i32 {
         self.block_key_sink_offset

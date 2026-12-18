@@ -381,6 +381,7 @@ impl UnionPlan {
         picked: &[[usize; super::qwen4_kvpool::PICKED]],
         table: &PageTable,
         sink_offset: i32,
+        max_windows: usize,
     ) -> Self {
         let first = start / QSA_BLOCK;
         let mut union: BTreeSet<usize> = (first..first + 32).collect();
@@ -410,6 +411,13 @@ impl UnionPlan {
                 }
             })
             .collect();
+        if windows.len() > max_windows {
+            return Self {
+                union: union_size,
+                bytes: 0,
+                windows,
+            };
+        }
         std::thread::scope(|scope| {
             for window in &mut windows {
                 scope.spawn(move || {

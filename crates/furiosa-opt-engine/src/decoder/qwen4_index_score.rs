@@ -1030,6 +1030,12 @@ impl ScoreScratch {
         Ok((Selected { picked, scores }, timing))
     }
 
+    /// The chunk rows' picked logical blocks, consumed by union-window planning without changing
+    /// the selection algorithm or its table/bias interface.
+    pub async fn picked128(&self) -> Vec<[usize; super::qwen4_kvpool::PICKED]> {
+        self.host.lock().await.picked.clone()
+    }
+
     /// The complete chunk's stacked selected tables.
     pub fn tables(
         &self,

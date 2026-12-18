@@ -1970,6 +1970,7 @@ pub struct AttnScratch {
     split_q: HbmBuffer,
     split_raw: HbmBuffer,
     index_controls: Vec<(HbmBuffer, HbmBuffer, HbmBuffer)>,
+    union: tokio::sync::Mutex<super::qwen4_union_attn::UnionScratch>,
 }
 
 impl AttnScratch {
@@ -1996,6 +1997,7 @@ impl AttnScratch {
             split_q: buffer(device, super::qwen4_indexer::SplitQueryRows::size())?,
             split_raw: buffer(device, super::qwen4_indexer::SplitRawRows::size())?,
             index_controls,
+            union: tokio::sync::Mutex::new(super::qwen4_union_attn::UnionScratch::new(device)?),
         })
     }
 }
@@ -2814,7 +2816,6 @@ pub async fn attn_half(
             .select128(device, pool, slot, start, std::mem::take(&mut work), check)
             .await?;
         timing.scores += score_submit;
-        sparse = Some((sparse_start, timing, index_prep));
         if selected.scores.is_some() {
             let at = 127 * 4 * 128 * 4;
             let query = index_state
@@ -2830,6 +2831,33 @@ pub async fn attn_half(
                 &selected,
             );
         }
+        let union =
+            if std::env::var_os("QWEN4_UNION_ATTN").as_deref() == Some(std::ffi::OsStr::new("0")) {
+                None
+            } else {
+                let max = std::env::var("QWEN4_UNION_WINDOWS_MAX")
+                    .ok()
+                    .map(|value| {
+                        value.parse::<usize>().map_err(|error| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("QWEN4_UNION_WINDOWS_MAX: {error}"),
+                            )
+                        })
+                    })
+                    .transpose()?
+                    .unwrap_or(24);
+                let picked = qsa.picked128().await;
+                let table = pool.table(slot)?;
+                Some(super::qwen4_union_attn::UnionPlan::new(
+                    start,
+                    &picked,
+                    table,
+                    pool.sink_offset(),
+                    max,
+                ))
+            };
+        sparse = Some((sparse_start, timing, index_prep, union));
     }
     let queries_b = scratch.queries.alias(..).map_err(other)?;
     let batched = std::env::var_os("QWEN4_PROLOGUE_PER_ROW").is_none();
@@ -2958,20 +2986,95 @@ pub async fn attn_half(
         let queries: kd::Queries<kd::R128> = tensor(&queries_b)?;
         let mut attended: kd::AttendedMany<kd::R128> = tensor(&att_b)?;
         let attention_start = std::time::Instant::now();
-        launch(
-            kd::attend_rows128,
-            (
-                &mut *device,
+        let union_plan = sparse
+            .as_ref()
+            .and_then(|(_, _, _, plan)| plan.as_ref())
+            .filter(|plan| plan.bytes != 0);
+        let mut union_timing = super::qwen4_union_attn::UnionTiming::default();
+        if let Some(plan) = union_plan {
+            let (window_keys, window_values) = &consts.window;
+            let mut keys: super::qwen4_attn::Cache = tensor(window_keys)?;
+            let mut values: super::qwen4_attn::Cache = tensor(window_values)?;
+            let mut union_scratch = scratch.union.lock().await;
+            let union_queries: super::qwen4_chunk_attn::Queries = tensor(&queries_b)?;
+            let mut union_attended: super::qwen4_chunk_attn::ChunkAttended = tensor(&att_b)?;
+            union_timing = super::qwen4_union_attn::attend(
+                device,
+                plan,
                 pool.key_pool(index)?,
                 pool.value_pool(index)?,
-                &tables,
-                &queries,
-                &biases,
-                &mut attended,
-            ),
-        )
-        .await
-        .map_err(other)?;
+                &union_queries,
+                &consts.identity,
+                &consts.zeros,
+                &consts.zeros_d,
+                &mut keys,
+                &mut values,
+                &mut union_scratch,
+                &mut union_attended,
+            )
+            .await?;
+            drop(union_scratch);
+            if std::env::var_os("QWEN4_UNION_CHECK").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                let got: Vec<bf16> = fetch::<m![Chunk, AttnKv, AttnG, AttnD]>(device, unsafe {
+                    attended.view().alias()
+                })
+                .await?;
+                launch(
+                    kd::attend_rows128,
+                    (
+                        &mut *device,
+                        pool.key_pool(index)?,
+                        pool.value_pool(index)?,
+                        &tables,
+                        &queries,
+                        &biases,
+                        &mut attended,
+                    ),
+                )
+                .await
+                .map_err(other)?;
+                let want: Vec<bf16> = fetch::<m![Chunk, AttnKv, AttnG, AttnD]>(device, unsafe {
+                    attended.view().alias()
+                })
+                .await?;
+                let mut worst = 0.0f32;
+                let mut non_finite = 0;
+                for (got, want) in got.chunks_exact(4096).zip(want.chunks_exact(4096)) {
+                    let scale = want
+                        .iter()
+                        .fold(0.0f32, |scale, x| scale.max(x.to_f32().abs()))
+                        .max(1e-6);
+                    for (got, want) in got.iter().zip(want) {
+                        let (got, want) = (got.to_f32(), want.to_f32());
+                        if !got.is_finite() {
+                            non_finite += 1;
+                        } else {
+                            worst = worst.max((got - want).abs() / scale);
+                        }
+                    }
+                }
+                eprintln!(
+                    "qwen4 union check: start {start} layer {index} union {} W {} max row rel {worst:.6e} non-finite {non_finite}",
+                    plan.union,
+                    plan.windows(),
+                );
+            }
+        } else {
+            launch(
+                kd::attend_rows128,
+                (
+                    &mut *device,
+                    pool.key_pool(index)?,
+                    pool.value_pool(index)?,
+                    &tables,
+                    &queries,
+                    &biases,
+                    &mut attended,
+                ),
+            )
+            .await
+            .map_err(other)?;
+        }
         let attention = ms(attention_start);
         let gate_start = std::time::Instant::now();
         if std::env::var_os("QWEN4_GATE_PER_ROW").is_some() {
@@ -3003,7 +3106,7 @@ pub async fn attn_half(
             pending.await?;
         }
         let gate = ms(gate_start);
-        if let Some((sparse_start, timing, index_prep)) = sparse.take() {
+        if let Some((sparse_start, timing, index_prep, union)) = sparse.take() {
             let total = ms(sparse_start);
             let accounted = index_prep
                 + timing.scores
@@ -3013,12 +3116,22 @@ pub async fn attn_half(
                 + prologue
                 + attention
                 + gate;
+            let (union_size, windows, union_bytes) = union
+                .as_ref()
+                .map_or((0, 0, 0), |plan| (plan.union, plan.windows(), plan.bytes));
+            let union_upload = union_timing.upload;
+            let union_gather = union_timing.gather;
+            let union_attention = union_timing.attention;
+            let union_merge = union_timing.merge;
             super::qwen4_profile::note(
                 "prefill.sparse",
                 format!(
                     "start {start} layer {index} index prep {index_prep:.1} score launches {:.1} \
                      score download {:.1} host selection {:.1} table/bias upload {:.1} \
                      prologue/commit {prologue:.1} attention {attention:.1} gate {gate:.1} \
+                     union {union_size} W {windows} union upload {union_upload:.1} \
+                     gather {union_gather:.1} window attention {union_attention:.1} \
+                     merge {union_merge:.1} union bias/offset {union_bytes} B \
                      other {:.1} total {total:.1} ms",
                     timing.scores,
                     timing.download,
