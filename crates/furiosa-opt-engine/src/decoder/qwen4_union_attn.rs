@@ -14,6 +14,7 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
 use std::collections::{BTreeSet, HashMap};
 use std::io;
+use std::time::Instant;
 
 axes![UnionBlocks = 512, UnionPages = 256, E2 = 2, B4 = 4];
 
@@ -587,6 +588,113 @@ fn two<T>(values: &mut [T; 2], old: usize, _new: usize) -> (&T, &mut T) {
     }
 }
 
+fn elapsed(at: Instant) -> f64 {
+    at.elapsed().as_secs_f64() * 1e3
+}
+
+async fn await_pending(
+    pending: super::qwen4_arena::Pending,
+    start: Instant,
+    acc: &mut f64,
+) -> io::Result<()> {
+    pending.await?;
+    *acc += elapsed(start);
+    Ok(())
+}
+
+async fn upload_window(
+    device: &mut Device,
+    window: &mut WindowPlan,
+    offsets: &mut BlockOffsets,
+    bias: &mut WindowBias,
+) -> io::Result<f64> {
+    let start = Instant::now();
+    HostTensor::<i32, m![UnionPages, E2]>::from_vec(std::mem::take(&mut window.offsets))
+        .to_hbm::<Chip, m![UnionPages, E2]>(&mut device.pdma)
+        .output(offsets)
+        .await
+        .map_err(io::Error::other)?;
+    HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(std::mem::take(&mut window.bias))
+        .to_hbm::<Chip, m![Chunk, Hidden]>(&mut device.pdma)
+        .output(bias)
+        .await
+        .map_err(io::Error::other)?;
+    Ok(elapsed(start))
+}
+
+fn submit_gather(
+    device: &mut Device,
+    key_pool: &HbmBuffer,
+    value_pool: &HbmBuffer,
+    offsets: &BlockOffsets,
+    keys: &mut Cache,
+    values: &mut Cache,
+) -> super::qwen4_arena::Pending {
+    super::qwen4_arena::pending(
+        launch(
+            gather_blocks,
+            (device, key_pool, value_pool, offsets, keys, values),
+        )
+        .submit(),
+    )
+}
+
+fn submit_attention(
+    device: &mut Device,
+    keys: &mut Cache,
+    values: &mut Cache,
+    queries: &Queries,
+    bias: &WindowBias,
+    identity: &Identity,
+    zeros: &Zeros,
+    zeros_d: &ZerosD,
+    accum: &mut WindowAccum,
+    peak: &mut WindowStats,
+    mass: &mut WindowStats,
+) -> super::qwen4_arena::Pending {
+    super::qwen4_arena::pending(
+        launch(
+            super::qwen4_chunk_attn::attn_window,
+            (
+                device, keys, values, queries, bias, identity, zeros, zeros_d, accum, peak, mass,
+            ),
+        )
+        .submit(),
+    )
+}
+
+fn submit_merge(
+    device: &mut Device,
+    old_accum: &WindowAccum,
+    old_peak: &WindowStats,
+    old_mass: &WindowStats,
+    new_accum: &WindowAccum,
+    new_peak: &WindowStats,
+    new_mass: &WindowStats,
+    out_accum: &mut WindowAccum,
+    out_peak: &mut WindowStats,
+    out_mass: &mut WindowStats,
+) -> super::qwen4_arena::Pending {
+    super::qwen4_arena::pending(
+        launch(
+            merge_windows,
+            (
+                device,
+                old_accum,
+                old_peak,
+                old_mass,
+                new_accum,
+                new_peak,
+                new_mass,
+                out_accum,
+                out_peak,
+                out_mass,
+            ),
+        )
+        .submit(),
+    )
+}
+
 /// Runs every window and returns its merged BF16 output in the row path's layout.
 #[allow(clippy::too_many_arguments)]
 pub async fn attend(
@@ -603,101 +711,73 @@ pub async fn attend(
     scratch: &mut UnionScratch,
     out: &mut ChunkAttended,
 ) -> io::Result<UnionTiming> {
-    let elapsed = |at: std::time::Instant| at.elapsed().as_secs_f64() * 1e3;
     let mut timing = UnionTiming::default();
     let windows = &mut plan.windows;
     assert!(!windows.is_empty(), "union attention requires at least one window");
 
-    // Upload window 0 into slot 0 before any device work starts.
-    let stage = std::time::Instant::now();
-    HostTensor::<i32, m![UnionPages, E2]>::from_vec(std::mem::take(&mut windows[0].offsets))
-        .to_hbm::<Chip, m![UnionPages, E2]>(&mut device.pdma)
-        .output(&mut scratch.offsets[0])
-        .await
-        .map_err(io::Error::other)?;
-    HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(std::mem::take(&mut windows[0].bias))
-        .to_hbm::<Chip, m![Chunk, Hidden]>(&mut device.pdma)
-        .output(&mut scratch.bias[0])
-        .await
-        .map_err(io::Error::other)?;
-    timing.upload += elapsed(stage);
+    // When set to "1", time each stage serially instead of overlapping uploads with device work.
+    let await_each = std::env::var("QWEN4_UNION_AWAIT_EACH")
+        .map(|v| v == "1")
+        .unwrap_or(false);
 
-    // Timing note: gather/attention/merge are submitted back-to-back on one device queue,
-    // so their measured intervals overlap. Each value is the submit-to-completion latency
-    // observed when its pending future is awaited; later stages naturally include earlier
-    // execution because the queue drains in order. Uploads are measured separately as the
-    // wall time of the host-to-device copies, now overlapped with the previous window's
-    // device work.
-    for w in 0..windows.len() {
-        let slot = w % 2;
-        let mut pending: Vec<super::qwen4_arena::Pending> = Vec::with_capacity(3);
+    if await_each {
+        for w in 0..windows.len() {
+            let slot = w % 2;
 
-        // Submit gather for window w into the dense cache.
-        let gather_start = std::time::Instant::now();
-        let gather = launch(
-            gather_blocks,
-            (
-                &mut *device,
+            timing.upload += upload_window(
+                device,
+                &mut windows[w],
+                &mut scratch.offsets[slot],
+                &mut scratch.bias[slot],
+            )
+            .await?;
+
+            let (attn_accum, attn_peak, attn_mass) = if w == 0 {
+                (&mut scratch.accum[0], &mut scratch.peak[0], &mut scratch.mass[0])
+            } else {
+                (
+                    &mut scratch.partial_accum,
+                    &mut scratch.partial_peak,
+                    &mut scratch.partial_mass,
+                )
+            };
+
+            let start = Instant::now();
+            let pending = submit_gather(
+                device,
                 key_pool,
                 value_pool,
                 &scratch.offsets[slot],
                 keys,
                 values,
-            ),
-        );
-        pending.push(super::qwen4_arena::pending(gather.submit()));
+            );
+            await_pending(pending, start, &mut timing.gather).await?;
 
-        // Submit attention for window w.
-        let attention_start = std::time::Instant::now();
-        let attention = if w == 0 {
-            launch(
-                super::qwen4_chunk_attn::attn_window,
-                (
-                    &mut *device,
-                    keys,
-                    values,
-                    queries,
-                    &scratch.bias[slot],
-                    identity,
-                    zeros,
-                    zeros_d,
-                    &mut scratch.accum[0],
-                    &mut scratch.peak[0],
-                    &mut scratch.mass[0],
-                ),
-            )
-        } else {
-            launch(
-                super::qwen4_chunk_attn::attn_window,
-                (
-                    &mut *device,
-                    keys,
-                    values,
-                    queries,
-                    &scratch.bias[slot],
-                    identity,
-                    zeros,
-                    zeros_d,
-                    &mut scratch.partial_accum,
-                    &mut scratch.partial_peak,
-                    &mut scratch.partial_mass,
-                ),
-            )
-        };
-        pending.push(super::qwen4_arena::pending(attention.submit()));
+            let start = Instant::now();
+            let pending = submit_attention(
+                device,
+                keys,
+                values,
+                queries,
+                &scratch.bias[slot],
+                identity,
+                zeros,
+                zeros_d,
+                attn_accum,
+                attn_peak,
+                attn_mass,
+            );
+            await_pending(pending, start, &mut timing.attention).await?;
 
-        // Submit the running-state merge for window w if there is a previous window.
-        let merge_start = if w > 0 {
-            let old = (w - 1) % 2;
-            let new = slot;
-            let (old_accum, out_accum) = two(&mut scratch.accum, old, new);
-            let (old_peak, out_peak) = two(&mut scratch.peak, old, new);
-            let (old_mass, out_mass) = two(&mut scratch.mass, old, new);
-            let start = std::time::Instant::now();
-            let merge = launch(
-                merge_windows,
-                (
-                    &mut *device,
+            if w > 0 {
+                let old = (w - 1) % 2;
+                let new = slot;
+                let (old_accum, out_accum) = two(&mut scratch.accum, old, new);
+                let (old_peak, out_peak) = two(&mut scratch.peak, old, new);
+                let (old_mass, out_mass) = two(&mut scratch.mass, old, new);
+                let start = Instant::now();
+                let pending = submit_merge(
+                    device,
                     old_accum,
                     old_peak,
                     old_mass,
@@ -707,43 +787,116 @@ pub async fn attend(
                     out_accum,
                     out_peak,
                     out_mass,
-                ),
-            );
-            pending.push(super::qwen4_arena::pending(merge.submit()));
-            Some(start)
-        } else {
-            None
-        };
-
-        // Start uploading window w+1 into the other slot while window w computes.
-        if w + 1 < windows.len() {
-            let next_slot = (w + 1) % 2;
-            let stage = std::time::Instant::now();
-            HostTensor::<i32, m![UnionPages, E2]>::from_vec(std::mem::take(&mut windows[w + 1].offsets))
-                .to_hbm::<Chip, m![UnionPages, E2]>(&mut device.pdma)
-                .output(&mut scratch.offsets[next_slot])
-                .await
-                .map_err(io::Error::other)?;
-            HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(std::mem::take(&mut windows[w + 1].bias))
-                .to_hbm::<Chip, m![Chunk, Hidden]>(&mut device.pdma)
-                .output(&mut scratch.bias[next_slot])
-                .await
-                .map_err(io::Error::other)?;
-            timing.upload += elapsed(stage);
+                );
+                await_pending(pending, start, &mut timing.merge).await?;
+            }
         }
+    } else {
+        // Upload window 0 into slot 0 before any device work starts.
+        timing.upload += upload_window(
+            device,
+            &mut windows[0],
+            &mut scratch.offsets[0],
+            &mut scratch.bias[0],
+        )
+        .await?;
 
-        // Wait for window w's device work in queue order and record submit-to-complete times.
-        let mut pending = pending.into_iter();
-        pending.next().unwrap().await.map_err(io::Error::other)?;
-        timing.gather += elapsed(gather_start);
-        pending.next().unwrap().await.map_err(io::Error::other)?;
-        timing.attention += elapsed(attention_start);
-        if let Some(start) = merge_start {
+        // Timing note: gather/attention/merge are submitted back-to-back on one device queue,
+        // so their measured intervals overlap. Each value is the submit-to-completion latency
+        // observed when its pending future is awaited; later stages naturally include earlier
+        // execution because the queue drains in order. Uploads are measured separately as the
+        // wall time of the host-to-device copies, now overlapped with the previous window's
+        // device work.
+        for w in 0..windows.len() {
+            let slot = w % 2;
+            let mut pending: Vec<super::qwen4_arena::Pending> = Vec::with_capacity(3);
+
+            // Submit gather for window w into the dense cache.
+            let gather_start = Instant::now();
+            pending.push(submit_gather(
+                device,
+                key_pool,
+                value_pool,
+                &scratch.offsets[slot],
+                keys,
+                values,
+            ));
+
+            // Submit attention for window w.
+            let attention_start = Instant::now();
+            let (attn_accum, attn_peak, attn_mass) = if w == 0 {
+                (&mut scratch.accum[0], &mut scratch.peak[0], &mut scratch.mass[0])
+            } else {
+                (
+                    &mut scratch.partial_accum,
+                    &mut scratch.partial_peak,
+                    &mut scratch.partial_mass,
+                )
+            };
+            pending.push(submit_attention(
+                device,
+                keys,
+                values,
+                queries,
+                &scratch.bias[slot],
+                identity,
+                zeros,
+                zeros_d,
+                attn_accum,
+                attn_peak,
+                attn_mass,
+            ));
+
+            // Submit the running-state merge for window w if there is a previous window.
+            let merge_start = if w > 0 {
+                let old = (w - 1) % 2;
+                let new = slot;
+                let (old_accum, out_accum) = two(&mut scratch.accum, old, new);
+                let (old_peak, out_peak) = two(&mut scratch.peak, old, new);
+                let (old_mass, out_mass) = two(&mut scratch.mass, old, new);
+                let start = Instant::now();
+                pending.push(submit_merge(
+                    device,
+                    old_accum,
+                    old_peak,
+                    old_mass,
+                    &scratch.partial_accum,
+                    &scratch.partial_peak,
+                    &scratch.partial_mass,
+                    out_accum,
+                    out_peak,
+                    out_mass,
+                ));
+                Some(start)
+            } else {
+                None
+            };
+
+            // Start uploading window w+1 into the other slot while window w computes.
+            if w + 1 < windows.len() {
+                let next_slot = (w + 1) % 2;
+                timing.upload += upload_window(
+                    device,
+                    &mut windows[w + 1],
+                    &mut scratch.offsets[next_slot],
+                    &mut scratch.bias[next_slot],
+                )
+                .await?;
+            }
+
+            // Wait for window w's device work in queue order and record submit-to-complete times.
+            let mut pending = pending.into_iter();
             pending.next().unwrap().await.map_err(io::Error::other)?;
-            timing.merge += elapsed(start);
+            timing.gather += elapsed(gather_start);
+            pending.next().unwrap().await.map_err(io::Error::other)?;
+            timing.attention += elapsed(attention_start);
+            if let Some(start) = merge_start {
+                pending.next().unwrap().await.map_err(io::Error::other)?;
+                timing.merge += elapsed(start);
+            }
         }
     }
-    let stage = std::time::Instant::now();
+    let stage = Instant::now();
     let state = (windows.len() - 1) % 2;
     launch(
         normalize_windows,
