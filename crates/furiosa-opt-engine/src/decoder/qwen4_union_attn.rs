@@ -12,8 +12,9 @@ use furiosa_opt_models::Op;
 use furiosa_opt_models::ops::pointwise::cast::Convert;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::io;
+use std::time::Instant;
 
 axes![UnionBlocks = 512, UnionPages = 256, E2 = 2, B4 = 4];
 
@@ -374,6 +375,31 @@ pub struct UnionPlan {
     windows: Vec<WindowPlan>,
 }
 
+fn union_blocks(start: usize, picked: &[[usize; super::qwen4_kvpool::PICKED]]) -> Vec<usize> {
+    const ROWS: usize = 128;
+    let first = start / QSA_BLOCK;
+    let mut max_dense_complete = 0usize;
+    for row in 0..ROWS {
+        let complete = (start + row + 1) / QSA_BLOCK;
+        if complete <= super::qwen4_kvpool::PICKED {
+            max_dense_complete = max_dense_complete.max(complete);
+        }
+    }
+    let mut union =
+        Vec::with_capacity(32 + ROWS * super::qwen4_kvpool::PICKED + max_dense_complete);
+    union.extend(first..first + 32);
+    union.extend(0..max_dense_complete);
+    for row in 0..ROWS {
+        let complete = (start + row + 1) / QSA_BLOCK;
+        if complete > super::qwen4_kvpool::PICKED {
+            union.extend(picked[row].iter().copied());
+        }
+    }
+    union.sort_unstable();
+    union.dedup();
+    union
+}
+
 impl UnionPlan {
     /// Builds the sorted picked-block union plus the chunk's own 32 blocks and all per-row masks.
     pub fn new(
@@ -383,17 +409,7 @@ impl UnionPlan {
         sink_offset: i32,
         max_windows: usize,
     ) -> Self {
-        let first = start / QSA_BLOCK;
-        let mut union: BTreeSet<usize> = (first..first + 32).collect();
-        for row in 0..128 {
-            let complete = (start + row + 1) / QSA_BLOCK;
-            if complete > super::qwen4_kvpool::PICKED {
-                union.extend(picked[row].iter().copied());
-            } else {
-                union.extend(0..complete);
-            }
-        }
-        let union: Vec<usize> = union.into_iter().collect();
+        let union = union_blocks(start, picked);
         let union_size = union.len();
         let mut windows: Vec<WindowPlan> = union
             .chunks(UnionBlocks::SIZE)
@@ -418,38 +434,50 @@ impl UnionPlan {
                 windows,
             };
         }
+        const ROWS: usize = 128;
+        const ROW_GROUP_SIZE: usize = 32;
+        for window in &mut windows {
+            window.bias = vec![bf16::from_f32(-1e30); ROWS * 2048];
+        }
         std::thread::scope(|scope| {
             for window in &mut windows {
-                scope.spawn(move || {
-                    window.bias = vec![bf16::from_f32(-1e30); 128 * 2048];
-                    for row in 0..128 {
-                        let position = start + row;
-                        let complete = (position + 1) / QSA_BLOCK;
-                        let tail = position / QSA_BLOCK;
-                        let incomplete = (position + 1) % QSA_BLOCK != 0;
-                        let mut picked_i = 0;
-                        for at in 0..window.valid {
-                            let block = window.blocks[at];
-                            let selected = if complete > super::qwen4_kvpool::PICKED {
-                                let row_picked = &picked[row];
-                                while picked_i < row_picked.len() && row_picked[picked_i] < block {
-                                    picked_i += 1;
+                let blocks = &window.blocks;
+                let valid = window.valid;
+                for (group, bias_chunk) in window.bias.chunks_mut(ROW_GROUP_SIZE * 2048).enumerate() {
+                    scope.spawn(move || {
+                        let base_row = group * ROW_GROUP_SIZE;
+                        for row in base_row..base_row + ROW_GROUP_SIZE {
+                            if row >= ROWS {
+                                break;
+                            }
+                            let position = start + row;
+                            let complete = (position + 1) / QSA_BLOCK;
+                            let tail = position / QSA_BLOCK;
+                            let incomplete = (position + 1) % QSA_BLOCK != 0;
+                            let mut picked_i = 0;
+                            let row_offset = row - base_row;
+                            for at in 0..valid {
+                                let block = blocks[at];
+                                let selected = if complete > super::qwen4_kvpool::PICKED {
+                                    let row_picked = &picked[row];
+                                    while picked_i < row_picked.len() && row_picked[picked_i] < block {
+                                        picked_i += 1;
+                                    }
+                                    picked_i < row_picked.len() && row_picked[picked_i] == block
+                                } else {
+                                    block < complete
+                                };
+                                let base = row_offset * 2048 + at * 4;
+                                if selected {
+                                    bias_chunk[base..base + 4].fill(bf16::from_f32(0.0));
+                                } else if incomplete && block == tail {
+                                    bias_chunk[base..base + position % QSA_BLOCK + 1]
+                                        .fill(bf16::from_f32(0.0));
                                 }
-                                picked_i < row_picked.len() && row_picked[picked_i] == block
-                            } else {
-                                block < complete
-                            };
-                            if selected {
-                                window.bias[row * 2048 + at * 4..row * 2048 + at * 4 + 4]
-                                    .fill(bf16::from_f32(0.0));
-                            } else if incomplete && block == tail {
-                                window.bias[row * 2048 + at * 4
-                                    ..row * 2048 + at * 4 + position % QSA_BLOCK + 1]
-                                    .fill(bf16::from_f32(0.0));
                             }
                         }
-                    }
-                });
+                    });
+                }
             }
         });
         let bytes = windows.len() * (BlockOffsets::size() + WindowBias::size());
@@ -587,6 +615,126 @@ fn two<T>(values: &mut [T; 2], old: usize, _new: usize) -> (&T, &mut T) {
     }
 }
 
+fn elapsed(at: Instant) -> f64 {
+    at.elapsed().as_secs_f64() * 1e3
+}
+
+async fn await_pending(
+    pending: super::qwen4_arena::Pending,
+    start: Instant,
+    acc: &mut f64,
+) -> io::Result<()> {
+    pending.await?;
+    *acc += elapsed(start);
+    Ok(())
+}
+
+async fn upload_window(
+    device: &mut Device,
+    window: &mut WindowPlan,
+    offsets: &mut BlockOffsets,
+    bias: &mut WindowBias,
+) -> io::Result<f64> {
+    let start = Instant::now();
+    HostTensor::<i32, m![UnionPages, E2]>::from_vec(std::mem::take(&mut window.offsets))
+        .to_hbm::<Chip, m![UnionPages, E2]>(&mut device.pdma)
+        .output(offsets)
+        .await
+        .map_err(io::Error::other)?;
+    HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(std::mem::take(&mut window.bias))
+        .to_hbm::<Chip, m![Chunk, Hidden]>(&mut device.pdma)
+        .output(bias)
+        .await
+        .map_err(io::Error::other)?;
+    Ok(elapsed(start))
+}
+
+fn submit_gather(
+    device: &mut Device,
+    key_pool: &HbmBuffer,
+    value_pool: &HbmBuffer,
+    offsets: &BlockOffsets,
+    keys: &mut Cache,
+    values: &mut Cache,
+) -> super::qwen4_arena::Pending {
+    super::qwen4_arena::pending(
+        launch(
+            gather_blocks,
+            (device, key_pool, value_pool, offsets, keys, values),
+        )
+        .submit(),
+    )
+}
+
+fn submit_attention(
+    device: &mut Device,
+    keys: &mut Cache,
+    values: &mut Cache,
+    queries: &Queries,
+    bias: &WindowBias,
+    identity: &Identity,
+    zeros: &Zeros,
+    zeros_d: &ZerosD,
+    accum: &mut WindowAccum,
+    peak: &mut WindowStats,
+    mass: &mut WindowStats,
+) -> super::qwen4_arena::Pending {
+    // V2 (on-chip flash intermediates) by default; QWEN4_ATTN_WINDOW_V1=1 selects the original kernel.
+    if std::env::var_os("QWEN4_ATTN_WINDOW_V1").is_some() {
+        super::qwen4_arena::pending(
+            launch(
+                super::qwen4_chunk_attn::attn_window,
+                (
+                    device, keys, values, queries, bias, identity, zeros, zeros_d, accum, peak, mass,
+                ),
+            )
+            .submit(),
+        )
+    } else {
+        super::qwen4_arena::pending(
+            launch(
+                super::qwen4_chunk_attn::attn_window_v2,
+                (
+                    device, keys, values, queries, bias, identity, zeros, zeros_d, accum, peak, mass,
+                ),
+            )
+            .submit(),
+        )
+    }
+}
+
+fn submit_merge(
+    device: &mut Device,
+    old_accum: &WindowAccum,
+    old_peak: &WindowStats,
+    old_mass: &WindowStats,
+    new_accum: &WindowAccum,
+    new_peak: &WindowStats,
+    new_mass: &WindowStats,
+    out_accum: &mut WindowAccum,
+    out_peak: &mut WindowStats,
+    out_mass: &mut WindowStats,
+) -> super::qwen4_arena::Pending {
+    super::qwen4_arena::pending(
+        launch(
+            merge_windows,
+            (
+                device,
+                old_accum,
+                old_peak,
+                old_mass,
+                new_accum,
+                new_peak,
+                new_mass,
+                out_accum,
+                out_peak,
+                out_mass,
+            ),
+        )
+        .submit(),
+    )
+}
+
 /// Runs every window and returns its merged BF16 output in the row path's layout.
 #[allow(clippy::too_many_arguments)]
 pub async fn attend(
@@ -603,146 +751,73 @@ pub async fn attend(
     scratch: &mut UnionScratch,
     out: &mut ChunkAttended,
 ) -> io::Result<UnionTiming> {
-    let elapsed = |at: std::time::Instant| at.elapsed().as_secs_f64() * 1e3;
     let mut timing = UnionTiming::default();
     let windows = &mut plan.windows;
-    assert!(
-        !windows.is_empty(),
-        "union attention requires at least one window"
-    );
+    assert!(!windows.is_empty(), "union attention requires at least one window");
 
-    // Upload window 0 into slot 0 before any device work starts.
-    let stage = std::time::Instant::now();
-    HostTensor::<i32, m![UnionPages, E2]>::from_vec(std::mem::take(&mut windows[0].offsets))
-        .to_hbm::<Chip, m![UnionPages, E2]>(&mut device.pdma)
-        .output(&mut scratch.offsets[0])
-        .await
-        .map_err(io::Error::other)?;
-    HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(std::mem::take(&mut windows[0].bias))
-        .to_hbm::<Chip, m![Chunk, Hidden]>(&mut device.pdma)
-        .output(&mut scratch.bias[0])
-        .await
-        .map_err(io::Error::other)?;
-    timing.upload += elapsed(stage);
+    // When set to "1", time each stage serially instead of overlapping uploads with device work.
+    let await_each = std::env::var("QWEN4_UNION_AWAIT_EACH")
+        .map(|v| v == "1")
+        .unwrap_or(false);
 
-    // Timing note: gather/attention/merge are submitted back-to-back on one device queue,
-    // so their measured intervals overlap. Each value is the submit-to-completion latency
-    // observed when its pending future is awaited; later stages naturally include earlier
-    // execution because the queue drains in order. Uploads are measured separately as the
-    // wall time of the host-to-device copies, now overlapped with the previous window's
-    // device work.
-    for w in 0..windows.len() {
-        let slot = w % 2;
-        let mut pending: Vec<super::qwen4_arena::Pending> = Vec::with_capacity(3);
+    if await_each {
+        for w in 0..windows.len() {
+            let slot = w % 2;
 
-        // Submit gather for window w into the dense cache.
-        let gather_start = std::time::Instant::now();
-        let gather = launch(
-            gather_blocks,
-            (
-                &mut *device,
+            timing.upload += upload_window(
+                device,
+                &mut windows[w],
+                &mut scratch.offsets[slot],
+                &mut scratch.bias[slot],
+            )
+            .await?;
+
+            let (attn_accum, attn_peak, attn_mass) = if w == 0 {
+                (&mut scratch.accum[0], &mut scratch.peak[0], &mut scratch.mass[0])
+            } else {
+                (
+                    &mut scratch.partial_accum,
+                    &mut scratch.partial_peak,
+                    &mut scratch.partial_mass,
+                )
+            };
+
+            let start = Instant::now();
+            let pending = submit_gather(
+                device,
                 key_pool,
                 value_pool,
                 &scratch.offsets[slot],
                 keys,
                 values,
-            ),
-        );
-        pending.push(super::qwen4_arena::pending(gather.submit()));
+            );
+            await_pending(pending, start, &mut timing.gather).await?;
 
-        // Submit attention for window w.
-        let attention_start = std::time::Instant::now();
-        let v1 = std::env::var_os("QWEN4_ATTN_WINDOW_V1").is_some();
-        if w == 0 {
-            if v1 {
-                let attention = launch(
-                    super::qwen4_chunk_attn::attn_window,
-                    (
-                        &mut *device,
-                        keys,
-                        values,
-                        queries,
-                        &scratch.bias[slot],
-                        identity,
-                        zeros,
-                        zeros_d,
-                        &mut scratch.accum[0],
-                        &mut scratch.peak[0],
-                        &mut scratch.mass[0],
-                    ),
-                );
-                pending.push(super::qwen4_arena::pending(attention.submit()));
-            } else {
-                let attention = launch(
-                    super::qwen4_chunk_attn::attn_window_v2,
-                    (
-                        &mut *device,
-                        keys,
-                        values,
-                        queries,
-                        &scratch.bias[slot],
-                        identity,
-                        zeros,
-                        zeros_d,
-                        &mut scratch.accum[0],
-                        &mut scratch.peak[0],
-                        &mut scratch.mass[0],
-                    ),
-                );
-                pending.push(super::qwen4_arena::pending(attention.submit()));
-            }
-        } else {
-            if v1 {
-                let attention = launch(
-                    super::qwen4_chunk_attn::attn_window,
-                    (
-                        &mut *device,
-                        keys,
-                        values,
-                        queries,
-                        &scratch.bias[slot],
-                        identity,
-                        zeros,
-                        zeros_d,
-                        &mut scratch.partial_accum,
-                        &mut scratch.partial_peak,
-                        &mut scratch.partial_mass,
-                    ),
-                );
-                pending.push(super::qwen4_arena::pending(attention.submit()));
-            } else {
-                let attention = launch(
-                    super::qwen4_chunk_attn::attn_window_v2,
-                    (
-                        &mut *device,
-                        keys,
-                        values,
-                        queries,
-                        &scratch.bias[slot],
-                        identity,
-                        zeros,
-                        zeros_d,
-                        &mut scratch.partial_accum,
-                        &mut scratch.partial_peak,
-                        &mut scratch.partial_mass,
-                    ),
-                );
-                pending.push(super::qwen4_arena::pending(attention.submit()));
-            }
-        }
+            let start = Instant::now();
+            let pending = submit_attention(
+                device,
+                keys,
+                values,
+                queries,
+                &scratch.bias[slot],
+                identity,
+                zeros,
+                zeros_d,
+                attn_accum,
+                attn_peak,
+                attn_mass,
+            );
+            await_pending(pending, start, &mut timing.attention).await?;
 
-        // Submit the running-state merge for window w if there is a previous window.
-        let merge_start = if w > 0 {
-            let old = (w - 1) % 2;
-            let new = slot;
-            let (old_accum, out_accum) = two(&mut scratch.accum, old, new);
-            let (old_peak, out_peak) = two(&mut scratch.peak, old, new);
-            let (old_mass, out_mass) = two(&mut scratch.mass, old, new);
-            let start = std::time::Instant::now();
-            let merge = launch(
-                merge_windows,
-                (
-                    &mut *device,
+            if w > 0 {
+                let old = (w - 1) % 2;
+                let new = slot;
+                let (old_accum, out_accum) = two(&mut scratch.accum, old, new);
+                let (old_peak, out_peak) = two(&mut scratch.peak, old, new);
+                let (old_mass, out_mass) = two(&mut scratch.mass, old, new);
+                let start = Instant::now();
+                let pending = submit_merge(
+                    device,
                     old_accum,
                     old_peak,
                     old_mass,
@@ -752,47 +827,116 @@ pub async fn attend(
                     out_accum,
                     out_peak,
                     out_mass,
-                ),
-            );
-            pending.push(super::qwen4_arena::pending(merge.submit()));
-            Some(start)
-        } else {
-            None
-        };
-
-        // Start uploading window w+1 into the other slot while window w computes.
-        if w + 1 < windows.len() {
-            let next_slot = (w + 1) % 2;
-            let stage = std::time::Instant::now();
-            HostTensor::<i32, m![UnionPages, E2]>::from_vec(std::mem::take(
-                &mut windows[w + 1].offsets,
-            ))
-            .to_hbm::<Chip, m![UnionPages, E2]>(&mut device.pdma)
-            .output(&mut scratch.offsets[next_slot])
-            .await
-            .map_err(io::Error::other)?;
-            HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(std::mem::take(
-                &mut windows[w + 1].bias,
-            ))
-            .to_hbm::<Chip, m![Chunk, Hidden]>(&mut device.pdma)
-            .output(&mut scratch.bias[next_slot])
-            .await
-            .map_err(io::Error::other)?;
-            timing.upload += elapsed(stage);
+                );
+                await_pending(pending, start, &mut timing.merge).await?;
+            }
         }
+    } else {
+        // Upload window 0 into slot 0 before any device work starts.
+        timing.upload += upload_window(
+            device,
+            &mut windows[0],
+            &mut scratch.offsets[0],
+            &mut scratch.bias[0],
+        )
+        .await?;
 
-        // Wait for window w's device work in queue order and record submit-to-complete times.
-        let mut pending = pending.into_iter();
-        pending.next().unwrap().await.map_err(io::Error::other)?;
-        timing.gather += elapsed(gather_start);
-        pending.next().unwrap().await.map_err(io::Error::other)?;
-        timing.attention += elapsed(attention_start);
-        if let Some(start) = merge_start {
+        // Timing note: gather/attention/merge are submitted back-to-back on one device queue,
+        // so their measured intervals overlap. Each value is the submit-to-completion latency
+        // observed when its pending future is awaited; later stages naturally include earlier
+        // execution because the queue drains in order. Uploads are measured separately as the
+        // wall time of the host-to-device copies, now overlapped with the previous window's
+        // device work.
+        for w in 0..windows.len() {
+            let slot = w % 2;
+            let mut pending: Vec<super::qwen4_arena::Pending> = Vec::with_capacity(3);
+
+            // Submit gather for window w into the dense cache.
+            let gather_start = Instant::now();
+            pending.push(submit_gather(
+                device,
+                key_pool,
+                value_pool,
+                &scratch.offsets[slot],
+                keys,
+                values,
+            ));
+
+            // Submit attention for window w.
+            let attention_start = Instant::now();
+            let (attn_accum, attn_peak, attn_mass) = if w == 0 {
+                (&mut scratch.accum[0], &mut scratch.peak[0], &mut scratch.mass[0])
+            } else {
+                (
+                    &mut scratch.partial_accum,
+                    &mut scratch.partial_peak,
+                    &mut scratch.partial_mass,
+                )
+            };
+            pending.push(submit_attention(
+                device,
+                keys,
+                values,
+                queries,
+                &scratch.bias[slot],
+                identity,
+                zeros,
+                zeros_d,
+                attn_accum,
+                attn_peak,
+                attn_mass,
+            ));
+
+            // Submit the running-state merge for window w if there is a previous window.
+            let merge_start = if w > 0 {
+                let old = (w - 1) % 2;
+                let new = slot;
+                let (old_accum, out_accum) = two(&mut scratch.accum, old, new);
+                let (old_peak, out_peak) = two(&mut scratch.peak, old, new);
+                let (old_mass, out_mass) = two(&mut scratch.mass, old, new);
+                let start = Instant::now();
+                pending.push(submit_merge(
+                    device,
+                    old_accum,
+                    old_peak,
+                    old_mass,
+                    &scratch.partial_accum,
+                    &scratch.partial_peak,
+                    &scratch.partial_mass,
+                    out_accum,
+                    out_peak,
+                    out_mass,
+                ));
+                Some(start)
+            } else {
+                None
+            };
+
+            // Start uploading window w+1 into the other slot while window w computes.
+            if w + 1 < windows.len() {
+                let next_slot = (w + 1) % 2;
+                timing.upload += upload_window(
+                    device,
+                    &mut windows[w + 1],
+                    &mut scratch.offsets[next_slot],
+                    &mut scratch.bias[next_slot],
+                )
+                .await?;
+            }
+
+            // Wait for window w's device work in queue order and record submit-to-complete times.
+            let mut pending = pending.into_iter();
             pending.next().unwrap().await.map_err(io::Error::other)?;
-            timing.merge += elapsed(start);
+            timing.gather += elapsed(gather_start);
+            pending.next().unwrap().await.map_err(io::Error::other)?;
+            timing.attention += elapsed(attention_start);
+            if let Some(start) = merge_start {
+                pending.next().unwrap().await.map_err(io::Error::other)?;
+                timing.merge += elapsed(start);
+            }
         }
     }
-    let stage = std::time::Instant::now();
+    let stage = Instant::now();
     let state = (windows.len() - 1) % 2;
     launch(
         normalize_windows,
@@ -807,4 +951,39 @@ pub async fn attend(
     .map_err(io::Error::other)?;
     timing.merge += elapsed(stage);
     Ok(timing)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::super::qwen4_kvpool::{PICKED, QSA_BLOCK};
+    use super::union_blocks;
+
+    fn union_blocks_btree(start: usize, picked: &[[usize; PICKED]]) -> Vec<usize> {
+        let first = start / QSA_BLOCK;
+        let mut union: BTreeSet<usize> = (first..first + 32).collect();
+        for row in 0..128 {
+            let complete = (start + row + 1) / QSA_BLOCK;
+            if complete > PICKED {
+                union.extend(picked[row].iter().copied());
+            } else {
+                union.extend(0..complete);
+            }
+        }
+        union.into_iter().collect()
+    }
+
+    #[test]
+    fn union_matches_btree() {
+        let start = 20_000 * 4;
+        let mut picked = [[0usize; PICKED]; 128];
+        for row in 0..128 {
+            for i in 0..PICKED {
+                picked[row][i] = (row * 71 + i * 39) % 20_000;
+            }
+            picked[row].sort_unstable();
+        }
+        assert_eq!(union_blocks(start, &picked), union_blocks_btree(start, &picked));
+    }
 }
