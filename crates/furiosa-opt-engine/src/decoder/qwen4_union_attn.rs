@@ -427,10 +427,15 @@ impl UnionPlan {
                         let complete = (position + 1) / QSA_BLOCK;
                         let tail = position / QSA_BLOCK;
                         let incomplete = (position + 1) % QSA_BLOCK != 0;
+                        let mut picked_i = 0;
                         for at in 0..window.valid {
                             let block = window.blocks[at];
                             let selected = if complete > super::qwen4_kvpool::PICKED {
-                                picked[row].binary_search(&block).is_ok()
+                                let row_picked = &picked[row];
+                                while picked_i < row_picked.len() && row_picked[picked_i] < block {
+                                    picked_i += 1;
+                                }
+                                picked_i < row_picked.len() && row_picked[picked_i] == block
                             } else {
                                 block < complete
                             };
@@ -586,7 +591,7 @@ fn two<T>(values: &mut [T; 2], old: usize, _new: usize) -> (&T, &mut T) {
 #[allow(clippy::too_many_arguments)]
 pub async fn attend(
     device: &mut Device,
-    plan: &UnionPlan,
+    plan: &mut UnionPlan,
     key_pool: &HbmBuffer,
     value_pool: &HbmBuffer,
     queries: &Queries,
@@ -600,14 +605,15 @@ pub async fn attend(
 ) -> io::Result<UnionTiming> {
     let elapsed = |at: std::time::Instant| at.elapsed().as_secs_f64() * 1e3;
     let mut timing = UnionTiming::default();
-    for (w, window) in plan.windows.iter().enumerate() {
+    let windows_len = plan.windows.len();
+    for (w, window) in plan.windows.iter_mut().enumerate() {
         let stage = std::time::Instant::now();
-        HostTensor::<i32, m![UnionPages, E2]>::from_vec(window.offsets.clone())
+        HostTensor::<i32, m![UnionPages, E2]>::from_vec(std::mem::take(&mut window.offsets))
             .to_hbm::<Chip, m![UnionPages, E2]>(&mut device.pdma)
             .output(&mut scratch.offsets)
             .await
             .map_err(io::Error::other)?;
-        HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(window.bias.clone())
+        HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(std::mem::take(&mut window.bias))
             .to_hbm::<Chip, m![Chunk, Hidden]>(&mut device.pdma)
             .output(&mut scratch.bias)
             .await
@@ -697,7 +703,7 @@ pub async fn attend(
         }
     }
     let stage = std::time::Instant::now();
-    let state = (plan.windows.len() - 1) % 2;
+    let state = (windows_len - 1) % 2;
     launch(
         normalize_windows,
         (

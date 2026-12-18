@@ -565,7 +565,7 @@ impl KvDecodeAttention {
             .values
             .get(layer)
             .ok_or_else(|| invalid("layer out of range"))?;
-        let plan =
+        let mut plan =
             super::qwen4_union_attn::UnionPlan::from_tables(&entries, &biases, offsets, union)?;
         let queries: super::qwen4_chunk_attn::Queries = upload(device, queries).await?;
         let mut eye = vec![bf16::from_f32(0.0); 256 * 256];
@@ -582,7 +582,7 @@ impl KvDecodeAttention {
             HbmTensor::alloc(device).map_err(io::Error::other)?;
         super::qwen4_union_attn::attend(
             device,
-            &plan,
+            &mut plan,
             key_pool,
             value_pool,
             &queries,

@@ -2986,12 +2986,11 @@ pub async fn attn_half(
         let queries: kd::Queries<kd::R128> = tensor(&queries_b)?;
         let mut attended: kd::AttendedMany<kd::R128> = tensor(&att_b)?;
         let attention_start = std::time::Instant::now();
-        let union_plan = sparse
-            .as_ref()
-            .and_then(|(_, _, _, plan)| plan.as_ref())
-            .filter(|plan| plan.bytes != 0);
+        let mut union = sparse.as_mut().and_then(|(_, _, _, plan)| plan.take());
         let mut union_timing = super::qwen4_union_attn::UnionTiming::default();
-        if let Some(plan) = union_plan {
+        let run_union = union.as_ref().map_or(false, |plan| plan.bytes != 0);
+        if run_union {
+            let plan = union.as_mut().unwrap();
             let (window_keys, window_values) = &consts.window;
             let mut keys: super::qwen4_attn::Cache = tensor(window_keys)?;
             let mut values: super::qwen4_attn::Cache = tensor(window_values)?;
@@ -3106,7 +3105,7 @@ pub async fn attn_half(
             pending.await?;
         }
         let gate = ms(gate_start);
-        if let Some((sparse_start, timing, index_prep, union)) = sparse.take() {
+        if let Some((sparse_start, timing, index_prep, _)) = sparse.take() {
             let total = ms(sparse_start);
             let accounted = index_prep
                 + timing.scores
