@@ -640,6 +640,15 @@ struct ScoreHost {
     biases: Vec<u8>,
 }
 
+/// Wall time spent in the stages of one sparse chunk's selection, in milliseconds.
+#[derive(Default)]
+pub struct SelectTiming {
+    pub scores: f64,
+    pub download: f64,
+    pub host: f64,
+    pub upload: f64,
+}
+
 /// One row's selected blocks and, for `QWEN4_QSA_CHECK`, its dense device scores.
 pub struct Selected {
     pub picked: [usize; super::qwen4_kvpool::PICKED],
@@ -648,6 +657,17 @@ pub struct Selected {
 
 fn sparse_site<T, E: std::fmt::Display>(site: &str, result: Result<T, E>) -> io::Result<T> {
     result.map_err(|error| io::Error::other(format!("{site}: {error}")))
+}
+
+fn decode_score_row(bytes: &[u8], row: usize, tiles: usize, scores: &mut [f32]) {
+    for tile in 0..tiles {
+        let from = (tile * 128 + row) * TILE_BLOCKS * 4;
+        let input = &bytes[from..from + TILE_BLOCKS * 4];
+        let output = &mut scores[tile * TILE_BLOCKS..(tile + 1) * TILE_BLOCKS];
+        for (score, bytes) in output.iter_mut().zip(input.chunks_exact(4)) {
+            *score = f32::from_le_bytes(bytes.try_into().expect("four score bytes"));
+        }
+    }
 }
 
 fn alias<D: Scalar, A: M>(
@@ -878,15 +898,22 @@ impl ScoreScratch {
         start: usize,
         work: Vec<super::qwen4_arena::Pending>,
         check: bool,
-    ) -> io::Result<Selected> {
+    ) -> io::Result<(Selected, SelectTiming)> {
+        let elapsed = |at: std::time::Instant| at.elapsed().as_secs_f64() * 1e3;
+        let stage = std::time::Instant::now();
         for pending in work {
             sparse_site("index_scores128 kernel", pending.await)?;
         }
+        let mut timing = SelectTiming {
+            scores: elapsed(stage),
+            ..SelectTiming::default()
+        };
         let complete = (start + 128) / super::qwen4_kvpool::QSA_BLOCK;
         let tiles = complete.div_ceil(TILE_BLOCKS);
         let used = tiles * Scores::<R128>::size();
         let table = sparse_site("sparse tile page table", pool.table(slot))?;
         let mut host = self.host.lock().await;
+        let stage = std::time::Instant::now();
         if complete > super::qwen4_kvpool::PICKED {
             let scores = sparse_site(
                 "index_scores128 read-back view",
@@ -901,24 +928,61 @@ impl ScoreScratch {
                     .await,
             )?;
         }
-        for row in 0..128 {
-            let row_complete = (start + row + 1) / super::qwen4_kvpool::QSA_BLOCK;
-            if row_complete <= super::qwen4_kvpool::PICKED {
-                continue;
+        timing.download = elapsed(stage);
+        let stage = std::time::Instant::now();
+        let host = &mut *host;
+        let bytes = host.bytes128.as_slice();
+        let table_bytes = super::qwen4_kvattn_decode::Table::size();
+        let bias_bytes = super::qwen4_kvattn_decode::Bias::size();
+        std::thread::scope(|scope| {
+            let picked = host.picked.chunks_mut(16);
+            let tables = host.tables.chunks_mut(16 * table_bytes);
+            let biases = host.biases.chunks_mut(16 * bias_bytes);
+            for (worker, ((picked, tables), biases)) in
+                picked.zip(tables).zip(biases).enumerate()
+            {
+                scope.spawn(move || {
+                    let mut row_scores = vec![0.0; tiles * TILE_BLOCKS];
+                    for local in 0..picked.len() {
+                        let row = worker * 16 + local;
+                        let position = start + row;
+                        let row_complete =
+                            (position + 1) / super::qwen4_kvpool::QSA_BLOCK;
+                        if row_complete > super::qwen4_kvpool::PICKED {
+                            decode_score_row(bytes, row, tiles, &mut row_scores);
+                            picked[local] = super::qwen4_kvpool::top_picked(
+                                &row_scores[..row_complete],
+                            );
+                        }
+                        let entries = if row_complete <= super::qwen4_kvpool::PICKED {
+                            super::qwen4_kvpool::dense_entries(table, position)
+                        } else {
+                            super::qwen4_kvpool::sparse_entries(table, &picked[local], position)
+                        };
+                        let bias = if row_complete <= super::qwen4_kvpool::PICKED {
+                            super::qwen4_kvpool::dense_bias(position, row_complete)
+                        } else {
+                            super::qwen4_kvpool::sparse_bias(position)
+                        };
+                        let table_out =
+                            &mut tables[local * table_bytes..(local + 1) * table_bytes];
+                        for (word, value) in table_out
+                            .chunks_exact_mut(4)
+                            .zip(super::qwen4_kvattn_decode::decode_table(&entries))
+                        {
+                            word.copy_from_slice(&value.to_le_bytes());
+                        }
+                        let bias_out = &mut biases[local * bias_bytes..(local + 1) * bias_bytes];
+                        for (word, value) in bias_out
+                            .chunks_exact_mut(4)
+                            .zip(super::qwen4_kvattn_decode::decode_bias(&bias))
+                        {
+                            word.copy_from_slice(&value.to_le_bytes());
+                        }
+                    }
+                });
             }
-            for tile in 0..tiles {
-                for block in 0..TILE_BLOCKS {
-                    let at = ((tile * 128 + row) * TILE_BLOCKS + block) * 4;
-                    host.row_scores[tile * TILE_BLOCKS + block] = f32::from_le_bytes([
-                        host.bytes128[at],
-                        host.bytes128[at + 1],
-                        host.bytes128[at + 2],
-                        host.bytes128[at + 3],
-                    ]);
-                }
-            }
-            host.picked[row] = super::qwen4_kvpool::top_picked(&host.row_scores[..row_complete]);
-        }
+        });
         // QWEN4_QSA_UNION=1: how many distinct blocks the chunk's sparse rows select together, plus the
         // chunk's own 32 blocks (sizes the batched sparse attention windows).
         if std::env::var_os("QWEN4_QSA_UNION").is_some() {
@@ -938,36 +1002,8 @@ impl ScoreScratch {
                 union.len()
             );
         }
-        for row in 0..128 {
-            let position = start + row;
-            let row_complete = (position + 1) / super::qwen4_kvpool::QSA_BLOCK;
-            let entries = if row_complete <= super::qwen4_kvpool::PICKED {
-                super::qwen4_kvpool::dense_entries(table, position)
-            } else {
-                super::qwen4_kvpool::sparse_entries(table, &host.picked[row], position)
-            };
-            let bias = if row_complete <= super::qwen4_kvpool::PICKED {
-                super::qwen4_kvpool::dense_bias(position, row_complete)
-            } else {
-                super::qwen4_kvpool::sparse_bias(position)
-            };
-            let table_at = row * super::qwen4_kvattn_decode::Table::size();
-            let bias_at = row * super::qwen4_kvattn_decode::Bias::size();
-            for (at, value) in super::qwen4_kvattn_decode::decode_table(&entries)
-                .into_iter()
-                .flat_map(i32::to_le_bytes)
-                .enumerate()
-            {
-                host.tables[table_at + at] = value;
-            }
-            for (at, value) in super::qwen4_kvattn_decode::decode_bias(&bias)
-                .into_iter()
-                .flat_map(f32::to_le_bytes)
-                .enumerate()
-            {
-                host.biases[bias_at + at] = value;
-            }
-        }
+        timing.host = elapsed(stage);
+        let stage = std::time::Instant::now();
         let (mut tables, mut biases) = (
             sparse_site("sparse prefill table upload view", self.tables.alias(..))?,
             sparse_site("sparse prefill bias upload view", self.biases.alias(..))?,
@@ -985,26 +1021,39 @@ impl ScoreScratch {
                 ])
                 .await,
         )?;
+        timing.upload = elapsed(stage);
         let last = 127;
         let picked = host.picked[last];
         let row_complete = (start + 128) / super::qwen4_kvpool::QSA_BLOCK;
         let scores = if check && row_complete > super::qwen4_kvpool::PICKED {
-            for tile in 0..tiles {
-                for block in 0..TILE_BLOCKS {
-                    let at = ((tile * 128 + last) * TILE_BLOCKS + block) * 4;
-                    host.row_scores[tile * TILE_BLOCKS + block] = f32::from_le_bytes([
-                        host.bytes128[at],
-                        host.bytes128[at + 1],
-                        host.bytes128[at + 2],
-                        host.bytes128[at + 3],
-                    ]);
-                }
-            }
+            decode_score_row(&host.bytes128, last, tiles, &mut host.row_scores);
             Some(host.row_scores[..row_complete].to_vec())
         } else {
             None
         };
-        Ok(Selected { picked, scores })
+        Ok((Selected { picked, scores }, timing))
+    }
+
+    /// The complete chunk's stacked selected tables.
+    pub fn tables(
+        &self,
+    ) -> io::Result<super::qwen4_kvattn_decode::Tables<super::qwen4_kvattn_decode::R128>> {
+        alias(
+            &self.tables,
+            0..128 * super::qwen4_kvattn_decode::Table::size(),
+            "sparse prefill 128-row table view",
+        )
+    }
+
+    /// The complete chunk's stacked biases.
+    pub fn biases(
+        &self,
+    ) -> io::Result<super::qwen4_kvattn_decode::Biases<super::qwen4_kvattn_decode::R128>> {
+        alias(
+            &self.biases,
+            0..128 * super::qwen4_kvattn_decode::Bias::size(),
+            "sparse prefill 128-row bias view",
+        )
     }
 
     /// One prefill row's selected table.
