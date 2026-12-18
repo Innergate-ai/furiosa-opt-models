@@ -451,8 +451,6 @@ struct Scratch {
     shared: HbmBuffer,
     /// The greedy token, [1 # 4] i32.
     token: HbmBuffer,
-    /// A call's token output, [Calls] i32.
-    output: HbmBuffer,
     /// The chip's routing: picked experts ([8, 1 # 2] i32), weights ([8, 1 # 8] FP32), the shared gate.
     picked: HbmBuffer,
     pick_weights: HbmBuffer,
@@ -492,7 +490,6 @@ impl Scratch {
             attended: arena.take(16 * 256 * 2)?,
             shared: arena.take(HIDDEN * 2)?,
             token: arena.take(16)?,
-            output: arena.take(Calls::SIZE * 4)?,
             picked: arena.take(64)?,
             pick_weights: arena.take(256)?,
             shared_gate: arena.take(8)?,
@@ -4155,14 +4152,10 @@ impl Decoder for Qwen4 {
                 }
             }
             drop(slots);
-            let mut out: HbmTensor<i32, m![1], m![Calls]> =
-                qwen4_arena::tensor(&self.scratch.output)?;
-            (HostTensor::<i32, m![Calls]>::from_vec(tokens_out)
-                .to_hbm::<m![1], m![Calls]>(&mut device.pdma))
-            .output(&mut out)
-            .await
-            .map_err(io::Error::other)?;
-            Rows::new(&self.scratch.output, 0..kept.len())
+            // A fresh buffer per call: the caller reads the returned rows after later calls have
+            // run, so a reused scratch buffer would hand it a later call's tokens.
+            let out: HbmTensor<i32, m![1], m![Calls]> = put(device, tokens_out).await?;
+            Rows::new(&out.into_buffer(), 0..kept.len())
         }
     }
 }
