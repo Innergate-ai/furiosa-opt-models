@@ -2786,8 +2786,10 @@ impl Qwen4 {
                     .then(Vec::new);
             let qsa_pipeline = is_attention(layer)
                 && start >= qwen4_attn::POSITIONS
+                // On by default (2026-12-19: long forced set 42/42 equal with and without it);
+                // QWEN4_QSA_PIPELINE=0 turns it off.
                 && std::env::var_os("QWEN4_QSA_PIPELINE").as_deref()
-                    == Some(std::ffi::OsStr::new("1"))
+                    != Some(std::ffi::OsStr::new("0"))
                 && std::env::vars_os().any(|(key, _)| {
                     key.to_string_lossy().starts_with("QWEN4_")
                         && key.to_string_lossy().ends_with("_CHECK")
