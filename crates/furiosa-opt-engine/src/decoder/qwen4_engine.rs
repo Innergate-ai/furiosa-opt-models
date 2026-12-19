@@ -463,6 +463,7 @@ struct Scratch {
     index_angles: HbmBuffer,
     index_control: HbmBuffer,
     qsa: super::qwen4_index_score::ScoreScratch,
+    qsa_next: super::qwen4_index_score::ScoreScratch,
 }
 
 impl Scratch {
@@ -499,6 +500,7 @@ impl Scratch {
             index_angles: arena.take(2 * (4 + 1) * 32 * 4)?,
             index_control: arena.take(2 * 4)?,
             qsa: super::qwen4_index_score::ScoreScratch::new(device, positions).await?,
+            qsa_next: super::qwen4_index_score::ScoreScratch::new(device, positions).await?,
         })
     }
 }
@@ -2317,6 +2319,7 @@ impl Qwen4 {
                     &mut rows,
                     Some(&workspace.attn),
                     None,
+                    None,
                 )
                 .await?;
                 profile::record("prefill.attn", t);
@@ -2781,12 +2784,31 @@ impl Qwen4 {
                 std::env::var_os("QWEN4_GDN_WAIT_CHUNK")
                     .is_none()
                     .then(Vec::new);
+            let qsa_pipeline = is_attention(layer)
+                && start >= qwen4_attn::POSITIONS
+                && std::env::var_os("QWEN4_QSA_PIPELINE").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+                && std::env::vars_os().any(|(key, _)| {
+                    key.to_string_lossy().starts_with("QWEN4_")
+                        && key.to_string_lossy().ends_with("_CHECK")
+                })
+                == false
+                && [
+                    "QWEN4_ANGLES_PER_LAYER",
+                    "QWEN4_UNION_AWAIT_EACH",
+                    "QWEN4_ATTN_SPLIT",
+                ]
+                .iter()
+                .all(|name| std::env::var_os(name).is_none());
+            let mut qsa_pipeline_state = pf::AttnPipeline::default();
             // The same for an attention layer's chunks (QWEN4_ATTN_WAIT_CHUNK=1: waits within each chunk).
             let mut attn_defer: Option<Vec<qwen4_arena::Pending>> =
-                std::env::var_os("QWEN4_ATTN_WAIT_CHUNK")
-                    .is_none()
+                (!qsa_pipeline && std::env::var_os("QWEN4_ATTN_WAIT_CHUNK").is_none())
                     .then(Vec::new);
-            for (c, rows) in all_rows.iter_mut().enumerate() {
+            for c in 0..chunks {
+                let (current, later) = all_rows.split_at_mut(c + 1);
+                let rows = &mut current[c];
+                let next_rows = later.first_mut();
                 if is_attention(layer) {
                     let a = format!("{at}.self_attn");
                     let host = &self.attentions[&layer];
@@ -2805,6 +2827,15 @@ impl Qwen4 {
                         rotary: &self.rotary,
                         out: p.from_half(&format!("{a}.o_proj"))?,
                     };
+                    let (qsa, qsa_next) = if qsa_pipeline {
+                        if c % 2 == 0 {
+                            (&self.scratch.qsa, &self.scratch.qsa_next)
+                        } else {
+                            (&self.scratch.qsa_next, &self.scratch.qsa)
+                        }
+                    } else {
+                        (&self.scratch.qsa, &self.scratch.qsa)
+                    };
                     pf::attn_half(
                         device,
                         &parts,
@@ -2813,11 +2844,16 @@ impl Qwen4 {
                         layer / 4,
                         start + c * 128,
                         &mut slot.index[layer / 4],
-                        &self.scratch.qsa,
+                        qsa,
                         &offsets,
                         rows,
                         Some(&workspace.attn),
                         attn_defer.as_mut(),
+                        qsa_pipeline.then_some((
+                            next_rows,
+                            qsa_next,
+                            &mut qsa_pipeline_state,
+                        )),
                     )
                     .await?;
                     profile::record("prefill.attn", t);
