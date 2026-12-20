@@ -567,8 +567,8 @@ impl UnionPlan {
 
 /// Reused device operands and two running merge states.
 pub struct UnionScratch {
-    offsets: [BlockOffsets; 2],
-    bias: [WindowBias; 2],
+    offsets: Vec<BlockOffsets>,
+    bias: Vec<WindowBias>,
     partial_accum: WindowAccum,
     partial_peak: WindowStats,
     partial_mass: WindowStats,
@@ -583,9 +583,25 @@ fn alloc<D: MaterializableScalar, A: M>(device: &mut Device) -> io::Result<HbmTe
 
 impl UnionScratch {
     pub fn new(device: &mut Device) -> io::Result<Self> {
+        // One offsets/bias slot per possible window so attend_overlapped can queue
+        // every window before awaiting any. QWEN4_UNION_WINDOWS_MAX (default 24)
+        // bounds a plan's windows; the floor also covers the differential-check
+        // path, which allows 24 windows regardless of that variable. Allocated
+        // once with the scratch, not per call.
+        let slots = std::env::var("QWEN4_UNION_WINDOWS_MAX")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0)
+            .max(24);
+        let mut offsets = Vec::with_capacity(slots);
+        let mut bias = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            offsets.push(alloc(device)?);
+            bias.push(alloc(device)?);
+        }
         Ok(Self {
-            offsets: [alloc(device)?, alloc(device)?],
-            bias: [alloc(device)?, alloc(device)?],
+            offsets,
+            bias,
             partial_accum: alloc(device)?,
             partial_peak: alloc(device)?,
             partial_mass: alloc(device)?,
@@ -766,7 +782,7 @@ pub async fn attend(
     .await
 }
 
-/// The overlap callback runs after window 0's gather and attention are queued, before their waits.
+/// The overlap callback runs after every window's device work is queued, before any waits.
 #[allow(clippy::too_many_arguments)]
 pub async fn attend_overlapped(
     device: &mut Device,
@@ -864,7 +880,7 @@ pub async fn attend_overlapped(
             }
         }
     } else {
-        // Upload window 0 into slot 0 before any device work starts.
+        // Upload window 0 into its own slot before any device work starts.
         timing.upload += upload_window(
             device,
             &mut windows[0],
@@ -873,26 +889,31 @@ pub async fn attend_overlapped(
         )
         .await?;
 
-        // Timing note: gather/attention/merge are submitted back-to-back on one device queue,
-        // so their measured intervals overlap. Each value is the submit-to-completion latency
-        // observed when its pending future is awaited; later stages naturally include earlier
-        // execution because the queue drains in order. Uploads are measured separately as the
-        // wall time of the host-to-device copies, now overlapped with the previous window's
-        // device work.
+        // Every window has its own offsets/bias slot, so all windows are submitted
+        // before any is awaited; the device queue executes launches in submission
+        // order, which the merge chain and the partial_* reuse already rely on.
+        // Timing note: gather/attention/merge are submit-to-complete latencies,
+        // but their waits now happen after the overlap callback and the remaining
+        // uploads, so their values include the callback's runtime. Uploads stay
+        // the wall time of the host-to-device copies, overlapped with the device
+        // work queued so far.
+        let mut pending: Vec<super::qwen4_arena::Pending> =
+            Vec::with_capacity(windows.len() * 3);
+        let mut gather_starts = Vec::with_capacity(windows.len());
+        let mut attention_starts = Vec::with_capacity(windows.len());
+        let mut merge_starts = Vec::with_capacity(windows.len());
         for w in 0..windows.len() {
-            let slot = w % 2;
-            let mut pending: Vec<super::qwen4_arena::Pending> = Vec::with_capacity(3);
-
             // Submit gather for window w into the dense cache.
             let gather_start = Instant::now();
             pending.push(submit_gather(
                 device,
                 key_pool,
                 value_pool,
-                &scratch.offsets[slot],
+                &scratch.offsets[w],
                 keys,
                 values,
             ));
+            gather_starts.push(gather_start);
 
             // Submit attention for window w.
             let attention_start = Instant::now();
@@ -910,7 +931,7 @@ pub async fn attend_overlapped(
                 keys,
                 values,
                 queries,
-                &scratch.bias[slot],
+                &scratch.bias[w],
                 identity,
                 zeros,
                 zeros_d,
@@ -918,15 +939,16 @@ pub async fn attend_overlapped(
                 attn_peak,
                 attn_mass,
             ));
+            attention_starts.push(attention_start);
 
             // Submit the running-state merge for window w if there is a previous window.
-            let merge_start = if w > 0 {
+            if w > 0 {
+                let merge_start = Instant::now();
                 let old = (w - 1) % 2;
-                let new = slot;
+                let new = w % 2;
                 let (old_accum, out_accum) = two(&mut scratch.accum, old, new);
                 let (old_peak, out_peak) = two(&mut scratch.peak, old, new);
                 let (old_mass, out_mass) = two(&mut scratch.mass, old, new);
-                let start = Instant::now();
                 pending.push(submit_merge(
                     device,
                     old_accum,
@@ -939,38 +961,37 @@ pub async fn attend_overlapped(
                     out_peak,
                     out_mass,
                 ));
-                Some(start)
-            } else {
-                None
-            };
+                merge_starts.push(merge_start);
+            }
 
-            // Start uploading window w+1 into the other slot while window w computes.
+            // Upload window w+1 into its own slot; the awaited host copy overlaps
+            // the device work queued above.
             if w + 1 < windows.len() {
-                let next_slot = (w + 1) % 2;
                 timing.upload += upload_window(
                     device,
                     &mut windows[w + 1],
-                    &mut scratch.offsets[next_slot],
-                    &mut scratch.bias[next_slot],
+                    &mut scratch.offsets[w + 1],
+                    &mut scratch.bias[w + 1],
                 )
                 .await?;
             }
+        }
 
-            if w == 0 {
-                if let Some(callback) = overlap.as_deref_mut() {
-                    callback.call(device).await?;
-                }
-            }
+        // Every window is queued: run the overlap callback once, then await the
+        // device work in submission order.
+        if let Some(callback) = overlap.as_deref_mut() {
+            callback.call(device).await?;
+        }
 
-            // Wait for window w's device work in queue order and record submit-to-complete times.
-            let mut pending = pending.into_iter();
+        let mut pending = pending.into_iter();
+        for w in 0..windows.len() {
             pending.next().unwrap().await.map_err(io::Error::other)?;
-            timing.gather += elapsed(gather_start);
+            timing.gather += elapsed(gather_starts[w]);
             pending.next().unwrap().await.map_err(io::Error::other)?;
-            timing.attention += elapsed(attention_start);
-            if let Some(start) = merge_start {
+            timing.attention += elapsed(attention_starts[w]);
+            if w > 0 {
                 pending.next().unwrap().await.map_err(io::Error::other)?;
-                timing.merge += elapsed(start);
+                timing.merge += elapsed(merge_starts[w - 1]);
             }
         }
     }
