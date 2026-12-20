@@ -679,8 +679,9 @@ fn submit_attention(
     peak: &mut WindowStats,
     mass: &mut WindowStats,
 ) -> super::qwen4_arena::Pending {
-    // Keep on-chip V2 opt-in until full-model parity is verified.
-    if std::env::var_os("QWEN4_ATTN_WINDOW_V2").as_deref() != Some(std::ffi::OsStr::new("1")) {
+    // V2 on by default (2026-12-20: short gate 80/80 equal to F3b, long set 42/42 GPU top-1;
+    // 32k 57.7 -> 47.8 s, 131k 347 -> 262 s). QWEN4_ATTN_WINDOW_V2=0 selects V1.
+    if std::env::var_os("QWEN4_ATTN_WINDOW_V2").as_deref() == Some(std::ffi::OsStr::new("0")) {
         super::qwen4_arena::pending(
             launch(
                 super::qwen4_chunk_attn::attn_window,
