@@ -17,6 +17,8 @@ use furiosa_opt_std::runtime::{HbmBuffer, launch};
 use std::io;
 use std::io::Write as _;
 
+use super::qwen4_hugebuf::HugeBuf;
+
 axes![
     R1 = 1,
     R128 = 128,
@@ -793,8 +795,8 @@ pub struct ScoreScratch {
 }
 
 struct ScoreHost {
-    bytes1: Vec<u8>,
-    bytes128: Vec<u8>,
+    bytes1: HugeBuf,
+    bytes128: HugeBuf,
     row_scores: Vec<f32>,
     picked: Vec<[usize; super::qwen4_kvpool::PICKED]>,
     tables: Vec<u8>,
@@ -931,8 +933,8 @@ impl ScoreScratch {
             biases: HbmBuffer::alloc(device, bias_bytes).map_err(io::Error::other)?,
             tiles,
             host: tokio::sync::Mutex::new(ScoreHost {
-                bytes1: vec![0; scores1_bytes],
-                bytes128: vec![0; scores128_bytes],
+                bytes1: HugeBuf::new(scores1_bytes),
+                bytes128: HugeBuf::new(scores128_bytes),
                 row_scores: vec![0.0; tiles * TILE_BLOCKS],
                 picked: vec![[0; super::qwen4_kvpool::PICKED]; 128],
                 tables: vec![0; table_bytes],
@@ -1172,7 +1174,7 @@ impl ScoreScratch {
         timing.download = elapsed(stage);
         let stage = std::time::Instant::now();
         let host = &mut *host;
-        let bytes = host.bytes128.as_slice();
+        let bytes = &host.bytes128[..];
         let table_bytes = super::qwen4_kvattn_decode::Table::size();
         let bias_bytes = super::qwen4_kvattn_decode::Bias::size();
         std::thread::scope(|scope| {
