@@ -15,6 +15,7 @@
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
 use std::io;
+use std::io::Write as _;
 
 axes![
     R1 = 1,
@@ -830,6 +831,71 @@ fn decode_score_row(bytes: &[u8], row: usize, tiles: usize, scores: &mut [f32]) 
     }
 }
 
+/// `QWEN4_SELECT_DUMP` settings, read once: the dump file path and the first chunk `start` to
+/// dump (`QWEN4_SELECT_DUMP_FROM`, default 0).
+struct SelectDump {
+    path: std::path::PathBuf,
+    from: usize,
+}
+
+fn select_dump_config() -> Option<&'static SelectDump> {
+    static CONFIG: std::sync::OnceLock<Option<SelectDump>> = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let path = std::env::var_os("QWEN4_SELECT_DUMP")?;
+            let from = std::env::var("QWEN4_SELECT_DUMP_FROM")
+                .ok()
+                .and_then(|raw| raw.parse().ok())
+                .unwrap_or(0);
+            Some(SelectDump {
+                path: path.into(),
+                from,
+            })
+        })
+        .as_ref()
+}
+
+/// Appends one chunk's selections to the `QWEN4_SELECT_DUMP` file: a u64 little-endian `start`,
+/// then 128 rows × 512 u32 little-endian block ids; dense rows (picked not computed) are written
+/// as 512 × 0xFFFFFFFF. IO errors are reported, never fatal.
+fn select_dump(start: usize, picked: &[[usize; super::qwen4_kvpool::PICKED]]) {
+    let Some(config) = select_dump_config() else {
+        return;
+    };
+    if start < config.from {
+        return;
+    }
+    let block = super::qwen4_kvpool::QSA_BLOCK;
+    let mut record =
+        Vec::with_capacity(8 + picked.len() * super::qwen4_kvpool::PICKED * std::mem::size_of::<u32>());
+    record.extend_from_slice(&(start as u64).to_le_bytes());
+    for (row, row_picked) in picked.iter().enumerate() {
+        if (start + row + 1) / block <= super::qwen4_kvpool::PICKED {
+            record.extend(
+                std::iter::repeat_n(0xFFFF_FFFFu32, super::qwen4_kvpool::PICKED)
+                    .flat_map(|value| value.to_le_bytes()),
+            );
+        } else {
+            record.extend(
+                row_picked
+                    .iter()
+                    .flat_map(|&block_id| (block_id as u32).to_le_bytes()),
+            );
+        }
+    }
+    match std::fs::OpenOptions::new().create(true).append(true).open(&config.path) {
+        Ok(mut file) => {
+            if let Err(error) = file.write_all(&record) {
+                eprintln!("qwen4 select dump: write failed: {error}");
+            }
+        }
+        Err(error) => eprintln!(
+            "qwen4 select dump: open {} failed: {error}",
+            config.path.display()
+        ),
+    }
+}
+
 fn alias<D: Scalar, A: M>(
     buffer: &HbmBuffer,
     range: std::ops::Range<usize>,
@@ -1153,6 +1219,7 @@ impl ScoreScratch {
                 });
             }
         });
+        select_dump(start, host.picked.as_slice());
         // QWEN4_QSA_UNION=1: how many distinct blocks the chunk's sparse rows select together, plus the
         // chunk's own 32 blocks (sizes the batched sparse attention windows).
         if std::env::var_os("QWEN4_QSA_UNION").is_some() {
