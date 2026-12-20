@@ -2330,7 +2330,7 @@ fn row_operands(
     (q, k, v, kq, g, b)
 }
 
-/// [`recur_rows`] with fused passes (QWEN4_GDN_FUSED=1): 6 main-engine passes a token instead of 11.
+/// [`recur_rows`] with fused passes (default; QWEN4_GDN_FUSED=0 selects the old kernel): 6 main-engine passes a token instead of 11.
 /// The same products in the same f32 order except `g * sk` / `g * sq` and the final sums, which
 /// round identically (one product, one add each).
 fn recur_rows_fused(
@@ -2361,7 +2361,7 @@ fn recur_rows_fused(
     (s, outs)
 }
 
-/// [`gdn_recur_chunk_t`] over [`recur_rows_fused`] (QWEN4_GDN_FUSED=1).
+/// [`gdn_recur_chunk_t`] over [`recur_rows_fused`] (default; QWEN4_GDN_FUSED=0 for the old kernel).
 #[device(chip = 1)]
 pub fn gdn_recur_chunk_f(
     device: &mut Device,
@@ -2889,7 +2889,7 @@ impl GdnSequence {
             let gates: PreparedGateChunk = tensor(&gates_b)?;
             let mut o: OutputChunkT = tensor(out)?;
             work.push(pending(
-                if std::env::var_os("QWEN4_GDN_FUSED").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                if std::env::var_os("QWEN4_GDN_FUSED").as_deref() != Some(std::ffi::OsStr::new("0")) {
                     launch(
                         gdn_recur_chunk_f,
                         (&mut *device, &mut self.state, &q, &k, &v, &kq, &gates, &mut o),
