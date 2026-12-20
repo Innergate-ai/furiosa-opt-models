@@ -663,9 +663,10 @@ async fn upload_window(
     bias_stage: &mut HugeBuf,
 ) -> io::Result<f64> {
     let start = Instant::now();
-    // QWEN4_UNION_STAGE=0: the previous typed HostTensor uploads (A/B against the staging below).
+    // Typed HostTensor uploads by default: the hugepage staging below was slower in a clean A/B
+    // (2026-12-20, 131k: 221.9 s typed vs 243.9 s staged); QWEN4_UNION_STAGE=1 selects it.
     static TYPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *TYPED.get_or_init(|| std::env::var_os("QWEN4_UNION_STAGE").is_some_and(|v| v == "0")) {
+    if *TYPED.get_or_init(|| std::env::var_os("QWEN4_UNION_STAGE").is_none_or(|v| v != "1")) {
         HostTensor::<i32, m![UnionPages, E2]>::from_vec(std::mem::take(&mut window.offsets))
             .to_hbm::<Chip, m![UnionPages, E2]>(&mut device.pdma)
             .output(offsets)
