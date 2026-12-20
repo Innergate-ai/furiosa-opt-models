@@ -2330,7 +2330,7 @@ fn row_operands(
     (q, k, v, kq, g, b)
 }
 
-/// [`recur_rows`] with fused passes (default; QWEN4_GDN_FUSED=0 selects the old kernel): 6 main-engine passes a token instead of 11.
+/// [`recur_rows`] with fused passes (default; QWEN4_GDN_FUSED=0 selects the old kernel): 8 main-engine passes a token instead of 11, and the next row's VRF operands prefetched.
 /// The same products in the same f32 order except `g * sk` / `g * sq` and the final sums, which
 /// round identically (one product, one add each).
 fn recur_rows_fused(
