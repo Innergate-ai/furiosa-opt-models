@@ -801,6 +801,8 @@ struct ScoreHost {
     picked: Vec<[usize; super::qwen4_kvpool::PICKED]>,
     tables: HugeBuf,
     biases: HugeBuf,
+    /// The current selection's decode tables/biases are encoded and uploaded.
+    decode_ready: bool,
 }
 
 /// Wall time spent in the stages of one sparse chunk's selection, in milliseconds.
@@ -909,6 +911,63 @@ fn alias<D: Scalar, A: M>(
     )
 }
 
+/// Encodes the selection's 128-row decode tables and biases into `host`, threading the rows.
+/// Rows past the dense threshold take their sparse entries/bias; dense rows keep their dense ones.
+fn encode_decode_operands(
+    host: &mut ScoreHost,
+    table: &super::qwen4_kvpool::PageTable,
+    start: usize,
+    tiles: usize,
+) {
+    let table_bytes = super::qwen4_kvattn_decode::Table::size();
+    let bias_bytes = super::qwen4_kvattn_decode::Bias::size();
+    let bytes = &host.bytes128[..];
+    std::thread::scope(|scope| {
+        let picked = host.picked.chunks_mut(16);
+        let tables = host.tables.chunks_mut(16 * table_bytes);
+        let biases = host.biases.chunks_mut(16 * bias_bytes);
+        for (worker, ((picked, tables), biases)) in picked.zip(tables).zip(biases).enumerate() {
+            scope.spawn(move || {
+                let mut row_scores = vec![0.0; tiles * TILE_BLOCKS];
+                for local in 0..picked.len() {
+                    let row = worker * 16 + local;
+                    let position = start + row;
+                    let row_complete = (position + 1) / super::qwen4_kvpool::QSA_BLOCK;
+                    if row_complete > super::qwen4_kvpool::PICKED {
+                        decode_score_row(bytes, row, tiles, &mut row_scores);
+                        picked[local] =
+                            super::qwen4_kvpool::top_picked(&row_scores[..row_complete]);
+                    }
+                    let entries = if row_complete <= super::qwen4_kvpool::PICKED {
+                        super::qwen4_kvpool::dense_entries(table, position)
+                    } else {
+                        super::qwen4_kvpool::sparse_entries(table, &picked[local], position)
+                    };
+                    let bias = if row_complete <= super::qwen4_kvpool::PICKED {
+                        super::qwen4_kvpool::dense_bias(position, row_complete)
+                    } else {
+                        super::qwen4_kvpool::sparse_bias(position)
+                    };
+                    let table_out = &mut tables[local * table_bytes..(local + 1) * table_bytes];
+                    for (word, value) in table_out
+                        .chunks_exact_mut(4)
+                        .zip(super::qwen4_kvattn_decode::decode_table(&entries))
+                    {
+                        word.copy_from_slice(&value.to_le_bytes());
+                    }
+                    let bias_out = &mut biases[local * bias_bytes..(local + 1) * bias_bytes];
+                    for (word, value) in bias_out
+                        .chunks_exact_mut(4)
+                        .zip(super::qwen4_kvattn_decode::decode_bias(&bias))
+                    {
+                        word.copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+            });
+        }
+    });
+}
+
 impl ScoreScratch {
     /// Allocates score storage for every tile a row before `max_positions` can need.
     pub async fn new(device: &mut Device, max_positions: usize) -> io::Result<Self> {
@@ -939,6 +998,7 @@ impl ScoreScratch {
                 picked: vec![[0; super::qwen4_kvpool::PICKED]; 128],
                 tables: HugeBuf::new(table_bytes),
                 biases: HugeBuf::new(bias_bytes),
+                decode_ready: false,
             }),
         })
     }
@@ -1132,7 +1192,10 @@ impl ScoreScratch {
         Ok(())
     }
 
-    /// Selects every chunk row's visible top 512 and uploads all rows' tables and biases together.
+    /// Selects every chunk row's visible top 512. The decode tables and biases are encoded and
+    /// uploaded eagerly only under `QWEN4_QSA_EAGER_DECODE=1`; otherwise
+    /// [`ScoreScratch::ensure_decode_operands`] builds them when a reader needs them, because the
+    /// union path consumes only `picked`.
     pub async fn select128(
         &self,
         device: &mut Device,
@@ -1174,53 +1237,34 @@ impl ScoreScratch {
         timing.download = elapsed(stage);
         let stage = std::time::Instant::now();
         let host = &mut *host;
+        // A new selection invalidates the previous one's encoded operands.
+        host.decode_ready = false;
         let bytes = &host.bytes128[..];
-        let table_bytes = super::qwen4_kvattn_decode::Table::size();
-        let bias_bytes = super::qwen4_kvattn_decode::Bias::size();
-        std::thread::scope(|scope| {
-            let picked = host.picked.chunks_mut(16);
-            let tables = host.tables.chunks_mut(16 * table_bytes);
-            let biases = host.biases.chunks_mut(16 * bias_bytes);
-            for (worker, ((picked, tables), biases)) in picked.zip(tables).zip(biases).enumerate() {
-                scope.spawn(move || {
-                    let mut row_scores = vec![0.0; tiles * TILE_BLOCKS];
-                    for local in 0..picked.len() {
-                        let row = worker * 16 + local;
-                        let position = start + row;
-                        let row_complete = (position + 1) / super::qwen4_kvpool::QSA_BLOCK;
-                        if row_complete > super::qwen4_kvpool::PICKED {
-                            decode_score_row(bytes, row, tiles, &mut row_scores);
-                            picked[local] =
-                                super::qwen4_kvpool::top_picked(&row_scores[..row_complete]);
+        // QWEN4_QSA_EAGER_DECODE=1 restores the eager behaviour: encode and upload the 128-row
+        // decode tables and biases with the selection.
+        let eager = std::env::var_os("QWEN4_QSA_EAGER_DECODE").is_some();
+        if eager {
+            encode_decode_operands(host, table, start, tiles);
+        } else {
+            std::thread::scope(|scope| {
+                for (worker, picked) in host.picked.chunks_mut(16).enumerate() {
+                    scope.spawn(move || {
+                        let mut row_scores = vec![0.0; tiles * TILE_BLOCKS];
+                        for local in 0..picked.len() {
+                            let row = worker * 16 + local;
+                            let row_complete =
+                                (start + row + 1) / super::qwen4_kvpool::QSA_BLOCK;
+                            if row_complete > super::qwen4_kvpool::PICKED {
+                                decode_score_row(bytes, row, tiles, &mut row_scores);
+                                picked[local] = super::qwen4_kvpool::top_picked(
+                                    &row_scores[..row_complete],
+                                );
+                            }
                         }
-                        let entries = if row_complete <= super::qwen4_kvpool::PICKED {
-                            super::qwen4_kvpool::dense_entries(table, position)
-                        } else {
-                            super::qwen4_kvpool::sparse_entries(table, &picked[local], position)
-                        };
-                        let bias = if row_complete <= super::qwen4_kvpool::PICKED {
-                            super::qwen4_kvpool::dense_bias(position, row_complete)
-                        } else {
-                            super::qwen4_kvpool::sparse_bias(position)
-                        };
-                        let table_out = &mut tables[local * table_bytes..(local + 1) * table_bytes];
-                        for (word, value) in table_out
-                            .chunks_exact_mut(4)
-                            .zip(super::qwen4_kvattn_decode::decode_table(&entries))
-                        {
-                            word.copy_from_slice(&value.to_le_bytes());
-                        }
-                        let bias_out = &mut biases[local * bias_bytes..(local + 1) * bias_bytes];
-                        for (word, value) in bias_out
-                            .chunks_exact_mut(4)
-                            .zip(super::qwen4_kvattn_decode::decode_bias(&bias))
-                        {
-                            word.copy_from_slice(&value.to_le_bytes());
-                        }
-                    }
-                });
-            }
-        });
+                    });
+                }
+            });
+        }
         select_dump(start, host.picked.as_slice());
         // QWEN4_QSA_UNION=1: how many distinct blocks the chunk's sparse rows select together, plus the
         // chunk's own 32 blocks (sizes the batched sparse attention windows).
@@ -1243,25 +1287,29 @@ impl ScoreScratch {
             );
         }
         timing.host = elapsed(stage);
-        let stage = std::time::Instant::now();
-        let (mut tables, mut biases) = (
-            sparse_site("sparse prefill table upload view", self.tables.alias(..))?,
-            sparse_site("sparse prefill bias upload view", self.biases.alias(..))?,
-        );
-        let table_target =
-            sparse_site("sparse prefill table target slice", tables.slice_mut(0, ..))?;
-        let bias_target = sparse_site("sparse prefill bias target slice", biases.slice_mut(0, ..))?;
-        sparse_site(
-            "sparse prefill table and bias upload",
-            device
-                .pdma
-                .to_hbm(vec![
-                    (&host.tables[..], table_target),
-                    (&host.biases[..], bias_target),
-                ])
-                .await,
-        )?;
-        timing.upload = elapsed(stage);
+        if eager {
+            let stage = std::time::Instant::now();
+            let (mut tables, mut biases) = (
+                sparse_site("sparse prefill table upload view", self.tables.alias(..))?,
+                sparse_site("sparse prefill bias upload view", self.biases.alias(..))?,
+            );
+            let table_target =
+                sparse_site("sparse prefill table target slice", tables.slice_mut(0, ..))?;
+            let bias_target =
+                sparse_site("sparse prefill bias target slice", biases.slice_mut(0, ..))?;
+            sparse_site(
+                "sparse prefill table and bias upload",
+                device
+                    .pdma
+                    .to_hbm(vec![
+                        (&host.tables[..], table_target),
+                        (&host.biases[..], bias_target),
+                    ])
+                    .await,
+            )?;
+            timing.upload = elapsed(stage);
+            host.decode_ready = true;
+        }
         let last = 127;
         let picked = host.picked[last];
         let row_complete = (start + 128) / super::qwen4_kvpool::QSA_BLOCK;
@@ -1272,6 +1320,49 @@ impl ScoreScratch {
             None
         };
         Ok((Selected { picked, scores }, timing))
+    }
+
+    /// Encodes and uploads this selection's 128-row decode tables and biases into device storage,
+    /// once per selection. The union path consumes only `picked`; the decode operands are read by
+    /// the non-union `attend_rows128` fallback and the `QWEN4_UNION_CHECK` comparison, so the rest
+    /// of a run never pays for them. `QWEN4_QSA_EAGER_DECODE=1` makes `select128` do this work
+    /// eagerly instead, and this call then returns immediately.
+    pub async fn ensure_decode_operands(
+        &self,
+        device: &mut Device,
+        pool: &super::qwen4_kvcommit::KvPool,
+        slot: usize,
+        start: usize,
+    ) -> io::Result<()> {
+        let mut host = self.host.lock().await;
+        if host.decode_ready {
+            return Ok(());
+        }
+        let complete = (start + 128) / super::qwen4_kvpool::QSA_BLOCK;
+        let tiles = complete.div_ceil(TILE_BLOCKS);
+        let table = sparse_site("sparse tile page table", pool.table(slot))?;
+        let host = &mut *host;
+        encode_decode_operands(host, table, start, tiles);
+        let (mut tables, mut biases) = (
+            sparse_site("sparse prefill table upload view", self.tables.alias(..))?,
+            sparse_site("sparse prefill bias upload view", self.biases.alias(..))?,
+        );
+        let table_target =
+            sparse_site("sparse prefill table target slice", tables.slice_mut(0, ..))?;
+        let bias_target =
+            sparse_site("sparse prefill bias target slice", biases.slice_mut(0, ..))?;
+        sparse_site(
+            "sparse prefill table and bias upload",
+            device
+                .pdma
+                .to_hbm(vec![
+                    (&host.tables[..], table_target),
+                    (&host.biases[..], bias_target),
+                ])
+                .await,
+        )?;
+        host.decode_ready = true;
+        Ok(())
     }
 
     /// The chunk rows' picked logical blocks, consumed by union-window planning without changing

@@ -3774,11 +3774,20 @@ pub async fn attn_half(
     }
     if per_row {
         use super::qwen4_kvattn_decode as kd;
+        let mut union = sparse.as_mut().and_then(|(_, _, _, plan)| plan.take());
+        let run_union = union.as_ref().map_or(false, |plan| plan.bytes != 0);
         let prologue_start = std::time::Instant::now();
         for pending in std::mem::take(&mut work) {
             pending.await?;
         }
         let prologue = ms(prologue_start);
+        // The union path consumes only `picked`; build the 128-row decode tables and biases only
+        // where they are read: the non-union fallback or the `QWEN4_UNION_CHECK` comparison.
+        let union_check =
+            std::env::var_os("QWEN4_UNION_CHECK").as_deref() == Some(std::ffi::OsStr::new("1"));
+        if !full_chunk && (!run_union || union_check) {
+            qsa.ensure_decode_operands(device, pool, slot, start).await?;
+        }
         let t = std::time::Instant::now();
         let (tables, biases): (kd::Tables<kd::R128>, kd::Biases<kd::R128>) = if !full_chunk {
             (qsa.tables()?, qsa.biases()?)
@@ -3800,9 +3809,7 @@ pub async fn attn_half(
             - qsa_check_ms
             - decode_operands_ms
             - prologue;
-        let mut union = sparse.as_mut().and_then(|(_, _, _, plan)| plan.take());
         let mut union_timing = super::qwen4_union_attn::UnionTiming::default();
-        let run_union = union.as_ref().map_or(false, |plan| plan.bytes != 0);
         let has_next = pipeline
             .as_ref()
             .is_some_and(|pipeline| pipeline.pending.is_some());
