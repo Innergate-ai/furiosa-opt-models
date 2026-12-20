@@ -34,6 +34,7 @@ pub mod qwen4_gemv;
 pub mod qwen4_gemv8;
 pub mod qwen4_hc;
 pub mod qwen4_head8;
+pub mod qwen4_hugebuf;
 pub mod qwen4_index_score;
 pub mod qwen4_indexer;
 pub mod qwen4_kvattn;
