@@ -6,6 +6,7 @@ use super::qwen4_chunk_attn::{
     ChunkAttended, Half2, Identity, Queries, WindowAccum, WindowStats, Zeros, ZerosD,
 };
 use super::qwen4_hugebuf::HugeBuf;
+use super::qwen4_project::Hidden;
 use super::qwen4_kvpool::{PageTable, QSA_BLOCK};
 use super::qwen4_prefill::{Chunk, Lines};
 use furiosa_opt_models::Op;
@@ -662,6 +663,21 @@ async fn upload_window(
     bias_stage: &mut HugeBuf,
 ) -> io::Result<f64> {
     let start = Instant::now();
+    // QWEN4_UNION_STAGE=0: the previous typed HostTensor uploads (A/B against the staging below).
+    static TYPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *TYPED.get_or_init(|| std::env::var_os("QWEN4_UNION_STAGE").is_some_and(|v| v == "0")) {
+        HostTensor::<i32, m![UnionPages, E2]>::from_vec(std::mem::take(&mut window.offsets))
+            .to_hbm::<Chip, m![UnionPages, E2]>(&mut device.pdma)
+            .output(offsets)
+            .await
+            .map_err(io::Error::other)?;
+        HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(std::mem::take(&mut window.bias))
+            .to_hbm::<Chip, m![Chunk, Hidden]>(&mut device.pdma)
+            .output(bias)
+            .await
+            .map_err(io::Error::other)?;
+        return Ok(elapsed(start));
+    }
     let offsets_values = std::mem::take(&mut window.offsets);
     let bias_values = std::mem::take(&mut window.bias);
     // The slot tensors are dense little-endian images, so the packed staging bytes below are
