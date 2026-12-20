@@ -1353,12 +1353,12 @@ fn flash_mask(device: &mut Device, scores: &FScore<f32>, bias: &FScore<f32>) -> 
     masked
 }
 
-fn flash_reduce(
+fn flash_reduce<S: M>(
     device: &mut Device,
     scores: &FScore<f32>,
     op: IntraSliceReduceOpF32,
     inter: InterSliceReduceOpF32,
-) -> FPeak {
+) -> DmTensor<f32, Chip, FCluster, S, m![Chunk]> {
     device
         .main
         .begin(scores.view())
@@ -1369,7 +1369,7 @@ fn flash_reduce(
         .vector_narrow_split::<m![Chunk, Hidden % 64 / 4], m![Hidden % 4]>()
         .vector_intra_slice_reduce::<Hidden, m![Chunk], m![1 # 4]>(op)
         .vector_widen_pad::<m![1 # 8]>()
-        .vector_inter_slice_reduce::<FSlices, m![Chunk]>(inter)
+        .vector_inter_slice_reduce::<S, m![Chunk]>(inter)
         .vector_final()
         .transpose::<m![Chunk / 2], m![Chunk % 2 # 8]>()
         .commit_trim::<m![Chunk % 2]>()
@@ -1600,8 +1600,8 @@ pub fn attn_window_v2(
         .commit();
     let q: HbmTensor<bf16, Chip, m![Kv, G, Chunk, D]> = qb.to_hbm(&mut device.tdma);
     let query: FQuery = q.to_dm(&mut device.tdma);
-    // SAFETY: [256, 8] positions are the dense window's 2,048 positions in order.
-    let keys: HbmTensorView<'_, bf16, Chip, m![Kv, Hidden, D]> = unsafe { keys.view().reshape() };
+    // SAFETY: Flatten only [Ps, P8]; TDMA maps the interleaved KV heads to clusters.
+    let keys: HbmTensorView<'_, bf16, Chip, m![Hidden, Kv, D]> = unsafe { keys.view().reshape() };
     let keys: FKey = keys.to_dm(&mut device.tdma);
     let key_register: FKeyRegister = device
         .sub
@@ -1610,7 +1610,7 @@ pub fn attn_window_v2(
         .collect::<m![Hidden % 8, Hidden % 64 / 16, D / 16, Hidden % 16 / 8], m![D % 16]>()
         .to_trf();
     // SAFETY: as for the keys.
-    let values: HbmTensorView<'_, bf16, Chip, m![Kv, Hidden, D]> =
+    let values: HbmTensorView<'_, bf16, Chip, m![Hidden, Kv, D]> =
         unsafe { values.view().reshape() };
     let values: FKey = values.to_dm(&mut device.tdma);
     let transposed = flash_values(device, &values);
@@ -1626,12 +1626,16 @@ pub fn attn_window_v2(
 
     let scores = flash_score(device, key_register, &query);
     let masked = flash_mask(device, &scores, &bias);
-    let peak_local = flash_reduce(
+    // Dropping Hidden from the slice axes broadcasts one maximum across the
+    // group's 32 key slices. Mass stays local until flash_stat sums the slices.
+    let peak_shared = flash_reduce::<m![G, 32]>(
         device,
         &masked,
         IntraSliceReduceOpF32::Max,
         InterSliceReduceOpF32::Max,
     );
+    // SAFETY: each of the 32 slices now has the same peak for a given row.
+    let peak_local: FPeak = unsafe { peak_shared.reshape() };
     let e = flash_exp(device, &masked, &peak_local);
     let mass_local = flash_reduce(
         device,

@@ -55,7 +55,10 @@ def run_case(device, windows, seed):
     tables = torch.empty((ROWS, ENTRIES), dtype=torch.int64)
     biases = torch.full((ROWS, ENTRIES, 4), -1e30, dtype=torch.float32)
     for row in range(ROWS):
-        if row % 3 == 0 and union_size > 512:
+        # A visible partial tail cannot also be a complete pick. Union plans
+        # deduplicate offsets, whereas rows128 and Torch count both entries.
+        partial = row % 4 != 3 and union_size > 512
+        if partial:
             tail = int(torch.randint(union_size, (), generator=generator))
             picked = torch.randperm(union_size - 1, generator=generator)[:512]
             picked += picked >= tail
@@ -66,7 +69,7 @@ def run_case(device, windows, seed):
         tables[row, -1] = tail
         biases[row, :512] = 0.0
         own = row % 4
-        if own != 3:
+        if partial:
             biases[row, -1, : own + 1] = 0.0
 
     union = tables.flatten().unique().sort().values
