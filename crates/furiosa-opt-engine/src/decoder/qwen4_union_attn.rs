@@ -706,6 +706,39 @@ async fn upload_window(
     Ok(elapsed(start))
 }
 
+/// Window 0's operands uploaded ahead of the chunk's prologue/commit kernels, consumed in place
+/// of `attend_overlapped`'s own window-0 upload.
+pub struct PrefetchedWindow0 {
+    upload_ms: f64,
+}
+
+/// Uploads window 0's offsets and bias into the scratch's window-0 slot. The upload depends only
+/// on the already-built plan, so the caller can run it while the chunk's prologue and commit
+/// kernels execute instead of after them. The caller must hold the union scratch for the whole
+/// prefetch-to-attend span, and every earlier union kernel must be awaited before the prefetch
+/// (each chunk-layer's attend_overlapped awaits all window work and the normalize launch before
+/// returning, and normalize never touches the offsets/bias slots), so the slot is free.
+pub async fn prefetch_window0(
+    device: &mut Device,
+    plan: &mut UnionPlan,
+    scratch: &mut UnionScratch,
+) -> io::Result<PrefetchedWindow0> {
+    assert!(
+        !plan.windows.is_empty(),
+        "union attention requires at least one window"
+    );
+    let upload_ms = upload_window(
+        device,
+        &mut plan.windows[0],
+        &mut scratch.offsets[0],
+        &mut scratch.bias[0],
+        &mut scratch.offsets_stage[0],
+        &mut scratch.bias_stage[0],
+    )
+    .await?;
+    Ok(PrefetchedWindow0 { upload_ms })
+}
+
 fn submit_gather(
     device: &mut Device,
     key_pool: &HbmBuffer,
@@ -818,7 +851,7 @@ pub async fn attend(
 ) -> io::Result<UnionTiming> {
     attend_overlapped(
         device, plan, key_pool, value_pool, queries, identity, zeros, zeros_d, keys, values,
-        scratch, out, None,
+        scratch, out, None, None,
     )
     .await
 }
@@ -839,6 +872,7 @@ pub async fn attend_overlapped(
     scratch: &mut UnionScratch,
     out: &mut ChunkAttended,
     mut overlap: Option<&mut dyn DeviceOverlap>,
+    mut prefetched: Option<PrefetchedWindow0>,
 ) -> io::Result<UnionTiming> {
     let mut timing = UnionTiming::default();
     let windows = &mut plan.windows;
@@ -850,18 +884,26 @@ pub async fn attend_overlapped(
         .unwrap_or(false);
 
     if await_each {
+        // Window 0 may already be uploaded by the caller's prefetch, ahead of this chunk's
+        // prologue/commit kernels.
+        let w0_prefetched = prefetched.take();
+        if let Some(p) = &w0_prefetched {
+            timing.upload += p.upload_ms;
+        }
         for w in 0..windows.len() {
             let slot = w % 2;
 
-            timing.upload += upload_window(
-                device,
-                &mut windows[w],
-                &mut scratch.offsets[slot],
-                &mut scratch.bias[slot],
-                &mut scratch.offsets_stage[slot],
-                &mut scratch.bias_stage[slot],
-            )
-            .await?;
+            if w > 0 || w0_prefetched.is_none() {
+                timing.upload += upload_window(
+                    device,
+                    &mut windows[w],
+                    &mut scratch.offsets[slot],
+                    &mut scratch.bias[slot],
+                    &mut scratch.offsets_stage[slot],
+                    &mut scratch.bias_stage[slot],
+                )
+                .await?;
+            }
 
             let (attn_accum, attn_peak, attn_mass) = if w == 0 {
                 (&mut scratch.accum[0], &mut scratch.peak[0], &mut scratch.mass[0])
@@ -923,16 +965,21 @@ pub async fn attend_overlapped(
             }
         }
     } else {
-        // Upload window 0 into its own slot before any device work starts.
-        timing.upload += upload_window(
-            device,
-            &mut windows[0],
-            &mut scratch.offsets[0],
-            &mut scratch.bias[0],
-            &mut scratch.offsets_stage[0],
-            &mut scratch.bias_stage[0],
-        )
-        .await?;
+        // Upload window 0 into its own slot before any device work starts, unless the caller
+        // already prefetched it ahead of this chunk's prologue/commit kernels.
+        if let Some(p) = prefetched {
+            timing.upload += p.upload_ms;
+        } else {
+            timing.upload += upload_window(
+                device,
+                &mut windows[0],
+                &mut scratch.offsets[0],
+                &mut scratch.bias[0],
+                &mut scratch.offsets_stage[0],
+                &mut scratch.bias_stage[0],
+            )
+            .await?;
+        }
 
         // Every window has its own offsets/bias slot, so all windows are submitted
         // before any is awaited; the device queue executes launches in submission

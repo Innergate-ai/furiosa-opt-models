@@ -3776,6 +3776,29 @@ pub async fn attn_half(
         use super::qwen4_kvattn_decode as kd;
         let mut union = sparse.as_mut().and_then(|(_, _, _, plan)| plan.take());
         let run_union = union.as_ref().map_or(false, |plan| plan.bytes != 0);
+        // The window-0 offsets/bias upload depends only on the already-built plan, so transfer it
+        // while the prologue and commit kernels run instead of after them. Taking the scratch
+        // mutex here is safe: every earlier union kernel was awaited before this chunk reached
+        // its prologue (each chunk-layer's attend_overlapped awaits all window work and the
+        // normalize launch before returning, and normalize never touches the offsets/bias
+        // slots), so the window-0 slot is free. Hold the guard across the await loop and into
+        // attend_overlapped below.
+        let mut union_scratch: Option<
+            tokio::sync::MutexGuard<'_, super::qwen4_union_attn::UnionScratch>,
+        > = None;
+        let mut prefetched = None;
+        if run_union {
+            let mut guard = scratch.union.lock().await;
+            prefetched = Some(
+                super::qwen4_union_attn::prefetch_window0(
+                    device,
+                    union.as_mut().expect("run_union"),
+                    &mut guard,
+                )
+                .await?,
+            );
+            union_scratch = Some(guard);
+        }
         let prologue_start = std::time::Instant::now();
         for pending in std::mem::take(&mut work) {
             pending.await?;
@@ -3829,7 +3852,7 @@ pub async fn attn_half(
             let (window_keys, window_values) = &consts.window;
             let mut keys: super::qwen4_attn::Cache = tensor(window_keys)?;
             let mut values: super::qwen4_attn::Cache = tensor(window_values)?;
-            let mut union_scratch = scratch.union.lock().await;
+            let mut union_scratch = union_scratch.take().expect("union scratch locked above");
             let union_queries: super::qwen4_chunk_attn::Queries = tensor(&queries_b)?;
             let mut union_attended: super::qwen4_chunk_attn::ChunkAttended = tensor(&att_b)?;
             union_timing = super::qwen4_union_attn::attend_overlapped(
@@ -3848,6 +3871,7 @@ pub async fn attn_half(
                 overlap
                     .as_mut()
                     .map(|overlap| overlap as &mut dyn super::qwen4_union_attn::DeviceOverlap),
+                prefetched.take(),
             )
             .await?;
             drop(union_scratch);
