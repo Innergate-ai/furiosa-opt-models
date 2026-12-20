@@ -799,8 +799,8 @@ struct ScoreHost {
     bytes128: HugeBuf,
     row_scores: Vec<f32>,
     picked: Vec<[usize; super::qwen4_kvpool::PICKED]>,
-    tables: Vec<u8>,
-    biases: Vec<u8>,
+    tables: HugeBuf,
+    biases: HugeBuf,
 }
 
 /// Wall time spent in the stages of one sparse chunk's selection, in milliseconds.
@@ -937,8 +937,8 @@ impl ScoreScratch {
                 bytes128: HugeBuf::new(scores128_bytes),
                 row_scores: vec![0.0; tiles * TILE_BLOCKS],
                 picked: vec![[0; super::qwen4_kvpool::PICKED]; 128],
-                tables: vec![0; table_bytes],
-                biases: vec![0; bias_bytes],
+                tables: HugeBuf::new(table_bytes),
+                biases: HugeBuf::new(bias_bytes),
             }),
         })
     }
@@ -1256,8 +1256,8 @@ impl ScoreScratch {
             device
                 .pdma
                 .to_hbm(vec![
-                    (host.tables.as_slice(), table_target),
-                    (host.biases.as_slice(), bias_target),
+                    (&host.tables[..], table_target),
+                    (&host.biases[..], bias_target),
                 ])
                 .await,
         )?;
