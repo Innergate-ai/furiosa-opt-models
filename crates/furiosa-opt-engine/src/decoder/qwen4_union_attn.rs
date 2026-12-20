@@ -5,9 +5,9 @@ use super::qwen4_attn::{Cache, D, G, Kv};
 use super::qwen4_chunk_attn::{
     ChunkAttended, Half2, Identity, Queries, WindowAccum, WindowStats, Zeros, ZerosD,
 };
+use super::qwen4_hugebuf::HugeBuf;
 use super::qwen4_kvpool::{PageTable, QSA_BLOCK};
 use super::qwen4_prefill::{Chunk, Lines};
-use super::qwen4_project::Hidden;
 use furiosa_opt_models::Op;
 use furiosa_opt_models::ops::pointwise::cast::Convert;
 use furiosa_opt_std::prelude::*;
@@ -569,6 +569,8 @@ impl UnionPlan {
 pub struct UnionScratch {
     offsets: Vec<BlockOffsets>,
     bias: Vec<WindowBias>,
+    offsets_stage: Vec<HugeBuf>,
+    bias_stage: Vec<HugeBuf>,
     partial_accum: WindowAccum,
     partial_peak: WindowStats,
     partial_mass: WindowStats,
@@ -595,13 +597,19 @@ impl UnionScratch {
             .max(24);
         let mut offsets = Vec::with_capacity(slots);
         let mut bias = Vec::with_capacity(slots);
+        let mut offsets_stage = Vec::with_capacity(slots);
+        let mut bias_stage = Vec::with_capacity(slots);
         for _ in 0..slots {
             offsets.push(alloc(device)?);
             bias.push(alloc(device)?);
+            offsets_stage.push(HugeBuf::new(BlockOffsets::size()));
+            bias_stage.push(HugeBuf::new(WindowBias::size()));
         }
         Ok(Self {
             offsets,
             bias,
+            offsets_stage,
+            bias_stage,
             partial_accum: alloc(device)?,
             partial_peak: alloc(device)?,
             partial_mass: alloc(device)?,
@@ -650,16 +658,32 @@ async fn upload_window(
     window: &mut WindowPlan,
     offsets: &mut BlockOffsets,
     bias: &mut WindowBias,
+    offsets_stage: &mut HugeBuf,
+    bias_stage: &mut HugeBuf,
 ) -> io::Result<f64> {
     let start = Instant::now();
-    HostTensor::<i32, m![UnionPages, E2]>::from_vec(std::mem::take(&mut window.offsets))
-        .to_hbm::<Chip, m![UnionPages, E2]>(&mut device.pdma)
-        .output(offsets)
+    let offsets_values = std::mem::take(&mut window.offsets);
+    let bias_values = std::mem::take(&mut window.bias);
+    // The slot tensors are dense little-endian images, so the packed staging bytes below are
+    // byte-identical to what HostTensor::from_vec(..).to_hbm(..) wrote; the raw pdma copies run
+    // far faster from hugepage memory.
+    assert_eq!(offsets_values.len() * 4, offsets_stage.len(), "window offsets staging");
+    assert_eq!(bias_values.len() * 2, bias_stage.len(), "window bias staging");
+    for (word, value) in offsets_stage.chunks_exact_mut(4).zip(&offsets_values) {
+        word.copy_from_slice(&value.to_le_bytes());
+    }
+    for (word, value) in bias_stage.chunks_exact_mut(2).zip(&bias_values) {
+        word.copy_from_slice(&value.to_bits().to_le_bytes());
+    }
+    // The pair tuple must be uniform, so the two slots transfer in separate calls.
+    device
+        .pdma
+        .to_hbm(vec![(&offsets_stage[..], offsets)])
         .await
         .map_err(io::Error::other)?;
-    HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(std::mem::take(&mut window.bias))
-        .to_hbm::<Chip, m![Chunk, Hidden]>(&mut device.pdma)
-        .output(bias)
+    device
+        .pdma
+        .to_hbm(vec![(&bias_stage[..], bias)])
         .await
         .map_err(io::Error::other)?;
     Ok(elapsed(start))
@@ -817,6 +841,8 @@ pub async fn attend_overlapped(
                 &mut windows[w],
                 &mut scratch.offsets[slot],
                 &mut scratch.bias[slot],
+                &mut scratch.offsets_stage[slot],
+                &mut scratch.bias_stage[slot],
             )
             .await?;
 
@@ -886,6 +912,8 @@ pub async fn attend_overlapped(
             &mut windows[0],
             &mut scratch.offsets[0],
             &mut scratch.bias[0],
+            &mut scratch.offsets_stage[0],
+            &mut scratch.bias_stage[0],
         )
         .await?;
 
@@ -972,6 +1000,8 @@ pub async fn attend_overlapped(
                     &mut windows[w + 1],
                     &mut scratch.offsets[w + 1],
                     &mut scratch.bias[w + 1],
+                    &mut scratch.offsets_stage[w + 1],
+                    &mut scratch.bias_stage[w + 1],
                 )
                 .await?;
             }

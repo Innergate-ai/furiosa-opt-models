@@ -77,7 +77,7 @@ impl Deref for HugeBuf {
 
     fn deref(&self) -> &[u8] {
         match &self.storage {
-            Storage::Mapped { ptr, len, .. } => {
+            Storage::Mapped { ptr, .. } => {
                 // SAFETY: `ptr` names `len` bytes this buffer owns; `len` never exceeds it.
                 unsafe { std::slice::from_raw_parts(*ptr, self.len) }
             }
