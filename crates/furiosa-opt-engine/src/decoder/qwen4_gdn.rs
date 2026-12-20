@@ -2211,6 +2211,233 @@ fn recur_rows(
     (s, outs)
 }
 
+/// `b (v - g sk)` in one pass: `sk` streamed, `v` a VRF row (fuses `channels_one`, `vrf_channels`,
+/// the residual and the beta product of [`recur_rows`]).
+fn fused_delta(
+    device: &mut Device,
+    sk: &Dm<m![Vr]>,
+    g: &Vrf<One>,
+    v: &Vrf<m![Vr]>,
+    b: &Vrf<One>,
+) -> Dm<m![Vr]> {
+    device
+        .main
+        .begin(sk.view())
+        .fetch::<m![1], m![Vr]>()
+        .collect::<m![1], m![Vr]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Vr / 4], m![Vr % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), g)
+        .vector_fp_binary_with_mode(FpBinaryOp::SubF, BinaryArgMode::Mode10, v)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), b)
+        .vector_widen_concat::<m![1], m![Vr]>()
+        .vector_final()
+        .commit_trim::<m![Vr]>()
+        .commit()
+}
+
+/// `bf16(g sq + kq delta)` into row `r` of `out` in one pass over the interleaved pair (fuses two
+/// `channels_one`, a `vrf_channels` and [`rounded_sum_into`]).
+#[allow(clippy::too_many_arguments)]
+fn fused_out_into(
+    device: &mut Device,
+    sq: &Dm<m![Vr]>,
+    delta: &Dm<m![Vr]>,
+    g: &Vrf<One>,
+    kq: &Vrf<One>,
+    out: &mut DmTensor<bf16, Chip, Cl, Sl, m![GRows, Vr]>,
+    r: usize,
+) {
+    device
+        .main
+        .begin_interleaved::<Side, _, _, _, _, _>(sq.view(), delta.view())
+        .fetch::<m![Side], m![Vr]>()
+        .collect::<m![Side], m![Vr]>()
+        .vector_init()
+        .vector_intra_slice_unzip::<Side, m![1]>()
+        .vector_narrow_split::<m![Vr / 4], m![Vr % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), g, kq)
+        .vector_fp_zip(FpBinaryOp::AddF)
+        .vector_widen_concat::<m![1], m![Vr]>()
+        .vector_final()
+        .cast::<bf16, m![Vr # 16]>()
+        .commit_trim::<m![Vr]>()
+        .commit_view(out.view_mut().tile::<m![GRows], 1, m![1 #{!} 32, Vr]>(r));
+}
+
+/// `g s + rank_one` in one pass (fuses [`state_scale`] into [`sum`]).
+fn decay_sum(
+    device: &mut Device,
+    s: &Dm<m![Kd, Vr]>,
+    rank_one: &Dm<m![Kd, Vr]>,
+    g: &Vrf<One>,
+) -> Dm<m![Kd, Vr]> {
+    device
+        .main
+        .begin_interleaved::<Side, _, _, _, _, _>(s.view(), rank_one.view())
+        .fetch::<m![Kd, Side], m![Vr]>()
+        .collect::<m![Kd, Side], m![Vr]>()
+        .vector_init()
+        .vector_intra_slice_unzip::<Side, m![Kd]>()
+        .vector_narrow_split::<m![Kd, Vr / 4], m![Vr % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), g, ())
+        .vector_fp_zip(FpBinaryOp::AddF)
+        .vector_widen_concat::<m![Kd], m![Vr]>()
+        .vector_final()
+        .commit_trim::<m![Vr]>()
+        .commit()
+}
+
+type RowOperands = (Vrf<m![Kd]>, Vrf<m![Kd]>, Vrf<m![Vr]>, Vrf<One>, Vrf<One>, Vrf<One>);
+
+/// Row `r`'s q, k, v, kq, gate and beta as VRF operands.
+fn row_operands(
+    device: &mut Device,
+    queries: &Dm<m![GRows, Kd]>,
+    keys: &Dm<m![GRows, Kd]>,
+    values: &Dm<m![GRows, Vr]>,
+    dots: &Dm<m![GRows, { One }]>,
+    pairs: &Dm<m![GAll]>,
+    r: usize,
+) -> RowOperands {
+    let q = device
+        .sub
+        .begin(queries.view().tile::<m![GRows], 1, m![1 # GRows, Kd]>(r))
+        .fetch::<m![Kd / 8], m![Kd % 8]>()
+        .collect::<m![Kd / 8], m![Kd % 8]>()
+        .to_vrf();
+    let k = device
+        .sub
+        .begin(keys.view().tile::<m![GRows], 1, m![1 # GRows, Kd]>(r))
+        .fetch::<m![Kd / 8], m![Kd % 8]>()
+        .collect::<m![Kd / 8], m![Kd % 8]>()
+        .to_vrf();
+    let v = device
+        .sub
+        .begin(values.view().tile::<m![GRows], 1, m![1 # GRows, Vr]>(r))
+        .fetch::<m![1], m![Vr]>()
+        .collect::<m![1], m![Vr]>()
+        .to_vrf();
+    let kq = device
+        .sub
+        .begin(dots.view().tile::<m![GRows], 1, m![1 # GRows, { One }]>(r))
+        .fetch::<m![1], One>()
+        .collect::<m![1], One>()
+        .to_vrf();
+    let g = row_slot(device, pairs, r, 0);
+    let b = row_slot(device, pairs, r, 1);
+    (q, k, v, kq, g, b)
+}
+
+/// [`recur_rows`] with fused passes (QWEN4_GDN_FUSED=1): 6 main-engine passes a token instead of 11.
+/// The same products in the same f32 order except `g * sk` / `g * sq` and the final sums, which
+/// round identically (one product, one add each).
+fn recur_rows_fused(
+    device: &mut Device,
+    mut s: Dm<m![Kd, Vr]>,
+    queries: &Dm<m![GRows, Kd]>,
+    keys: &Dm<m![GRows, Kd]>,
+    values: &Dm<m![GRows, Vr]>,
+    dots: &Dm<m![GRows, { One }]>,
+    pairs: &Dm<m![GAll]>,
+) -> (Dm<m![Kd, Vr]>, DmTensor<bf16, Chip, Cl, Sl, m![GRows, Vr]>) {
+    let mut outs: DmTensor<bf16, Chip, Cl, Sl, m![GRows, Vr]> = DmTensor::new();
+    // Row r + 1's VRF operands load while row r computes: none of them depend on the state.
+    let mut cur = row_operands(device, queries, keys, values, dots, pairs, 0);
+    for r in 0..GRows::SIZE {
+        let (q, k, v, kq, g, b) = cur;
+        let sk = state_dot(device, &s, &k);
+        let sq = state_dot(device, &s, &q);
+        cur = row_operands(device, queries, keys, values, dots, pairs, (r + 1) % GRows::SIZE);
+        let delta = fused_delta(device, &sk, &g, &v, &b);
+        let gsq = channels_one(device, &sq, FpBinaryOp::MulF(FpMulAlu::Mul0), &g);
+        let dkq = channels_one(device, &delta, FpBinaryOp::MulF(FpMulAlu::Mul0), &kq);
+        let dkq = vrf_channels(device, &dkq);
+        rounded_sum_into(device, &gsq, &dkq, &mut outs, r);
+        let rank_one = outer(device, &delta, &k);
+        s = decay_sum(device, &s, &rank_one, &g);
+    }
+    (s, outs)
+}
+
+/// [`gdn_recur_chunk_t`] over [`recur_rows_fused`] (QWEN4_GDN_FUSED=1).
+#[device(chip = 1)]
+pub fn gdn_recur_chunk_f(
+    device: &mut Device,
+    state: &mut State,
+    query: &PreparedKeyChunk,
+    key: &PreparedKeyChunk,
+    value: &PreparedValueChunk,
+    kq: &PreparedDotChunk,
+    gates: &PreparedGateChunk,
+    out: &mut OutputChunkT,
+) {
+    type Inputs = (
+        Dm<m![GRows, Kd]>,
+        Dm<m![GRows, Kd]>,
+        Dm<m![GRows, Vr]>,
+        Dm<m![GRows, { One }]>,
+        Dm<m![GAll]>,
+    );
+    let load = |device: &mut Device, group: usize| -> Inputs {
+        let at = group * GRows::SIZE;
+        // SAFETY: each tile is 32 rows; only the row axis's name changes.
+        let qv: HbmTensorView<'_, f32, Chip, m![GRows # PRows, Vg, Kh, Kd]> = unsafe {
+            query
+                .view()
+                .tile::<m![PRows], 32, m![PRows = 32 # PRows, Vg, Kh, Kd]>(at)
+                .reshape()
+        };
+        let kv: HbmTensorView<'_, f32, Chip, m![GRows # PRows, Vg, Kh, Kd]> = unsafe {
+            key.view()
+                .tile::<m![PRows], 32, m![PRows = 32 # PRows, Vg, Kh, Kd]>(at)
+                .reshape()
+        };
+        let vv: HbmTensorView<'_, f32, Chip, m![GRows # PRows, Kh, Vg, Vc, Vr]> = unsafe {
+            value
+                .view()
+                .tile::<m![PRows], 32, m![PRows = 32 # PRows, Kh, Vg, Vc, Vr]>(at)
+                .reshape()
+        };
+        let dv: HbmTensorView<'_, f32, Chip, m![GRows # PRows, Vg, Kh, { One }]> = unsafe {
+            kq.view()
+                .tile::<m![PRows], 32, m![PRows = 32 # PRows, Vg, Kh, { One }]>(at)
+                .reshape()
+        };
+        let gv = gates
+            .view()
+            .tile::<m![PGroup4], 1, m![PGroup4 = 1 # 4, Kh, Vg, GRows, Gab]>(group);
+        let pairs: Dm<m![GRows, Gab]> = gv.to_dm(&mut device.tdma);
+        (
+            qv.to_dm(&mut device.tdma),
+            kv.to_dm(&mut device.tdma),
+            vv.to_dm(&mut device.tdma),
+            dv.to_dm(&mut device.tdma),
+            // SAFETY: [32, 8] is 256 values in order.
+            unsafe { pairs.reshape() },
+        )
+    };
+    let mut s: Dm<m![Kd, Vr]> = state.to_dm(&mut device.tdma);
+    let mut cur = load(device, 0);
+    #[unroll]
+    for group in 0..3 {
+        // The next group's inputs load while this group computes.
+        let next = load(device, group + 1);
+        let (queries, keys, values, dots, pairs) = &cur;
+        let (after, outs) = recur_rows_fused(device, s, queries, keys, values, dots, pairs);
+        s = after;
+        outs.view()
+            .to_hbm_view(&mut device.tdma, output_chunk_group(out, group));
+        cur = next;
+    }
+    let (queries, keys, values, dots, pairs) = &cur;
+    let (after, outs) = recur_rows_fused(device, s, queries, keys, values, dots, pairs);
+    outs.view()
+        .to_hbm_view(&mut device.tdma, output_chunk_group(out, 3));
+    after.view().to_hbm_view(&mut device.tdma, state.view_mut());
+}
+
 /// [`gdn_recur_rows_body`] with row-major output.
 #[device(chip = 1)]
 pub fn gdn_recur_rows(
@@ -2662,20 +2889,19 @@ impl GdnSequence {
             let gates: PreparedGateChunk = tensor(&gates_b)?;
             let mut o: OutputChunkT = tensor(out)?;
             work.push(pending(
-                launch(
-                    gdn_recur_chunk_t,
-                    (
-                        &mut *device,
-                        &mut self.state,
-                        &q,
-                        &k,
-                        &v,
-                        &kq,
-                        &gates,
-                        &mut o,
-                    ),
-                )
-                .submit(),
+                if std::env::var_os("QWEN4_GDN_FUSED").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                    launch(
+                        gdn_recur_chunk_f,
+                        (&mut *device, &mut self.state, &q, &k, &v, &kq, &gates, &mut o),
+                    )
+                    .submit()
+                } else {
+                    launch(
+                        gdn_recur_chunk_t,
+                        (&mut *device, &mut self.state, &q, &k, &v, &kq, &gates, &mut o),
+                    )
+                    .submit()
+                },
             ));
         }
         for l in 0..if one_launch { 0 } else { 4 } {
