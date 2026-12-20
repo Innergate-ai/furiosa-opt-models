@@ -857,6 +857,8 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
             for (layer, (codes, prefill_scales, decode_scales)) in quantized.into_iter().enumerate()
             {
                 let codes = block_on(put(device, codes)).map_err(fail)?;
+                // The prefill scales go up in the front's tile-consumption order.
+                let prefill_scales = qwen4_dense8::front_tile_scales(&prefill_scales, 8192, 2048);
                 let prefill_scales = block_on(put(device, prefill_scales)).map_err(fail)?;
                 let decode_scales = block_on(put(device, decode_scales)).map_err(fail)?;
                 dense8.insert(

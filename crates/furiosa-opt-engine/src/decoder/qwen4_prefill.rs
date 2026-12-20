@@ -8,7 +8,7 @@
 //!   DMA moves whole 4 KB lines (fom's row-wise norm moved 32-byte pieces: 740k of 1.35M cycles).
 
 use super::qwen4_arena::tensor;
-use super::qwen4_dense8::{Dense8, Dense8Scales};
+use super::qwen4_dense8::{Dense8, Dense8Scales, ScalesLayout};
 use super::qwen4_gdn::{GdnSequence, GdnWeights, OutputChunkT, Vc, Vr};
 use super::qwen4_hc::{Gates, Norm, Rank, Streams};
 use super::qwen4_kvcommit::KvPool;
@@ -65,19 +65,19 @@ fn project<I: AxisName, O: AxisName>(
 type RowDm<W> = DmTensor<bf16, Chip, m![2], m![Chunk, 1 # 2], m![W]>;
 
 #[derive(Clone, Debug)]
-struct FrontChunk<I, O>(core::marker::PhantomData<(I, O)>);
+pub struct FrontChunk<I, O>(core::marker::PhantomData<(I, O)>);
 #[derive(Clone, Debug)]
-struct FrontSliceOutputs<I, O>(core::marker::PhantomData<(I, O)>);
+pub struct FrontSliceOutputs<I, O>(core::marker::PhantomData<(I, O)>);
 #[derive(Clone, Debug)]
 struct FrontKeptOutputs<I, O>(core::marker::PhantomData<(I, O)>);
 #[derive(Clone, Debug)]
-struct FrontPassOutputs<I, O>(core::marker::PhantomData<(I, O)>);
+pub struct FrontPassOutputs<I, O>(core::marker::PhantomData<(I, O)>);
 #[derive(Clone, Debug)]
 struct FrontPair<A, B>(core::marker::PhantomData<(A, B)>);
 
 /// fom's derived row tile at 64 rows a cluster. Every front projection takes one pass and one
 /// 128-row block, so only its source and destination mappings change here.
-const fn front_tile(input: usize, output: usize) -> (usize, usize, usize) {
+pub(crate) const fn front_tile(input: usize, output: usize) -> (usize, usize, usize) {
     let mut passes = 1;
     while passes <= output {
         let mut parts = 8;
@@ -128,10 +128,10 @@ impl<I: AxisName, O: AxisName> AxisName for FrontPassOutputs<I, O> {
         * front_tile(I::SIZE, O::SIZE).2;
 }
 
-type FK<I, O> = Symbol<FrontChunk<I, O>>;
-type FN<I, O> = Symbol<FrontSliceOutputs<I, O>>;
+pub(crate) type FK<I, O> = Symbol<FrontChunk<I, O>>;
+pub(crate) type FN<I, O> = Symbol<FrontSliceOutputs<I, O>>;
 type FR<I, O> = Symbol<FrontKeptOutputs<I, O>>;
-type FP<I, O> = Symbol<FrontPassOutputs<I, O>>;
+pub(crate) type FP<I, O> = Symbol<FrontPassOutputs<I, O>>;
 type FCl = m![Chunk / 64];
 type FS<I, O> = m![O % ({ FP<I, O> }) / ({ FN<I, O> }), I / ({ FK<I, O> })];
 type FKS<I, O> = m![
@@ -1606,11 +1606,12 @@ pub async fn dense8_check(device: &mut Device, n: usize) -> io::Result<Vec<(Stri
         .to_hbm(&mut device.pdma)
         .await
         .map_err(other)?;
-    let scales_d: Dense8Scales<Hidden, Wide> =
-        HostTensor::<f32, m![Wide, Hidden / 128]>::from_vec(scales.clone())
-            .to_hbm(&mut device.pdma)
-            .await
-            .map_err(other)?;
+    let scales_d: Dense8Scales<Hidden, Wide> = HostTensor::<f32, ScalesLayout<Hidden, Wide>>::from_vec(
+        super::qwen4_dense8::front_tile_scales(&scales, outs, ins),
+    )
+    .to_hbm(&mut device.pdma)
+    .await
+    .map_err(other)?;
     let fp8: Rows<Wide> = launch(dense8_rows_check, (&mut *device, &input, &codes_d, &scales_d))
         .await
         .map_err(other)?;
