@@ -1727,11 +1727,74 @@ pub type PreparedDotChunk = HbmTensor<f32, Chip, m![PGroup4, Vg, Kh, GRows, PLan
 pub type PreparedGateChunk = HbmTensor<f32, Chip, m![PGroup4, Kh, Vg, GRows, Gab]>;
 /// A chunk's BF16 gate inputs, as `gdn_front_rows_t` writes them: `[Kh, Vg, row, Gab]`.
 pub type GateInputChunk = HbmTensor<bf16, Chip, m![Kh, Vg, PRows, Gab]>;
+/// A padded chunk's gate caps, `[row, gate]`, as [`gate_caps`] fills them: every slice's row `r`
+/// takes `min(inputs[r], caps[r])`, so the padding rows' inputs fall to the cap.
+pub type GateCaps = HbmTensor<f32, Chip, m![PRows, Gab]>;
 
 type PreparedKeyRows = HbmTensor<f32, Chip, m![Vg, Kh, GRows, Kd]>;
 type PreparedValueRows = HbmTensor<f32, Chip, m![Kh, Vg, Vc, GRows, Vr]>;
 type PreparedDotRows = HbmTensor<f32, Chip, m![Vg, Kh, GRows, PLanes]>;
 type PreparedGateRows = HbmTensor<f32, Chip, m![Kh, Vg, GRows, Gab]>;
+
+/// The caps of a chunk whose first `valid` rows are real, `[row, gate]`: `3.0e38` for the real rows
+/// (a min leaves any gate input below it untouched) and `-60.0` for the padding.
+pub fn gate_caps(valid: usize) -> Vec<f32> {
+    (0..PRows::SIZE)
+        .flat_map(|row| {
+            std::iter::repeat(if row < valid { 3.0e38f32 } else { -60.0f32 }).take(Gab::SIZE)
+        })
+        .collect()
+}
+
+/// Caps a padded chunk's gate inputs in place, `ab[kh, vg, row, i] = min(ab[kh, vg, row, i],
+/// cap[row, i])`, the padding rows' cap `-60.0` making the decay exactly 1 and beta ~1e-26 so those
+/// rows leave the state as it is; the real rows' cap `3.0e38` leaves them bit for bit unchanged.
+#[device(chip = 1)]
+pub fn gdn_cap_rows(device: &mut Device, ab: &mut GateInputChunk, cap: &GateCaps) {
+    for group in 0..4 {
+        let first = group * GRows::SIZE;
+        let inputs: DmTensor<bf16, Chip, Cl, Sl, m![PRows = 32, Gab]> = ab
+            .view()
+            .tile::<m![PRows], 32, m![Kh, Vg, PRows = 32 # PRows, Gab]>(first)
+            .to_dm(&mut device.tdma);
+        // SAFETY: the tile's 32 rows are in order.
+        let inputs: DmTensor<bf16, Chip, Cl, Sl, m![GRows, Gab]> = unsafe { inputs.reshape() };
+        let caps: DmTensor<f32, Chip, Cl, Sl, m![PRows = 32, Gab]> = cap
+            .view()
+            .tile::<m![PRows], 32, m![PRows = 32 # PRows, Gab]>(first)
+            .to_dm(&mut device.tdma);
+        // SAFETY: the tile's 32 rows are in order.
+        let caps: Dm<m![GRows, Gab]> = unsafe { caps.reshape() };
+        let cap_vrf: Vrf<m![GRows, Gab]> = device
+            .sub
+            .begin(caps.view())
+            .fetch::<m![GRows], m![Gab]>()
+            .collect::<m![GRows], m![Gab]>()
+            .to_vrf();
+        let capped: DmTensor<bf16, Chip, Cl, Sl, m![GRows, Gab]> = device
+            .main
+            .begin(inputs.view())
+            .fetch::<m![GRows], m![Gab]>()
+            .fetch_cast::<f32>()
+            .collect::<m![GRows], m![Gab]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_clip(ClipBinaryOpF32::Min, &cap_vrf)
+            .vector_final()
+            .cast::<bf16, m![Gab # 16]>()
+            .commit_trim::<m![Gab]>()
+            .commit();
+        // SAFETY: the tile's 32 rows are in order; the store's ab tile names the row axis PRows = 32.
+        let capped: DmTensor<bf16, Chip, Cl, Sl, m![PRows = 32, Gab]> = unsafe { capped.reshape() };
+        capped
+            .view()
+            .slice_tile::<m![Vc], 1, m![Kh, 1 # Vc]>(0)
+            .to_hbm_view(
+                &mut device.tdma,
+                ab.view_mut().tile::<m![PRows], 32, m![Kh, Vg, PRows = 32 #{!} PRows, Gab]>(first),
+            );
+    }
+}
 
 fn key_conv_rows<R: AxisName, S: M>(
     device: &mut Device,
