@@ -3,7 +3,7 @@
 
 use super::qwen4_attn::{Cache, D, G, Kv};
 use super::qwen4_chunk_attn::{
-    ChunkAttended, Half2, Identity, Queries, WindowAccum, WindowStats, Zeros, ZerosD,
+    ChunkAttended, Half2, Identity, Queries, StatLanes, WindowAccum, WindowStats, Zeros, ZerosD,
 };
 use super::qwen4_hugebuf::HugeBuf;
 use super::qwen4_project::Hidden;
@@ -72,12 +72,28 @@ pub fn gather_blocks(
         .to_hbm_view(&mut device.tdma, out);
 }
 
+type StatRows = DmTensor<f32, Chip, MCl, MSl, m![StatLanes]>;
+
 fn stat_view(device: &mut Device, stats: &WindowStats, h: usize, half: usize) -> Stat {
-    stats
+    let stat: StatRows = stats
         .view()
-        .tile::<m![Kv], 1, m![Kv = 1 # 2, Half2, Lines, { One }]>(h)
-        .tile::<m![Half2], 1, m![Half2 = 1 # 2, Lines # 1024, { One }]>(half)
-        .to_dm(&mut device.tdma)
+        .tile::<m![Kv], 1, m![Kv = 1 # 2, Half2, Lines, StatLanes]>(h)
+        .tile::<m![Half2], 1, m![Half2 = 1 # 2, Lines # 1024, StatLanes]>(half)
+        .to_dm(&mut device.tdma);
+    // SAFETY: a statistic is lane 0 of its eight.
+    unsafe { stat.reshape() }
+}
+
+fn store_stat(device: &mut Device, stat: Stat, stats: &mut WindowStats, h: usize, half: usize) {
+    // SAFETY: the padding lanes are allocated.
+    let stat: StatRows = unsafe { stat.reshape() };
+    stat.view().to_hbm_view(
+        &mut device.tdma,
+        stats
+            .view_mut()
+            .tile::<m![Kv], 1, m![Kv = 1 #{!} 2, Half2, Lines, StatLanes]>(h)
+            .tile::<m![Half2], 1, m![Half2 = 1 #{!} 2, Lines #{!} 1024, StatLanes]>(half),
+    );
 }
 
 fn values_view(device: &mut Device, values: &WindowAccum, h: usize, half: usize) -> Values {
@@ -239,20 +255,8 @@ fn merge_window_half(
         .vector_final()
         .commit_trim::<m![D % 8]>()
         .commit();
-    top.view().to_hbm_view(
-        &mut device.tdma,
-        out.1
-            .view_mut()
-            .tile::<m![Kv], 1, m![Kv = 1 #{!} 2, Half2, Lines, { One }]>(h)
-            .tile::<m![Half2], 1, m![Half2 = 1 #{!} 2, Lines #{!} 1024, { One }]>(half),
-    );
-    mass.view().to_hbm_view(
-        &mut device.tdma,
-        out.2
-            .view_mut()
-            .tile::<m![Kv], 1, m![Kv = 1 #{!} 2, Half2, Lines, { One }]>(h)
-            .tile::<m![Half2], 1, m![Half2 = 1 #{!} 2, Lines #{!} 1024, { One }]>(half),
-    );
+    store_stat(device, top, out.1, h, half);
+    store_stat(device, mass, out.2, h, half);
     accum.view().to_hbm_view(
         &mut device.tdma,
         out.0

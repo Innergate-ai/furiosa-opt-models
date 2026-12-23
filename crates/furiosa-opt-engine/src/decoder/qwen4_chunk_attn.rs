@@ -45,8 +45,10 @@ pub type ZerosD = HbmTensor<f32, Chip, m![D]>;
 type StatWidth = m![1 # 8];
 /// One union window's unnormalized FP32 accumulators, KV-head and group major.
 pub type WindowAccum = HbmTensor<f32, Chip, m![Kv, Half2, Lines, D]>;
-/// One union window's per-row/head max and exponential sum, padded for vector loads.
-pub type WindowStats = HbmTensor<f32, Chip, m![Kv, Half2, Lines, { StatWidth }]>;
+axes![StatLanes = 8];
+/// One union window's per-row/head max and exponential sum: lane 0 of eight. All eight move (innergate
+/// 2026-12-23): with the seven as padding every transfer was one of 4-byte pieces, 12k-20k cycles a store.
+pub type WindowStats = HbmTensor<f32, Chip, m![Kv, Half2, Lines, StatLanes]>;
 
 type LCl = m![Lines / 256];
 type LSl = m![Lines % 256];
@@ -846,19 +848,19 @@ fn head_window(
             &mut device.tdma,
             dl.tile::<m![Half2], 1, m![Half2 = 1 #{!} 2, Lines, Hidden]>(half),
         );
-        peak.view().to_hbm_view(
+        unsafe { peak.view().reshape::<Chip, LCl, LSl, m![StatLanes]>() }.to_hbm_view(
             &mut device.tdma,
             peak_out
                 .view_mut()
-                .tile::<m![Kv], 1, m![Kv = 1 #{!} 2, Half2, Lines, { StatWidth }]>(h)
-                .tile::<m![Half2], 1, m![Half2 = 1 #{!} 2, Lines #{!} 1024, { StatWidth }]>(half),
+                .tile::<m![Kv], 1, m![Kv = 1 #{!} 2, Half2, Lines, StatLanes]>(h)
+                .tile::<m![Half2], 1, m![Half2 = 1 #{!} 2, Lines #{!} 1024, StatLanes]>(half),
         );
-        mass.view().to_hbm_view(
+        unsafe { mass.view().reshape::<Chip, LCl, LSl, m![StatLanes]>() }.to_hbm_view(
             &mut device.tdma,
             mass_out
                 .view_mut()
-                .tile::<m![Kv], 1, m![Kv = 1 #{!} 2, Half2, Lines, { StatWidth }]>(h)
-                .tile::<m![Half2], 1, m![Half2 = 1 #{!} 2, Lines #{!} 1024, { StatWidth }]>(half),
+                .tile::<m![Kv], 1, m![Kv = 1 #{!} 2, Half2, Lines, StatLanes]>(h)
+                .tile::<m![Half2], 1, m![Half2 = 1 #{!} 2, Lines #{!} 1024, StatLanes]>(half),
         );
     }
     let o_hi = project_attend(device, &vt, zeros_d, &w_hi);
@@ -1649,16 +1651,18 @@ pub fn attn_window_v2(
     let hi = flash_product(device, &hi, &value_register);
     let lo = flash_product(device, &lo, &value_register);
     let accum = flash_sum(device, &hi, &lo);
-    let peak_rows = flash_stat(device, &peak_local, InterSliceReduceOpF32::Max);
-    let mass_rows = flash_stat(device, &mass_local, InterSliceReduceOpF32::Add);
+    type Stats = DmTensor<f32, Chip, FCluster, FQuerySlices, m![Chunk % 4, StatLanes]>;
+    // SAFETY (both): a statistic's padding lanes are allocated.
+    let peak_rows: Stats = unsafe { flash_stat(device, &peak_local, InterSliceReduceOpF32::Max).reshape() };
+    let mass_rows: Stats = unsafe { flash_stat(device, &mass_local, InterSliceReduceOpF32::Add).reshape() };
     // SAFETY: group-major rows and statistics already match the public output layout.
     let accum_out: HbmTensorViewMut<'_, f32, Chip, m![Kv, G, Chunk, D]> =
         unsafe { out.view_mut().reshape() };
     accum.view().to_hbm_view(&mut device.tdma, accum_out);
-    let peak_out: HbmTensorViewMut<'_, f32, Chip, m![Kv, G, Chunk, { StatWidth }]> =
+    let peak_out: HbmTensorViewMut<'_, f32, Chip, m![Kv, G, Chunk, StatLanes]> =
         unsafe { peak.view_mut().reshape() };
     peak_rows.view().to_hbm_view(&mut device.tdma, peak_out);
-    let mass_out: HbmTensorViewMut<'_, f32, Chip, m![Kv, G, Chunk, { StatWidth }]> =
+    let mass_out: HbmTensorViewMut<'_, f32, Chip, m![Kv, G, Chunk, StatLanes]> =
         unsafe { mass.view_mut().reshape() };
     mass_rows.view().to_hbm_view(&mut device.tdma, mass_out);
 }
