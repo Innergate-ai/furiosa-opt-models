@@ -85,6 +85,15 @@ const PLE_LAYER: usize = 1;
 fn step_batching() -> bool {
     !std::env::var("QWEN4_STEP_BATCH").is_ok_and(|v| v == "0")
 }
+
+/// The layer `QWEN4_SPLIT_LAYER` splits the model at, if it is inside the model.
+fn split_layer() -> Option<usize> {
+    std::env::var("QWEN4_SPLIT_LAYER")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&at| at > 0 && at < LAYERS)
+}
+
 const NGRAM: usize = 3;
 const NGRAM_HEADS: usize = 16;
 const NGRAM_ROW: usize = 128;
@@ -2331,6 +2340,8 @@ impl Qwen4 {
     /// streams of all 128 rows stay on the chip through every layer's chunk kernels
     /// (`qwen4_prefill`); PLE runs on the host a row at a time; the last row's streams go through
     /// the LM head if `keep`.
+    /// `QWEN4_SPLIT_LAYER=<at>` runs layers `0..at` and `at..LAYERS` as two calls, reading the
+    /// residual streams back to the host between them.
     async fn prefill_chunk(
         &self,
         device: &mut Device,
@@ -2342,10 +2353,67 @@ impl Qwen4 {
     ) -> io::Result<Option<i32>> {
         use super::qwen4_prefill as pf;
         let t0 = Instant::now();
+        let rows = match split_layer() {
+            Some(at) => {
+                let first = self
+                    .prefill_chunk_layers(device, pool, slot_index, slot, tokens, None, 0..at)
+                    .await?;
+                let t = Instant::now();
+                let host = pf::fetch(device, first).await?;
+                profile::record("prefill.split_fetch", t);
+                self.prefill_chunk_layers(
+                    device,
+                    pool,
+                    slot_index,
+                    slot,
+                    tokens,
+                    Some(host),
+                    at..LAYERS,
+                )
+                .await?
+            }
+            None => {
+                self.prefill_chunk_layers(device, pool, slot_index, slot, tokens, None, 0..LAYERS)
+                    .await?
+            }
+        };
+        slot.position += 128;
+        pf::note_chunk(t0);
+        let next = if keep {
+            let all = pf::fetch(device, rows).await?;
+            HyperConnections::upload(device, all[127 * WIDE..].to_vec(), &self.scratch.hc).await?;
+            self.head_tail(device, &self.scratch.hc, Vec::new()).await?
+        } else {
+            None
+        };
+        Ok(next)
+    }
+
+    /// Layers `layers` of [`Self::prefill_chunk`] over one 128-token chunk: from their embeddings, or
+    /// from the residual streams `streams` (one host vector) that the layers before left. Returns the
+    /// chunk's streams, resident in the workspace's rows. Leaves `slot.position` to the caller.
+    #[allow(clippy::too_many_arguments)]
+    async fn prefill_chunk_layers(
+        &self,
+        device: &mut Device,
+        pool: &mut KvPool,
+        slot_index: usize,
+        slot: &mut Slot,
+        tokens: &[i64],
+        streams: Option<Vec<bf16>>,
+        layers: std::ops::Range<usize>,
+    ) -> io::Result<super::qwen4_prefill::StreamRows> {
+        use super::qwen4_prefill as pf;
         if tokens.len() != 128 || tokens.iter().any(|&t| t < 0 || t as usize >= VOCABULARY) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a chunk is 128 valid tokens",
+            ));
+        }
+        if layers.is_empty() || layers.end > LAYERS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a layer range is non-empty and within the model's layers",
             ));
         }
         pool.reserve(slot_index, slot.position + 128)?;
@@ -2355,18 +2423,32 @@ impl Qwen4 {
             .attn
             .update(device, pool, slot_index, start, 1, &self.rotary)
             .await?;
-        let mut h: Vec<bf16> = Vec::with_capacity(128 * STREAMS * HIDDEN);
-        for &token in tokens {
-            let embedding = to_bf16(&bf16_row(&self.embed, token as usize, HIDDEN));
-            for _ in 0..STREAMS {
-                h.extend_from_slice(&embedding);
+        let h = match streams {
+            Some(streams) => {
+                if streams.len() != 128 * WIDE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "the residual streams are one 128-token chunk wide",
+                    ));
+                }
+                streams
             }
-        }
+            None => {
+                let mut h: Vec<bf16> = Vec::with_capacity(128 * STREAMS * HIDDEN);
+                for &token in tokens {
+                    let embedding = to_bf16(&bf16_row(&self.embed, token as usize, HIDDEN));
+                    for _ in 0..STREAMS {
+                        h.extend_from_slice(&embedding);
+                    }
+                }
+                h
+            }
+        };
         let mut rows = pf::upload_rows(device, vec![h], &workspace.rows)
             .await?
             .remove(0);
         let p = &self.projections;
-        for layer in 0..LAYERS {
+        for layer in layers.clone() {
             if layer == PLE_LAYER {
                 let t = Instant::now();
                 let all = pf::fetch(device, rows).await?;
@@ -2523,16 +2605,7 @@ impl Qwen4 {
             pf::moe_half_rows2(device, &parts, &offsets, &mut rows, &workspace.moe).await?;
             profile::record("prefill.moe", t);
         }
-        slot.position += 128;
-        pf::note_chunk(t0);
-        let next = if keep {
-            let all = pf::fetch(device, rows).await?;
-            HyperConnections::upload(device, all[127 * WIDE..].to_vec(), &self.scratch.hc).await?;
-            self.head_tail(device, &self.scratch.hc, Vec::new()).await?
-        } else {
-            None
-        };
-        Ok(next)
+        Ok(rows)
     }
 
     /// Layers `layers` of [`Self::prefill_batch`] over `tokens`: from their embeddings, or from the
@@ -3158,10 +3231,7 @@ impl Qwen4 {
     ) -> io::Result<Option<i32>> {
         use super::qwen4_prefill as pf;
         let t0 = Instant::now();
-        let split_at = std::env::var("QWEN4_SPLIT_LAYER")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&at| at > 0 && at < LAYERS);
+        let split_at = split_layer();
         let mut all_rows = match split_at {
             Some(at) => {
                 let first = self
@@ -3383,20 +3453,86 @@ impl Qwen4 {
         token: i64,
         keep: bool,
     ) -> io::Result<Option<i32>> {
+        let work = match split_layer() {
+            Some(at) => {
+                let work = self
+                    .step_layers(device, pool, slot_index, slot, token, None, 0..at)
+                    .await?;
+                let mut read = qwen4_arena::finish(device, work, &[self.scratch.hc.h()]).await?;
+                self.step_layers(
+                    device,
+                    pool,
+                    slot_index,
+                    slot,
+                    token,
+                    Some(read.remove(0)),
+                    at..LAYERS,
+                )
+                .await?
+            }
+            None => {
+                self.step_layers(device, pool, slot_index, slot, token, None, 0..LAYERS)
+                    .await?
+            }
+        };
+        let s = &self.scratch;
+        slot.position += 1;
+        let next = if keep {
+            self.head_tail(device, &s.hc, work).await?
+        } else {
+            qwen4_arena::finish(device, work, &[]).await?;
+            None
+        };
+        Ok(next)
+    }
+
+    /// Layers `layers` of [`Self::step_inner`] on one token: from the embedding streams, or from
+    /// `stream` (the residual streams the layers before left) uploaded to the scratch. Returns the
+    /// work still pending; the streams stay in `self.scratch.hc`. Leaves `slot.position` to the caller.
+    #[allow(clippy::too_many_arguments)]
+    async fn step_layers(
+        &self,
+        device: &mut Device,
+        pool: &mut KvPool,
+        slot_index: usize,
+        slot: &mut Slot,
+        token: i64,
+        stream: Option<Vec<bf16>>,
+        layers: std::ops::Range<usize>,
+    ) -> io::Result<Vec<qwen4_arena::Pending>> {
         if token < 0 || token as usize >= VOCABULARY || slot.position >= self.positions {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "token or position out of range",
             ));
         }
+        if layers.is_empty() || layers.end > LAYERS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a layer range is non-empty and within the model's layers",
+            ));
+        }
         pool.reserve(slot_index, slot.position + 1)?;
-        let embedding = bf16_row(&self.embed, token as usize, HIDDEN);
-        let h: Vec<f32> = (0..STREAMS)
-            .flat_map(|_| embedding.iter().copied())
-            .collect();
         let s = &self.scratch;
         let place = &s.places[0];
-        HyperConnections::upload(device, to_bf16(&h), &s.hc).await?;
+        match stream {
+            Some(stream) => {
+                if stream.len() != WIDE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "the residual stream is one row wide",
+                    ));
+                }
+                HyperConnections::upload(device, stream, &s.hc).await?;
+            }
+            None => {
+                let embedding = bf16_row(&self.embed, token as usize, HIDDEN);
+                let h: Vec<f32> = (0..STREAMS)
+                    .flat_map(|_| embedding.iter().copied())
+                    .collect();
+                HyperConnections::upload(device, to_bf16(&h), &s.hc).await?;
+            }
+        }
         self.write_position(device, pool, slot_index, slot.position, place)
             .await?;
         // QWEN4_CHAIN_ATTN / QWEN4_HOST_ATTN: the host normalizes and rotates (and gates).
@@ -3407,7 +3543,7 @@ impl Qwen4 {
         let rows_of = |buffer: &HbmBuffer| -> io::Result<HbmTensor<bf16, m![1], m![Half]>> {
             qwen4_arena::tensor(buffer)
         };
-        for layer in 0..LAYERS {
+        for layer in layers.clone() {
             if layer == PLE_LAYER {
                 let t = Instant::now();
                 let read =
@@ -4149,14 +4285,7 @@ impl Qwen4 {
             self.inject(device, &mut work)?;
             profile::record("layer.moe_submit", t);
         }
-        slot.position += 1;
-        let next = if keep {
-            self.head_tail(device, &s.hc, work).await?
-        } else {
-            qwen4_arena::finish(device, work, &[]).await?;
-            None
-        };
-        Ok(next)
+        Ok(work)
     }
 
     /// `QWEN4_ROWS_CHECK` on a GDN layer: the batched front (`gdn_front_rows8`) against the
@@ -4279,12 +4408,117 @@ largest difference {largest:e}, relative rms {rms:e}"
     /// the layers run with the users inside, so a heavy kernel takes every user's row in one
     /// launch. Each user is its `(slot index, slot, token)`; the result is every user's next
     /// token, in order. User `u` runs on row `u` of the streams and on `places[u]`.
+    /// `QWEN4_SPLIT_LAYER=<at>` runs layers `0..at` and `at..LAYERS` as two calls, reading the
+    /// residual streams back to the host between them.
     async fn step_batch(
         &self,
         device: &mut Device,
         pool: &mut KvPool,
         users: &mut [(usize, &mut Slot, i64)],
     ) -> io::Result<Vec<i32>> {
+        let t0 = Instant::now();
+        let mut work = match split_layer() {
+            Some(at) => {
+                let work = self
+                    .step_batch_layers(device, pool, users, None, 0..at)
+                    .await?;
+                let streams = {
+                    let guard = self.batch_streams.lock().await;
+                    let rows_b: &HbmBuffer = guard.as_ref().unwrap();
+                    let mut read = qwen4_arena::finish(device, work, &[rows_b]).await?;
+                    read.remove(0)
+                };
+                self.step_batch_layers(device, pool, users, Some(streams), at..LAYERS)
+                    .await?
+            }
+            None => {
+                self.step_batch_layers(device, pool, users, None, 0..LAYERS)
+                    .await?
+            }
+        };
+        for (_, slot, _) in users.iter_mut() {
+            slot.position += 1;
+        }
+        let streams = self.batch_streams.lock().await;
+        let rows_b: &HbmBuffer = streams.as_ref().unwrap();
+        let row_of = |u: usize| -> io::Result<HbmBuffer> {
+            rows_b.alias(u * WIDE * 2..(u + 1) * WIDE * 2).map_err(other)
+        };
+        // The final mixer, the LM head and the greedy token of every user.
+        // From `head_min` users the head runs once for all (its weight loads are ~85% of a row's).
+        let head_min = std::env::var("QWEN4_HEAD_ROWS_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
+        let mut next = Vec::with_capacity(users.len());
+        let together = self.head8.as_ref().filter(|_| {
+            users.len() >= head_min
+                && ["QWEN4_LOGITS_LOG", "QWEN4_HEAD_CHECK", "QWEN4_HOST_ARGMAX"]
+                    .iter()
+                    .all(|k| std::env::var_os(k).is_none())
+        });
+        if let Some((codes, scales, fill)) = together {
+            let t = Instant::now();
+            let mut head = self.batch_head.lock().await;
+            if head.is_none() {
+                *head = Some(super::qwen4_head16::HeadUsers::new(device).await?);
+            }
+            let head = head.as_ref().unwrap();
+            for u in 0..users.len() {
+                let hc = self.scratch.hc.with_row(row_of(u)?, head.row(u)?)?;
+                self.hyper.submit_resident(
+                    device,
+                    &format!("{P}.hyper_connection_mixer"),
+                    &hc,
+                    &mut work,
+                )?;
+            }
+            next = head
+                .tokens(
+                    device,
+                    (codes, scales, fill),
+                    &self.greedy,
+                    users.len(),
+                    std::mem::take(&mut work),
+                )
+                .await?;
+            profile::record("head.users", t);
+        } else {
+            for (u, _) in users.iter().enumerate() {
+                let hc = self.scratch.hc.with_streams(row_of(u)?)?;
+                let token = self
+                    .head_tail(device, &hc, std::mem::take(&mut work))
+                    .await?
+                    .expect("a batched step keeps every user's row");
+                next.push(token);
+            }
+        }
+        let steps = BATCHED_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        BATCHED_USERS.fetch_add(users.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        BATCHED_MS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        if steps % 64 == 0 {
+            eprintln!(
+                "qwen4 step batch: {} users, {:.1} ms",
+                BATCHED_USERS.load(std::sync::atomic::Ordering::Relaxed),
+                BATCHED_MS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
+            );
+            profile::report(64);
+        }
+        Ok(next)
+    }
+
+    /// Layers `layers` of [`Self::step_batch`] for every user: from the embeddings uploaded in one
+    /// transfer with every user's position, or from the residual streams `streams` that the layers
+    /// before left. Returns the work still pending; the streams stay in `batch_streams`. Leaves every
+    /// `slot.position` to the caller.
+    async fn step_batch_layers(
+        &self,
+        device: &mut Device,
+        pool: &mut KvPool,
+        users: &mut [(usize, &mut Slot, i64)],
+        streams: Option<Vec<bf16>>,
+        layers: std::ops::Range<usize>,
+    ) -> io::Result<Vec<qwen4_arena::Pending>> {
         let t0 = Instant::now();
         if users.is_empty() || users.len() > SLOTS {
             return Err(io::Error::new(
@@ -4301,6 +4535,12 @@ largest difference {largest:e}, relative rms {rms:e}"
             }
             pool.reserve(*at, slot.position + 1)?;
         }
+        if layers.is_empty() || layers.end > LAYERS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a layer range is non-empty and within the model's layers",
+            ));
+        }
         let gdn_min = std::env::var("QWEN4_GDN_ROWS_MIN")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -4310,24 +4550,38 @@ largest difference {largest:e}, relative rms {rms:e}"
             .and_then(|v| v.parse().ok())
             .unwrap_or(8);
         // The streams of every user's row, in one persistent buffer; rows of absent users stay zero.
-        let mut streams = self.batch_streams.lock().await;
-        if streams.is_none() {
-            *streams = Some(
+        let mut batch_streams = self.batch_streams.lock().await;
+        if batch_streams.is_none() {
+            *batch_streams = Some(
                 HbmBuffer::alloc(device, super::qwen4_prefill::StreamRows::size())
                     .map_err(other)?,
             );
         }
-        let rows_b: &HbmBuffer = streams.as_ref().unwrap();
+        let rows_b: &HbmBuffer = batch_streams.as_ref().unwrap();
         let mut rows: super::qwen4_prefill::StreamRows = qwen4_arena::tensor(rows_b)?;
-        let mut h: Vec<bf16> = vec![bf16::from_f32(0.0); PfLines::SIZE * HIDDEN];
-        for (u, (_, _, token)) in users.iter().enumerate() {
-            let embedding = bf16_row(&self.embed, *token as usize, HIDDEN);
-            let mut row = Vec::with_capacity(WIDE);
-            for _ in 0..STREAMS {
-                row.extend(embedding.iter().copied());
+        let h: Vec<bf16> = match streams {
+            Some(streams) => {
+                if streams.len() != PfLines::SIZE * HIDDEN {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "the residual streams are every user's rows wide",
+                    ));
+                }
+                streams
             }
-            h[u * WIDE..(u + 1) * WIDE].copy_from_slice(&to_bf16(&row));
-        }
+            None => {
+                let mut h: Vec<bf16> = vec![bf16::from_f32(0.0); PfLines::SIZE * HIDDEN];
+                for (u, (_, _, token)) in users.iter().enumerate() {
+                    let embedding = bf16_row(&self.embed, *token as usize, HIDDEN);
+                    let mut row = Vec::with_capacity(WIDE);
+                    for _ in 0..STREAMS {
+                        row.extend(embedding.iter().copied());
+                    }
+                    h[u * WIDE..(u + 1) * WIDE].copy_from_slice(&to_bf16(&row));
+                }
+                h
+            }
+        };
         // The streams and every user's position in one transfer: the device idles through each.
         profile::record("step.embed", t0);
         {
@@ -4354,7 +4608,7 @@ largest difference {largest:e}, relative rms {rms:e}"
         let row_of = |u: usize| -> io::Result<HbmBuffer> {
             rows_b.alias(u * WIDE * 2..(u + 1) * WIDE * 2).map_err(other)
         };
-        for layer in 0..LAYERS {
+        for layer in layers.clone() {
             if layer == PLE_LAYER {
                 let t = Instant::now();
                 // The projections need the tokens only: the host looks the n-grams up while the
@@ -4515,70 +4769,7 @@ largest difference {largest:e}, relative rms {rms:e}"
             }
             profile::record("layer.moe_submit", t);
         }
-        for (_, slot, _) in users.iter_mut() {
-            slot.position += 1;
-        }
-        // The final mixer, the LM head and the greedy token of every user.
-        // From `head_min` users the head runs once for all (its weight loads are ~85% of a row's).
-        let head_min = std::env::var("QWEN4_HEAD_ROWS_MIN")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(2);
-        let mut next = Vec::with_capacity(users.len());
-        let together = self.head8.as_ref().filter(|_| {
-            users.len() >= head_min
-                && ["QWEN4_LOGITS_LOG", "QWEN4_HEAD_CHECK", "QWEN4_HOST_ARGMAX"]
-                    .iter()
-                    .all(|k| std::env::var_os(k).is_none())
-        });
-        if let Some((codes, scales, fill)) = together {
-            let t = Instant::now();
-            let mut head = self.batch_head.lock().await;
-            if head.is_none() {
-                *head = Some(super::qwen4_head16::HeadUsers::new(device).await?);
-            }
-            let head = head.as_ref().unwrap();
-            for u in 0..users.len() {
-                let hc = self.scratch.hc.with_row(row_of(u)?, head.row(u)?)?;
-                self.hyper.submit_resident(
-                    device,
-                    &format!("{P}.hyper_connection_mixer"),
-                    &hc,
-                    &mut work,
-                )?;
-            }
-            next = head
-                .tokens(
-                    device,
-                    (codes, scales, fill),
-                    &self.greedy,
-                    users.len(),
-                    std::mem::take(&mut work),
-                )
-                .await?;
-            profile::record("head.users", t);
-        } else {
-            for (u, _) in users.iter().enumerate() {
-                let hc = self.scratch.hc.with_streams(row_of(u)?)?;
-                let token = self
-                    .head_tail(device, &hc, std::mem::take(&mut work))
-                    .await?
-                    .expect("a batched step keeps every user's row");
-                next.push(token);
-            }
-        }
-        let steps = BATCHED_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        BATCHED_USERS.fetch_add(users.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        BATCHED_MS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        if steps % 64 == 0 {
-            eprintln!(
-                "qwen4 step batch: {} users, {:.1} ms",
-                BATCHED_USERS.load(std::sync::atomic::Ordering::Relaxed),
-                BATCHED_MS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
-            );
-            profile::report(64);
-        }
-        Ok(next)
+        Ok(work)
     }
 
     /// One user's MoE half as a single launch (the overlap variant) on the streams `h`.
