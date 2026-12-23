@@ -194,6 +194,9 @@ pub type Output = HbmTensor<bf16, Chip, m![Kh, Vg, Vc, Vr]>;
 
 type One = m![1 # 8];
 type KeyWindow = m![Kd / 16, Tap, Kd % 16];
+/// A window of projected rows, a row after the other: each lands as one 256-byte piece a slice
+/// (tap-interleaved rows went in 32-byte pieces). The conv reads it in [`KeyWindow`]'s order.
+type RowWindow = m![Tap, Kd];
 
 macro_rules! window_slot {
     ($device:expr, $window:expr, $slot:expr, $j:expr, $tile:ty) => {
@@ -211,12 +214,12 @@ fn key_window(
     older: &KeyRow,
     old: &KeyRow,
     current: &KeyRow,
-) -> DmTensor<bf16, Chip, Cl, Sl, KeyWindow> {
-    let mut window: DmTensor<bf16, Chip, Cl, Sl, KeyWindow> = DmTensor::new();
-    window_slot!(device, window, oldest, 0, m![Kd / 16, 1 #{!} 4, Kd % 16]);
-    window_slot!(device, window, older, 1, m![Kd / 16, 1 #{!} 4, Kd % 16]);
-    window_slot!(device, window, old, 2, m![Kd / 16, 1 #{!} 4, Kd % 16]);
-    window_slot!(device, window, current, 3, m![Kd / 16, 1 #{!} 4, Kd % 16]);
+) -> DmTensor<bf16, Chip, Cl, Sl, RowWindow> {
+    let mut window: DmTensor<bf16, Chip, Cl, Sl, RowWindow> = DmTensor::new();
+    window_slot!(device, window, oldest, 0, m![1 #{!} 4, Kd]);
+    window_slot!(device, window, older, 1, m![1 #{!} 4, Kd]);
+    window_slot!(device, window, old, 2, m![1 #{!} 4, Kd]);
+    window_slot!(device, window, current, 3, m![1 #{!} 4, Kd]);
     window
 }
 
@@ -238,7 +241,7 @@ fn value_window(
 /// The causal convolution of a key window: sum over the taps of `x w`.
 fn key_conv(
     device: &mut Device,
-    window: &DmTensor<bf16, Chip, Cl, Sl, KeyWindow>,
+    window: &DmTensor<bf16, Chip, Cl, Sl, RowWindow>,
     taps: &Vrf<KeyWindow>,
 ) -> Dm<m![Kd]> {
     device
@@ -1243,15 +1246,15 @@ fn gdn_rows_body(
     // SAFETY: [32, 8] is 256 values in order.
     let pairs: Dm<m![GAll]> = unsafe { pairs.reshape() };
     // The ring: rows 0-2 first.
-    let mut qw: DmTensor<bf16, Chip, Cl, Sl, KeyWindow> = DmTensor::new();
-    let mut kw: DmTensor<bf16, Chip, Cl, Sl, KeyWindow> = DmTensor::new();
+    let mut qw: DmTensor<bf16, Chip, Cl, Sl, RowWindow> = DmTensor::new();
+    let mut kw: DmTensor<bf16, Chip, Cl, Sl, RowWindow> = DmTensor::new();
     let mut vw: DmTensor<bf16, Chip, Cl, Sl, m![Tap, Vr]> = DmTensor::new();
     for j in 0..3 {
         let at = j * QKV_ROW;
         HbmTensorView::<bf16, Chip, m![Kh, Kd]>::new(ext, at)
-            .to_dm_view(&mut device.tdma, qw.view_mut().tile::<m![Tap], 1, KTapW>(j));
+            .to_dm_view(&mut device.tdma, qw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Kd]>(j));
         HbmTensorView::<bf16, Chip, m![Kh, Kd]>::new(ext, at + 4096)
-            .to_dm_view(&mut device.tdma, kw.view_mut().tile::<m![Tap], 1, KTapW>(j));
+            .to_dm_view(&mut device.tdma, kw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Kd]>(j));
         HbmTensorView::<bf16, Chip, m![Kh, Vg, Vc, Vr]>::new(ext, at + 8192).to_dm_view(
             &mut device.tdma,
             vw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Vr]>(j),
@@ -1265,9 +1268,9 @@ fn gdn_rows_body(
             let slot = ($p + 3) % 4;
             let at = (r + 3) * QKV_ROW;
             HbmTensorView::<bf16, Chip, m![Kh, Kd]>::new(ext, at)
-                .to_dm_view(&mut device.tdma, qw.view_mut().tile::<m![Tap], 1, KTapW>(slot));
+                .to_dm_view(&mut device.tdma, qw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Kd]>(slot));
             HbmTensorView::<bf16, Chip, m![Kh, Kd]>::new(ext, at + 4096)
-                .to_dm_view(&mut device.tdma, kw.view_mut().tile::<m![Tap], 1, KTapW>(slot));
+                .to_dm_view(&mut device.tdma, kw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Kd]>(slot));
             HbmTensorView::<bf16, Chip, m![Kh, Vg, Vc, Vr]>::new(ext, at + 8192).to_dm_view(
                 &mut device.tdma,
                 vw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Vr]>(slot),
