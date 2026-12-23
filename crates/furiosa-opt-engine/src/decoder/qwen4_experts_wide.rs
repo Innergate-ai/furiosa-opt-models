@@ -8,7 +8,7 @@ use super::qwen4_project::{EXPERT_STRIDE, Hidden, Narrow, PART_STRIDE};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
 
-axes![Grp = 4, R = 64, Tok = 8192, Twice = 2];
+axes![Grp = 4, R = 64, Tok = 8192, Rec = 160, Flits = 5, Bytes = 32, Q128 = 128, Items8 = 8];
 type Chip = m![1];
 /// Cluster: half of the intermediate features.
 type Cl = m![Narrow / 256];
@@ -30,46 +30,76 @@ type DSl = m![R / 16, Hidden % 1024 / 32, NBlk % 2];
 type YSl = m![R / 16, Hidden % 1024 / 32, R % 16 / 8];
 /// Terms: (ring, 256 outputs, row).
 type TSl = m![R / 16, Hidden % 1024 / 256, R % 8, R % 16 / 8];
-pub type DownScales = HbmTensor<f32, Chip, m![Hidden / 1024, Hidden % 1024 / 32, NBlk % 2, NBlk / 2, 1 # 2]>;
-pub type Weights = HbmTensor<f32, Chip, m![Grp, R, 1 # 8]>;
-pub type Terms = HbmTensor<bf16, Chip, m![Grp, R, Hidden]>;
 
-/// The pass's rows of `x` as FP8 codes, and their scales a block, each twice (a gather moves 8 bytes at least).
-pub type Codes = HbmTensor<f8e4m3, Chip, m![Tok, Blk, G128]>;
-pub type Scales = HbmTensor<f32, Chip, m![Tok, Blk, Twice]>;
+/// The pass's rows of `x`: per block of 128 inputs a record of its FP8 codes and, in the last 32 bytes, its
+/// scale (the first FP32). One gather moves both.
+pub type Records = HbmTensor<f8e4m3, Chip, m![Tok, Blk, Rec]>;
+/// Bytes of a row's records.
+pub const RECORDS: usize = 16 * 160;
 pub type Src = HbmTensor<i32, Chip, m![Grp, R]>;
-pub type GuScales = HbmTensor<f32, Chip, m![Narrow / 256, Narrow % 256 / 64, Blk, Proj, 1 # 2]>;
+struct GuLoads {
+    w: DmTensor<f8e4m3, Chip, Cl, GSl, m![Proj, Narrow % 64, G128]>,
+    sw: DmTensor<f32, Chip, Cl, GSl, m![Proj, 1 # 2]>,
+}
+
+struct RestLoads {
+    xr: DmTensor<f8e4m3, Chip, Cl, XSl, m![Grp, R % 4, Rec]>,
+    dw: DmTensor<f8e4m3, Chip, OCl, DSl, m![NBlk / 2, Hidden % 32, G128]>,
+    dsd: DmTensor<f32, Chip, OCl, DSl, m![NBlk / 2, 1 # 2]>,
+    wd: DmTensor<f32, Chip, OCl, YSl, m![Grp, R % 8, 1 # 8]>,
+}
+
+type GuScalesOf = m![Narrow / 256, Narrow % 256 / 64, Blk, Proj, 1 # 2];
+type DownScalesOf = m![Hidden / 1024, Hidden % 1024 / 32, NBlk % 2, NBlk / 2, 1 # 2];
+/// Bytes of an expert's scale tables.
+pub const GU_SCALES: usize = 2 * 4 * 16 * 2 * 8;
+pub const DOWN_SCALES: usize = 2 * 32 * 2 * 2 * 8;
+
+fn load_gu(device: &mut Device, bank: &HbmBuffer, table: &HbmBuffer, e: usize) -> GuLoads {
+    let w = HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, e * EXPERT_STRIDE);
+    let sw = HbmTensorView::<f32, Chip, GuScalesOf>::new(table, e * GU_SCALES);
+    GuLoads {
+        w: w.to_dm(&mut device.tdma),
+        sw: sw.to_dm(&mut device.tdma),
+    }
+}
+
+fn load_rest(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    table: &HbmBuffer,
+    e: usize,
+    records: &Records,
+    src: &Src,
+    wd: DmTensor<f32, Chip, OCl, YSl, m![Grp, R % 8, 1 # 8]>,
+) -> RestLoads {
+    let one: DmTensor<f8e4m3, Chip, m![1 # 2], XSl, m![Grp, R % 4, Rec]> = records
+        .gather::<m![Tok], m![Blk, Rec]>()
+        .by_byte_offsets(src)
+        .to_dm(&mut device.tdma);
+    let xr = one.to_dm(&mut device.tdma);
+    let dw = HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, e * EXPERT_STRIDE + 2 * PART_STRIDE);
+    let ds = HbmTensorView::<f32, Chip, DownScalesOf>::new(table, e * DOWN_SCALES);
+    RestLoads {
+        xr,
+        dw: dw.to_dm(&mut device.tdma),
+        dsd: ds.to_dm(&mut device.tdma),
+        wd,
+    }
+}
+
 type SumsDm = DmTensor<f32, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, Proj, Narrow % 8]>;
 
 /// One expert's gate and up sums of 256 rows.
-fn gate_up(
-    device: &mut Device,
-    bank: &HbmBuffer,
-    table: &GuScales,
-    codes: &Codes,
-    scales: &Scales,
-    src: &Src,
-    scale_src: &Src,
-) -> SumsDm {
-    let wv = HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, EXPERT_STRIDE);
-    let w: DmTensor<f8e4m3, Chip, Cl, GSl, m![Proj, Narrow % 64, G128]> = wv.to_dm(&mut device.tdma);
-    let sw: DmTensor<f32, Chip, Cl, GSl, m![Proj, 1 # 2]> = table.to_dm(&mut device.tdma);
-    let one: DmTensor<f8e4m3, Chip, m![1 # 2], XSl, m![Grp, R % 4, G128]> = codes
-        .gather::<m![Tok], m![Blk, G128]>()
-        .by_byte_offsets(src)
-        .to_dm(&mut device.tdma);
-    let xd: DmTensor<f8e4m3, Chip, Cl, XSl, m![Grp, R % 4, G128]> =
-        one.to_dm(&mut device.tdma);
-    let one: DmTensor<f32, Chip, m![1 # 2], XSl, m![Grp, R % 4, Twice]> = scales
-        .gather::<m![Tok], m![Blk, Twice]>()
-        .by_byte_offsets(scale_src)
-        .to_dm(&mut device.tdma);
-    let xs: DmTensor<f32, Chip, Cl, XSl, m![Grp, R % 4, Twice]> = one.to_dm(&mut device.tdma);
-    // SAFETY: the second copy becomes padding.
-    let xs: DmTensor<f32, Chip, Cl, XSl, m![Grp, R % 4, 1 # 2]> = unsafe { xs.reshape() };
+fn gate_up(device: &mut Device, GuLoads { w, sw }: &GuLoads, xr: DmTensor<f8e4m3, Chip, Cl, XSl, m![Grp, R % 4, Rec]>) -> SumsDm {
+    // SAFETY: a record is 128 codes and 32 bytes more.
+    let xd: DmTensor<f8e4m3, Chip, Cl, XSl, m![Grp, R % 4, G128 # 160]> = unsafe { xr.reshape() };
+    // SAFETY: the record's last 32 bytes hold FP32 values, the scale first.
+    let xs = unsafe { xd.view().reinterpret::<f32, m![Grp, R % 4, Flits, 1 # 8]>() };
+    let xs = xs.tile::<m![Flits], 1, m![Grp, R % 4, Flits = 1 # 5, 1 # 8]>(4);
     let sx: DmTensor<f32, Chip, Cl, GSl, m![Grp, R % 4, R % 16 / 4, 1 # 8]> = device
         .main
-        .begin(xs.view())
+        .begin(xs)
         .fetch::<m![Grp, R % 4], m![1 # 8]>()
         .switch::<GSl, m![Grp, R % 4, R % 16 / 4]>(SwitchConfig::TransposedBroadcast1 {
             slice1: 16,
@@ -191,18 +221,16 @@ fn swiglu(device: &mut Device, sums: &SumsDm) -> DmTensor<bf16, Chip, Cl, SSl, m
 /// The terms `bf16(w bf16(down(h)))`.
 fn down(
     device: &mut Device,
-    bank: &HbmBuffer,
-    table: &DownScales,
+    dw: &DmTensor<f8e4m3, Chip, OCl, DSl, m![NBlk / 2, Hidden % 32, G128]>,
+    dsd: &DmTensor<f32, Chip, OCl, DSl, m![NBlk / 2, 1 # 2]>,
+    wd: &DmTensor<f32, Chip, OCl, YSl, m![Grp, R % 8, 1 # 8]>,
     h: &DmTensor<bf16, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, Narrow % 8]>,
-    weights: &Weights,
+    prefetch: impl FnOnce(&mut Device),
 ) -> DmTensor<bf16, Chip, OCl, TSl, m![Grp, Hidden % 256]> {
-    let dv = HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, EXPERT_STRIDE + 2 * PART_STRIDE);
-    let dw: DmTensor<f8e4m3, Chip, OCl, DSl, m![NBlk / 2, Hidden % 32, G128]> = dv.to_dm(&mut device.tdma);
-    let dsd: DmTensor<f32, Chip, OCl, DSl, m![NBlk / 2, 1 # 2]> = table.to_dm(&mut device.tdma);
-    let wd: DmTensor<f32, Chip, OCl, YSl, m![Grp, R % 8, 1 # 8]> = weights.to_dm(&mut device.tdma);
     // Both clusters get both halves of h.
     let both: DmTensor<bf16, Chip, OCl, SSl, m![Narrow / 256, Grp, R % 4, R / 4 % 2, Narrow % 8]> =
         h.to_dm(&mut device.tdma);
+    prefetch(device);
     let hd: DmTensor<
         bf16,
         Chip,
@@ -363,21 +391,138 @@ fn down(
         .commit()
 }
 
-/// Probe: one expert's terms of 256 rows.
+/// A launch's items: each its expert (first of 2), its rows' offsets into the records and routing weights.
+pub type BatchExperts = HbmTensor<i32, Chip, m![Items8, 1 # 2]>;
+pub type BatchSrc = HbmTensor<i32, Chip, m![Items8, Grp, R]>;
+pub type BatchW = HbmTensor<f32, Chip, m![Items8, Grp, R, 1 # 8]>;
+pub type BatchTerms = HbmTensor<bf16, Chip, m![Items8, Grp, R, Hidden]>;
+
+/// Eight items of 256 rows; an item's loads run under the computing of the one before.
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
-pub fn wide_expert(
+pub fn experts_wide(
     device: &mut Device,
     bank: &HbmBuffer,
-    tables: (&GuScales, &DownScales),
-    codes: &Codes,
-    scales: &Scales,
-    src: (&Src, &Src),
-    weights: &Weights,
-    out: &mut Terms,
+    tables: (&HbmBuffer, &HbmBuffer),
+    experts: &BatchExperts,
+    records: &Records,
+    src: &BatchSrc,
+    ws: &BatchW,
+    out: &mut BatchTerms,
 ) {
-    let sums = gate_up(device, bank, tables.0, codes, scales, src.0, src.1);
+    let expert = |device: &mut Device, i: usize| -> usize {
+        let e: i32 = experts
+            .view()
+            .tile::<m![Items8], 1, m![Items8 = 1 # 8, 1 # 2]>(i)
+            .to_spm(&mut device.tdma);
+        e as usize
+    };
+    let rest = |device: &mut Device, i: usize, e: usize| {
+        let mut s: Src = HbmTensor::new();
+        src.view()
+            .tile::<m![Items8], 1, m![Items8 = 1 # 8, Grp, R]>(i)
+            .to_hbm_view(&mut device.tdma, s.view_mut());
+        let wd = ws
+            .view()
+            .tile::<m![Items8], 1, m![Items8 = 1 # 8, Grp, R, 1 # 8]>(i)
+            .to_dm(&mut device.tdma);
+        load_rest(device, bank, tables.1, e, records, &s, wd)
+    };
+    let e = expert(device, 0);
+    let mut gu = load_gu(device, bank, tables.0, e);
+    let mut more = rest(device, 0, e);
+    #[unroll]
+    for i in 0..7 {
+        let e = expert(device, i + 1);
+        let next_gu = load_gu(device, bank, tables.0, e);
+        let RestLoads { xr, dw, dsd, wd } = more;
+        let sums = gate_up(device, &gu, xr);
+        let h = swiglu(device, &sums);
+        let mut next = None;
+        let t = down(device, &dw, &dsd, &wd, &h, |device| next = Some(rest(device, i + 1, e)));
+        t.view().to_hbm_view(
+            &mut device.tdma,
+            out.view_mut().tile::<m![Items8], 1, m![Items8 = 1 #{!} 8, Grp, R, Hidden]>(i),
+        );
+        gu = next_gu;
+        more = next.unwrap();
+    }
+    let RestLoads { xr, dw, dsd, wd } = more;
+    let sums = gate_up(device, &gu, xr);
     let h = swiglu(device, &sums);
-    let t = down(device, bank, tables.1, &h, weights);
-    t.view().to_hbm_view(&mut device.tdma, out.view_mut());
+    let t = down(device, &dw, &dsd, &wd, &h, |_| {});
+    t.view().to_hbm_view(
+        &mut device.tdma,
+        out.view_mut().tile::<m![Items8], 1, m![Items8 = 1 #{!} 8, Grp, R, Hidden]>(7),
+    );
+}
+
+/// 128 rows of `x`, a block a time.
+pub type QuantIn = HbmTensor<bf16, Chip, m![Q128, Blk, G128]>;
+pub type QuantOut = HbmTensor<f8e4m3, Chip, m![Q128, Blk, Rec]>;
+
+/// Quantizes 128 rows into their records: `qwen4_batch::item_loaded`'s arithmetic, once a
+/// row and layer instead of once a routed expert. A slice holds 4 blocks of one row. (qwen4's kernel, 2026-12-23;
+/// record stores by Claude.)
+#[device(chip = 1)]
+pub fn quantize_rows(device: &mut Device, x: &QuantIn, out: &mut QuantOut) {
+    type QCl = m![Q128 / 64];
+    type QSl = m![Q128 % 64, Blk / 4];
+    let xd: DmTensor<bf16, Chip, QCl, QSl, m![Blk % 4, G128]> = x.to_dm(&mut device.tdma);
+    let xscale: DmTensor<f32, Chip, QCl, QSl, m![Blk % 4, 1 # 8]> = device
+        .main
+        .begin(xd.view())
+        .fetch::<m![Blk % 4, G128 / 8], m![G128 % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Blk % 4, G128 / 8], m![G128 % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_logic(LogicBinaryOpF32::BitAnd, MAGNITUDE)
+        .vector_narrow_split::<m![Blk % 4, G128 / 4], m![G128 % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), RECIPROCAL)
+        .vector_intra_slice_reduce::<G128, m![Blk % 4], m![1 # 4]>(IntraSliceReduceOpF32::Max)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_clip(ClipBinaryOpF32::Max, FLOOR)
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+    let xsv: VrfTensor<f32, Chip, QCl, QSl, m![Blk % 4, 1 # 8]> = device
+        .sub
+        .begin(xscale.view())
+        .fetch::<m![Blk % 4], m![1 # 8]>()
+        .collect::<m![Blk % 4], m![1 # 8]>()
+        .to_vrf();
+    let mut rec: DmTensor<f8e4m3, Chip, QCl, QSl, m![Blk % 4, Rec]> = DmTensor::new();
+    device
+        .main
+        .begin(xd.view())
+        .fetch::<m![Blk % 4, G128 / 8], m![G128 % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Blk % 4, G128 / 8], m![G128 % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Blk % 4, G128 / 4], m![G128 % 4]>()
+        .vector_fp_div(&xsv)
+        .vector_widen_concat::<m![Blk % 4, G128 / 8], m![G128 % 8]>()
+        .vector_final()
+        .cast::<f8e4m3, m![G128 % 8 # 32]>()
+        .commit_trim::<m![G128 % 8]>()
+        .commit_view::<QSl, m![Blk % 4, G128 #{!} 160]>(
+            // SAFETY: a record is 128 codes and 32 bytes more.
+            unsafe { rec.view_mut().reshape::<Chip, QCl, QSl, m![Blk % 4, G128 #{!} 160]>() },
+        );
+    // SAFETY: the scale's flit as bytes; only its first FP32 is read back.
+    let flit = unsafe { xscale.view().reinterpret::<f8e4m3, m![Blk % 4, Bytes]>() };
+    device
+        .main
+        .begin(flit)
+        .fetch::<m![Blk % 4], m![Bytes]>()
+        .collect::<m![Blk % 4], m![Bytes]>()
+        .commit_trim::<m![Bytes]>()
+        .commit_view::<QSl, m![Blk % 4, Flits = 1 #{!} 5, Bytes]>(
+            // SAFETY: a record is 5 flits.
+            unsafe { rec.view_mut().reshape::<Chip, QCl, QSl, m![Blk % 4, Flits, Bytes]>() }
+                .tile::<m![Flits], 1, m![Blk % 4, Flits = 1 #{!} 5, Bytes]>(4),
+        );
+    rec.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
