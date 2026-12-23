@@ -14,7 +14,7 @@
 use super::qwen4_project::{Dense, EXPERT_STRIDE, Hidden, Narrow, PART_STRIDE, Row, SCALES_AT};
 use super::qwen4_route::{PickWeights, Picked, Picks, SharedGate};
 use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::HbmBuffer;
+use furiosa_opt_std::runtime::{HbmBuffer, HostBuffer};
 
 /// `Proj`: gate or up. `Blk` x `G128`: the 2048 inputs as 16 blocks of 128; `NBlk` x `G128`: 512.
 axes![
@@ -2095,4 +2095,209 @@ pub fn bank_rows16(
     });
     let run = quad(device, &b, 1, Some(first), |_: &mut Device, _| {});
     store_row(device, &run, out, U16::SIZE - 1);
+}
+
+/// `bank_rows16` against today's two launches a row on a random bank of 256 experts: values that
+/// differ (of 16 x 2048), non-finite values, the largest magnitude, and microseconds per step of
+/// each over `n` steps (innergate check).
+pub async fn rows16_check(
+    device: &mut Device,
+    n: usize,
+) -> std::io::Result<Vec<(String, f64)>> {
+    use super::qwen4_arena::tensor;
+    use std::{io, time::Instant};
+    const EXPERTS: usize = 256;
+    let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let unit = |r: u64| (r >> 40) as f32 / (1u64 << 24) as f32;
+
+    // Finite E4M3 codes and scales that keep the sums near 1; the kernels share the layout.
+    let mut image = vec![0u8; EXPERTS * EXPERT_STRIDE];
+    for part in image.chunks_exact_mut(PART_STRIDE) {
+        let (codes, scales) = part.split_at_mut(SCALES_AT);
+        for word in codes.chunks_exact_mut(8) {
+            word.copy_from_slice(&next().to_le_bytes());
+            for b in word {
+                if *b & 0x7f == 0x7f {
+                    *b ^= 1;
+                }
+            }
+        }
+        for scale in scales.chunks_exact_mut(4) {
+            scale.copy_from_slice(&(3e-4 * (0.5 + unit(next()))).to_le_bytes());
+        }
+    }
+    let bank = HostBuffer::from_vec(image);
+    let bank = bank
+        .slice(..)
+        .map_err(other)?
+        .to_hbm(&mut device.pdma)
+        .await
+        .map_err(other)?;
+
+    let rows = U16::SIZE;
+    let mut picks = vec![[0usize; 8]; rows];
+    for (u, row) in picks.iter_mut().enumerate() {
+        for k in 0..8 {
+            row[k] = loop {
+                let e = next() as usize % EXPERTS;
+                if !row[..k].contains(&e) {
+                    break e;
+                }
+            };
+        }
+        // The top bit of a packed word, and expert 0, in every position.
+        row[u % 8] = if u < 8 { EXPERTS - 1 } else { 0 };
+    }
+    let weights: Vec<f32> = (0..rows * 8).map(|_| 0.02 + 0.2 * unit(next())).collect();
+    let x: Vec<bf16> = (0..rows * Hidden::SIZE)
+        .map(|_| {
+            let v = 2.0 * unit(next()) - 1.0;
+            bf16::from_f32(v + 4.0 * v * v * v)
+        })
+        .collect();
+
+    async fn upload(device: &mut Device, bytes: Vec<u8>) -> io::Result<HbmBuffer> {
+        let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+        let host = HostBuffer::from_vec(bytes);
+        host.slice(..)
+            .map_err(other)?
+            .to_hbm(&mut device.pdma)
+            .await
+            .map_err(other)
+    }
+    let bf16s = |v: &[bf16]| -> Vec<u8> { v.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect() };
+    // `[.., 1 # 8]` of FP32: the value first of eight lanes.
+    let lanes = |v: &[f32]| -> Vec<u8> {
+        v.iter()
+            .flat_map(|v| {
+                let mut lane = [0u8; 32];
+                lane[..4].copy_from_slice(&v.to_le_bytes());
+                lane
+            })
+            .collect()
+    };
+    let words: Vec<u8> = picks
+        .iter()
+        .flat_map(|row| [&row[..4], &row[4..]].map(<[usize]>::to_vec))
+        .flat_map(|four| {
+            let word = (0..4).fold(0u32, |w, k| w | (four[k] as u32) << (8 * k));
+            (u64::from(word)).to_le_bytes()
+        })
+        .collect();
+
+    let all_picked: RowsPicked = tensor(&upload(device, words).await?)?;
+    let all_weights: RowsWeights = tensor(&upload(device, lanes(&weights)).await?)?;
+    let all_x: RowsX = tensor(&upload(device, bf16s(&x)).await?)?;
+    let shared: Row<Hidden> = tensor(&upload(device, vec![0; 2 * Hidden::SIZE]).await?)?;
+    let gate: SharedGate = tensor(&upload(device, vec![0; 8]).await?)?;
+    let mut singles: Vec<(Picked, PickWeights, Row<Hidden>)> = Vec::new();
+    for u in 0..rows {
+        let ids: Vec<u8> = picks[u].iter().flat_map(|e| (*e as u64).to_le_bytes()).collect();
+        singles.push((
+            tensor(&upload(device, ids).await?)?,
+            tensor(&upload(device, lanes(&weights[u * 8..][..8])).await?)?,
+            tensor(&upload(device, bf16s(&x[u * Hidden::SIZE..][..Hidden::SIZE])).await?)?,
+        ));
+    }
+
+    let mut out: RowsX = HbmTensor::alloc(device).map_err(other)?;
+    let mut partial: Row<Hidden> = HbmTensor::alloc(device).map_err(other)?;
+    let mut one: Row<Hidden> = HbmTensor::alloc(device).map_err(other)?;
+    let mut report = Vec::new();
+    let mut ours_first: Vec<bf16> = Vec::new();
+    // Twice: a launch that differs from its repeat is a race, not a formula.
+    for pass in 0..2 {
+        launch(
+            bank_rows16,
+            (&mut *device, &bank, &all_picked, &all_weights, &all_x, &mut out),
+        )
+        .await
+        .map_err(other)?;
+        let ours = out
+            .to_host::<m![U16, Hidden]>(&mut device.pdma)
+            .await
+            .map_err(other)?
+            .into_vec();
+        let (mut differ, mut bad, mut largest) = (0usize, 0usize, 0f32);
+        for (u, (picked, weights, x)) in singles.iter().enumerate() {
+            launch(
+                bank_first_batched,
+                (&mut *device, &bank, picked, weights, x, &mut partial),
+            )
+            .await
+            .map_err(other)?;
+            launch(
+                bank_rest_batched,
+                (
+                    &mut *device, &bank, picked, weights, x, &partial, &shared, &gate, &mut one,
+                ),
+            )
+            .await
+            .map_err(other)?;
+            let base = one
+                .to_host::<m![Hidden]>(&mut device.pdma)
+                .await
+                .map_err(other)?
+                .into_vec();
+            let mut row_differ = 0;
+            for (a, b) in ours[u * Hidden::SIZE..].iter().zip(&base) {
+                let (a, b) = (a.to_f32(), b.to_f32());
+                bad += usize::from(!a.is_finite() || !b.is_finite());
+                row_differ += usize::from(a != b);
+                largest = largest.max(b.abs());
+            }
+            if row_differ > 0 {
+                report.push((format!("pass {pass} row {u} differs"), row_differ as f64));
+            }
+            differ += row_differ;
+        }
+        report.push((format!("pass {pass} values that differ"), differ as f64));
+        report.push((format!("pass {pass} non-finite"), bad as f64));
+        report.push((format!("pass {pass} largest"), f64::from(largest)));
+        if pass == 0 {
+            ours_first = ours;
+        } else {
+            let moved = ours.iter().zip(&ours_first).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            report.push(("differ between passes".into(), moved as f64));
+        }
+    }
+
+    let t = Instant::now();
+    for _ in 0..n {
+        launch(
+            bank_rows16,
+            (&mut *device, &bank, &all_picked, &all_weights, &all_x, &mut out),
+        )
+        .await
+        .map_err(other)?;
+    }
+    report.push(("rows16 us".into(), t.elapsed().as_secs_f64() * 1e6 / n as f64));
+    let t = Instant::now();
+    for _ in 0..n {
+        for (picked, weights, x) in &singles {
+            launch(
+                bank_first_batched,
+                (&mut *device, &bank, picked, weights, x, &mut partial),
+            )
+            .await
+            .map_err(other)?;
+            launch(
+                bank_rest_batched,
+                (
+                    &mut *device, &bank, picked, weights, x, &partial, &shared, &gate, &mut one,
+                ),
+            )
+            .await
+            .map_err(other)?;
+        }
+    }
+    report.push(("16 x (first + rest) us".into(), t.elapsed().as_secs_f64() * 1e6 / n as f64));
+    Ok(report)
 }
