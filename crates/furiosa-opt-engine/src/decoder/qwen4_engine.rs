@@ -79,6 +79,12 @@ const VOCABULARY: usize = 248_320;
 pub const SLOTS: usize = 16;
 /// The layer the n-gram embedding is added before.
 const PLE_LAYER: usize = 1;
+
+/// Whether active users share a decode step ([`Qwen4::step_batch`]); on unless `QWEN4_STEP_BATCH=0`.
+/// The row kernels round differently from the one-user ones, so a text can vary with the load.
+fn step_batching() -> bool {
+    !std::env::var("QWEN4_STEP_BATCH").is_ok_and(|v| v == "0")
+}
 const NGRAM: usize = 3;
 const NGRAM_HEADS: usize = 16;
 const NGRAM_ROW: usize = 128;
@@ -1207,7 +1213,7 @@ impl Qwen4 {
             self.step_inner(device, pool, 0, slot, 0, false).await,
         )?;
         sparse_context("warm final clear", self.clear(device, pool, 0, slot).await)?;
-        if std::env::var_os("QWEN4_STEP_BATCH").is_some() {
+        if step_batching() {
             // A kernel image's first launch in a process can miscompute: run the row kernels here.
             for (at, slot) in slots.iter_mut().enumerate() {
                 self.clear(device, pool, at, slot).await?;
@@ -4730,10 +4736,10 @@ impl Decoder for Qwen4 {
         async move {
             let mut tokens_out = vec![0i32; Calls::SIZE];
             let mut slots = self.slots.lock().await;
-            // QWEN4_STEP_BATCH=1: one-token continuations of found slots at their position, kept,
+            // Unless QWEN4_STEP_BATCH=0: one-token continuations of found slots at their position, kept,
             // run through step_batch in groups of up to 16 distinct slots; the rest follow below.
             let mut done = vec![false; sequences.len()];
-            if std::env::var_os("QWEN4_STEP_BATCH").is_some() {
+            if step_batching() {
                 let mut candidates: Vec<(usize, usize)> = Vec::new();
                 for (si, sequence) in sequences.iter().enumerate() {
                     if sequence.tokens.len() != 1 || sequence.cached == 0 {
