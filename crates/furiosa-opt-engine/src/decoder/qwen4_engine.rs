@@ -419,6 +419,30 @@ pub struct Qwen4 {
     tail_norm: qwen4_tail::Norm,
 }
 
+/// The buffers the host writes once per position: the position's pooled decode table and bias, its
+/// rotary angles, and the QSA index's angles and control; [`Scratch::places`] holds one a slot.
+struct Place {
+    decode_table: HbmBuffer,
+    decode_bias: HbmBuffer,
+    /// The position's rotary angles: query cos, sin ([16, 32] FP32 each), key cos, sin ([2, 32]).
+    angles: HbmBuffer,
+    /// The QSA index projection's query/key angles, ring slot and pool offset.
+    index_angles: HbmBuffer,
+    index_control: HbmBuffer,
+}
+
+impl Place {
+    fn new(arena: &mut qwen4_arena::Arena) -> io::Result<Self> {
+        Ok(Self {
+            decode_table: arena.take(qwen4_kvattn_decode::Table::size())?,
+            decode_bias: arena.take(qwen4_kvattn_decode::Bias::size())?,
+            angles: arena.take(2 * (16 + 2) * 32 * 4)?,
+            index_angles: arena.take(2 * (4 + 1) * 32 * 4)?,
+            index_control: arena.take(2 * 4)?,
+        })
+    }
+}
+
 /// Device rows one token's chained launches write, reused by every token (calls run one at a time).
 struct Scratch {
     hc: HcScratch,
@@ -440,9 +464,6 @@ struct Scratch {
     weights: HbmBuffer,
     /// Attention's scaled query, [2 KV heads, 8 groups, 256] FP32.
     staged: HbmBuffer,
-    /// The row's paged decode table and bias, shared by every attention layer.
-    decode_table: HbmBuffer,
-    decode_bias: HbmBuffer,
     /// The key and value rows the prologue writes before their pool commit.
     key: HbmBuffer,
     value: HbmBuffer,
@@ -456,19 +477,18 @@ struct Scratch {
     picked: HbmBuffer,
     pick_weights: HbmBuffer,
     shared_gate: HbmBuffer,
-    /// The position's rotary angles: query cos, sin ([16, 32] FP32 each), key cos, sin ([2, 32]).
-    angles: HbmBuffer,
-    /// The QSA index projection ([640] BF16), its query/key angles, ring slot and pool offset.
+    /// The QSA index projection ([640] BF16), written by the index launch.
     index_projected: HbmBuffer,
-    index_angles: HbmBuffer,
-    index_control: HbmBuffer,
+    /// One [`Place`] a slot: the five buffers the host writes per position.
+    places: Vec<Place>,
     qsa: super::qwen4_index_score::ScoreScratch,
     qsa_next: super::qwen4_index_score::ScoreScratch,
 }
 
 impl Scratch {
     async fn new(device: &mut Device, positions: usize) -> io::Result<Self> {
-        let mut arena = qwen4_arena::Arena::new(device, 2 << 20)?;
+        // ~1.2 MiB: the shared rows, the LM head's logits and 16 places a slot.
+        let mut arena = qwen4_arena::Arena::new(device, 4 << 20)?;
         Ok(Self {
             hc: HcScratch::new(&mut arena)?,
             qkv: arena.take(8192 * 2)?,
@@ -485,8 +505,6 @@ impl Scratch {
             rows: arena.take(16 * HIDDEN * 2)?,
             weights: arena.take(16 * 2)?,
             staged: arena.take(2 * 8 * 256 * 4)?,
-            decode_table: arena.take(qwen4_kvattn_decode::Table::size())?,
-            decode_bias: arena.take(qwen4_kvattn_decode::Bias::size())?,
             key: arena.take(qwen4_attn::Row::size())?,
             value: arena.take(qwen4_attn::Row::size())?,
             attended: arena.take(16 * 256 * 2)?,
@@ -495,10 +513,10 @@ impl Scratch {
             picked: arena.take(64)?,
             pick_weights: arena.take(256)?,
             shared_gate: arena.take(8)?,
-            angles: arena.take(2 * (16 + 2) * 32 * 4)?,
             index_projected: arena.take(IndexPadded::SIZE * 2)?,
-            index_angles: arena.take(2 * (4 + 1) * 32 * 4)?,
-            index_control: arena.take(2 * 4)?,
+            places: (0..SLOTS)
+                .map(|_| Place::new(&mut arena))
+                .collect::<io::Result<_>>()?,
             qsa: super::qwen4_index_score::ScoreScratch::new(device, positions).await?,
             qsa_next: super::qwen4_index_score::ScoreScratch::new(device, positions).await?,
         })
@@ -1466,12 +1484,13 @@ impl Qwen4 {
         device: &mut Device,
         pool: &KvPool,
         layer: usize,
+        place: &Place,
         work: &mut Vec<qwen4_arena::Pending>,
     ) -> io::Result<()> {
         let s = &self.scratch;
-        let table: qwen4_kvattn_decode::Table = qwen4_arena::tensor(&s.decode_table)?;
+        let table: qwen4_kvattn_decode::Table = qwen4_arena::tensor(&place.decode_table)?;
         let query: qwen4_attn::Query = qwen4_arena::tensor(&s.staged)?;
-        let bias: qwen4_kvattn_decode::Bias = qwen4_arena::tensor(&s.decode_bias)?;
+        let bias: qwen4_kvattn_decode::Bias = qwen4_arena::tensor(&place.decode_bias)?;
         let mut out: qwen4_attn::AttendedRows = qwen4_arena::tensor(&s.attended)?;
         work.push(qwen4_arena::pending(
             launch(
@@ -1503,6 +1522,7 @@ impl Qwen4 {
         qg: &[f32],
         k: &[f32],
         v: &[f32],
+        place: &Place,
         work: &mut Vec<qwen4_arena::Pending>,
     ) -> io::Result<()> {
         let s = &self.scratch;
@@ -1515,9 +1535,9 @@ impl Qwen4 {
             pool.submit_commit_row(device, index, slot_index, slot.position, &key, &value)
                 .await?,
         );
-        self.sparse_position(device, pool, slot_index, slot, layer, work)
+        self.sparse_position(device, pool, slot_index, slot, layer, place, work)
             .await?;
-        self.submit_attention(device, pool, index, work)?;
+        self.submit_attention(device, pool, index, place, work)?;
         let attended: qwen4_tail::QHeadRows = qwen4_arena::tensor(&s.attended)?;
         let rows: qwen4_tail::QRows = qwen4_arena::tensor(&s.q)?;
         let mut core: qwen4_tail::QHeadRows = qwen4_arena::tensor(&s.core)?;
@@ -1539,8 +1559,8 @@ impl Qwen4 {
         pool: &KvPool,
         slot: usize,
         position: usize,
+        place: &Place,
     ) -> io::Result<()> {
-        let s = &self.scratch;
         let floats = |values: &mut dyn Iterator<Item = f32>| {
             values.flat_map(f32::to_le_bytes).collect::<Vec<u8>>()
         };
@@ -1596,13 +1616,13 @@ impl Qwen4 {
         .flat_map(i32::to_le_bytes)
         .collect::<Vec<_>>();
         let (mut table_place, mut bias_place, mut angle_place) = (
-            s.decode_table.alias(..).map_err(other)?,
-            s.decode_bias.alias(..).map_err(other)?,
-            s.angles.alias(..).map_err(other)?,
+            place.decode_table.alias(..).map_err(other)?,
+            place.decode_bias.alias(..).map_err(other)?,
+            place.angles.alias(..).map_err(other)?,
         );
         let (mut index_angle_place, mut control_place) = (
-            s.index_angles.alias(..).map_err(other)?,
-            s.index_control.alias(..).map_err(other)?,
+            place.index_angles.alias(..).map_err(other)?,
+            place.index_control.alias(..).map_err(other)?,
         );
         let mut pairs = Vec::with_capacity(5);
         if listed <= qwen4_kvpool::PICKED {
@@ -1637,6 +1657,7 @@ impl Qwen4 {
         slot_index: usize,
         slot: &Slot,
         layer: usize,
+        place: &Place,
         work: &mut Vec<qwen4_arena::Pending>,
     ) -> io::Result<()> {
         let complete = (slot.position + 1) / qwen4_kvpool::QSA_BLOCK;
@@ -1707,11 +1728,11 @@ impl Qwen4 {
         let (mut table_place, mut bias_place) = (
             sparse_context(
                 "sparse decode table upload view",
-                self.scratch.decode_table.alias(..),
+                place.decode_table.alias(..),
             )?,
             sparse_context(
                 "sparse decode bias upload view",
-                self.scratch.decode_bias.alias(..),
+                place.decode_bias.alias(..),
             )?,
         );
         let table_target = sparse_context(
@@ -1743,11 +1764,13 @@ impl Qwen4 {
         slot_index: usize,
         slot: &mut Slot,
         layer: usize,
+        place: &Place,
+        hc: &HcScratch,
         work: &mut Vec<qwen4_arena::Pending>,
     ) -> io::Result<()> {
         use qwen4_arena::{pending, tensor};
         let s = &self.scratch;
-        let x: Row<Hidden> = tensor(&s.hc.x)?;
+        let x: Row<Hidden> = tensor(&hc.x)?;
         let mut projected: Row<IndexPadded> = tensor(&s.index_projected)?;
         work.push(pending(
             launch(
@@ -1762,15 +1785,16 @@ impl Qwen4 {
         let q: qwen4_indexer::QueryRow = tensor(&at(&s.index_projected, 0..1024)?)?;
         let raw_k: qwen4_indexer::RawKeyRow = tensor(&at(&s.index_projected, 1024..1280)?)?;
         let q_cos: qwen4_indexer::Angles<qwen4_indexer::Ih> =
-            tensor(&at(&s.index_angles, 0..512)?)?;
+            tensor(&at(&place.index_angles, 0..512)?)?;
         let q_sin: qwen4_indexer::Angles<qwen4_indexer::Ih> =
-            tensor(&at(&s.index_angles, 512..1024)?)?;
+            tensor(&at(&place.index_angles, 512..1024)?)?;
         let k_cos: qwen4_indexer::Angles<qwen4_indexer::Kh> =
-            tensor(&at(&s.index_angles, 1024..1152)?)?;
+            tensor(&at(&place.index_angles, 1024..1152)?)?;
         let k_sin: qwen4_indexer::Angles<qwen4_indexer::Kh> =
-            tensor(&at(&s.index_angles, 1152..1280)?)?;
-        let ring_slot: qwen4_indexer::RingSlot = tensor(&at(&s.index_control, 0..4)?)?;
-        let block_key_offset: qwen4_indexer::BlockKeyOffset = tensor(&at(&s.index_control, 4..8)?)?;
+            tensor(&at(&place.index_angles, 1152..1280)?)?;
+        let ring_slot: qwen4_indexer::RingSlot = tensor(&at(&place.index_control, 0..4)?)?;
+        let block_key_offset: qwen4_indexer::BlockKeyOffset =
+            tensor(&at(&place.index_control, 4..8)?)?;
         let state = &mut slot.index[layer / 4];
         let mut ring: qwen4_indexer::RawKeyRing = tensor(&state.ring)?;
         let mut query: qwen4_indexer::IndexQuery = tensor(&at(&state.query, 0..4 * 128 * 4)?)?;
@@ -1805,7 +1829,7 @@ impl Qwen4 {
             let decode = slot.index_decode;
             slot.index_decode += 1;
             qwen4_arena::finish(device, std::mem::take(work), &[]).await?;
-            let input = qwen4_indexer::read_bf16(device, &s.hc.x).await?;
+            let input = qwen4_indexer::read_bf16(device, &hc.x).await?;
             let projected = s.index_projected.alias(..1280).map_err(other)?;
             let projected = qwen4_indexer::read_bf16(device, &projected).await?;
             let (q_norm, k_norm) = self.attentions[&layer].index.download(device).await?;
@@ -1847,6 +1871,7 @@ impl Qwen4 {
         slot: &Slot,
         layer: usize,
         gate: bool,
+        place: &Place,
         work: &mut Vec<qwen4_arena::Pending>,
     ) -> io::Result<()> {
         use qwen4_arena::{pending, tensor};
@@ -1857,7 +1882,7 @@ impl Qwen4 {
         let k: qwen4_rope::KRows = tensor(&s.k)?;
         let v: qwen4_attn::Row = tensor(&s.v)?;
         let a = |range: std::ops::Range<usize>| -> io::Result<HbmBuffer> {
-            s.angles.alias(range).map_err(other)
+            place.angles.alias(range).map_err(other)
         };
         let q_cos: qwen4_rope::Angles<qwen4_rope::Qh> = tensor(&a(0..2048)?)?;
         let q_sin: qwen4_rope::Angles<qwen4_rope::Qh> = tensor(&a(2048..4096)?)?;
@@ -1889,9 +1914,9 @@ impl Qwen4 {
             pool.submit_commit_row(device, index, slot_index, slot.position, &key, &value)
                 .await?,
         );
-        self.sparse_position(device, pool, slot_index, slot, layer, work)
+        self.sparse_position(device, pool, slot_index, slot, layer, place, work)
             .await?;
-        self.submit_attention(device, pool, index, work)?;
+        self.submit_attention(device, pool, index, place, work)?;
         if !gate {
             return Ok(());
         }
@@ -1920,6 +1945,7 @@ impl Qwen4 {
         qg: &[f32],
         k: &[f32],
         v: &[f32],
+        place: &Place,
     ) -> io::Result<Vec<f32>> {
         let (q, gate, keys) = self.attention_inputs(slot, layer, qg, k);
         let index = layer / 4;
@@ -1933,9 +1959,9 @@ impl Qwen4 {
             pool.submit_commit_row(device, index, slot_index, slot.position, &key, &value)
                 .await?,
         ];
-        self.sparse_position(device, pool, slot_index, slot, layer, &mut work)
+        self.sparse_position(device, pool, slot_index, slot, layer, place, &mut work)
             .await?;
-        self.submit_attention(device, pool, index, &mut work)?;
+        self.submit_attention(device, pool, index, place, &mut work)?;
         let attended = qwen4_arena::finish(device, work, &[&self.scratch.attended])
             .await?
             .into_iter()
@@ -2032,6 +2058,8 @@ impl Qwen4 {
         slot: &mut Slot,
         layer: usize,
         mixer: &str,
+        place: &Place,
+        hc: &HcScratch,
         work: &mut Vec<qwen4_arena::Pending>,
     ) -> io::Result<()> {
         use qwen4_arena::{pending, tensor};
@@ -2042,9 +2070,9 @@ impl Qwen4 {
         let inject = inject.ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("{mixer} has no inject"))
         })?;
-        let h: qwen4_tail::Streamed = tensor(s.hc.h())?;
-        let mut x: Row<Hidden> = tensor(&s.hc.x)?;
-        let mut gates: Row<Gates> = tensor(&s.hc.gates)?;
+        let h: qwen4_tail::Streamed = tensor(hc.h())?;
+        let mut x: Row<Hidden> = tensor(&hc.x)?;
+        let mut gates: Row<Gates> = tensor(&hc.gates)?;
         if is_attention(layer) {
             let a = format!("{at}.self_attn");
             let (wk, wv) = (
@@ -2089,15 +2117,15 @@ impl Qwen4 {
                     )
                 )
             }));
-            self.index_row(device, pool, slot_index, slot, layer, work)
+            self.index_row(device, pool, slot_index, slot, layer, place, hc, work)
                 .await?;
-            self.attention_device(device, pool, slot_index, slot, layer, false, work)
+            self.attention_device(device, pool, slot_index, slot, layer, false, place, work)
                 .await?;
             let attended: qwen4_tail::QHeadRows = tensor(&s.attended)?;
             let rows: qwen4_tail::QRows = tensor(&s.q)?;
             let out = p.from_half(&format!("{a}.o_proj"))?;
-            let gates: Row<Gates> = tensor(&s.hc.gates)?;
-            let mut h: qwen4_tail::Streamed = tensor(s.hc.h())?;
+            let gates: Row<Gates> = tensor(&hc.gates)?;
+            let mut h: qwen4_tail::Streamed = tensor(hc.h())?;
             work.push(pending(fused_launch!(
                 attn_back,
                 attn_back_exact,
@@ -2159,8 +2187,8 @@ impl Qwen4 {
             let o: qwen4_tail::HeadRows = tensor(&s.o)?;
             let z: Row<Half> = tensor(&s.z)?;
             let out = p.from_half(&format!("{l}.out_proj"))?;
-            let gates: Row<Gates> = tensor(&s.hc.gates)?;
-            let mut h: qwen4_tail::Streamed = tensor(s.hc.h())?;
+            let gates: Row<Gates> = tensor(&hc.gates)?;
+            let mut h: qwen4_tail::Streamed = tensor(hc.h())?;
             work.push(pending(fused_launch!(
                 gdn_back,
                 gdn_back_exact,
@@ -2377,7 +2405,7 @@ impl Qwen4 {
         let next = if keep {
             let all = pf::fetch(device, rows).await?;
             HyperConnections::upload(device, all[127 * WIDE..].to_vec(), &self.scratch.hc).await?;
-            self.head_tail(device, Vec::new()).await?
+            self.head_tail(device, &self.scratch.hc, Vec::new()).await?
         } else {
             None
         };
@@ -2974,7 +3002,7 @@ impl Qwen4 {
             let last = all_rows.pop().expect("a chunk");
             let all = pf::fetch(device, last).await?;
             HyperConnections::upload(device, all[127 * WIDE..].to_vec(), &self.scratch.hc).await?;
-            self.head_tail(device, Vec::new()).await?
+            self.head_tail(device, &self.scratch.hc, Vec::new()).await?
         } else {
             None
         };
@@ -3181,8 +3209,9 @@ impl Qwen4 {
             .flat_map(|_| embedding.iter().copied())
             .collect();
         let s = &self.scratch;
+        let place = &s.places[0];
         HyperConnections::upload(device, to_bf16(&h), &s.hc).await?;
-        self.write_position(device, pool, slot_index, slot.position)
+        self.write_position(device, pool, slot_index, slot.position, place)
             .await?;
         // QWEN4_CHAIN_ATTN / QWEN4_HOST_ATTN: the host normalizes and rotates (and gates).
         let device_attn = std::env::var_os("QWEN4_CHAIN_ATTN").is_none()
@@ -3224,8 +3253,10 @@ impl Qwen4 {
                             .into_vec(),
                     );
                 }
-                self.mixer_half(device, pool, slot_index, slot, layer, &mixer, &mut work)
-                    .await?;
+                self.mixer_half(
+                    device, pool, slot_index, slot, layer, &mixer, place, &s.hc, &mut work,
+                )
+                .await?;
                 profile::record("layer.mixer_submit", t);
                 if let Some(before) = before {
                     self.gdn_rows_check(device, pool, slot_index, slot, layer, before, &mut work)
@@ -3270,11 +3301,11 @@ impl Qwen4 {
                                 &mut work,
                             )?;
                         }
-                        self.index_row(device, pool, slot_index, slot, layer, &mut work)
+                        self.index_row(device, pool, slot_index, slot, layer, place, &s.hc, &mut work)
                             .await?;
                         if device_attn {
                             self.attention_device(
-                                device, pool, slot_index, slot, layer, true, &mut work,
+                                device, pool, slot_index, slot, layer, true, place, &mut work,
                             )
                             .await?;
                             profile::record("layer.attention", t);
@@ -3295,7 +3326,7 @@ impl Qwen4 {
                             );
                             if std::env::var_os("QWEN4_HOST_ATTN").is_some() {
                                 let o = self
-                                    .attention(device, pool, slot_index, slot, layer, &q, &k, &v)
+                                    .attention(device, pool, slot_index, slot, layer, &q, &k, &v, place)
                                     .await?;
                                 let mut core = rows_of(&s.core)?;
                                 (HostTensor::<bf16, m![Half]>::from_vec(to_bf16(&o))
@@ -3305,7 +3336,7 @@ impl Qwen4 {
                                 .map_err(io::Error::other)?;
                             } else {
                                 self.attention_submit(
-                                    device, pool, slot_index, slot, layer, &q, &k, &v, &mut work,
+                                    device, pool, slot_index, slot, layer, &q, &k, &v, place, &mut work,
                                 )
                                 .await?;
                             }
@@ -3404,95 +3435,79 @@ impl Qwen4 {
                 })?;
                 let (router_weight, (sg, su, sd), bank) = self.projections.moe_parts(layer)?;
                 let mut h: qwen4_tail::Streamed = qwen4_arena::tensor(s.hc.h())?;
-                work.push(qwen4_arena::pending(
-                    if std::env::var_os("QWEN4_EXACT_MOE").is_some() {
-                        launch(
-                            qwen4_fused::moe_half_exact,
-                            (
-                                &mut *device,
-                                norm,
-                                offset,
-                                down,
-                                up,
-                                inject,
-                                router_weight,
-                                &self.router,
-                                &self.gate_rows[layer],
-                                sg,
-                                su,
-                                sd,
-                                bank,
-                                &mut h,
-                            ),
-                        )
-                        .submit()
-                    } else if qwen4_project::batched()
-                        && std::env::var_os("QWEN4_MOE_SERIAL").is_none()
-                    {
-                        launch(
-                            qwen4_fused::moe_half_overlap,
-                            (
-                                &mut *device,
-                                norm,
-                                offset,
-                                down,
-                                up,
-                                inject,
-                                router_weight,
-                                &self.router,
-                                &self.gate_rows[layer],
-                                sg,
-                                su,
-                                sd,
-                                bank,
-                                &mut h,
-                            ),
-                        )
-                        .submit()
-                    } else if qwen4_project::batched() {
-                        launch(
-                            qwen4_fused::moe_half_batched,
-                            (
-                                &mut *device,
-                                norm,
-                                offset,
-                                down,
-                                up,
-                                inject,
-                                router_weight,
-                                &self.router,
-                                &self.gate_rows[layer],
-                                sg,
-                                su,
-                                sd,
-                                bank,
-                                &mut h,
-                            ),
-                        )
-                        .submit()
-                    } else {
-                        launch(
-                            qwen4_fused::moe_half,
-                            (
-                                &mut *device,
-                                norm,
-                                offset,
-                                down,
-                                up,
-                                inject,
-                                router_weight,
-                                &self.router,
-                                &self.gate_rows[layer],
-                                sg,
-                                su,
-                                sd,
-                                bank,
-                                &mut h,
-                            ),
-                        )
-                        .submit()
-                    },
-                ));
+                if std::env::var_os("QWEN4_EXACT_MOE").is_none()
+                    && qwen4_project::batched()
+                    && std::env::var_os("QWEN4_MOE_SERIAL").is_none()
+                {
+                    self.moe_half_overlap(device, layer, &mut h, &mut work)?;
+                } else {
+                    work.push(qwen4_arena::pending(
+                        if std::env::var_os("QWEN4_EXACT_MOE").is_some() {
+                            launch(
+                                qwen4_fused::moe_half_exact,
+                                (
+                                    &mut *device,
+                                    norm,
+                                    offset,
+                                    down,
+                                    up,
+                                    inject,
+                                    router_weight,
+                                    &self.router,
+                                    &self.gate_rows[layer],
+                                    sg,
+                                    su,
+                                    sd,
+                                    bank,
+                                    &mut h,
+                                ),
+                            )
+                            .submit()
+                        } else if qwen4_project::batched() {
+                            launch(
+                                qwen4_fused::moe_half_batched,
+                                (
+                                    &mut *device,
+                                    norm,
+                                    offset,
+                                    down,
+                                    up,
+                                    inject,
+                                    router_weight,
+                                    &self.router,
+                                    &self.gate_rows[layer],
+                                    sg,
+                                    su,
+                                    sd,
+                                    bank,
+                                    &mut h,
+                                ),
+                            )
+                            .submit()
+                        } else {
+                            launch(
+                                qwen4_fused::moe_half,
+                                (
+                                    &mut *device,
+                                    norm,
+                                    offset,
+                                    down,
+                                    up,
+                                    inject,
+                                    router_weight,
+                                    &self.router,
+                                    &self.gate_rows[layer],
+                                    sg,
+                                    su,
+                                    sd,
+                                    bank,
+                                    &mut h,
+                                ),
+                            )
+                            .submit()
+                        },
+                    ));
+                }
                 profile::record("layer.moe_submit", t);
                 if let Some(before) = before {
                     qwen4_arena::finish(device, std::mem::take(&mut work), &[]).await?;
@@ -3950,7 +3965,7 @@ impl Qwen4 {
         }
         slot.position += 1;
         let next = if keep {
-            self.head_tail(device, work).await?
+            self.head_tail(device, &s.hc, work).await?
         } else {
             qwen4_arena::finish(device, work, &[]).await?;
             None
@@ -3958,10 +3973,50 @@ impl Qwen4 {
         Ok(next)
     }
 
-    /// The final mixer, the LM head and the greedy token of the streams in `scratch.hc`.
+    /// One user's MoE half as a single launch (the overlap variant) on the streams `h`.
+    fn moe_half_overlap(
+        &self,
+        device: &mut Device,
+        layer: usize,
+        h: &mut qwen4_tail::Streamed,
+        work: &mut Vec<qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        let mixer = format!("{P}.layers.{layer}.mlp_hyper_connection");
+        let (norm, offset, down, up, inject) = self.hyper.parts(&mixer)?;
+        let inject = inject.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("{mixer} has no inject"))
+        })?;
+        let (router_weight, (sg, su, sd), bank) = self.projections.moe_parts(layer)?;
+        work.push(qwen4_arena::pending(
+            launch(
+                qwen4_fused::moe_half_overlap,
+                (
+                    &mut *device,
+                    norm,
+                    offset,
+                    down,
+                    up,
+                    inject,
+                    router_weight,
+                    &self.router,
+                    &self.gate_rows[layer],
+                    sg,
+                    su,
+                    sd,
+                    bank,
+                    h,
+                ),
+            )
+            .submit(),
+        ));
+        Ok(())
+    }
+
+    /// The final mixer, the LM head and the greedy token of the streams in `hc`.
     async fn head_tail(
         &self,
         device: &mut Device,
+        hc: &HcScratch,
         mut work: Vec<qwen4_arena::Pending>,
     ) -> io::Result<Option<i32>> {
         let t = Instant::now();
@@ -3969,10 +4024,10 @@ impl Qwen4 {
         self.hyper.submit_resident(
             device,
             &format!("{P}.hyper_connection_mixer"),
-            &s.hc,
+            hc,
             &mut work,
         )?;
-        let x: Row<Hidden> = qwen4_arena::tensor(&s.hc.x)?;
+        let x: Row<Hidden> = qwen4_arena::tensor(&hc.x)?;
         let head = s.lm.alias(..VOCABULARY * 2).map_err(other)?;
         if let Some((codes, scales, fill)) = &self.head8 {
             let mut logits: Row<qwen4_project::Padded> = qwen4_arena::tensor(&s.lm)?;

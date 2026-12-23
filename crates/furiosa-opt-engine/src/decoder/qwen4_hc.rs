@@ -254,6 +254,17 @@ impl HcScratch {
         &self.input
     }
 
+    /// The same `normed`, `x` and `gates` buffers over another owner of the streams: a batch's row
+    /// `u`'s streams (the same layout) as this scratch's, for the single-user kernels.
+    pub fn with_streams(&self, streams: HbmBuffer) -> io::Result<Self> {
+        Ok(Self {
+            input: streams,
+            normed: self.normed.alias(..).map_err(io::Error::other)?,
+            x: self.x.alias(..).map_err(io::Error::other)?,
+            gates: self.gates.alias(..).map_err(io::Error::other)?,
+        })
+    }
+
     pub fn new(arena: &mut Arena) -> io::Result<Self> {
         Ok(Self {
             input: arena.take(Wide::SIZE * 2)?,
