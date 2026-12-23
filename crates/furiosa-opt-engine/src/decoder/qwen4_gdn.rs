@@ -1083,7 +1083,7 @@ pub type OutputRows = HbmTensor<bf16, Chip, m![GRows, Kh, Vg, Vc, Vr]>;
 /// A chunk's outputs, with each slice's rows contiguous.
 pub type OutputChunkT = HbmTensor<bf16, Chip, m![Kh, Vg, Vc, Chunk, Vr]>;
 
-fn output_chunk_group(
+pub(super) fn output_chunk_group(
     out: &mut OutputChunkT,
     group: usize,
 ) -> HbmTensorViewMut<'_, bf16, Chip, m![Kh, Vg, Vc, GRows #{!} Chunk, Vr]> {
