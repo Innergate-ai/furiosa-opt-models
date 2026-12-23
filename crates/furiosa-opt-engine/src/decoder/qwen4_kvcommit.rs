@@ -425,12 +425,15 @@ impl KvPool {
 
     /// Submits a commit of the staged 128-row chunk at 16-row-aligned `start` of `slot` in `layer`.
     /// Only the eight page offsets cross from the host; the launch reads `keys` and `values`.
+    /// `place` (0 to 15) picks the control buffer: one per run of a multi-run batch, so two runs at
+    /// the same start do not overwrite each other's offsets before the queued launches read them.
     pub async fn submit_commit_chunk(
         &self,
         device: &mut Device,
         layer: usize,
         slot: usize,
         start: usize,
+        place: usize,
         keys: &CacheChunk,
         values: &CacheChunk,
     ) -> io::Result<super::qwen4_arena::Pending> {
@@ -445,7 +448,7 @@ impl KvPool {
         let offsets = (0..8)
             .map(|page| table.page_offset(start / PAGE_TOKENS + page))
             .collect::<Vec<_>>();
-        let control = layer * 16 + (start / 128) % 16;
+        let control = layer * 16 + place;
         write_i32(device, &self.chunk_offsets[control], &offsets).await?;
         let offsets: PageOffsets = super::qwen4_arena::tensor(&self.chunk_offsets[control])?;
         let (mut key_pool, mut value_pool) = self.cache_writers(layer)?;
@@ -466,13 +469,15 @@ impl KvPool {
     }
 
     /// Submits a gather of `slot`'s first 2,048 positions in `layer` into the reused BF16 windows.
-    /// Logical pages the slot does not hold read the zeroed sink.
+    /// Logical pages the slot does not hold read the zeroed sink. `place` (0 to 15) picks the
+    /// control buffer as in [`Self::submit_commit_chunk`].
     pub async fn submit_gather_window(
         &self,
         device: &mut Device,
         layer: usize,
         slot: usize,
         start: usize,
+        place: usize,
         keys: &mut Cache,
         values: &mut Cache,
     ) -> io::Result<super::qwen4_arena::Pending> {
@@ -486,7 +491,7 @@ impl KvPool {
                     .map_or(self.sink_offset, |_| table.page_offset(page))
             })
             .collect::<Vec<_>>();
-        let control = layer * 16 + (start / 128) % 16;
+        let control = layer * 16 + place;
         write_i32(device, &self.window_offsets[control], &offsets).await?;
         let offsets: WindowOffsets = super::qwen4_arena::tensor(&self.window_offsets[control])?;
         Ok(super::qwen4_arena::pending(

@@ -3383,37 +3383,40 @@ impl AttnConsts {
         device.pdma.to_hbm(pairs).await.map_err(other)
     }
 
-    /// Also the biases and per-row decode operands of `chunks` chunks from `start`.
+    /// Also the biases and per-row decode operands of the chunks of `runs`, one `(slot, start,
+    /// chunks)` per sequence.
     pub async fn with_biases(
         device: &mut Device,
         pool: &KvPool,
-        slot: usize,
-        start: usize,
-        chunks: usize,
+        runs: &[(usize, usize, usize)],
         rotary: &[f32],
     ) -> io::Result<Self> {
         let mut c = Self::new(device).await?;
-        c.update(device, pool, slot, start, chunks, rotary).await?;
+        c.update(device, pool, runs, rotary).await?;
         Ok(c)
     }
 
     /// Rewrites a resident chunk set's position-dependent operands without allocating device storage.
+    /// `starts` is the flat list of every run's chunk starts; the tables it picks depend only on a
+    /// chunk's start, so two chunks with equal starts share them.
     pub async fn update(
         &mut self,
         device: &mut Device,
         pool: &KvPool,
-        slot: usize,
-        start: usize,
-        chunks: usize,
+        runs: &[(usize, usize, usize)],
         rotary: &[f32],
     ) -> io::Result<()> {
+        let chunks: usize = runs.iter().map(|&(_, _, n)| n).sum();
         if chunks == 0 || chunks > 16 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "attention constants hold 1 to 16 chunks",
             ));
         }
-        self.starts = (0..chunks).map(|chunk| start + chunk * 128).collect();
+        self.starts = runs
+            .iter()
+            .flat_map(|&(_, start, n)| (0..n).map(move |chunk| start + chunk * 128))
+            .collect();
         self.angles_valid = false;
         for (chunk, &at) in self.starts.iter().enumerate() {
             self.biases[chunk].0 = at;
@@ -3426,6 +3429,13 @@ impl AttnConsts {
             }
         }
         if std::env::var_os("QWEN4_ATTN_PER_ROW").is_some() {
+            if runs.len() != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the per-row attention path holds one run",
+                ));
+            }
+            let &(slot, start, chunks) = &runs[0];
             self.add_decode(device, pool, slot, start, chunks).await?;
         }
         self.add_index_angles(device, rotary).await
@@ -3553,6 +3563,7 @@ async fn submit_index_chunk(
     slot: usize,
     layer: usize,
     start: usize,
+    place: usize,
     state: &mut super::qwen4_indexer::IndexSlot,
     scratch: &AttnScratch,
     projected: &super::qwen4_indexer::ProjectedRows,
@@ -3560,7 +3571,9 @@ async fn submit_index_chunk(
     work: &mut Vec<super::qwen4_arena::Pending>,
 ) -> io::Result<()> {
     use super::qwen4_indexer as ix;
-    let control = &scratch.index_controls[(start / 128) % 16];
+    // One control per run of a multi-run batch: the page offsets it holds are this slot's, and two
+    // runs at the same start must not overwrite each other's before the queued launches read them.
+    let control = &scratch.index_controls[place];
     let q_cos: ix::AngleRows = tensor(&angles[0])?;
     let q_sin: ix::AngleRows = tensor(&angles[1])?;
     let mut query: ix::QueryChunk = tensor(&state.query)?;
@@ -3852,7 +3865,8 @@ async fn prepare_next(
         .ok_or_else(|| io::Error::other("pipelined indexer chunk has no angle tables"))?
         .1;
     submit_index_chunk(
-        device, parts, pool, slot, layer, start, state, scratch, &packed, angles, &mut work,
+        device, parts, pool, slot, layer, start, (start / 128) % 16, state, scratch, &packed, angles,
+        &mut work,
     )
     .await?;
     let index_prep = index_start.elapsed().as_secs_f64() * 1e3;
@@ -3955,6 +3969,7 @@ pub async fn attn_half_rows(
         slot,
         index,
         start,
+        (start / 128) % 16,
         &mut index_state,
         qsa,
         &offsets,
@@ -3976,6 +3991,7 @@ pub async fn attn_half(
     slot: usize,
     index: usize,
     start: usize,
+    place: usize,
     index_state: &mut super::qwen4_indexer::IndexSlot,
     qsa: &super::qwen4_index_score::ScoreScratch,
     offsets: &Rows<Wide>,
@@ -4034,8 +4050,8 @@ pub async fn attn_half(
     let consts = match consts {
         Some(c) => c,
         None => {
-            local_consts =
-                AttnConsts::with_biases(device, pool, slot, start, 1, parts.rotary).await?;
+            local_consts = AttnConsts::with_biases(device, pool, &[(slot, start, 1)], parts.rotary)
+                .await?;
             &local_consts
         }
     };
@@ -4269,6 +4285,7 @@ pub async fn attn_half(
         slot,
         index,
         start,
+        place,
         index_state,
         scratch,
         &packed_index,
@@ -4482,7 +4499,7 @@ pub async fn attn_half(
         let (keys, values): (super::qwen4_attn::CacheChunk, super::qwen4_attn::CacheChunk) =
             (tensor(&keys_b)?, tensor(&values_b)?);
         work.push(
-            pool.submit_commit_chunk(device, index, slot, start, &keys, &values)
+            pool.submit_commit_chunk(device, index, slot, start, place, &keys, &values)
                 .await?,
         );
     }
@@ -4825,7 +4842,7 @@ pub async fn attn_half(
         let mut keys: super::qwen4_attn::Cache = tensor(window_keys)?;
         let mut values: super::qwen4_attn::Cache = tensor(window_values)?;
         work.push(
-            pool.submit_gather_window(device, index, slot, start, &mut keys, &mut values)
+            pool.submit_gather_window(device, index, slot, start, place, &mut keys, &mut values)
                 .await?,
         );
         let queries: ca::Queries = tensor(&queries_b)?;

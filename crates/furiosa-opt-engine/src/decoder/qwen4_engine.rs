@@ -432,6 +432,24 @@ struct Slot {
     conv: Vec<Vec<f32>>,
 }
 
+/// One sequence's chunks in a prefill batch: `at` is its slot, `tokens` its whole 128-token
+/// chunks, `valid` its count of real rows.
+struct Run<'a> {
+    at: usize,
+    slot: &'a mut Slot,
+    tokens: Vec<i64>,
+    valid: usize,
+}
+
+/// A prefill batch's chunk: its run's index, its start, and its count of real rows when it is the
+/// run's padded last chunk.
+#[derive(Clone, Copy)]
+struct RunChunk {
+    run: usize,
+    start: usize,
+    tail: usize,
+}
+
 /// Zeros to clear a slot's delta-net state with.
 struct Zeros {
     state: qwen4_gdn::State,
@@ -2748,7 +2766,7 @@ impl Qwen4 {
         let mut workspace = self.prefill.lock().await;
         workspace
             .attn
-            .update(device, pool, slot_index, start, 1, &self.rotary)
+            .update(device, pool, &[(slot_index, start, 1)], &self.rotary)
             .await?;
         let h = match streams {
             Some(streams) => {
@@ -2881,6 +2899,7 @@ impl Qwen4 {
                     slot_index,
                     layer / 4,
                     start,
+                    (start / 128) % 16,
                     &mut slot.index[layer / 4],
                     &self.scratch.qsa,
                     &offsets,
@@ -2961,40 +2980,72 @@ impl Qwen4 {
         Ok(rows)
     }
 
-    /// Layers `layers` of [`Self::prefill_batch`] over `tokens`: from their embeddings, or from the
-    /// residual streams `streams` that the layers before left. Returns every
-    /// chunk's streams, resident in the workspace's rows. Leaves `slot.position` to the caller.
-    /// `tokens` is whole chunks of 128; only the last chunk's rows past `valid` are 0 padding.
+    /// Layers `layers` of [`Self::prefill_batch`] over every run's `tokens`: from their embeddings,
+    /// or from the residual streams `streams` that the layers before left. Returns every
+    /// chunk's streams, resident in the workspace's rows. Leaves each run's `slot.position` to the
+    /// caller. `tokens` is whole chunks of 128; only a run's last chunk's rows past its `valid`
+    /// are 0 padding.
     #[allow(clippy::too_many_arguments)]
     async fn prefill_layers(
         &self,
         device: &mut Device,
         pool: &mut KvPool,
-        slot_index: usize,
-        slot: &mut Slot,
-        tokens: &[i64],
-        valid: usize,
+        runs: &mut [Run<'_>],
         streams: Option<StreamImage>,
         layers: std::ops::Range<usize>,
     ) -> io::Result<Vec<super::qwen4_prefill::StreamRows>> {
         use super::qwen4_prefill as pf;
-        let chunks = tokens.len() / 128;
-        if tokens.len() % 128 != 0
-            || chunks == 0
-            || chunks * 128 > 2048
-            || valid % 4 != 0
-            || valid > tokens.len()
-            || valid <= tokens.len().saturating_sub(128)
-            || tokens.iter().any(|&t| t < 0 || t as usize >= VOCABULARY)
-        {
+        let chunks: usize = runs.iter().map(|r| r.tokens.len() / 128).sum();
+        if runs.is_empty() || chunks == 0 || chunks * 128 > 2048 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a batch is 1 to 16 chunks of 128 tokens, its valid count a multiple of 4 past all but the last chunk",
             ));
         }
+        for run in runs.iter() {
+            let (tokens, valid) = (&run.tokens, run.valid);
+            if tokens.len() % 128 != 0
+                || tokens.len() / 128 > 16
+                || valid % 4 != 0
+                || valid > tokens.len()
+                || valid <= tokens.len().saturating_sub(128)
+                || tokens.iter().any(|&t| t < 0 || t as usize >= VOCABULARY)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a batch is 1 to 16 chunks of 128 tokens, its valid count a multiple of 4 past all but the last chunk",
+                ));
+            }
+        }
+        for (i, run) in runs.iter().enumerate() {
+            if runs[i + 1..].iter().any(|other| other.at == run.at) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a batch's runs hold distinct slots",
+                ));
+            }
+        }
+        // More than one run holds dense sequences only: no second chip, no split layer, no check.
+        let multi = runs.len() > 1;
+        if multi
+            && (runs.iter().any(|r| {
+                r.slot.position % 128 != 0
+                    || r.slot.position + r.tokens.len() > qwen4_attn::POSITIONS
+            }) || self.second.is_some()
+                || split_layer().is_some()
+                || std::env::vars_os().any(|(k, _)| {
+                    let k = k.to_string_lossy();
+                    k.starts_with("QWEN4_") && k.ends_with("_CHECK")
+                }))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "more than one run holds dense sequences, without the second chip, a split layer or a check",
+            ));
+        }
         // Only the PLE device tail and the GDN tail run a padded last chunk; the host tail, the
         // per-chunk PLE path and the checks read every row as real.
-        let padded = valid < tokens.len();
+        let padded = runs.iter().any(|r| r.valid < r.tokens.len());
         if padded
             && [
                 "QWEN4_PLE_HOST",
@@ -3010,6 +3061,16 @@ impl Qwen4 {
                 "a padded batch runs the PLE device tail only",
             ));
         }
+        if multi
+            && ["QWEN4_PLE_HOST", "QWEN4_PLE_PER_CHUNK"]
+                .iter()
+                .any(|name| std::env::var_os(name).is_some())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the PLE host tail and per-chunk paths hold one run",
+            ));
+        }
         if layers.is_empty() || layers.end > LAYERS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -3017,24 +3078,54 @@ impl Qwen4 {
             ));
         }
         let entered = Instant::now();
-        pool.reserve(slot_index, slot.position + tokens.len())?;
-        let start = slot.position;
+        for run in runs.iter() {
+            pool.reserve(run.at, run.slot.position + run.tokens.len())?;
+        }
+        // Every chunk of every run in order: its run, its start, and its count of real rows when it
+        // is the run's padded last chunk.
+        let batch_chunks: Vec<RunChunk> = runs
+            .iter()
+            .enumerate()
+            .flat_map(|(ri, r)| {
+                let n = r.tokens.len() / 128;
+                (0..n).map(move |c| RunChunk {
+                    run: ri,
+                    start: r.slot.position + c * 128,
+                    tail: if c == n - 1 && r.valid < r.tokens.len() {
+                        r.valid - (n - 1) * 128
+                    } else {
+                        0
+                    },
+                })
+            })
+            .collect();
         // The n-gram rows depend only on the tokens: built on the host while layer 0 runs
-        // (QWEN4_NGRAM_LATE=1: at the PLE layer).
+        // (QWEN4_NGRAM_LATE=1: at the PLE layer), every run's rows in one thread.
         let mut ngram_early = (layers.contains(&PLE_LAYER)
             && std::env::var_os("QWEN4_NGRAM_LATE").is_none()
             && std::env::var_os("QWEN4_PLE_PER_CHUNK").is_none())
         .then(|| {
             let table = self.ple.ngram.clone();
-            let context = slot.context;
-            let owned = tokens.to_vec();
-            std::thread::spawn(move || table.batch_rows(context, &owned))
+            let owned: Vec<([i64; 2], Vec<i64>)> = runs
+                .iter()
+                .map(|r| (r.slot.context, r.tokens.clone()))
+                .collect();
+            std::thread::spawn(move || {
+                owned
+                    .into_iter()
+                    .map(|(context, tokens)| table.batch_rows(context, &tokens))
+                    .collect::<Vec<_>>()
+            })
         });
 
         let mut workspace = self.prefill.lock().await;
+        let attn_runs: Vec<(usize, usize, usize)> = runs
+            .iter()
+            .map(|r| (r.at, r.slot.position, r.tokens.len() / 128))
+            .collect();
         workspace
             .attn
-            .update(device, pool, slot_index, start, chunks, &self.rotary)
+            .update(device, pool, &attn_runs, &self.rotary)
             .await?;
         if std::env::var_os("QWEN4_ANGLES_PER_LAYER").is_none() {
             workspace.attn.add_angles(device, &self.rotary).await?;
@@ -3057,16 +3148,18 @@ impl Qwen4 {
             all_rows.extend(rows.upload(device, &workspace.rows).await?);
         } else {
             let mut first_rows = Vec::with_capacity(chunks);
-            for chunk in tokens.chunks(128) {
-                let mut h: Vec<bf16> =
-                    Vec::with_capacity(128 * if expand { 1 } else { STREAMS } * HIDDEN);
-                for &token in chunk {
-                    let embedding = to_bf16(&bf16_row(&self.embed, token as usize, HIDDEN));
-                    for _ in 0..if expand { 1 } else { STREAMS } {
-                        h.extend_from_slice(&embedding);
+            for run in runs.iter() {
+                for chunk in run.tokens.chunks(128) {
+                    let mut h: Vec<bf16> =
+                        Vec::with_capacity(128 * if expand { 1 } else { STREAMS } * HIDDEN);
+                    for &token in chunk {
+                        let embedding = to_bf16(&bf16_row(&self.embed, token as usize, HIDDEN));
+                        for _ in 0..if expand { 1 } else { STREAMS } {
+                            h.extend_from_slice(&embedding);
+                        }
                     }
+                    first_rows.push(h);
                 }
-                first_rows.push(h);
             }
             // Every chunk's rows in one transfer: the embeddings, copied into the four streams on the device
             // (QWEN4_UPLOAD_STREAMS=1: the streams themselves).
@@ -3104,14 +3197,20 @@ impl Qwen4 {
                 // All chunks at once: the same values as chunk by chunk (n-gram rows and tails are
                 // row-wise; the dilated conv reads the normalized rows before it, across chunks too).
                 let t = Instant::now();
-                let (embeddings, context) = match ngram_early.take() {
+                let embeds: Vec<(Vec<Vec<bf16>>, [i64; 2])> = match ngram_early.take() {
                     Some(handle) => handle.join().expect("n-gram rows thread"),
-                    None => self.ple.ngram.batch_rows(slot.context, tokens),
+                    None => runs
+                        .iter()
+                        .map(|r| self.ple.ngram.batch_rows(r.slot.context, &r.tokens))
+                        .collect(),
                 };
-                slot.context = context;
-                if padded {
-                    // The padded rows' context is padding; the slot keeps the last two real tokens.
-                    slot.context = [tokens[valid - 2], tokens[valid - 1]];
+                for (ri, (_, context)) in embeds.iter().enumerate() {
+                    let run = &mut runs[ri];
+                    run.slot.context = *context;
+                    if run.valid < run.tokens.len() {
+                        // The padded rows' context is padding; the slot keeps the last two real tokens.
+                        run.slot.context = [run.tokens[run.valid - 2], run.tokens[run.valid - 1]];
+                    }
                 }
                 let t_embed = t.elapsed();
                 let at = format!("{P}.layers.{PLE_LAYER}.ple");
@@ -3120,18 +3219,27 @@ impl Qwen4 {
                 let device_selected = std::env::var_os("QWEN4_PLE_HOST").is_none();
                 let device_check = std::env::var_os("QWEN4_PLE_DEVICE_CHECK").is_some();
                 if device_selected && !device_check {
-                    slot.conv = pf::ple_device(
-                        device,
-                        &self.ple.device,
-                        p.wide(&format!("{at}.key_proj"))?,
-                        p.square(&format!("{at}.value_proj"))?,
-                        &embeddings,
-                        valid,
-                        &mut all_rows,
-                        &slot.conv,
-                        &workspace.ple,
-                    )
-                    .await?;
+                    let key_w = p.wide(&format!("{at}.key_proj"))?;
+                    let value_w = p.square(&format!("{at}.value_proj"))?;
+                    let mut rows_at = 0;
+                    for (ri, (embeddings, _)) in embeds.iter().enumerate() {
+                        let run = &mut runs[ri];
+                        let n = run.tokens.len() / 128;
+                        let run_rows = &mut all_rows[rows_at..rows_at + n];
+                        run.slot.conv = pf::ple_device(
+                            device,
+                            &self.ple.device,
+                            key_w,
+                            value_w,
+                            embeddings,
+                            run.valid,
+                            run_rows,
+                            &run.slot.conv,
+                            &workspace.ple,
+                        )
+                        .await?;
+                        rows_at += n;
+                    }
                     profile::note(
                         "prefill.ple.batch",
                         format!(
@@ -3142,6 +3250,10 @@ impl Qwen4 {
                     );
                     profile::record("prefill.ple", t);
                 } else {
+                    // The host tail and the device check hold one run.
+                    let run = &mut runs[0];
+                    let embeddings = &embeds[0].0;
+                    let valid = run.valid;
                     let mut device_rows = if device_check {
                         let mut cloned = Vec::with_capacity(all_rows.len());
                         for row in &mut all_rows {
@@ -3163,7 +3275,7 @@ impl Qwen4 {
                         device,
                         p.wide(&format!("{at}.key_proj"))?,
                         p.square(&format!("{at}.value_proj"))?,
-                        &embeddings,
+                        embeddings,
                         rows_in,
                         &workspace.ple,
                     )
@@ -3175,12 +3287,12 @@ impl Qwen4 {
                         ks.extend(k);
                         vs.extend(v);
                     }
-                    let conv_before = slot.conv.clone();
-                    let out = self.ple_tails(slot, &ks, &vs, &hs);
+                    let conv_before = run.slot.conv.clone();
+                    let out = self.ple_tails(run.slot, &ks, &vs, &hs);
                     let t_tail = t.elapsed();
                     if std::env::var_os("QWEN4_PLE_BATCH_CHECK").is_some() {
                         // Chunk by chunk from the same history, as the per-chunk path runs it.
-                        let conv_batch = std::mem::replace(&mut slot.conv, conv_before.clone());
+                        let conv_batch = std::mem::replace(&mut run.slot.conv, conv_before.clone());
                         let mut serial = Vec::with_capacity(out.len());
                         for c in 0..embeddings.len() {
                             let (hr, kr, vr) = (
@@ -3188,7 +3300,7 @@ impl Qwen4 {
                                 &ks[c * 128 * WIDE..(c + 1) * 128 * WIDE],
                                 &vs[c * 128 * HIDDEN..(c + 1) * 128 * HIDDEN],
                             );
-                            serial.extend(self.ple_tails(slot, kr, vr, hr));
+                            serial.extend(self.ple_tails(run.slot, kr, vr, hr));
                         }
                         let differ = out
                             .iter()
@@ -3198,9 +3310,9 @@ impl Qwen4 {
                         eprintln!(
                             "qwen4 ple batch check: {differ} of {} differ, conv equal {}",
                             out.len(),
-                            slot.conv == conv_batch
+                            run.slot.conv == conv_batch
                         );
-                        slot.conv = conv_batch;
+                        run.slot.conv = conv_batch;
                     }
                     if device_check {
                         let mut device_rows = device_rows.take().expect("device rows");
@@ -3209,7 +3321,7 @@ impl Qwen4 {
                             &self.ple.device,
                             p.wide(&format!("{at}.key_proj"))?,
                             p.square(&format!("{at}.value_proj"))?,
-                            &embeddings,
+                            embeddings,
                             valid,
                             &mut device_rows,
                             &conv_before,
@@ -3230,7 +3342,8 @@ impl Qwen4 {
                             differ += usize::from(host.to_bits() != device.to_bits());
                             max_abs = max_abs.max((host.to_f32() - device.to_f32()).abs());
                         }
-                        let conv_differ = slot
+                        let conv_differ = run
+                            .slot
                             .conv
                             .iter()
                             .flatten()
@@ -3242,7 +3355,7 @@ impl Qwen4 {
                             out.len()
                         );
                         if device_selected {
-                            slot.conv = device_conv;
+                            run.slot.conv = device_conv;
                             all_rows = device_rows;
                         }
                     }
@@ -3266,21 +3379,23 @@ impl Qwen4 {
                     profile::record("prefill.ple", t);
                 }
             } else if layer == PLE_LAYER {
+                // The per-chunk path holds one run.
+                let run = &mut runs[0];
                 for (c, rows) in all_rows.iter_mut().enumerate() {
-                    let tokens = &tokens[c * 128..(c + 1) * 128];
+                    let tokens = &run.tokens[c * 128..(c + 1) * 128];
                     // SAFETY: the read-only alias retains the resident stream row's mapping.
                     let rows_in: pf::StreamRows = unsafe { rows.view().alias() };
                     let t = Instant::now();
                     let all = pf::fetch(device, rows_in).await?;
                     let t_fetch = t.elapsed();
-                    let [mut older, mut old] = slot.context;
+                    let [mut older, mut old] = run.slot.context;
                     let mut contexts = Vec::with_capacity(tokens.len());
                     for &token in tokens {
                         contexts.push((older, old));
                         older = old;
                         old = token;
                     }
-                    slot.context = [older, old];
+                    run.slot.context = [older, old];
 
                     let nrows = tokens.len();
                     let threads = 16;
@@ -3351,15 +3466,15 @@ impl Qwen4 {
                         }
                     }
                     let t_proj = t.elapsed();
-                    let conv_before = slot.conv.clone();
-                    let out = self.ple_tails(slot, &keys, &values, &all);
+                    let conv_before = run.slot.conv.clone();
+                    let out = self.ple_tails(run.slot, &keys, &values, &all);
                     if std::env::var_os("QWEN4_PLE_CHECK").is_some() {
-                        let conv_after = std::mem::replace(&mut slot.conv, conv_before);
+                        let conv_after = std::mem::replace(&mut run.slot.conv, conv_before);
                         let mut serial = Vec::with_capacity(all.len());
                         for row in 0..tokens.len() {
                             let mut hr = from_bf16(&all[row * WIDE..(row + 1) * WIDE]);
                             let injected = self.ple_tail(
-                                slot,
+                                run.slot,
                                 &keys[row * WIDE..(row + 1) * WIDE],
                                 &values[row * HIDDEN..(row + 1) * HIDDEN],
                                 &hr,
@@ -3377,7 +3492,7 @@ impl Qwen4 {
                         eprintln!(
                             "qwen4 ple tails check chunk {c}: {differ} of {} differ, conv equal {}",
                             out.len(),
-                            slot.conv == conv_after
+                            run.slot.conv == conv_after
                         );
                     }
                     let t_tail = t.elapsed();
@@ -3415,8 +3530,9 @@ impl Qwen4 {
                 std::env::var_os("QWEN4_GDN_WAIT_CHUNK")
                     .is_none()
                     .then(Vec::new);
-            let qsa_pipeline = is_attention(layer)
-                && start >= qwen4_attn::POSITIONS
+            let qsa_pipeline = runs.len() == 1
+                && is_attention(layer)
+                && runs[0].slot.position >= qwen4_attn::POSITIONS
                 // On by default (2026-12-19: long forced set 42/42 equal with and without it);
                 // QWEN4_QSA_PIPELINE=0 turns it off.
                 && std::env::var_os("QWEN4_QSA_PIPELINE").as_deref()
@@ -3439,10 +3555,15 @@ impl Qwen4 {
                 (!qsa_pipeline && std::env::var_os("QWEN4_ATTN_WAIT_CHUNK").is_none())
                     .then(Vec::new);
             for c in 0..chunks {
+                let chunk = batch_chunks[c];
                 let (current, later) = all_rows.split_at_mut(c + 1);
                 let rows = &mut current[c];
                 let next_rows = later.first_mut();
+                // One control buffer per chunk of a multi-run batch: the page offsets in it are one
+                // slot's, and two runs at the same start must not overwrite each other's.
+                let place = if multi { c } else { (chunk.start / 128) % 16 };
                 if is_attention(layer) {
+                    let run = &mut runs[chunk.run];
                     let a = format!("{at}.self_attn");
                     let host = &self.attentions[&layer];
                     let parts = pf::AttnParts {
@@ -3473,10 +3594,11 @@ impl Qwen4 {
                         device,
                         &parts,
                         pool,
-                        slot_index,
+                        run.at,
                         layer / 4,
-                        start + c * 128,
-                        &mut slot.index[layer / 4],
+                        chunk.start,
+                        place,
+                        &mut run.slot.index[layer / 4],
                         qsa,
                         &offsets,
                         rows,
@@ -3508,20 +3630,24 @@ impl Qwen4 {
                     };
                     // Whole groups of four chunks take their fronts in one launch, ahead of the group's
                     // first. The padded last chunk's GDN tail reads its front's outputs in another
-                    // layout, so no group holding it runs the four-front launch.
+                    // layout, so no group holding it runs the four-front launch; neither does a group
+                    // holding chunks of more than one run.
                     let in_four = c / 4 * 4 + 4 <= chunks
-                        && !(padded && c / 4 * 4 + 4 == chunks)
+                        && batch_chunks[c / 4 * 4..c / 4 * 4 + 4]
+                            .iter()
+                            .all(|m| m.tail == 0 && m.run == chunk.run)
                         && defer.is_some()
                         && pf::gdn_fronts4_on(&parts);
                     if let (true, 0, Some(queue)) = (in_four, c % 4, defer.as_mut()) {
                         let inputs = &all_rows[c..c + 4];
                         queue.push(pf::gdn_fronts4(device, &parts, &offsets, inputs, &workspace.gdn4)?);
                     }
-                    let seq = &mut slot.deltas[layer - layer / 4];
-                    if padded && c == chunks - 1 {
+                    let run = &mut runs[chunk.run];
+                    let seq = &mut run.slot.deltas[layer - layer / 4];
+                    if chunk.tail != 0 {
                         // The padded chunk's recurrence stops at its `last` real rows; its front and
                         // back still cover all 128, the padding's outputs never read.
-                        let last = valid - (chunks - 1) * 128;
+                        let last = chunk.tail;
                         match defer.as_mut() {
                             Some(queue) => pf::gdn_half_tail(
                                 device,
@@ -3680,9 +3806,16 @@ impl Qwen4 {
                     "the second chip takes full chunks only",
                 ));
             }
-            let rows = self
-                .prefill_layers(device, pool, slot_index, slot, tokens, valid, None, 0..second.split)
-                .await?;
+            let rows = {
+                let run = Run {
+                    at: slot_index,
+                    slot: &mut *slot,
+                    tokens: tokens.to_vec(),
+                    valid,
+                };
+                self.prefill_layers(device, pool, &mut [run], None, 0..second.split)
+                    .await?
+            };
             let t = Instant::now();
             let streams = StreamImage::fetch(device, rows).await?;
             profile::record("prefill.split_fetch", t);
@@ -3706,17 +3839,36 @@ impl Qwen4 {
         }
         let mut all_rows = match split_at {
             Some(at) => {
-                let first = self
-                    .prefill_layers(device, pool, slot_index, slot, tokens, valid, None, 0..at)
-                    .await?;
+                let first = {
+                    let run = Run {
+                        at: slot_index,
+                        slot: &mut *slot,
+                        tokens: tokens.to_vec(),
+                        valid,
+                    };
+                    self.prefill_layers(device, pool, &mut [run], None, 0..at)
+                        .await?
+                };
                 let t = Instant::now();
                 let host = StreamImage::fetch(device, first).await?;
                 profile::record("prefill.split_fetch", t);
-                self.prefill_layers(device, pool, slot_index, slot, tokens, valid, Some(host), at..LAYERS)
+                let run = Run {
+                    at: slot_index,
+                    slot: &mut *slot,
+                    tokens: tokens.to_vec(),
+                    valid,
+                };
+                self.prefill_layers(device, pool, &mut [run], Some(host), at..LAYERS)
                     .await?
             }
             None => {
-                self.prefill_layers(device, pool, slot_index, slot, tokens, valid, None, 0..LAYERS)
+                let run = Run {
+                    at: slot_index,
+                    slot: &mut *slot,
+                    tokens: tokens.to_vec(),
+                    valid,
+                };
+                self.prefill_layers(device, pool, &mut [run], None, 0..LAYERS)
                     .await?
             }
         };
@@ -3728,6 +3880,41 @@ impl Qwen4 {
         } else {
             None
         };
+        Ok(next)
+    }
+
+    /// Prefills every run's chunks through every layer, advancing each run's `slot.position` past
+    /// its valid rows, and returns each run's next token where its `keep` entry is true: the token
+    /// the head selects for the run's last chunk at row `(valid - 1) % 128`.
+    #[allow(dead_code)]
+    async fn prefill_runs(
+        &self,
+        device: &mut Device,
+        pool: &mut KvPool,
+        runs: &mut [Run<'_>],
+        keep: &[bool],
+    ) -> io::Result<Vec<Option<i32>>> {
+        if keep.len() != runs.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "one keep entry per run",
+            ));
+        }
+        let mut all_rows = self.prefill_layers(device, pool, runs, None, 0..LAYERS).await?;
+        let mut next = Vec::with_capacity(runs.len());
+        let mut at = 0;
+        for (run, &keep) in runs.iter_mut().zip(keep) {
+            let n = run.tokens.len() / 128;
+            run.slot.position += run.valid;
+            let last = all_rows.remove(at + n - 1);
+            next.push(if keep {
+                self.last_row_token(device, last, (run.valid - 1) % 128)
+                    .await?
+            } else {
+                None
+            });
+            at += n - 1;
+        }
         Ok(next)
     }
 
@@ -5050,10 +5237,18 @@ largest difference {largest:e}, relative rms {rms:e}"
             Upper::Batch { at, position, tokens, streams, keep } => {
                 let slot = &mut slots[at];
                 agree(slot, position)?;
-                let mut rows = self
-                    .prefill_layers(device, pool, at, slot, &tokens, tokens.len(), Some(streams), split..LAYERS)
-                    .await?;
-                slot.position += tokens.len();
+                let len = tokens.len();
+                let mut rows = {
+                    let run = Run {
+                        at,
+                        slot: &mut *slot,
+                        tokens,
+                        valid: len,
+                    };
+                    self.prefill_layers(device, pool, &mut [run], Some(streams), split..LAYERS)
+                        .await?
+                };
+                slot.position += len;
                 match keep {
                     true => self.last_row_token(device, rows.pop().expect("a chunk"), 127).await?,
                     false => None,
