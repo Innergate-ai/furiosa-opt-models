@@ -3152,7 +3152,6 @@ async fn plan_union(
             start,
             &picked,
             table,
-            pool.sink_offset(),
             max,
         ))
     };

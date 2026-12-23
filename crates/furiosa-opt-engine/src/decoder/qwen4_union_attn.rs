@@ -506,7 +506,6 @@ impl UnionPlan {
         start: usize,
         picked: &[[usize; super::qwen4_kvpool::PICKED]],
         table: &PageTable,
-        sink_offset: i32,
         max_windows: usize,
     ) -> Self {
         use rayon::prelude::*;
@@ -527,7 +526,9 @@ impl UnionPlan {
                 .for_each(|(image, blocks)| {
                     let (bias, offsets) = image.parts_mut();
                     for (at, word) in offsets.chunks_exact_mut(4).enumerate() {
-                        let offset = blocks.get(at).map_or(sink_offset, |&b| table.block_offset(b));
+                        // The hidden tail repeats the window's blocks in turn: hundreds of reads of
+                        // one block (the sink) make the gather several times slower.
+                        let offset = table.block_offset(blocks[at % blocks.len()]);
                         word.copy_from_slice(&offset.to_le_bytes());
                     }
                     bias.par_chunks_mut(32 * BIAS_ROW).enumerate().for_each(|(group, rows)| {
@@ -541,7 +542,7 @@ impl UnionPlan {
         // QWEN4_PLAN_CHECK=1: compare every byte with the original builder.
         static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CHECK.get_or_init(|| std::env::var_os("QWEN4_PLAN_CHECK").is_some_and(|v| v == "1")) {
-            let want = reference::plan(start, picked, table, sink_offset);
+            let want = reference::plan(start, picked, table);
             assert_eq!(want.len(), count, "union plan check: windows at {start}");
             for (w, (image, (bias, offsets))) in images.iter().zip(&want).enumerate() {
                 let mut expected = WindowImage::take();
@@ -644,7 +645,6 @@ mod reference {
         start: usize,
         picked: &[[usize; crate::decoder::qwen4_kvpool::PICKED]],
         table: &PageTable,
-        sink_offset: i32,
     ) -> Vec<(Vec<bf16>, Vec<i32>)> {
         const PICKED: usize = crate::decoder::qwen4_kvpool::PICKED;
         let first = start / QSA_BLOCK;
@@ -662,8 +662,9 @@ mod reference {
         union
             .chunks(UnionBlocks::SIZE)
             .map(|blocks| {
-                let mut offsets: Vec<i32> = blocks.iter().map(|&b| table.block_offset(b)).collect();
-                offsets.resize(UnionBlocks::SIZE, sink_offset);
+                let offsets: Vec<i32> = (0..UnionBlocks::SIZE)
+                    .map(|at| table.block_offset(blocks[at % blocks.len()]))
+                    .collect();
                 let mut bias = vec![bf16::from_f32(-1e30); ROWS * 2048];
                 for row in 0..ROWS {
                     let position = start + row;
