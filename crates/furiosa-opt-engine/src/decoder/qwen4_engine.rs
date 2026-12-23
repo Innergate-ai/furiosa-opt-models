@@ -62,6 +62,8 @@ static TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 static BATCHED_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BATCHED_USERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BATCHED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The token after the one being run, for `QWEN4_LOGITS_LOG` to score; -1 for none.
+static SCORE_TARGET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 /// Batched steps the `QWEN4_ROWS_CHECK` front comparison has run on (the check runs at most 4).
 static ROWS_CHECK_STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -4605,7 +4607,15 @@ largest difference {largest:e}, relative rms {rms:e}"
             order.select_nth_unstable_by(8, |&a, &b| logits[b].total_cmp(&logits[a]));
             order.truncate(8);
             order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
-            let line: Vec<String> = order.iter().map(|&t| format!("{t}:{}", logits[t])).collect();
+            let mut line: Vec<String> =
+                order.iter().map(|&t| format!("{t}:{}", logits[t])).collect();
+            // The prompt's own next token (`QWEN4_STEP_BATCH=all`): its natural log-probability.
+            let target = SCORE_TARGET.swap(-1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(&own) = usize::try_from(target).ok().and_then(|t| logits.get(t)) {
+                let top = f64::from(logits[order[0]]);
+                let sum: f64 = logits.iter().map(|&v| (f64::from(v) - top).exp()).sum();
+                line.push(format!("next={target}:{:.6}", f64::from(own) - top - sum.ln()));
+            }
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
             writeln!(file, "{}", line.join(" "))?;
         }
@@ -4918,6 +4928,10 @@ impl Decoder for Qwen4 {
                     // QWEN4_STEP_BATCH=all (accuracy runs): single prompt tokens through the batched
                     // step too, so a forced prompt judges its kernels.
                     if std::env::var("QWEN4_STEP_BATCH").is_ok_and(|v| v == "all") {
+                        SCORE_TARGET.store(
+                            tokens.get(i + 1).copied().unwrap_or(-1),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                         let next = self
                             .step_batch(device, pool, &mut [(at, &mut *slot, tokens[i])])
                             .await?;
