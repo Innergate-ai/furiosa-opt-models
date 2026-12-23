@@ -18,7 +18,7 @@ use std::io;
 mod host;
 pub use host::{decode_bias, decode_table, reference};
 
-axes![P16 = 16, E4 = 4, B4 = 4, R128 = 128];
+axes![P16 = 16, E4 = 4, E2 = 2, E1 = 1, B4 = 4, R128 = 128];
 
 type Chip = m![1];
 type Cl = m![Kv];
@@ -486,6 +486,66 @@ pub fn gather_probe(
     row.keys.view().to_hbm_view(&mut device.tdma, keys_out.view_mut());
 }
 
+/// Timing probe: one gather of four whole blocks a slice, stored so it has a use.
+#[device(chip = 1)]
+pub fn probe_whole4(
+    device: &mut Device,
+    pool: &HbmBuffer,
+    table: &HbmTensor<i32, Chip, m![Ps, E4]>,
+    out: &mut HbmTensor<f8e4m3, Chip, m![Kv, Ps, E4, B4, D]>,
+) {
+    let got: DmTensor<f8e4m3, Chip, Cl, Sl, m![E4, B4, D]> =
+        HbmTensorView::<f8e4m3, Chip, BlockPayload>::gather_buffer(pool)
+            .by_byte_offsets(table)
+            .to_dm(&mut device.tdma);
+    got.view().to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
+/// Timing probe: one gather of four blocks a slice in 32-byte strips (the values today), stored so it has a use.
+#[device(chip = 1)]
+pub fn probe_strips4(
+    device: &mut Device,
+    pool: &HbmBuffer,
+    table: &HbmTensor<i32, Chip, m![Ps, E4]>,
+    out: &mut HbmTensor<f8e4m3, Chip, m![Kv, Ps, D / 32, E4, B4, D % 32]>,
+) {
+    let got: DmTensor<f8e4m3, Chip, Cl, Sl, m![D / 32, E4, B4, D % 32]> =
+        HbmTensorView::<f8e4m3, Chip, BlockPayload>::gather_buffer(pool)
+            .by_byte_offsets(table)
+            .to_dm(&mut device.tdma);
+    got.view().to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
+/// Timing probe: one gather of two whole blocks a slice, stored so it has a use.
+#[device(chip = 1)]
+pub fn probe_whole2(
+    device: &mut Device,
+    pool: &HbmBuffer,
+    table: &HbmTensor<i32, Chip, m![Ps, E2]>,
+    out: &mut HbmTensor<f8e4m3, Chip, m![Kv, Ps, E2, B4, D]>,
+) {
+    let got: DmTensor<f8e4m3, Chip, Cl, Sl, m![E2, B4, D]> =
+        HbmTensorView::<f8e4m3, Chip, BlockPayload>::gather_buffer(pool)
+            .by_byte_offsets(table)
+            .to_dm(&mut device.tdma);
+    got.view().to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
+/// Timing probe: one gather of one whole block a slice, stored so it has a use.
+#[device(chip = 1)]
+pub fn probe_whole1(
+    device: &mut Device,
+    pool: &HbmBuffer,
+    table: &HbmTensor<i32, Chip, m![Ps, E1]>,
+    out: &mut HbmTensor<f8e4m3, Chip, m![Kv, Ps, E1, B4, D]>,
+) {
+    let got: DmTensor<f8e4m3, Chip, Cl, Sl, m![E1, B4, D]> =
+        HbmTensorView::<f8e4m3, Chip, BlockPayload>::gather_buffer(pool)
+            .by_byte_offsets(table)
+            .to_dm(&mut device.tdma);
+    got.view().to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
 fn load_many_row(
     device: &mut Device,
     key_pool: &HbmBuffer,
@@ -922,6 +982,70 @@ pub async fn g8_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, 
             }
         }
         report.push((format!("{name} gathers alone us"), us));
+        {
+            let table: HbmTensor<i32, Chip, m![Ps, E4]> =
+                upload(device, (0..256 * 4).map(|i| entries[i % ENTRIES]).collect()).await?;
+            let mut out = HbmTensor::alloc(device).map_err(io::Error::other)?;
+            let mut us = 0.0;
+            for round in 0..=n {
+                let t = Instant::now();
+                launch(probe_whole4, (&mut *device, key_pool, &table, &mut out))
+                    .await
+                    .map_err(io::Error::other)?;
+                if round > 0 {
+                    us += t.elapsed().as_secs_f64() * 1e6 / n as f64;
+                }
+            }
+            report.push((format!("{name} probe_whole4 us"), us));
+        }
+        {
+            let table: HbmTensor<i32, Chip, m![Ps, E4]> =
+                upload(device, (0..256 * 4).map(|i| entries[i % ENTRIES]).collect()).await?;
+            let mut out = HbmTensor::alloc(device).map_err(io::Error::other)?;
+            let mut us = 0.0;
+            for round in 0..=n {
+                let t = Instant::now();
+                launch(probe_strips4, (&mut *device, key_pool, &table, &mut out))
+                    .await
+                    .map_err(io::Error::other)?;
+                if round > 0 {
+                    us += t.elapsed().as_secs_f64() * 1e6 / n as f64;
+                }
+            }
+            report.push((format!("{name} probe_strips4 us"), us));
+        }
+        {
+            let table: HbmTensor<i32, Chip, m![Ps, E2]> =
+                upload(device, (0..256 * 2).map(|i| entries[i % ENTRIES]).collect()).await?;
+            let mut out = HbmTensor::alloc(device).map_err(io::Error::other)?;
+            let mut us = 0.0;
+            for round in 0..=n {
+                let t = Instant::now();
+                launch(probe_whole2, (&mut *device, key_pool, &table, &mut out))
+                    .await
+                    .map_err(io::Error::other)?;
+                if round > 0 {
+                    us += t.elapsed().as_secs_f64() * 1e6 / n as f64;
+                }
+            }
+            report.push((format!("{name} probe_whole2 us"), us));
+        }
+        {
+            let table: HbmTensor<i32, Chip, m![Ps, E1]> =
+                upload(device, (0..256 * 1).map(|i| entries[i % ENTRIES]).collect()).await?;
+            let mut out = HbmTensor::alloc(device).map_err(io::Error::other)?;
+            let mut us = 0.0;
+            for round in 0..=n {
+                let t = Instant::now();
+                launch(probe_whole1, (&mut *device, key_pool, &table, &mut out))
+                    .await
+                    .map_err(io::Error::other)?;
+                if round > 0 {
+                    us += t.elapsed().as_secs_f64() * 1e6 / n as f64;
+                }
+            }
+            report.push((format!("{name} probe_whole1 us"), us));
+        }
     }
     Ok(report)
 }
