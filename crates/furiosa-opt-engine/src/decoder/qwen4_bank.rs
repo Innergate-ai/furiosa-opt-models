@@ -1919,9 +1919,6 @@ fn rows_word(device: &mut Device, picked: &RowsPicked, u: usize, pair: usize) ->
     word as u32 as usize
 }
 
-/// The stages of `load_quad`.
-const QUAD_STAGES: usize = 17;
-
 /// DMA `stage` of loading row `u`'s picks `word`: the row, then each expert's gate/up codes and
 /// scales, down codes and scales. One transfer a stage: the next transfer's issue waits for the
 /// engine and holds back the compute after it, so the caller puts compute between stages.
@@ -2060,10 +2057,23 @@ pub fn bank_rows16(
 ) {
     let mut a = QuadLoads::new();
     let word = rows_word(device, picked, 0, 0);
-    #[unroll]
-    for stage in 0..QUAD_STAGES {
-        load_quad(device, bank, word, weights, x, 0, &mut a, stage);
-    }
+    load_quad(device, bank, word, weights, x, 0, &mut a, 0);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 1);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 2);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 3);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 4);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 5);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 6);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 7);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 8);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 9);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 10);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 11);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 12);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 13);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 14);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 15);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 16);
     for u in 0..U16::SIZE - 1 {
         let mut b = QuadLoads::new();
         let word = rows_word(device, picked, u, 1);
