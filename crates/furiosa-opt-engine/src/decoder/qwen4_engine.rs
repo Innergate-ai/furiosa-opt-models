@@ -1411,6 +1411,29 @@ impl Qwen4 {
             "warm clear after decode",
             self.clear(device, pool, 0, slot).await,
         )?;
+        if self.second.is_none() {
+            // The 16-chunk batch leaves some kernels unused that a small or padded batch runs.
+            // The padded call leaves the position off a chunk boundary, so it warms here, around
+            // clears, before the chunk steps below run.
+            sparse_context(
+                "warm clear",
+                self.clear(device, pool, 0, slot).await,
+            )?;
+            sparse_context(
+                "warm 3-chunk prefill batch",
+                self.prefill_batch(device, pool, 0, slot, &[0; 384], 384, false)
+                    .await,
+            )?;
+            sparse_context(
+                "warm padded 3-chunk prefill batch",
+                self.prefill_batch(device, pool, 0, slot, &[0; 384], 272, true)
+                    .await,
+            )?;
+            sparse_context(
+                "warm clear",
+                self.clear(device, pool, 0, slot).await,
+            )?;
+        }
 
         sparse_context(
             "warm dense prefill chunk",
@@ -1419,7 +1442,7 @@ impl Qwen4 {
         )?;
         sparse_context(
             "warm 16-chunk prefill batch",
-            self.prefill_batch(device, pool, 0, slot, &[0; 2048], false)
+            self.prefill_batch(device, pool, 0, slot, &[0; 2048], 2048, false)
                 .await,
         )?;
         sparse_context(
@@ -2941,6 +2964,7 @@ impl Qwen4 {
     /// Layers `layers` of [`Self::prefill_batch`] over `tokens`: from their embeddings, or from the
     /// residual streams `streams` that the layers before left. Returns every
     /// chunk's streams, resident in the workspace's rows. Leaves `slot.position` to the caller.
+    /// `tokens` is whole chunks of 128; only the last chunk's rows past `valid` are 0 padding.
     #[allow(clippy::too_many_arguments)]
     async fn prefill_layers(
         &self,
@@ -2949,6 +2973,7 @@ impl Qwen4 {
         slot_index: usize,
         slot: &mut Slot,
         tokens: &[i64],
+        valid: usize,
         streams: Option<StreamImage>,
         layers: std::ops::Range<usize>,
     ) -> io::Result<Vec<super::qwen4_prefill::StreamRows>> {
@@ -2957,11 +2982,32 @@ impl Qwen4 {
         if tokens.len() % 128 != 0
             || chunks == 0
             || chunks * 128 > 2048
+            || valid % 4 != 0
+            || valid > tokens.len()
+            || valid <= tokens.len().saturating_sub(128)
             || tokens.iter().any(|&t| t < 0 || t as usize >= VOCABULARY)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "a batch is 1 to 16 chunks of 128 valid tokens",
+                "a batch is 1 to 16 chunks of 128 tokens, its valid count a multiple of 4 past all but the last chunk",
+            ));
+        }
+        // Only the PLE device tail and the GDN tail run a padded last chunk; the host tail, the
+        // per-chunk PLE path and the checks read every row as real.
+        let padded = valid < tokens.len();
+        if padded
+            && [
+                "QWEN4_PLE_HOST",
+                "QWEN4_PLE_PER_CHUNK",
+                "QWEN4_PLE_DEVICE_CHECK",
+                "QWEN4_PLE_BATCH_CHECK",
+            ]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a padded batch runs the PLE device tail only",
             ));
         }
         if layers.is_empty() || layers.end > LAYERS {
@@ -3063,6 +3109,10 @@ impl Qwen4 {
                     None => self.ple.ngram.batch_rows(slot.context, tokens),
                 };
                 slot.context = context;
+                if padded {
+                    // The padded rows' context is padding; the slot keeps the last two real tokens.
+                    slot.context = [tokens[valid - 2], tokens[valid - 1]];
+                }
                 let t_embed = t.elapsed();
                 let at = format!("{P}.layers.{PLE_LAYER}.ple");
                 // The device tail is the default (accepted 2026-12-17: not bit-exact with the host tail, ~0.02% of
@@ -3076,6 +3126,7 @@ impl Qwen4 {
                         p.wide(&format!("{at}.key_proj"))?,
                         p.square(&format!("{at}.value_proj"))?,
                         &embeddings,
+                        valid,
                         &mut all_rows,
                         &slot.conv,
                         &workspace.ple,
@@ -3159,6 +3210,7 @@ impl Qwen4 {
                             p.wide(&format!("{at}.key_proj"))?,
                             p.square(&format!("{at}.value_proj"))?,
                             &embeddings,
+                            valid,
                             &mut device_rows,
                             &conv_before,
                             &workspace.ple,
@@ -3454,25 +3506,61 @@ impl Qwen4 {
                         out: p.from_half(&format!("{l}.out_proj"))?,
                         wide16: None,
                     };
-                    // Whole groups of four chunks take their fronts in one launch, ahead of the group's first.
-                    let in_four =
-                        c / 4 * 4 + 4 <= chunks && defer.is_some() && pf::gdn_fronts4_on(&parts);
+                    // Whole groups of four chunks take their fronts in one launch, ahead of the group's
+                    // first. The padded last chunk's GDN tail reads its front's outputs in another
+                    // layout, so no group holding it runs the four-front launch.
+                    let in_four = c / 4 * 4 + 4 <= chunks
+                        && !(padded && c / 4 * 4 + 4 == chunks)
+                        && defer.is_some()
+                        && pf::gdn_fronts4_on(&parts);
                     if let (true, 0, Some(queue)) = (in_four, c % 4, defer.as_mut()) {
                         let inputs = &all_rows[c..c + 4];
                         queue.push(pf::gdn_fronts4(device, &parts, &offsets, inputs, &workspace.gdn4)?);
                     }
                     let seq = &mut slot.deltas[layer - layer / 4];
-                    pf::gdn_half(
-                        device,
-                        &parts,
-                        seq,
-                        &offsets,
-                        &mut all_rows[c],
-                        if in_four { &workspace.gdn4[c % 4] } else { &workspace.gdn },
-                        defer.as_mut(),
-                        in_four,
-                    )
-                    .await?;
+                    if padded && c == chunks - 1 {
+                        // The padded chunk's recurrence stops at its `last` real rows; its front and
+                        // back still cover all 128, the padding's outputs never read.
+                        let last = valid - (chunks - 1) * 128;
+                        match defer.as_mut() {
+                            Some(queue) => pf::gdn_half_tail(
+                                device,
+                                &parts,
+                                seq,
+                                last,
+                                &offsets,
+                                &mut all_rows[c],
+                                &workspace.gdn,
+                                queue,
+                            )?,
+                            None => {
+                                let mut work = Vec::new();
+                                pf::gdn_half_tail(
+                                    device,
+                                    &parts,
+                                    seq,
+                                    last,
+                                    &offsets,
+                                    &mut all_rows[c],
+                                    &workspace.gdn,
+                                    &mut work,
+                                )?;
+                                qwen4_arena::finish(device, work, &[]).await?;
+                            }
+                        }
+                    } else {
+                        pf::gdn_half(
+                            device,
+                            &parts,
+                            seq,
+                            &offsets,
+                            &mut all_rows[c],
+                            if in_four { &workspace.gdn4[c % 4] } else { &workspace.gdn },
+                            defer.as_mut(),
+                            in_four,
+                        )
+                        .await?;
+                    }
                     profile::record("prefill.gdn", t);
                 }
             }
@@ -3561,7 +3649,9 @@ impl Qwen4 {
 
     /// Prefills a batch of `tokens` through every layer, returning the next token when `keep`.
     /// `QWEN4_SPLIT_LAYER=<at>` runs layers `0..at` and `at..LAYERS` as two calls, reading the residual
-    /// streams back to the host between them.
+    /// streams back to the host between them. `tokens` is whole chunks of 128; only the last chunk's
+    /// rows past `valid` are 0 padding, and the second-chip and split-layer paths take full chunks only.
+    #[allow(clippy::too_many_arguments)]
     async fn prefill_batch(
         &self,
         device: &mut Device,
@@ -3569,13 +3659,29 @@ impl Qwen4 {
         slot_index: usize,
         slot: &mut Slot,
         tokens: &[i64],
+        valid: usize,
         keep: bool,
     ) -> io::Result<Option<i32>> {
         use super::qwen4_prefill as pf;
         let t0 = Instant::now();
+        if valid % 4 != 0
+            || valid > tokens.len()
+            || valid <= tokens.len().saturating_sub(128)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a batch's valid count is a multiple of 4, past all but its last chunk, up to its end",
+            ));
+        }
         if let Some(second) = &self.second {
+            if valid < tokens.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the second chip takes full chunks only",
+                ));
+            }
             let rows = self
-                .prefill_layers(device, pool, slot_index, slot, tokens, None, 0..second.split)
+                .prefill_layers(device, pool, slot_index, slot, tokens, valid, None, 0..second.split)
                 .await?;
             let t = Instant::now();
             let streams = StreamImage::fetch(device, rows).await?;
@@ -3592,26 +3698,32 @@ impl Qwen4 {
             return Ok(second.run(job, keep).await?.first().copied());
         }
         let split_at = split_layer();
+        if split_at.is_some() && valid < tokens.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the split-layer path takes full chunks only",
+            ));
+        }
         let mut all_rows = match split_at {
             Some(at) => {
                 let first = self
-                    .prefill_layers(device, pool, slot_index, slot, tokens, None, 0..at)
+                    .prefill_layers(device, pool, slot_index, slot, tokens, valid, None, 0..at)
                     .await?;
                 let t = Instant::now();
                 let host = StreamImage::fetch(device, first).await?;
                 profile::record("prefill.split_fetch", t);
-                self.prefill_layers(device, pool, slot_index, slot, tokens, Some(host), at..LAYERS)
+                self.prefill_layers(device, pool, slot_index, slot, tokens, valid, Some(host), at..LAYERS)
                     .await?
             }
             None => {
-                self.prefill_layers(device, pool, slot_index, slot, tokens, None, 0..LAYERS)
+                self.prefill_layers(device, pool, slot_index, slot, tokens, valid, None, 0..LAYERS)
                     .await?
             }
         };
-        slot.position += tokens.len();
-        pf::note_rows(t0, tokens.len());
+        slot.position += valid;
+        pf::note_rows(t0, valid);
         let next = if keep {
-            self.last_row_token(device, all_rows.pop().expect("a chunk"), 127)
+            self.last_row_token(device, all_rows.pop().expect("a chunk"), (valid - 1) % 128)
                 .await?
         } else {
             None
@@ -4939,7 +5051,7 @@ largest difference {largest:e}, relative rms {rms:e}"
                 let slot = &mut slots[at];
                 agree(slot, position)?;
                 let mut rows = self
-                    .prefill_layers(device, pool, at, slot, &tokens, Some(streams), split..LAYERS)
+                    .prefill_layers(device, pool, at, slot, &tokens, tokens.len(), Some(streams), split..LAYERS)
                     .await?;
                 slot.position += tokens.len();
                 match keep {
@@ -5853,34 +5965,59 @@ impl Decoder for Qwen4 {
                 let mut i = 0;
                 while i < tokens.len() {
                     let row = sequence.rows.start + i;
-                    // QWEN4_PREFILL_BATCH=K: up to K chunks of 128 at once, the MoE half over
-                    // all of them, when no row but the last is kept.
+                    // QWEN4_PREFILL_BATCH=K: up to K chunks of 128 at once — the prompt's full
+                    // chunks and, when the device paths allow, its padded last chunk — the MoE half
+                    // over all of them, when no row but the last is kept.
                     let batch: usize = std::env::var("QWEN4_PREFILL_BATCH")
                         .ok()
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(0);
-                    let n = ((tokens.len() - i) / 128)
-                        .min(batch)
-                        .min(self.positions.saturating_sub(slot.position) / 128);
+                    let left = tokens.len() - i;
+                    let full = left / 128;
+                    let room = self.positions.saturating_sub(slot.position) / 128;
+                    let cap = batch.min(room);
+                    let n = full.min(cap);
+                    let rest = (left % 128) / 4 * 4;
+                    // The padded last chunk joins the batch only where its rows run the device PLE
+                    // tail and the GDN tail; QWEN4_PREFILL_TAIL=0 turns it off.
+                    let tail = n == full
+                        && full < cap
+                        && rest >= 8
+                        && std::env::var("QWEN4_PREFILL_TAIL").map_or(true, |v| v != "0")
+                        && self.second.is_none()
+                        && split_layer().is_none()
+                        && [
+                            "QWEN4_PLE_HOST",
+                            "QWEN4_PLE_PER_CHUNK",
+                            "QWEN4_PLE_DEVICE_CHECK",
+                            "QWEN4_PLE_BATCH_CHECK",
+                        ]
+                        .iter()
+                        .all(|name| std::env::var_os(name).is_none());
+                    let chunks = if tail { n + 1 } else { n };
+                    let valid = if tail { n * 128 + rest } else { n * 128 };
                     // A chunk starts on a chunk boundary: its cache pages and block keys are written whole.
                     // A request cut elsewhere takes single steps up to the next one.
                     let boundary = slot.position % 128 == 0;
-                    if boundary && n >= 2 && (0..n * 128 - 1).all(|j| !kept.contains(&(row + j))) {
-                        let place = kept.iter().position(|&k| k == row + n * 128 - 1);
+                    if boundary && chunks >= 1 && (0..valid - 1).all(|j| !kept.contains(&(row + j))) {
+                        let mut padded = tokens[i..i + valid].to_vec();
+                        padded.resize(chunks * 128, 0);
+                        let place = kept.iter().position(|&k| k == row + valid - 1);
                         let next = self
                             .prefill_batch(
                                 device,
                                 pool,
                                 at,
                                 slot,
-                                &tokens[i..i + n * 128],
+                                &padded,
+                                valid,
                                 place.is_some(),
                             )
                             .await?;
                         if let Some(next) = next {
                             tokens_out[place.expect("kept")] = next;
                         }
-                        i += n * 128;
+                        i += valid;
                         continue;
                     }
                     // QWEN4_PREFILL: 128 prompt tokens at once when no row but the last is kept.

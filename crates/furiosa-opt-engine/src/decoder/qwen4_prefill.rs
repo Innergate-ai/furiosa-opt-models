@@ -6110,13 +6110,17 @@ pub async fn ple_batch(
         .collect())
 }
 
-/// Runs PLE without downloading the stream rows or projections; returns the new nine-row history.
+/// Runs PLE without downloading the stream rows or projections; returns the nine normalized rows
+/// ending at the last real row: the batch's rows `valid - 9..valid`, reaching into `history_init`
+/// when `valid < 9`. The last chunk's rows past `valid` are padding.
+#[allow(clippy::too_many_arguments)]
 pub async fn ple_device(
     device: &mut Device,
     weights: &super::qwen4_ple::PleWeights,
     key_w: &Dense<Hidden, Wide>,
     value_w: &Dense<Hidden, super::qwen4_project::Square>,
     embeddings: &[Vec<bf16>],
+    valid: usize,
     rows: &mut [StreamRows],
     history_init: &[Vec<f32>],
     scratch: &PleScratch,
@@ -6127,6 +6131,8 @@ pub async fn ple_device(
         || n > 16
         || rows.len() != n
         || history_init.len() != 9
+        || valid == 0
+        || valid > n * Chunk::SIZE
         || history_init.iter().any(|row| row.len() != Wide::SIZE)
         || embeddings
             .iter()
@@ -6134,7 +6140,7 @@ pub async fn ple_device(
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "PLE device expects 1 to 16 chunks and nine history rows",
+            "PLE device expects 1 to 16 chunks, a valid count within them, and nine history rows",
         ));
     }
     let ebufs = &scratch.embeddings[..n];
@@ -6225,8 +6231,11 @@ pub async fn ple_device(
             .submit(),
         ));
     }
+    // The nine normalized rows ending at batch row `valid - 1`: view rows `valid..valid + 9` of
+    // the history view (its rows 0..9 hold the old history, batch row j view row 9 + j), which are
+    // the old history's tail when valid < 9.
     let tail = history
-        .alias(n * Chunk::SIZE * row_bytes..(n * Chunk::SIZE + 9) * row_bytes)
+        .alias(valid * row_bytes..(valid + 9) * row_bytes)
         .map_err(other)?;
     let got = super::qwen4_arena::finish(device, work, &[&tail]).await?;
     for (row, buffer) in rows.iter_mut().zip(owned.iter()) {
