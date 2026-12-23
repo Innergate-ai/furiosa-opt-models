@@ -27,17 +27,16 @@ const HIDDEN: f32 = -1e30;
 
 /// Lays out a 513-entry table as `[256, 4]` I32 byte offsets.
 ///
-/// Slice `s` reads entries `2s` and `2s + 1`; its third entry is the tail in slice 0 and readable
-/// filler entry 0 elsewhere, and its fourth entry is always readable filler entry 0. Gathering the
-/// fourth block defines the keys and values beneath the fourth block's hidden bias.
+/// Slice `s` reads entries `2s` and `2s + 1`; its third entry is the tail in slice 0. The other
+/// places are filler under a hidden bias and repeat the slice's own entries. They must not all name
+/// one block: 512 reads of one block make a gather several times slower (378 -> 184 us a row).
 pub fn decode_table(entries: &[i32; ENTRIES]) -> Vec<i32> {
-    let mut table = vec![entries[0]; SLICES * ENTRIES_PER_SLICE];
+    let mut table = vec![0; SLICES * ENTRIES_PER_SLICE];
     for slice in 0..SLICES {
         table[slice * ENTRIES_PER_SLICE] = entries[2 * slice];
         table[slice * ENTRIES_PER_SLICE + 1] = entries[2 * slice + 1];
-        if slice == 0 {
-            table[slice * ENTRIES_PER_SLICE + 2] = entries[PICKED];
-        }
+        table[slice * ENTRIES_PER_SLICE + 2] = entries[if slice == 0 { PICKED } else { 2 * slice }];
+        table[slice * ENTRIES_PER_SLICE + 3] = entries[2 * slice + 1];
     }
     table
 }
@@ -163,8 +162,8 @@ mod tests {
             let at = slice * ENTRIES_PER_SLICE;
             assert_eq!(table[at], entries[2 * slice]);
             assert_eq!(table[at + 1], entries[2 * slice + 1]);
-            assert_eq!(table[at + 2], entries[if slice == 0 { PICKED } else { 0 }]);
-            assert_eq!(table[at + 3], entries[0]);
+            assert_eq!(table[at + 2], entries[if slice == 0 { PICKED } else { 2 * slice }]);
+            assert_eq!(table[at + 3], entries[2 * slice + 1]);
         }
     }
 

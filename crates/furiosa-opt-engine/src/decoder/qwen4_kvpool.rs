@@ -148,8 +148,8 @@ impl PageTable {
 
 /// The dense attention table of a row at `position` (below the QSA bound, or for a check): every
 /// complete block before the row's own, then the tail block, which holds the row's own position.
-/// Entries `0..complete` and `ENTRIES - 1` are block byte offsets; the rest repeat entry 0 (any
-/// readable offset) and are hidden by [`dense_bias`]. Panics past `ENTRIES - 1` complete blocks.
+/// Entries `0..complete` and `ENTRIES - 1` are block byte offsets; the rest cycle over the
+/// row's blocks (one block read hundreds of times slows the gather) and are hidden by [`dense_bias`]. Panics past `ENTRIES - 1` complete blocks.
 pub fn dense_entries(table: &PageTable, position: usize) -> [i32; ENTRIES] {
     let complete = (position + 1) / QSA_BLOCK;
     let tail = position / QSA_BLOCK;
@@ -157,11 +157,8 @@ pub fn dense_entries(table: &PageTable, position: usize) -> [i32; ENTRIES] {
         complete <= PICKED,
         "position {position} is past the dense bound"
     );
-    let filler = table.block_offset(0);
-    let mut entries = [filler; ENTRIES];
-    for (block, entry) in entries.iter_mut().enumerate().take(complete) {
-        *entry = table.block_offset(block);
-    }
+    let mut entries: [i32; ENTRIES] =
+        std::array::from_fn(|at| table.block_offset(at % complete.max(1)));
     // With `position + 1` a multiple of 4 the row's block is complete: the tail entry is hidden.
     entries[ENTRIES - 1] = table.block_offset(tail);
     entries
@@ -368,6 +365,10 @@ mod tests {
         let e = dense_entries(&t, 5);
         assert_eq!(e[0], t.block_offset(0));
         assert_eq!(e[ENTRIES - 1], t.block_offset(1));
+        // Position 11: three complete blocks, listed first and then repeated in turn.
+        let e = dense_entries(&t, 11);
+        assert_eq!(e[..3], [0, 1, 2].map(|b| t.block_offset(b)));
+        assert_eq!(e[3..6], e[..3]);
         let b = dense_bias(5, 1);
         assert!(b[..4].iter().all(|&x| x == 0.0));
         assert!(b[4..PICKED * 4].iter().all(|&x| x < -1e29));
