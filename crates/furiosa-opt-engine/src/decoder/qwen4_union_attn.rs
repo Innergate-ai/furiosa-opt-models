@@ -957,12 +957,18 @@ pub async fn attend(
 ) -> io::Result<UnionTiming> {
     attend_overlapped(
         device, plan, key_pool, value_pool, queries, identity, zeros, zeros_d, keys, values,
-        scratch, out, None, None,
+        scratch, out, None, None, None,
     )
     .await
 }
 
+/// Queues what reads the attention's output, behind it.
+pub type QueueAfter<'a> =
+    dyn FnMut(&mut Device, &mut Vec<super::qwen4_arena::Pending>) -> io::Result<()> + Send + 'a;
+
 /// The overlap callback runs after every window's device work is queued, before any waits.
+/// With `tail`, the normalize launch and the launches its closure adds are queued before the callback too
+/// and left in its list, not awaited: only the windows are done on return.
 #[allow(clippy::too_many_arguments)]
 pub async fn attend_overlapped(
     device: &mut Device,
@@ -979,7 +985,9 @@ pub async fn attend_overlapped(
     out: &mut ChunkAttended,
     mut overlap: Option<&mut dyn DeviceOverlap>,
     mut prefetched: Option<PrefetchedWindow0>,
+    tail: Option<(&mut Vec<super::qwen4_arena::Pending>, &mut QueueAfter<'_>)>,
 ) -> io::Result<UnionTiming> {
+    let mut queued = false;
     let mut timing = UnionTiming::default();
     let windows = &mut plan.windows;
     assert!(!windows.is_empty(), "union attention requires at least one window");
@@ -1199,6 +1207,19 @@ pub async fn attend_overlapped(
             }
         }
 
+        if let Some((tail, after)) = tail {
+            let state = (windows.len() - 1) % 2;
+            tail.push(super::qwen4_arena::pending(
+                launch(
+                    normalize_windows,
+                    (&mut *device, &scratch.accum[state], &scratch.mass[state], &mut *out),
+                )
+                .submit(),
+            ));
+            after(device, tail)?;
+            queued = true;
+        }
+
         // Every window is queued: run the overlap callback once, then await the
         // device work in submission order.
         if let Some(callback) = overlap.as_deref_mut() {
@@ -1216,6 +1237,9 @@ pub async fn attend_overlapped(
                 timing.merge += elapsed(merge_starts[w - 1]);
             }
         }
+    }
+    if queued {
+        return Ok(timing);
     }
     let stage = Instant::now();
     let state = (windows.len() - 1) % 2;

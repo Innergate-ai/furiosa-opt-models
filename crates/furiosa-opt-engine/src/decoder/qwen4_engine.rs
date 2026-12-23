@@ -3367,6 +3367,7 @@ impl Qwen4 {
             let mut mixer_work = std::mem::take(&mut carry);
             mixer_work.extend(defer.take().unwrap_or_default());
             mixer_work.extend(attn_defer.take().unwrap_or_default());
+            mixer_work.extend(qsa_pipeline_state.take_tail());
             let t = Instant::now();
             let mixer = format!("{at}.mlp_hyper_connection");
             let (_, offset, down, up, inject) = self.hyper.parts(&mixer)?;

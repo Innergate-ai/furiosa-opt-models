@@ -3456,6 +3456,15 @@ async fn check_index_chunk(
 pub struct AttnPipeline {
     pending: Option<PendingSelection>,
     prepared: Option<PreparedSelection>,
+    /// Launches of earlier chunks nobody has awaited yet (QWEN4_ATTN_TAIL=0: none, each chunk waits).
+    tail: Vec<super::qwen4_arena::Pending>,
+}
+
+impl AttnPipeline {
+    /// The launches to await after the last chunk.
+    pub fn take_tail(&mut self) -> Vec<super::qwen4_arena::Pending> {
+        std::mem::take(&mut self.tail)
+    }
 }
 
 struct PendingSelection {
@@ -4211,6 +4220,7 @@ pub async fn attn_half(
                 .await?,
         );
     }
+    let mut tail_queued = false;
     if per_row {
         use super::qwen4_kvattn_decode as kd;
         let mut union = sparse.as_mut().and_then(|(_, _, _, plan)| plan.take());
@@ -4238,7 +4248,20 @@ pub async fn attn_half(
             );
             union_scratch = Some(guard);
         }
+        // The rest of the chunk queued behind its windows, before the host plans the next chunk.
+        let mut tail = (run_union
+            && pipelined
+            && batched
+            && !prologue_check
+            && std::env::var("QWEN4_ATTN_TAIL").map_or(true, |v| v != "0")
+            && ["QWEN4_GATE_PER_ROW", "QWEN4_UNION_CHECK", "QWEN4_UNION_AWAIT_EACH"]
+                .iter()
+                .all(|v| std::env::var_os(v).is_none()))
+        .then(|| pipeline.as_mut().map(|p| p.take_tail()).unwrap_or_default());
         let prologue_start = std::time::Instant::now();
+        if let Some(tail) = tail.as_mut() {
+            tail.append(&mut work);
+        }
         for pending in std::mem::take(&mut work) {
             pending.await?;
         }
@@ -4294,6 +4317,19 @@ pub async fn attn_half(
             let mut union_scratch = union_scratch.take().expect("union scratch locked above");
             let union_queries: super::qwen4_chunk_attn::Queries = tensor(&queries_b)?;
             let mut union_attended: super::qwen4_chunk_attn::ChunkAttended = tensor(&att_b)?;
+            let mut after = |device: &mut Device, tail: &mut Vec<super::qwen4_arena::Pending>| {
+                let att: super::qwen4_tail::ChunkHeadRows = tensor(&att_b)?;
+                let qg: super::qwen4_tail::ChunkQRows = tensor(&q_b)?;
+                let mut core: super::qwen4_tail::ChunkHeadRows = tensor(&core_b)?;
+                tail.push(super::qwen4_arena::pending(
+                    launch(super::qwen4_tail::gate_out_rows2, (&mut *device, &att, &qg, &mut core)).submit(),
+                ));
+                let core: Rows<Half> = tensor(&core_b)?;
+                tail.push(super::qwen4_arena::pending(
+                    launch(out_inject_rows, (&mut *device, &core, parts.out, &gates, &mut *input)).submit(),
+                ));
+                Ok(())
+            };
             union_timing = super::qwen4_union_attn::attend_overlapped(
                 device,
                 plan,
@@ -4311,6 +4347,8 @@ pub async fn attn_half(
                     .as_mut()
                     .map(|overlap| overlap as &mut dyn super::qwen4_union_attn::DeviceOverlap),
                 prefetched.take(),
+                tail.as_mut()
+                    .map(|tail| (tail, &mut after as &mut super::qwen4_union_attn::QueueAfter<'_>)),
             )
             .await?;
             drop(union_scratch);
@@ -4384,7 +4422,12 @@ pub async fn attn_half(
         }
         let attention = ms(attention_start);
         let gate_start = std::time::Instant::now();
-        if std::env::var_os("QWEN4_GATE_PER_ROW").is_some() {
+        tail_queued = tail.is_some();
+        if let (Some(tail), Some(pipeline)) = (tail.take(), pipeline.as_mut()) {
+            pipeline.tail = tail;
+        }
+        if tail_queued {
+        } else if std::env::var_os("QWEN4_GATE_PER_ROW").is_some() {
             for r in 0..128 {
                 let att: super::qwen4_tail::QHeadRows = tensor(&al(&att_b, r * 8192, 8192)?)?;
                 let qg: super::qwen4_tail::QRows = tensor(&al(&q_b, r * 16384, 16384)?)?;
@@ -4667,6 +4710,9 @@ pub async fn attn_half(
     }
     let rows_time = ms(t);
     let t = std::time::Instant::now();
+    if tail_queued {
+        return Ok(());
+    }
     let core: Rows<Half> = tensor(&core_b)?;
     let back_launch = launch(
         out_inject_rows,
