@@ -672,6 +672,168 @@ pub fn gdn_token(
     o.to_hbm(&mut device.tdma)
 }
 
+/// A token's window inputs: the three history rows, oldest first, then its own.
+type KeyIn<'a> = (&'a KeyRow, &'a KeyRow, &'a KeyRow, &'a KeyRow);
+type ValueIn<'a> = (&'a ValueRow, &'a ValueRow, &'a ValueRow, &'a ValueRow);
+/// `q / |q| / sqrt(128)`, `k / |k|`, the value, `k . q` and the gates of a token.
+type TokenIn = (Dm<m![Kd]>, Dm<m![Kd]>, Dm<m![Vr]>, Dm<One>, Dm<m![Gab]>);
+
+/// [`gdn_token`] up to the state: the same passes in the same order.
+fn token_inputs(
+    device: &mut Device,
+    (q, k, v): (KeyIn<'_>, KeyIn<'_>, ValueIn<'_>),
+    ab: &GateInputs,
+    (q_taps, k_taps, v_taps): (&Vrf<KeyWindow>, &Vrf<KeyWindow>, &Vrf<m![Tap, Vr]>),
+    (shift, sign, factor): (&Vrf<m![Gab]>, &Vrf<m![Gab]>, &Vrf<m![Gab]>),
+) -> TokenIn {
+    let qw = key_window(device, q.0, q.1, q.2, q.3);
+    let kw = key_window(device, k.0, k.1, k.2, k.3);
+    let vw = value_window(device, v.0, v.1, v.2, v.3);
+    let inputs: DmTensor<bf16, Chip, Cl, Sl, m![Gab]> = ab.to_dm(&mut device.tdma);
+    let qc = key_conv(device, &qw, q_taps);
+    let kc = key_conv(device, &kw, k_taps);
+    let vc = value_conv(device, &vw, v_taps);
+    let qa = key_silu(device, &qc);
+    let ka = key_silu(device, &kc);
+    let value = value_silu(device, &vc);
+    let qn = l2_normalized(device, &qa, 0.088_388_35);
+    let kn = l2_normalized(device, &ka, 1.0);
+    let kv = vrf_key(device, &kn);
+    let kq = key_dot(device, &qn, &kv);
+    let pair = gates(device, &inputs, shift, sign, factor);
+    (qn, kn, value, kq, pair)
+}
+
+/// [`gdn_token`]'s step on the state `s`: the output and the next state.
+fn token_step(
+    device: &mut Device,
+    s: &Dm<m![Kd, Vr]>,
+    (qn, kn, value, kq, pair): &TokenIn,
+) -> (DmTensor<bf16, Chip, Cl, Sl, m![Vr]>, Dm<m![Kd, Vr]>) {
+    let k = vrf_key(device, kn);
+    let q = vrf_key(device, qn);
+    let kq = vrf_one(device, kq);
+    let g = pair_slot(device, pair, 0);
+    let b = pair_slot(device, pair, 1);
+    let sk = state_dot(device, s, &k);
+    let sq = state_dot(device, s, &q);
+    let gsk = channels_one(device, &sk, FpBinaryOp::MulF(FpMulAlu::Mul0), &g);
+    let gsk = vrf_channels(device, &gsk);
+    let residual = channels(device, value, FpBinaryOp::SubF, &gsk);
+    let delta = channels_one(device, &residual, FpBinaryOp::MulF(FpMulAlu::Mul0), &b);
+    let gsq = channels_one(device, &sq, FpBinaryOp::MulF(FpMulAlu::Mul0), &g);
+    let dkq = channels_one(device, &delta, FpBinaryOp::MulF(FpMulAlu::Mul0), &kq);
+    let dkq = vrf_channels(device, &dkq);
+    let o = rounded_sum(device, &gsq, &dkq);
+    let decayed = state_scale(device, s, &g);
+    let rank_one = outer(device, &delta, &k);
+    let next = sum(device, &decayed, &rank_one);
+    (o, next)
+}
+
+/// [`gdn_token`] for four sequences (innergate, 2026-12-23): the constants load once, a sequence's state loads
+/// under the one before it, and the outputs land as rows `4 group..4 group + 4` of a slice-major chunk.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_tokens4(
+    device: &mut Device,
+    group: &HbmScalar<usize>,
+    states: (&mut State, &mut State, &mut State, &mut State),
+    q: (KeyIn<'_>, KeyIn<'_>, KeyIn<'_>, KeyIn<'_>),
+    k: (KeyIn<'_>, KeyIn<'_>, KeyIn<'_>, KeyIn<'_>),
+    v: (ValueIn<'_>, ValueIn<'_>, ValueIn<'_>, ValueIn<'_>),
+    ab: (&GateInputs, &GateInputs, &GateInputs, &GateInputs),
+    q_next: (&mut KeyRow, &mut KeyRow, &mut KeyRow, &mut KeyRow),
+    k_next: (&mut KeyRow, &mut KeyRow, &mut KeyRow, &mut KeyRow),
+    v_next: (&mut ValueRow, &mut ValueRow, &mut ValueRow, &mut ValueRow),
+    taps: (&KeyTaps, &KeyTaps, &ValueTaps),
+    gate_constants: (&GateConstants, &GateConstants, &GateConstants),
+    out: &mut OutputChunkT,
+) {
+    let group = group.to_spm(&mut device.tdma);
+    let q_taps: Dm<KeyWindow> = taps.0.to_dm(&mut device.tdma);
+    let k_taps: Dm<KeyWindow> = taps.1.to_dm(&mut device.tdma);
+    let v_taps: Dm<m![Tap, Vr]> = taps.2.to_dm(&mut device.tdma);
+    let shift: Dm<m![Gab]> = gate_constants.0.to_dm(&mut device.tdma);
+    let sign: Dm<m![Gab]> = gate_constants.1.to_dm(&mut device.tdma);
+    let factor: Dm<m![Gab]> = gate_constants.2.to_dm(&mut device.tdma);
+    let s0: Dm<m![Kd, Vr]> = states.0.to_dm(&mut device.tdma);
+    let q_taps = taps_vrf(device, &q_taps);
+    let k_taps = taps_vrf(device, &k_taps);
+    let v_taps = device
+        .sub
+        .begin(v_taps.view())
+        .fetch::<m![Tap], m![Vr]>()
+        .collect::<m![Tap], m![Vr]>()
+        .to_vrf();
+    let shift = vrf_pair(device, &shift);
+    let sign = vrf_pair(device, &sign);
+    let factor = vrf_pair(device, &factor);
+    let taps = (&q_taps, &k_taps, &v_taps);
+    let constants = (&shift, &sign, &factor);
+    let mut rows: DmTensor<bf16, Chip, Cl, Sl, m![Chunk % 4, Vr]> = DmTensor::new();
+    let t0 = token_inputs(device, (q.0, k.0, v.0), ab.0, taps, constants);
+    let s1: Dm<m![Kd, Vr]> = states.1.to_dm(&mut device.tdma);
+    let (o, next0) = token_step(device, &s0, &t0);
+    keep_row(device, &o, &mut rows, 0);
+    next0.view().to_hbm_view(&mut device.tdma, states.0.view_mut());
+    let t1 = token_inputs(device, (q.1, k.1, v.1), ab.1, taps, constants);
+    let s2: Dm<m![Kd, Vr]> = states.2.to_dm(&mut device.tdma);
+    let (o, next1) = token_step(device, &s1, &t1);
+    keep_row(device, &o, &mut rows, 1);
+    next1.view().to_hbm_view(&mut device.tdma, states.1.view_mut());
+    let t2 = token_inputs(device, (q.2, k.2, v.2), ab.2, taps, constants);
+    let s3: Dm<m![Kd, Vr]> = states.3.to_dm(&mut device.tdma);
+    let (o, next2) = token_step(device, &s2, &t2);
+    keep_row(device, &o, &mut rows, 2);
+    next2.view().to_hbm_view(&mut device.tdma, states.2.view_mut());
+    let t3 = token_inputs(device, (q.3, k.3, v.3), ab.3, taps, constants);
+    let (o, next3) = token_step(device, &s3, &t3);
+    keep_row(device, &o, &mut rows, 3);
+    next3.view().to_hbm_view(&mut device.tdma, states.3.view_mut());
+    q.0.3.view().to_hbm_view(&mut device.tdma, q_next.0.view_mut());
+    k.0.3.view().to_hbm_view(&mut device.tdma, k_next.0.view_mut());
+    v.0.3.view().to_hbm_view(&mut device.tdma, v_next.0.view_mut());
+    q.1.3.view().to_hbm_view(&mut device.tdma, q_next.1.view_mut());
+    k.1.3.view().to_hbm_view(&mut device.tdma, k_next.1.view_mut());
+    v.1.3.view().to_hbm_view(&mut device.tdma, v_next.1.view_mut());
+    q.2.3.view().to_hbm_view(&mut device.tdma, q_next.2.view_mut());
+    k.2.3.view().to_hbm_view(&mut device.tdma, k_next.2.view_mut());
+    v.2.3.view().to_hbm_view(&mut device.tdma, v_next.2.view_mut());
+    q.3.3.view().to_hbm_view(&mut device.tdma, q_next.3.view_mut());
+    k.3.3.view().to_hbm_view(&mut device.tdma, k_next.3.view_mut());
+    v.3.3.view().to_hbm_view(&mut device.tdma, v_next.3.view_mut());
+    rows.view().to_hbm_view(
+        &mut device.tdma,
+        out.view_mut()
+            .tile::<m![Chunk / 4], 1, m![Kh, Vg, Vc, Chunk / 4 = 1 #{!} 32, Chunk % 4, Vr]>(group),
+    );
+}
+
+fn taps_vrf(device: &mut Device, taps: &Dm<KeyWindow>) -> Vrf<KeyWindow> {
+    device
+        .sub
+        .begin(taps.view())
+        .fetch::<m![Kd / 16, Tap, Kd % 16 / 8], m![Kd % 8]>()
+        .collect::<m![Kd / 16, Tap, Kd % 16 / 8], m![Kd % 8]>()
+        .to_vrf()
+}
+
+fn keep_row(
+    device: &mut Device,
+    o: &DmTensor<bf16, Chip, Cl, Sl, m![Vr]>,
+    rows: &mut DmTensor<bf16, Chip, Cl, Sl, m![Chunk % 4, Vr]>,
+    u: usize,
+) {
+    device
+        .main
+        .begin(o.view())
+        .fetch::<m![1], m![Vr]>()
+        .collect::<m![1], m![Vr # 16]>()
+        .commit_trim::<m![Vr]>()
+        .commit_view(rows.view_mut().tile::<m![Chunk % 4], 1, m![Chunk % 4 = 1 #{!} 4, Vr]>(u));
+}
+
 /// One gated delta-net layer's weights in the kernel's forms.
 pub struct GdnWeights {
     pub q_taps: KeyTaps,
