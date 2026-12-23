@@ -13,6 +13,7 @@ use furiosa_opt_models::ops::pointwise::cast::Convert;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
 use std::io;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 axes![
     ChunkPages = 8,
@@ -209,6 +210,10 @@ pub struct KvPool {
     keys: Vec<HbmBuffer>,
     values: Vec<HbmBuffer>,
     block_keys: Vec<HbmBuffer>,
+    /// Each layer's key, value and block-key pools again, to lend launches that write them: a
+    /// launch uploads a buffer object's address table (~125 us, waited for) the first time it takes
+    /// the object, so an alias made for one launch pays that on every launch.
+    writers: Vec<[Mutex<HbmBuffer>; 3]>,
     chunk_offsets: Vec<HbmBuffer>,
     row_offsets: Vec<HbmBuffer>,
     window_offsets: Vec<HbmBuffer>,
@@ -225,6 +230,7 @@ impl KvPool {
             keys: Vec::new(),
             values: Vec::new(),
             block_keys: Vec::new(),
+            writers: Vec::new(),
             chunk_offsets: Vec::new(),
             row_offsets: Vec::new(),
             window_offsets: Vec::new(),
@@ -281,10 +287,22 @@ impl KvPool {
             .collect::<Result<Vec<_>, _>>()
             .map_err(io::Error::other)?;
         device.pdma.to_hbm(pairs).await.map_err(io::Error::other)?;
+        let writer =
+            |buffer: &HbmBuffer| buffer.alias(..).map(Mutex::new).map_err(io::Error::other);
+        let writers = (0..ATTN_LAYERS)
+            .map(|layer| {
+                Ok([
+                    writer(&keys[layer])?,
+                    writer(&values[layer])?,
+                    writer(&block_keys[layer])?,
+                ])
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         Ok(Self {
             keys,
             values,
             block_keys,
+            writers,
             chunk_offsets,
             row_offsets,
             window_offsets,
@@ -353,6 +371,26 @@ impl KvPool {
             .ok_or_else(|| invalid("layer out of range"))
     }
 
+    /// A layer's key and value pools, to write in a launch submitted while the guards are held.
+    fn cache_writers(
+        &self,
+        layer: usize,
+    ) -> io::Result<(MutexGuard<'_, HbmBuffer>, MutexGuard<'_, HbmBuffer>)> {
+        let [keys, values, _] =
+            (self.writers.get(layer)).ok_or_else(|| invalid("layer out of range"))?;
+        Ok((
+            keys.lock().unwrap_or_else(PoisonError::into_inner),
+            values.lock().unwrap_or_else(PoisonError::into_inner),
+        ))
+    }
+
+    /// A layer's block-key pool, to write in a launch submitted while the guard is held.
+    pub fn block_key_writer(&self, layer: usize) -> io::Result<MutexGuard<'_, HbmBuffer>> {
+        let [_, _, keys] =
+            (self.writers.get(layer)).ok_or_else(|| invalid("layer out of range"))?;
+        Ok(keys.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     /// The key/value pool's zeroed sink byte offset, shared by every layer.
     pub fn sink_offset(&self) -> i32 {
         self.sink_offset
@@ -396,7 +434,6 @@ impl KvPool {
         keys: &CacheChunk,
         values: &CacheChunk,
     ) -> io::Result<super::qwen4_arena::Pending> {
-        let (key_pool, value_pool) = (self.key_pool(layer)?, self.value_pool(layer)?);
         let table = self.table(slot)?;
         if start % PAGE_TOKENS != 0
             || start
@@ -411,8 +448,7 @@ impl KvPool {
         let control = layer * 16 + (start / 128) % 16;
         write_i32(device, &self.chunk_offsets[control], &offsets).await?;
         let offsets: PageOffsets = super::qwen4_arena::tensor(&self.chunk_offsets[control])?;
-        let mut key_pool = key_pool.alias(..).map_err(io::Error::other)?;
-        let mut value_pool = value_pool.alias(..).map_err(io::Error::other)?;
+        let (mut key_pool, mut value_pool) = self.cache_writers(layer)?;
         Ok(super::qwen4_arena::pending(
             launch(
                 commit_chunk,
@@ -421,8 +457,8 @@ impl KvPool {
                     keys,
                     values,
                     &offsets,
-                    &mut key_pool,
-                    &mut value_pool,
+                    &mut *key_pool,
+                    &mut *value_pool,
                 ),
             )
             .submit(),
@@ -453,12 +489,10 @@ impl KvPool {
         let control = layer * 16 + (start / 128) % 16;
         write_i32(device, &self.window_offsets[control], &offsets).await?;
         let offsets: WindowOffsets = super::qwen4_arena::tensor(&self.window_offsets[control])?;
-        let key_pool = key_pool.alias(..).map_err(io::Error::other)?;
-        let value_pool = value_pool.alias(..).map_err(io::Error::other)?;
         Ok(super::qwen4_arena::pending(
             launch(
                 gather_window,
-                (&mut *device, &key_pool, &value_pool, &offsets, keys, values),
+                (&mut *device, key_pool, value_pool, &offsets, keys, values),
             )
             .submit(),
         ))
@@ -486,8 +520,7 @@ impl KvPool {
     }
 
     /// [`Self::submit_commit_row`] with the token's byte offset already in `offset` on the device:
-    /// every layer's pool has the same layout, so a token's layers share one. Uploading it for each
-    /// layer left the device idle ~120 us a layer.
+    /// every layer's pool has the same layout, so a token's layers share one upload.
     pub fn submit_commit_row_at(
         &self,
         device: &mut Device,
@@ -496,10 +529,8 @@ impl KvPool {
         key: &Row,
         value: &Row,
     ) -> io::Result<super::qwen4_arena::Pending> {
-        let (key_pool, value_pool) = (self.key_pool(layer)?, self.value_pool(layer)?);
         let offset: RowOffset = super::qwen4_arena::tensor(offset)?;
-        let mut key_pool = key_pool.alias(..).map_err(io::Error::other)?;
-        let mut value_pool = value_pool.alias(..).map_err(io::Error::other)?;
+        let (mut key_pool, mut value_pool) = self.cache_writers(layer)?;
         Ok(super::qwen4_arena::pending(
             launch(
                 commit_row,
@@ -508,8 +539,8 @@ impl KvPool {
                     key,
                     value,
                     &offset,
-                    &mut key_pool,
-                    &mut value_pool,
+                    &mut *key_pool,
+                    &mut *value_pool,
                 ),
             )
             .submit(),

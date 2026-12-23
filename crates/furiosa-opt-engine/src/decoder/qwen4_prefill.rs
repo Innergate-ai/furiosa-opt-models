@@ -3006,7 +3006,6 @@ async fn submit_index_chunk(
     let control = &scratch.index_controls[(start / 128) % 16];
     let q_cos: ix::AngleRows = tensor(&angles[0])?;
     let q_sin: ix::AngleRows = tensor(&angles[1])?;
-    let mut block_key_pool = pool.block_key_pool(layer)?.alias(..).map_err(other)?;
     let mut query: ix::QueryChunk = tensor(&state.query)?;
     if start % super::qwen4_kvpool::PAGE_TOKENS == 0 {
         let k_cos: ix::BlockAngles = tensor(&angles[2])?;
@@ -3030,6 +3029,7 @@ async fn submit_index_chunk(
         // SAFETY: the split allocations are contiguous and have exactly the prep input sizes.
         let q: ix::QueryRows = unsafe { split_q.view().alias() };
         let raw_k: ix::RawKeyRows = unsafe { split_raw.view().alias() };
+        let mut block_key_pool = pool.block_key_writer(layer)?;
         work.push(super::qwen4_arena::pending(
             launch(
                 ix::index_prep_chunk,
@@ -3045,7 +3045,7 @@ async fn submit_index_chunk(
                     &k_sin,
                     &offsets,
                     &mut query,
-                    &mut block_key_pool,
+                    &mut *block_key_pool,
                 ),
             )
             .submit(),
@@ -3078,6 +3078,7 @@ async fn submit_index_chunk(
     // SAFETY: the row launches hold read-only aliases of the live projection allocation.
     let projected: ix::ProjectedRows = unsafe { projected.view().alias() };
     let projected = projected.into_buffer();
+    let mut block_key_pool = pool.block_key_writer(layer)?;
     for row in 0..128 {
         let at = |buffer: &HbmBuffer, at: usize, bytes: usize| {
             buffer.alias(at..at + bytes).map_err(other)
@@ -3109,7 +3110,7 @@ async fn submit_index_chunk(
                     &mut ring,
                     &key_offset,
                     &mut query,
-                    &mut block_key_pool,
+                    &mut *block_key_pool,
                 ),
             )
             .submit(),

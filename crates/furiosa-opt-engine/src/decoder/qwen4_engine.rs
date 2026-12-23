@@ -1902,9 +1902,10 @@ impl Qwen4 {
         let state = &mut slot.index[layer / 4];
         let mut ring: qwen4_indexer::RawKeyRing = tensor(&state.ring)?;
         let mut query: qwen4_indexer::IndexQuery = tensor(&at(&state.query, 0..4 * 128 * 4)?)?;
-        let mut block_key_pool = pool.block_key_pool(layer / 4)?.alias(..).map_err(other)?;
         let weights = &self.attentions[&layer].index;
-        work.push(pending(
+        let prep = {
+            let mut block_key_pool = pool.block_key_writer(layer / 4)?;
+            pending(
             launch(
                 qwen4_indexer::index_prep_row,
                 (
@@ -1921,11 +1922,13 @@ impl Qwen4 {
                     &mut ring,
                     &block_key_offset,
                     &mut query,
-                    &mut block_key_pool,
+                    &mut *block_key_pool,
                 ),
             )
             .submit(),
-        ));
+            )
+        };
+        work.push(prep);
         if layer == 3
             && std::env::var_os("QWEN4_INDEX_CHECK").as_deref() == Some(std::ffi::OsStr::new("1"))
         {
