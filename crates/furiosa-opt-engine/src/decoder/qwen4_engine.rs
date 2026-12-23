@@ -4268,6 +4268,7 @@ largest difference {largest:e}, relative rms {rms:e}"
             h[u * WIDE..(u + 1) * WIDE].copy_from_slice(&to_bf16(&row));
         }
         // The streams and every user's position in one transfer: the device idles through each.
+        profile::record("step.embed", t0);
         {
             let bytes: Vec<u8> = h.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
             let mut parts = vec![(bytes, rows_b.alias(..).map_err(other)?)];
@@ -4279,6 +4280,7 @@ largest difference {largest:e}, relative rms {rms:e}"
                     &self.scratch.places[u],
                 )?);
             }
+            profile::record("step.parts", t0);
             let mut pairs = Vec::with_capacity(parts.len());
             for (bytes, buffer) in parts.iter_mut() {
                 pairs.push((bytes.as_slice(), buffer.slice_mut(0, ..).map_err(other)?));
@@ -4513,6 +4515,7 @@ largest difference {largest:e}, relative rms {rms:e}"
                 BATCHED_USERS.load(std::sync::atomic::Ordering::Relaxed),
                 BATCHED_MS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
             );
+            profile::report(64);
         }
         Ok(next)
     }
@@ -4777,13 +4780,19 @@ impl Decoder for Qwen4 {
                     // now, as the single loop below does.
                     let mut picked: Vec<(usize, usize, i64)> =
                         Vec::with_capacity(candidates.len());
-                    for &(si, at) in &candidates {
-                        let mut bytes = [0u8; 4];
-                        (sequences[si].tokens.buffer().slice(0, ..).map_err(other)?)
-                            .to_host(&mut device.pdma)
-                            .output(&mut bytes)
-                            .await
-                            .map_err(other)?;
+                    // Every token in one transfer: the device idles through each.
+                    let t = Instant::now();
+                    let mut read = vec![[0u8; 4]; candidates.len()];
+                    {
+                        let mut pairs = Vec::with_capacity(read.len());
+                        for (&(si, _), bytes) in candidates.iter().zip(read.iter_mut()) {
+                            let token = sequences[si].tokens.buffer().slice(0, ..).map_err(other)?;
+                            pairs.push((token, bytes.as_mut_slice()));
+                        }
+                        device.pdma.to_host(pairs).await.map_err(other)?;
+                    }
+                    profile::record("step.tokens", t);
+                    for (&(si, at), bytes) in candidates.iter().zip(read) {
                         let token = i32::from_le_bytes(bytes) as i64;
                         slots.clock += 1;
                         let clock = slots.clock;
