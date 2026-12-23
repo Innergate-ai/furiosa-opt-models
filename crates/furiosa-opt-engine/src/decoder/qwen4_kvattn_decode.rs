@@ -1159,6 +1159,62 @@ pub async fn g8_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, 
             report.push((format!("{name} probe_whole1 us"), us));
         }
     }
+    // Where do the gathers' ~250 us go: how often one block repeats in a table.
+    {
+        let (key_pool, value_pool) = (&attention.keys[0], &attention.values[0]);
+        let real: Vec<i32> = (0..1024).map(|i| (i * 7 % blocks * BlockPayload::SIZE) as i32).collect();
+        for repeats in [1usize, 2, 16, 512, 1024] {
+            // `repeats` entries on one block, the others distinct.
+            let table: Vec<i32> = (0..1024)
+                .map(|i| if i % 4 >= 2 && i / 4 * 2 + i % 4 - 2 < repeats || repeats == 1024 { real[0] } else { real[i] })
+                .collect();
+            let table: Table = upload(device, table).await?;
+            let mut out = HbmTensor::alloc(device).map_err(io::Error::other)?;
+            let mut us = 0.0;
+            for round in 0..=n {
+                let t = Instant::now();
+                launch(probe_whole4, (&mut *device, key_pool, &table, &mut out))
+                    .await
+                    .map_err(io::Error::other)?;
+                if round > 0 {
+                    us += t.elapsed().as_secs_f64() * 1e6 / n as f64;
+                }
+            }
+            report.push((format!("keys gather, one block {repeats} times us"), us));
+        }
+        let query: Query = upload(device, vec![0.1; Kv::SIZE * G::SIZE * D::SIZE]).await?;
+        let bias: Bias = upload(device, vec![0.0; Ps::SIZE * P16::SIZE]).await?;
+        let table: Table = upload(device, real).await?;
+        let mut us = [0.0; 3];
+        let mut out: AttendedRows = HbmTensor::alloc(device).map_err(io::Error::other)?;
+        let mut gathered = HbmTensor::alloc(device).map_err(io::Error::other)?;
+        for round in 0..=n {
+            let mut lap = [0.0; 3];
+            let t = Instant::now();
+            launch(attend_rows, (&mut *device, key_pool, value_pool, &table, &query, &bias, &mut out))
+                .await
+                .map_err(io::Error::other)?;
+            lap[0] = t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            launch(attend_rows_g8, (&mut *device, key_pool, value_pool, &table, &query, &bias, &mut out))
+                .await
+                .map_err(io::Error::other)?;
+            lap[1] = t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            launch(gather_probe, (&mut *device, key_pool, value_pool, &table, &query, &bias, &mut gathered))
+                .await
+                .map_err(io::Error::other)?;
+            lap[2] = t.elapsed().as_secs_f64();
+            if round > 0 {
+                for k in 0..3 {
+                    us[k] += lap[k] * 1e6 / n as f64;
+                }
+            }
+        }
+        for (name, us) in ["attend_rows", "attend_rows_g8", "gather_probe (old query load)"].iter().zip(us) {
+            report.push((format!("all entries distinct: {name} us"), us));
+        }
+    }
     // 16 users with their own tables, queries and biases, together and one by one.
     let (mut tables, mut biases, mut queries) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..R16::SIZE {
@@ -1201,6 +1257,27 @@ pub async fn g8_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, 
         if round > 0 {
             us += t.elapsed().as_secs_f64() * 1e6 / n as f64;
         }
+    }
+    {
+        let distinct: Vec<i32> = (0..R16::SIZE * 1024)
+            .map(|i| (i * 7 % blocks * BlockPayload::SIZE) as i32)
+            .collect();
+        let tables: Tables<R16> = upload(device, distinct).await?;
+        let mut other: AttendedMany<R16> = HbmTensor::alloc(device).map_err(io::Error::other)?;
+        let mut us = 0.0;
+        for round in 0..=n {
+            let t = Instant::now();
+            launch(
+                attend_rows16,
+                (&mut *device, key_pool, value_pool, &tables, &all_queries, &all_biases, &mut other),
+            )
+            .await
+            .map_err(io::Error::other)?;
+            if round > 0 {
+                us += t.elapsed().as_secs_f64() * 1e6 / n as f64;
+            }
+        }
+        report.push(("16 users, all entries distinct: attend_rows16 us".into(), us));
     }
     let all = all
         .to_host::<m![R16, Kv, G, D]>(&mut device.pdma)
