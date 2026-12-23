@@ -1672,27 +1672,241 @@ pub type RowsWeights = HbmTensor<f32, Chip, m![U16, Picks, 1 # 8]>;
 struct QuadLoads {
     xd: XGroups,
     weights: Weights,
-    gu: [GateUp; 4],
-    down: [Down; 4],
+    gu: DmTensor<f8e4m3, Chip, GCl, GSl, m![E4, Narrow % 2, Blk, G128]>,
+    gu_scales: DmTensor<f32, Chip, GCl, GSl, m![E4, Blk]>,
+    down: DmTensor<f8e4m3, Chip, DCl, DSl, m![E4, Hidden % 4, NBlk, G128]>,
+    down_scales: DmTensor<f32, Chip, DCl, DSl, m![E4, NBlk]>,
 }
 
 impl QuadLoads {
     fn new() -> Self {
-        let gu = || GateUp {
-            codes: DmTensor::new(),
-            scales: DmTensor::new(),
-        };
-        let down = || Down {
-            codes: DmTensor::new(),
-            scales: DmTensor::new(),
-        };
         Self {
             xd: DmTensor::new(),
             weights: DmTensor::new(),
-            gu: [gu(), gu(), gu(), gu()],
-            down: [down(), down(), down(), down()],
+            gu: DmTensor::new(),
+            gu_scales: DmTensor::new(),
+            down: DmTensor::new(),
+            down_scales: DmTensor::new(),
         }
     }
+}
+
+type HalfSums4 = DmTensor<f32, Chip, GCl, GSl, m![E4, Narrow % 2, 1 # 8]>;
+
+/// `half_sums` of the four experts in one pass: they share the row in the TRF.
+fn half_sums4(device: &mut Device, q: &QuadLoads, x: &Quantized, h: usize) -> HalfSums4 {
+    let scale: VrfTensor<f32, Chip, GCl, GSl, m![E4, Blk % 8, 1 # 8]> = device
+        .sub
+        .begin(q.gu_scales.view().tile::<m![Blk / 8], 1, m![E4, Blk % 8 # 16]>(h))
+        .fetch::<m![E4, Blk % 8], m![1 # 8]>()
+        .collect::<m![E4, Blk % 8], m![1 # 8]>()
+        .to_vrf();
+    device
+        .main
+        .begin(
+            q.gu.view()
+                .tile::<m![Blk / 8], 1, m![E4, Narrow % 2, Blk % 8 # 16, G128]>(h),
+        )
+        .fetch::<m![E4, Narrow % 2, Blk % 8, G128 / 32], m![G128 % 32]>()
+        .collect::<m![E4, Narrow % 2, Blk % 8, G128 / 32], m![G128 % 32]>()
+        .contract_outer::<m![E4, Narrow % 2, Blk % 8, G128 / 64], m![G128 % 64], _, _, _>(
+            &x.lanes[h],
+        )
+        .contract_packet::<m![1]>()
+        .contract_time::<m![E4, Narrow % 2, Blk % 8]>()
+        .contract_lane::<m![E4, Narrow % 2, Blk % 8], m![1 # 8]>(LaneMode::Interleaved)
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &x.scales[h])
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &scale)
+        .vector_intra_slice_reduce::<Blk, m![E4, Narrow % 2], m![1 # 4]>(
+            IntraSliceReduceOpF32::Add,
+        )
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit()
+}
+
+/// `gate_up_sums_into` of the four experts, a pass for all.
+fn gate_up_sums4(
+    device: &mut Device,
+    q: &QuadLoads,
+    x: &Quantized,
+    between: impl FnOnce(&mut Device),
+) -> Sums4 {
+    let first = half_sums4(device, q, x, 0);
+    between(device);
+    let second = half_sums4(device, q, x, 1);
+    let second: VrfTensor<f32, Chip, GCl, GSl, m![E4, Narrow % 2, 1 # 8]> = device
+        .sub
+        .begin(second.view())
+        .fetch::<m![E4, Narrow % 2], m![1 # 8]>()
+        .collect::<m![E4, Narrow % 2], m![1 # 8]>()
+        .to_vrf();
+    device
+        .main
+        .begin(first.view())
+        .fetch::<m![E4, Narrow % 2], m![1 # 8]>()
+        .collect::<m![E4, Narrow % 2], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_binary(FpBinaryOp::AddF, &second)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .transpose::<m![E4], m![Narrow % 2 # 8]>()
+        .commit_trim::<m![Narrow % 2]>()
+        .commit()
+}
+
+struct HQuant4 {
+    scales: DmTensor<f32, Chip, DCl, DSl, m![E4, NBlk, 1 # 8]>,
+    codes: DmTensor<f8e4m3, Chip, DCl, DSl, m![E4, NBlk, G128]>,
+}
+
+/// `quantize_h` of the four experts' rows, a pass for all.
+fn quantize_h4(device: &mut Device, g: &Groups4) -> HQuant4 {
+    let slot = || {
+        g.view()
+            .tile::<m![1 # 8], 1, m![E4, 1 # 8, G128 % 16]>(0)
+    };
+    let scales: DmTensor<f32, Chip, DCl, DSl, m![E4, NBlk, 1 # 8]> = device
+        .main
+        .begin(slot())
+        .fetch::<m![E4], m![G128 % 16]>()
+        .fetch_cast::<f32>()
+        .switch::<DSl, m![E4, NBlk, G128 / 16]>(SwitchConfig::Broadcast01 {
+            slice1: 32,
+            slice0: 1,
+            time0: 1,
+        })
+        .collect::<m![E4, NBlk, G128 / 8], m![G128 % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_logic(LogicBinaryOpF32::BitAnd, MAGNITUDE)
+        .vector_narrow_split::<m![E4, NBlk, G128 / 4], m![G128 % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), RECIPROCAL)
+        .vector_intra_slice_reduce::<G128, m![E4, NBlk], m![1 # 4]>(IntraSliceReduceOpF32::Max)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_clip(ClipBinaryOpF32::Max, FLOOR)
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+    let all: VrfTensor<f32, Chip, DCl, DSl, m![E4, NBlk, 1 # 8]> = device
+        .sub
+        .begin(scales.view())
+        .fetch::<m![E4, NBlk], m![1 # 8]>()
+        .collect::<m![E4, NBlk], m![1 # 8]>()
+        .to_vrf();
+    let codes: DmTensor<f8e4m3, Chip, DCl, DSl, m![E4, NBlk, G128]> = device
+        .main
+        .begin(slot())
+        .fetch::<m![E4], m![G128 % 16]>()
+        .fetch_cast::<f32>()
+        .switch::<DSl, m![E4, NBlk, G128 / 16]>(SwitchConfig::Broadcast01 {
+            slice1: 32,
+            slice0: 1,
+            time0: 1,
+        })
+        .collect::<m![E4, NBlk, G128 / 8], m![G128 % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![E4, NBlk, G128 / 4], m![G128 % 4]>()
+        .vector_fp_div(&all)
+        .vector_widen_concat::<m![E4, NBlk, G128 / 8], m![G128 % 8]>()
+        .vector_final()
+        .cast::<f8e4m3, m![G128 % 8 # 32]>()
+        .commit_trim::<m![G128 % 8]>()
+        .commit();
+    HQuant4 { scales, codes }
+}
+
+type DownSums4 = DmTensor<f32, Chip, DCl, DSl, m![E4, Hidden % 4, 1 # 8]>;
+
+/// `down_rows_into`'s half `h` of the four experts in one pass.
+fn down_half4(device: &mut Device, q: &QuadLoads, x: &HQuant4, h: usize) -> DownSums4 {
+    let act: VrfTensor<f32, Chip, DCl, DSl, m![E4, NBlk % 2, 1 # 8]> = device
+        .sub
+        .begin(
+            x.scales
+                .view()
+                .tile::<m![NBlk / 2], 1, m![E4, NBlk % 2 # 4, 1 # 8]>(h),
+        )
+        .fetch::<m![E4, NBlk % 2], m![1 # 8]>()
+        .collect::<m![E4, NBlk % 2], m![1 # 8]>()
+        .to_vrf();
+    let scale: VrfTensor<f32, Chip, DCl, DSl, m![E4, NBlk % 2, 1 # 8]> = device
+        .sub
+        .begin(
+            q.down_scales
+                .view()
+                .tile::<m![NBlk / 2], 1, m![E4, NBlk % 2 # 4]>(h),
+        )
+        .fetch::<m![E4, NBlk % 2], m![1 # 8]>()
+        .collect::<m![E4, NBlk % 2], m![1 # 8]>()
+        .to_vrf();
+    let lanes: TrfTensor<f8e4m3, Chip, DCl, DSl, m![1], m![E4, NBlk % 2, G128]> = device
+        .sub
+        .begin(
+            x.codes
+                .view()
+                .tile::<m![NBlk / 2], 1, m![E4, NBlk % 2 # 4, G128]>(h),
+        )
+        .fetch::<m![E4, NBlk % 2, G128 / 32], m![G128 % 32]>()
+        .collect::<m![E4, NBlk % 2, G128 / 32], m![G128 % 32]>()
+        .to_trf();
+    device
+        .main
+        .begin(
+            q.down
+                .view()
+                .tile::<m![NBlk / 2], 1, m![E4, Hidden % 4, NBlk % 2 # 4, G128]>(h),
+        )
+        .fetch::<m![E4, Hidden % 4, NBlk % 2, G128 / 32], m![G128 % 32]>()
+        .collect::<m![E4, Hidden % 4, NBlk % 2, G128 / 32], m![G128 % 32]>()
+        .contract_outer::<m![E4, Hidden % 4, NBlk % 2, G128 / 64], m![G128 % 64], _, _, _>(&lanes)
+        .contract_packet::<m![1]>()
+        .contract_time::<m![E4, Hidden % 4, NBlk % 2]>()
+        .contract_lane::<m![E4, Hidden % 4, NBlk % 2], m![1 # 8]>(LaneMode::Interleaved)
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &act)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &scale)
+        .vector_intra_slice_reduce::<NBlk, m![E4, Hidden % 4], m![1 # 4]>(
+            IntraSliceReduceOpF32::Add,
+        )
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit()
+}
+
+/// The two halves added and rounded, for the four experts.
+fn down_sum4(device: &mut Device, first: &DownSums4, second: &DownSums4) -> Quad4 {
+    let second: VrfTensor<f32, Chip, DCl, DSl, m![E4, Hidden % 4, 1 # 8]> = device
+        .sub
+        .begin(second.view())
+        .fetch::<m![E4, Hidden % 4], m![1 # 8]>()
+        .collect::<m![E4, Hidden % 4], m![1 # 8]>()
+        .to_vrf();
+    device
+        .main
+        .begin(first.view())
+        .fetch::<m![E4, Hidden % 4], m![1 # 8]>()
+        .collect::<m![E4, Hidden % 4], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_binary(FpBinaryOp::AddF, &second)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .cast::<bf16, m![1 # 16]>()
+        .transpose::<m![E4], m![Hidden % 4 # 16]>()
+        .commit_trim::<m![Hidden % 4]>()
+        .commit()
 }
 
 /// Row `u`'s picks `4 pair..4 pair + 4` packed.
@@ -1744,16 +1958,35 @@ fn load_quad(
     let at = base + 2 * PART_STRIDE;
     match part {
         0 => HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, base)
-            .to_dm_view(&mut device.tdma, q.gu[k].codes.view_mut()),
+            .to_dm_view(
+                &mut device.tdma,
+                q.gu.view_mut()
+                    .tile::<m![E4], 1, m![E4 = 1 #{!} 4, Narrow % 2, Blk, G128]>(k),
+            ),
         1 => HbmTensorView::<f32, Chip, m![Proj, Narrow / 4 # 16512, Blk]>::new(
             bank,
             base + SCALES_AT,
         )
-        .to_dm_view(&mut device.tdma, q.gu[k].scales.view_mut()),
+        .to_dm_view(
+            &mut device.tdma,
+            q.gu_scales
+                .view_mut()
+                .tile::<m![E4], 1, m![E4 = 1 #{!} 4, Blk]>(k),
+        ),
         2 => HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, at)
-            .to_dm_view(&mut device.tdma, q.down[k].codes.view_mut()),
+            .to_dm_view(
+                &mut device.tdma,
+                q.down
+                    .view_mut()
+                    .tile::<m![E4], 1, m![E4 = 1 #{!} 4, Hidden % 4, NBlk, G128]>(k),
+            ),
         _ => HbmTensorView::<f32, Chip, m![Hidden / 4, NBlk]>::new(bank, at + SCALES_AT)
-            .to_dm_view(&mut device.tdma, q.down[k].scales.view_mut()),
+            .to_dm_view(
+                &mut device.tdma,
+                q.down_scales
+                    .view_mut()
+                    .tile::<m![E4], 1, m![E4 = 1 #{!} 4, NBlk]>(k),
+            ),
     }
 }
 
@@ -1766,47 +1999,32 @@ fn quad(
     mut prefetch: impl FnMut(&mut Device, usize),
 ) -> Run {
     prefetch(device, 0);
-    let xq = quantize(device, &q.xd);
-    let mut sums: Sums4 = DmTensor::new();
     prefetch(device, 1);
-    gate_up_sums_into(device, &q.gu[0], &xq, &mut sums, 0);
+    let xq = quantize(device, &q.xd);
     prefetch(device, 2);
-    gate_up_sums_into(device, &q.gu[1], &xq, &mut sums, 1);
-    prefetch(device, 3);
-    gate_up_sums_into(device, &q.gu[2], &xq, &mut sums, 2);
-    prefetch(device, 4);
-    gate_up_sums_into(device, &q.gu[3], &xq, &mut sums, 3);
+    let first = gate_up_sums4(device, q, &xq, |device: &mut Device| prefetch(device, 3));
     drop(xq);
-    let gu = gather4(device, sums);
+    prefetch(device, 4);
+    let gu = gather4(device, first);
     prefetch(device, 5);
     let h = activate4(device, &gu);
-    let first = spread4(device, &h);
     prefetch(device, 6);
+    let first = spread4(device, &h);
     prefetch(device, 7);
-    let g = replicate4(device, &first);
-    let of = |k: usize| {
-        g.view()
-            .tile::<m![E4], 1, m![1 # 4, 1 # 8, G128 % 16]>(k)
-            .tile::<m![1 # 8], 1, m![1 # 4, 1 # 8, G128 % 16]>(0)
-    };
     prefetch(device, 8);
-    let q0 = quantize_hv(device, of(0));
+    let g = replicate4(device, &first);
     prefetch(device, 9);
-    let q1 = quantize_hv(device, of(1));
-    let q2 = quantize_hv(device, of(2));
+    let hq = quantize_h4(device, &g);
     prefetch(device, 10);
-    let q3 = quantize_hv(device, of(3));
-    let mut y: Quad4 = DmTensor::new();
     prefetch(device, 11);
-    down_rows_into(device, &q.down[0], &q0, &mut y, 0);
+    let first = down_half4(device, q, &hq, 0);
     prefetch(device, 12);
     prefetch(device, 13);
-    down_rows_into(device, &q.down[1], &q1, &mut y, 1);
+    let second = down_half4(device, q, &hq, 1);
     prefetch(device, 14);
     prefetch(device, 15);
-    down_rows_into(device, &q.down[2], &q2, &mut y, 2);
+    let y = down_sum4(device, &first, &second);
     prefetch(device, 16);
-    down_rows_into(device, &q.down[3], &q3, &mut y, 3);
     let r = runs4(device, &y);
     let terms = scaled4(device, &r, &q.weights, pair);
     let term = |k: usize| terms.view().tile::<m![E4], 1, m![1 # 4, Hidden % 128]>(k);
