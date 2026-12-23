@@ -1155,6 +1155,24 @@ impl Qwen4 {
             self.step_inner(device, pool, 0, slot, 0, false).await,
         )?;
         sparse_context("warm final clear", self.clear(device, pool, 0, slot).await)?;
+        if std::env::var_os("QWEN4_STEP_BATCH").is_some() {
+            // A kernel image's first launch in a process can miscompute: run the row kernels here.
+            for (at, slot) in slots.iter_mut().enumerate() {
+                self.clear(device, pool, at, slot).await?;
+            }
+            for _ in 0..2 {
+                let mut users: Vec<(usize, &mut Slot, i64)> = (slots.iter_mut().enumerate())
+                    .map(|(at, slot)| (at, slot, at as i64))
+                    .collect();
+                sparse_context(
+                    "warm batched decode",
+                    self.step_batch(device, pool, &mut users).await,
+                )?;
+            }
+            for (at, slot) in slots.iter_mut().enumerate() {
+                self.clear(device, pool, at, slot).await?;
+            }
+        }
         eprintln!(
             "qwen4: {} free HBM bytes after warming",
             device.memory().usage().available
