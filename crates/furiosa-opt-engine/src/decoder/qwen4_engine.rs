@@ -5643,7 +5643,10 @@ impl Decoder for Qwen4 {
                     let n = ((tokens.len() - i) / 128)
                         .min(batch)
                         .min(self.positions.saturating_sub(slot.position) / 128);
-                    if n >= 2 && (0..n * 128 - 1).all(|j| !kept.contains(&(row + j))) {
+                    // A chunk starts on a chunk boundary: its cache pages and block keys are written whole.
+                    // A request cut elsewhere takes single steps up to the next one.
+                    let boundary = slot.position % 128 == 0;
+                    if boundary && n >= 2 && (0..n * 128 - 1).all(|j| !kept.contains(&(row + j))) {
                         let place = kept.iter().position(|&k| k == row + n * 128 - 1);
                         let next = self
                             .prefill_batch(
@@ -5663,6 +5666,7 @@ impl Decoder for Qwen4 {
                     }
                     // QWEN4_PREFILL: 128 prompt tokens at once when no row but the last is kept.
                     if std::env::var_os("QWEN4_PREFILL").is_some()
+                        && boundary
                         && i + 128 <= tokens.len()
                         && slot.position + 128 <= self.positions
                         && (0..127).all(|j| !kept.contains(&(row + j)))

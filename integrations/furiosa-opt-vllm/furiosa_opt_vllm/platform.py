@@ -24,7 +24,7 @@ from furiosa_opt_vllm.admission import (
 )
 
 if TYPE_CHECKING:
-    from vllm.config import CacheConfig, ModelConfig, VllmConfig
+    from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
     from vllm.inputs import EngineInput
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
@@ -139,6 +139,8 @@ class FuriosaPlatform(Platform):
             adapters(vllm_config)
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "furiosa_opt_vllm.worker.FuriosaWorker"
+        if model_config and model_config.hf_text_config.model_type == "qwen4_moe_text":
+            chunked_prompts(vllm_config.scheduler_config)
 
     @classmethod
     @override
@@ -226,6 +228,21 @@ class FuriosaPlatform(Platform):
             )
         if processed_inputs["type"] == "embeds":
             raise Refused("prompt_embeds", "takes token IDs, not prompt embeddings")
+
+
+def chunked_prompts(scheduler: SchedulerConfig) -> None:
+    """End unfinished pieces of a prompt on the engine's chunk boundaries, when a step has room for a
+    chunk beside every decoding sequence; with less room such a piece could wait forever."""
+    from furiosa_opt_vllm import scheduling
+
+    if scheduler.max_num_batched_tokens < scheduling.CHUNK + scheduler.max_num_seqs:
+        return
+    if scheduler.scheduler_cls is None:
+        scheduler.scheduler_cls = (
+            scheduling.AsyncChunkedScheduler
+            if scheduler.async_scheduling
+            else scheduling.ChunkedScheduler
+        )
 
 
 def recurrent_state(model: ModelConfig, cache: CacheConfig) -> None:
