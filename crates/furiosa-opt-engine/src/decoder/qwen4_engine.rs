@@ -4644,6 +4644,18 @@ impl Decoder for Qwen4 {
                         continue;
                     }
                     let place = kept.iter().position(|&k| k == row);
+                    // QWEN4_STEP_BATCH=all (accuracy runs): single prompt tokens through the batched
+                    // step too, so a forced prompt judges its kernels.
+                    if std::env::var("QWEN4_STEP_BATCH").is_ok_and(|v| v == "all") {
+                        let next = self
+                            .step_batch(device, pool, &mut [(at, &mut *slot, tokens[i])])
+                            .await?;
+                        if let Some(place) = place {
+                            tokens_out[place] = next[0];
+                        }
+                        i += 1;
+                        continue;
+                    }
                     if let Some(next) = self
                         .step(device, pool, at, slot, tokens[i], place.is_some())
                         .await?
