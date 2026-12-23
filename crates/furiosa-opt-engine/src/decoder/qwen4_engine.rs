@@ -343,6 +343,45 @@ struct PleHost {
     device: super::qwen4_ple::PleWeights,
 }
 
+impl PleHost {
+    /// The PLE injection of a row from its projected key and value rows and the conv `history`,
+    /// without touching the slot: the injection and the normalized row the conv would store.
+    fn ple_injection(
+        &self,
+        history: &[Vec<f32>],
+        key: &[bf16],
+        value: &[bf16],
+        h: &[f32],
+    ) -> (Vec<f32>, Vec<f32>) {
+        let key = rms_offset(&from_bf16(key), &self.norm_key, HIDDEN);
+        let value = from_bf16(value);
+        let query = rms_offset(h, &self.norm_query, HIDDEN);
+        let mut gated = Vec::with_capacity(WIDE);
+        for stream in 0..STREAMS {
+            let range = stream * HIDDEN..(stream + 1) * HIDDEN;
+            let dot: f32 = key[range.clone()]
+                .iter()
+                .zip(&query[range])
+                .map(|(k, q)| r(k * q))
+                .sum();
+            let g = r(r(dot) / (HIDDEN as f32).sqrt());
+            let g = r(g.abs().max(1e-6).sqrt()) * g.signum() * if g == 0.0 { 0.0 } else { 1.0 };
+            let s = r(sigmoid(g));
+            gated.extend(value.iter().map(|v| r(s * v)));
+        }
+        let normed = rms_offset(&gated, &self.norm_conv, HIDDEN);
+        // Dilated causal conv: taps at t-9, t-6, t-3, t (tap 3 the current row), SiLU.
+        let mut out = Vec::with_capacity(WIDE);
+        for c in 0..WIDE {
+            let w = &self.conv[c * CONV_TAPS..(c + 1) * CONV_TAPS];
+            let x = [history[0][c], history[3][c], history[6][c], normed[c]];
+            let sum: f32 = w.iter().zip(x).map(|(w, x)| w * x).sum();
+            out.push(r(gated[c] + r(silu(r(sum)))));
+        }
+        (out, normed)
+    }
+}
+
 /// A sequence's state on the chip and host.
 struct Slot {
     key: Option<u32>,
@@ -1283,36 +1322,62 @@ impl Qwen4 {
 
     /// The PLE injection of a row from its projected key and value rows; advances the conv history.
     fn ple_tail(&self, slot: &mut Slot, key: &[bf16], value: &[bf16], h: &[f32]) -> Vec<f32> {
-        let ple = &self.ple;
-        let key = rms_offset(&from_bf16(key), &ple.norm_key, HIDDEN);
-        let value = from_bf16(value);
-        let query = rms_offset(h, &ple.norm_query, HIDDEN);
-        let mut gated = Vec::with_capacity(WIDE);
-        for stream in 0..STREAMS {
-            let range = stream * HIDDEN..(stream + 1) * HIDDEN;
-            let dot: f32 = key[range.clone()]
-                .iter()
-                .zip(&query[range])
-                .map(|(k, q)| r(k * q))
-                .sum();
-            let g = r(r(dot) / (HIDDEN as f32).sqrt());
-            let g = r(g.abs().max(1e-6).sqrt()) * g.signum() * if g == 0.0 { 0.0 } else { 1.0 };
-            let s = r(sigmoid(g));
-            gated.extend(value.iter().map(|v| r(s * v)));
-        }
-        let normed = rms_offset(&gated, &ple.norm_conv, HIDDEN);
-        // Dilated causal conv: taps at t-9, t-6, t-3, t (tap 3 the current row), SiLU.
-        let history = &slot.conv;
-        let mut out = Vec::with_capacity(WIDE);
-        for c in 0..WIDE {
-            let w = &ple.conv[c * CONV_TAPS..(c + 1) * CONV_TAPS];
-            let x = [history[0][c], history[3][c], history[6][c], normed[c]];
-            let sum: f32 = w.iter().zip(x).map(|(w, x)| w * x).sum();
-            out.push(r(gated[c] + r(silu(r(sum)))));
-        }
+        let (out, normed) = self.ple.ple_injection(&slot.conv, key, value, h);
         slot.conv.remove(0);
         slot.conv.push(normed);
         out
+    }
+
+    /// The n-gram injection of every user's token into their streams, in one batch: each user's
+    /// embedding (which advances the slot's context), one `project_many_rows` of the keys and
+    /// values, the injection and addition per user on its own thread, then each slot's conv history
+    /// advanced and the rows written into `all` at `u * WIDE..(u + 1) * WIDE`.
+    async fn ple_users(
+        &self,
+        device: &mut Device,
+        users: &mut [(usize, &mut Slot, i64)],
+        all: &mut [bf16],
+    ) -> io::Result<()> {
+        let at = format!("{P}.layers.{PLE_LAYER}.ple");
+        let (key_name, value_name) = (format!("{at}.key_proj"), format!("{at}.value_proj"));
+        let mut inputs = Vec::with_capacity(users.len());
+        for (_, slot, token) in users.iter_mut() {
+            inputs.push(to_bf16(&self.ngram_embedding(slot, *token)));
+        }
+        let rows = self
+            .projections
+            .project_many_rows(device, &[&key_name, &value_name], inputs)
+            .await?;
+        let ple = &self.ple;
+        let parts: Vec<(Vec<bf16>, Vec<f32>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = users
+                .iter()
+                .enumerate()
+                .map(|(u, (_, slot, _))| {
+                    let row = &all[u * WIDE..(u + 1) * WIDE];
+                    let (key, value) = (&rows[u][0], &rows[u][1]);
+                    let history = &slot.conv;
+                    scope.spawn(move || {
+                        let mut h = from_bf16(row);
+                        let (injection, normed) = ple.ple_injection(history, key, value, &h);
+                        for (v, p) in h.iter_mut().zip(injection) {
+                            *v = r(*v + p);
+                        }
+                        (to_bf16(&h), normed)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("ple thread"))
+                .collect()
+        });
+        for ((u, (_, slot, _)), (row, normed)) in users.iter_mut().enumerate().zip(parts) {
+            slot.conv.remove(0);
+            slot.conv.push(normed);
+            all[u * WIDE..(u + 1) * WIDE].copy_from_slice(&row);
+        }
+        Ok(())
     }
 
     /// [`Self::ple_tail`] over all `h` rows (`WIDE` each) on every host core, and each row's injection
@@ -4079,14 +4144,7 @@ impl Qwen4 {
                 let read =
                     qwen4_arena::finish(device, std::mem::take(&mut work), &[rows_b]).await?;
                 let mut all = read.into_iter().next().expect("the streams");
-                for (u, entry) in users.iter_mut().enumerate() {
-                    let mut h = from_bf16(&all[u * WIDE..(u + 1) * WIDE]);
-                    let injected = self.ple(device, &mut entry.1, entry.2, &h).await?;
-                    for (v, p) in h.iter_mut().zip(injected) {
-                        *v = r(*v + p);
-                    }
-                    all[u * WIDE..(u + 1) * WIDE].copy_from_slice(&to_bf16(&h));
-                }
+                self.ple_users(device, users, &mut all).await?;
                 (HostTensor::<bf16, m![PfLines, Hidden]>::from_vec(all)
                     .to_hbm::<m![1], m![PfLines, Hidden]>(&mut device.pdma))
                     .output(&mut rows)

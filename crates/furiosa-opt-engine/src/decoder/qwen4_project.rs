@@ -1494,6 +1494,19 @@ impl Projections {
         names: &[&str],
         input: Vec<bf16>,
     ) -> io::Result<Vec<Vec<bf16>>> {
+        let mut rows = self.project_many_rows(device, names, vec![input]).await?;
+        Ok(rows.remove(0))
+    }
+
+    /// Each row of `inputs` projected by each of `names`, the result `[input][name]`: every input
+    /// uploaded, every launch for every input and name submitted before any is awaited, and all
+    /// outputs read in one transfer.
+    pub async fn project_many_rows(
+        &self,
+        device: &mut Device,
+        names: &[&str],
+        inputs: Vec<Vec<bf16>>,
+    ) -> io::Result<Vec<Vec<Vec<bf16>>>> {
         use std::future::Future;
         use std::pin::Pin;
         type Pending = Pin<Box<dyn Future<Output = io::Result<HbmBuffer>> + Send>>;
@@ -1506,43 +1519,79 @@ impl Projections {
                     .map_err(io::Error::other)
             })
         }
-        if input.len() != Hidden::SIZE {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a hidden row"));
+        for input in &inputs {
+            if input.len() != Hidden::SIZE {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "a hidden row"));
+            }
         }
         let t = std::time::Instant::now();
-        let input = upload::<Hidden>(device, input).await?;
+        let mut uploaded: Vec<Row<Hidden>> = Vec::with_capacity(inputs.len());
+        {
+            // Every row in one transfer: a transfer costs ~0.2 ms however small.
+            const BYTES: usize = Hidden::SIZE * 2;
+            let bytes: Vec<u8> = (inputs.iter().flatten())
+                .flat_map(|v| v.to_bits().to_le_bytes())
+                .collect();
+            let mut buffer = HbmBuffer::alloc(device, bytes.len()).map_err(io::Error::other)?;
+            for row in 0..inputs.len() {
+                let row = buffer
+                    .alias(row * BYTES..(row + 1) * BYTES)
+                    .map_err(io::Error::other)?;
+                uploaded.push(super::qwen4_arena::tensor(&row)?);
+            }
+            let whole = buffer.slice_mut(0, ..).map_err(io::Error::other)?;
+            device
+                .pdma
+                .to_hbm(vec![(bytes.as_slice(), whole)])
+                .await
+                .map_err(io::Error::other)?;
+        }
         super::qwen4_profile::record("many.upload", t);
         let t = std::time::Instant::now();
-        let mut works: Vec<Pending> = Vec::with_capacity(names.len());
         let mut widths = Vec::with_capacity(names.len());
+        let mut leaves = Vec::with_capacity(names.len());
         for name in names {
             let leaf = (self.leaves.get(*name)).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, format!("no projection {name}"))
             })?;
-            let (inputs, outputs) = self.shape(name).expect("a held leaf has a shape");
-            if inputs != Hidden::SIZE {
+            let (input_width, outputs) = self.shape(name).expect("a held leaf has a shape");
+            if input_width != Hidden::SIZE {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("{name} takes no hidden row"),
                 ));
             }
             widths.push(outputs);
-            works.push(match leaf {
-                Leaf::WideHidden(w) => pending(launch(dense, (&mut *device, w, &input)).submit()),
-                Leaf::NarrowHidden(w) => pending(launch(dense, (&mut *device, w, &input)).submit()),
-                Leaf::HalfHidden(w) => pending(launch(dense, (&mut *device, w, &input)).submit()),
-                Leaf::ExpertsHidden(w) => {
-                    pending(launch(dense, (&mut *device, w, &input)).submit())
-                }
-                Leaf::VocabularyHidden(w) => {
-                    pending(launch(dense, (&mut *device, w, &input)).submit())
-                }
-                Leaf::HiddenHidden(w) => pending(launch(dense, (&mut *device, w, &input)).submit()),
-                Leaf::Fp8NarrowHidden(w) => {
-                    pending(launch(block_fp8, (&mut *device, &**w, &input)).submit())
-                }
-                _ => unreachable!("hidden-row inputs are matched above"),
-            });
+            leaves.push(leaf);
+        }
+        let mut works: Vec<Pending> = Vec::with_capacity(uploaded.len() * names.len());
+        for input in uploaded.iter() {
+            for leaf in leaves.iter().copied() {
+                works.push(match leaf {
+                    Leaf::WideHidden(w) => {
+                        pending(launch(dense, (&mut *device, w, input)).submit())
+                    }
+                    Leaf::NarrowHidden(w) => {
+                        pending(launch(dense, (&mut *device, w, input)).submit())
+                    }
+                    Leaf::HalfHidden(w) => {
+                        pending(launch(dense, (&mut *device, w, input)).submit())
+                    }
+                    Leaf::ExpertsHidden(w) => {
+                        pending(launch(dense, (&mut *device, w, input)).submit())
+                    }
+                    Leaf::VocabularyHidden(w) => {
+                        pending(launch(dense, (&mut *device, w, input)).submit())
+                    }
+                    Leaf::HiddenHidden(w) => {
+                        pending(launch(dense, (&mut *device, w, input)).submit())
+                    }
+                    Leaf::Fp8NarrowHidden(w) => {
+                        pending(launch(block_fp8, (&mut *device, &**w, input)).submit())
+                    }
+                    _ => unreachable!("hidden-row inputs are matched above"),
+                });
+            }
         }
         let mut buffers = Vec::with_capacity(works.len());
         for work in works {
@@ -1550,26 +1599,33 @@ impl Projections {
         }
         super::qwen4_profile::record("many.run", t);
         let t = std::time::Instant::now();
-        let mut host: Vec<Vec<u8>> = widths.iter().map(|w| vec![0u8; w * 2]).collect();
+        let mut host: Vec<Vec<Vec<u8>>> = uploaded
+            .iter()
+            .map(|_| widths.iter().map(|w| vec![0u8; w * 2]).collect())
+            .collect();
         {
-            let pairs = buffers
-                .iter()
-                .zip(host.iter_mut())
-                .map(|(buffer, bytes)| {
-                    buffer
+            let mut pairs = Vec::with_capacity(buffers.len());
+            for (i, rows) in host.iter_mut().enumerate() {
+                for (j, bytes) in rows.iter_mut().enumerate() {
+                    let slice = buffers[i * names.len() + j]
                         .slice(0, ..)
-                        .map(|slice| (slice, bytes.as_mut_slice()))
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(io::Error::other)?;
+                        .map_err(io::Error::other)?;
+                    pairs.push((slice, bytes.as_mut_slice()));
+                }
+            }
             device.pdma.to_host(pairs).await.map_err(io::Error::other)?;
         }
         super::qwen4_profile::record("many.download", t);
         Ok(host
-            .iter()
-            .map(|row| {
-                row.chunks(2)
-                    .map(|b| bf16::from_bits(u16::from_le_bytes([b[0], b[1]])))
+            .into_iter()
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|bytes| {
+                        bytes
+                            .chunks(2)
+                            .map(|b| bf16::from_bits(u16::from_le_bytes([b[0], b[1]])))
+                            .collect()
+                    })
                     .collect()
             })
             .collect())
