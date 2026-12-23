@@ -6528,10 +6528,26 @@ pub async fn moe_half_batch(
     for w in before {
         w.await?;
     }
-    for w in work {
-        w.await?;
+    // Each chunk's logits read and routed while the next chunks' routers run (QWEN4_ROUTE_STREAM=0: after the
+    // last one).
+    let stream = work.len() == chunks
+        && std::env::var("QWEN4_ROUTE_STREAM").map_or(true, |v| v != "0")
+        && [
+            "QWEN4_FRONT_CHECK",
+            "QWEN4_LOGITS_PER_CHUNK",
+            "QWEN4_ROUTE_CHECK",
+            "QWEN4_ROUTE_SORT",
+            "QWEN4_MOE_FRONT_FUSED",
+        ]
+        .iter()
+        .all(|v| std::env::var_os(v).is_none());
+    let mut routers = work;
+    if !stream {
+        for w in std::mem::take(&mut routers) {
+            w.await?;
+        }
     }
-    let t_wait = ms(t0);
+    let mut t_wait = ms(t0);
     // Each row quantized once, under the routing on the host.
     let wide = match (&scratch.records, parts.wide) {
         (Some(records), Some(tables)) => Some((records, tables)),
@@ -6548,6 +6564,40 @@ pub async fn moe_half_batch(
                 launch(qw::quantize_rows, (&mut *device, &x, &mut out)).submit(),
             ));
         }
+    }
+    let mut streamed: Vec<([usize; 8], [f32; 8])> = Vec::new();
+    if stream {
+        const SIZE: usize = Chunk::SIZE * Experts::SIZE * 2;
+        let (send, receive) = std::sync::mpsc::channel();
+        for (c, (router, logits)) in routers.into_iter().zip(std::mem::take(&mut logits_tensors)).enumerate() {
+            router.await?;
+            t_wait = ms(t0);
+            let buffer = logits.into_buffer();
+            let mut bytes = vec![0u8; SIZE];
+            let source = buffer.slice(0, ..SIZE).map_err(other)?;
+            device.pdma.to_host(vec![(source, bytes.as_mut_slice())]).await.map_err(other)?;
+            let send = send.clone();
+            super::qwen4_union_attn::host_pool().spawn(move || {
+                let mut row = [bf16::from_bits(0); 256];
+                let routes: Vec<_> = bytes
+                    .chunks_exact(512)
+                    .map(|b| {
+                        for (v, b) in row.iter_mut().zip(b.chunks_exact(2)) {
+                            *v = bf16::from_bits(u16::from_le_bytes([b[0], b[1]]));
+                        }
+                        route_row_top8(&row)
+                    })
+                    .collect();
+                let _ = send.send((c, routes));
+            });
+        }
+        drop(send);
+        let mut parts: Vec<_> = receive.iter().collect();
+        if parts.len() != chunks {
+            return Err(io::Error::other("a routing task failed"));
+        }
+        parts.sort_unstable_by_key(|(c, _)| *c);
+        streamed.extend(parts.into_iter().flat_map(|(_, routes)| routes));
     }
     // Rows an item, and a row's bytes in the experts' input.
     let (per, stride) = if wide.is_some() { (256, qw::RECORDS) } else { (64, ROW) };
@@ -6626,7 +6676,9 @@ pub async fn moe_half_batch(
             }
         }
     }
-    if std::env::var_os("QWEN4_LOGITS_PER_CHUNK").is_some() {
+    if stream {
+        // Routed already.
+    } else if std::env::var_os("QWEN4_LOGITS_PER_CHUNK").is_some() {
         for logits in logits_tensors {
             logits_all.extend(fetch(device, logits).await?);
         }
@@ -6666,6 +6718,9 @@ pub async fn moe_half_batch(
             .count();
         eprintln!("qwen4 route check: {differ} of {total_rows} rows differ");
     }
+    if stream {
+        routes = streamed;
+    } else {
     std::thread::scope(|s| {
         let mut handles = Vec::new();
         for t in 0..n_threads {
@@ -6691,6 +6746,7 @@ pub async fn moe_half_batch(
             routes.extend(h.join().unwrap());
         }
     });
+    }
     let t_topk = ms(t1);
     let mut by_expert: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); 256];
     for g in 0..chunks * 128 {
@@ -6711,14 +6767,15 @@ pub async fn moe_half_batch(
         return Err(io::Error::other("too many expert items for one batch"));
     }
     let mut table = vec![0i32; n * 2];
-    let mut src = vec![0i32; n * per];
-    let mut ws = vec![0f32; n * per * 8];
+    let mut src = vec![0u8; n * per * 4];
+    let mut ws = vec![0u8; n * per * 32];
     let mut picks = vec![0i32; chunks * 8 * 128];
     for (i, (e, list)) in items.iter().enumerate() {
         table[2 * i] = *e as i32;
         for (j, &(g, k, w)) in list.iter().enumerate() {
-            src[i * per + j] = (g * stride) as i32;
-            ws[(i * per + j) * 8] = w;
+            let at = i * per + j;
+            src[at * 4..at * 4 + 4].copy_from_slice(&((g * stride) as i32).to_le_bytes());
+            ws[at * 32..at * 32 + 4].copy_from_slice(&w.to_le_bytes());
             let (c, r) = (g / 128, g % 128);
             picks[c * 1024 + k * 128 + r] = ((i * per + j) * ROW) as i32;
         }
@@ -6730,8 +6787,7 @@ pub async fn moe_half_batch(
     let picks_early = std::env::var_os("QWEN4_MOE_PICKS_LATE").is_none();
     {
         let tb = bytes(table.iter().flat_map(|x| x.to_le_bytes()).collect());
-        let sb = bytes(src.iter().flat_map(|x| x.to_le_bytes()).collect());
-        let wb = bytes(ws.iter().flat_map(|x| x.to_le_bytes()).collect());
+        let (sb, wb) = (src, ws);
         let pb = bytes(picks.iter().flat_map(|x| x.to_le_bytes()).collect());
         let (mut tp, mut sp, mut wp, mut pp) = (
             table_b.alias(..n * 8).map_err(other)?,
