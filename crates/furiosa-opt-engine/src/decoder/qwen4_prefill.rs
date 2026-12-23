@@ -226,6 +226,17 @@ fn contract_landed_into<I: AxisName, O: AxisName, LE: M, E: M>(
     landed: &DmTensor<bf16, Chip, FCl, FS<I, O>, LE>,
     output: &mut HbmTensor<bf16, Chip, E>,
 ) {
+    contract_landed_kept(device, slab, landed, output, |_| {});
+}
+
+/// [`contract_landed_into`] with `prefetch` issued under the contraction.
+fn contract_landed_kept<I: AxisName, O: AxisName, LE: M, E: M>(
+    device: &mut Device,
+    slab: &FWeight<I, O>,
+    landed: &DmTensor<bf16, Chip, FCl, FS<I, O>, LE>,
+    output: &mut HbmTensor<bf16, Chip, E>,
+    prefetch: impl FnOnce(&mut Device),
+) {
     const { assert!(front_tile(I::SIZE, O::SIZE).2 == 1) };
     let register: FRegister<I, O> = device
         .sub
@@ -267,6 +278,7 @@ fn contract_landed_into<I: AxisName, O: AxisName, LE: M, E: M>(
         .transpose::<m![O % ({ FR<I, O> }) / 4, Chunk % 8], m![O % 4 # 16]>()
         .commit_trim::<m![O % 4]>()
         .commit_view(kept.view_mut());
+    prefetch(device);
     kept.view().to_hbm_view(&mut device.tdma, output.view_mut());
 }
 
@@ -330,6 +342,34 @@ fn dequant_half<I: AxisName, O: AxisName>(
             I % ({ FK<I, O> }) / 128,
             I % 128
         ]>(half));
+}
+
+/// Lands a chunk's rows (row-major) for a projection.
+fn land_rows<I: AxisName, O: AxisName>(device: &mut Device, input: &Rows<I>) -> FInRows<I, O> {
+    let mut landed: FInRows<I, O> = DmTensor::new();
+    // SAFETY: the front has exactly one 128-row block.
+    let blocked: HbmTensorView<'_, bf16, Chip, m![1, Chunk, I]> = unsafe { input.view().reshape() };
+    blocked
+        .tile::<m![1], 1, m![1 = 1 # 1, Chunk, I]>(0)
+        .to_dm_view(&mut device.tdma, landed.view_mut());
+    landed
+}
+
+/// A block-FP8 weight as the BF16 slab the contraction streams.
+fn dense8_slab<I: AxisName, O: AxisName>(
+    device: &mut Device,
+    codes: &Dense8<I, O>,
+    scales: &Dense8Scales<I, O>,
+) -> FWeight<I, O> {
+    let codes8: FWeight8<I, O> = codes.to_dm(&mut device.tdma);
+    // SAFETY: the same elements in the same order, the axes split into halves and 128-input blocks.
+    let codes8: DmTensor<f8e4m3, Chip, FCl, FS<I, O>, FBlocked<I, O>> = unsafe { codes8.reshape() };
+    let scales: FScales<I, O> = scales.to_dm(&mut device.tdma);
+    let mut slab: DmTensor<bf16, Chip, FCl, FS<I, O>, FBlocked<I, O>> = DmTensor::new();
+    dequant_half(device, &codes8, &scales, &mut slab, 0);
+    dequant_half(device, &codes8, &scales, &mut slab, 1);
+    // SAFETY: as above, back to the contraction's layout.
+    unsafe { slab.reshape() }
 }
 
 /// [`project_landed_into`] for a block-FP8 weight (`qwen4_dense8`): the codes and block scales are
@@ -1558,6 +1598,110 @@ pub fn gdn_front_rows_t8(
     project_panel_into(device, wz, &mixed_panel, z);
     project_panel_into(device, wab, &mixed_panel, ab);
 }
+
+type LowPanel = Panel<Rank, FrontKeptOutputs<Wide, Rank>>;
+
+/// A chunk's normed streams and low-rank projection; its inject gates into `gates`.
+fn front_low(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    (down, inject): (&FWeight<Wide, Rank>, &FWeight<Wide, Gates>),
+    input: &StreamRows,
+    gates: &mut Rows<Gates>,
+) -> (Rows<Wide>, LowPanel) {
+    let normed = hc_norm_rows(device, offsets, input);
+    let landed: FInRows<Wide, Rank> = land_rows(device, &normed);
+    let mut low: LowPanel = HbmTensor::new();
+    contract_landed_into(device, down, &landed, &mut low);
+    // SAFETY: equal output widths give the second projection the same physical input layout.
+    let landed: FInRows<Wide, Gates> = unsafe { landed.reshape() };
+    let mut injected: Panel<Gates, FrontKeptOutputs<Wide, Gates>> = HbmTensor::new();
+    contract_landed_into(device, inject, &landed, &mut injected);
+    let g = Sigmoid.forward(device, &injected);
+    store_panel_rows(device, &g, gates.view_mut());
+    (normed, low)
+}
+
+/// A chunk's mixed rows, landed for the projections of the mixer's half.
+fn front_mixed(
+    device: &mut Device,
+    up: &FWeight<Rank, Wide>,
+    normed: &Rows<Wide>,
+    low: &LowPanel,
+) -> FIn<Hidden, Wide, Rank> {
+    let low = Silu.forward(device, low);
+    let landed = land_panel::<Rank, Wide, _>(device, &low);
+    let mut weights: Rows<Wide> = HbmTensor::new();
+    contract_landed_into(device, up, &landed, &mut weights);
+    let rows = mix_tail_rows(device, &weights, normed);
+    let mixed: Panel<Hidden, Rank> = rows_panel(device, &rows);
+    land_panel(device, &mixed)
+}
+
+/// [`gdn_front_rows_t8`] over four chunks (innergate, 2026-12-23): each weight loads once for the 512 rows, each
+/// chunk's mixed rows land once for the three projections, and a big weight loads under the computing before it
+/// (the controller holds one waiting transfer). Same arithmetic a chunk.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_front_rows_t8x4(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wqkv_c, wqkv_s, wz, wab): (
+        &Dense8<Hidden, Wide>,
+        &Dense8Scales<Hidden, Wide>,
+        &Dense<Hidden, Half>,
+        &Dense<Hidden, Experts>,
+    ),
+    inputs: (&StreamRows, &StreamRows, &StreamRows, &StreamRows),
+    gates: (&mut Rows<Gates>, &mut Rows<Gates>, &mut Rows<Gates>, &mut Rows<Gates>),
+    qkv: (&mut Rows<Wide>, &mut Rows<Wide>, &mut Rows<Wide>, &mut Rows<Wide>),
+    z: (&mut Rows<Half>, &mut Rows<Half>, &mut Rows<Half>, &mut Rows<Half>),
+    ab: (&mut AbPanel, &mut AbPanel, &mut AbPanel, &mut AbPanel),
+) {
+    let (down, up, inject) = mixer;
+    let down: FWeight<Wide, Rank> = down.to_dm(&mut device.tdma);
+    let inject: FWeight<Wide, Gates> = inject.to_dm(&mut device.tdma);
+    let (n0, low0) = front_low(device, offsets, (&down, &inject), inputs.0, gates.0);
+    let (n1, low1) = front_low(device, offsets, (&down, &inject), inputs.1, gates.1);
+    let (n2, low2) = front_low(device, offsets, (&down, &inject), inputs.2, gates.2);
+    let (n3, low3) = front_low(device, offsets, (&down, &inject), inputs.3, gates.3);
+    let up: FWeight<Rank, Wide> = up.to_dm(&mut device.tdma);
+    let l0 = front_mixed(device, &up, &n0, &low0);
+    let l1 = front_mixed(device, &up, &n1, &low1);
+    let l2 = front_mixed(device, &up, &n2, &low2);
+    let l3 = front_mixed(device, &up, &n3, &low3);
+    let slab = dense8_slab(device, wqkv_c, wqkv_s);
+    let mut wz_dm: FWeight<Hidden, Half> = DmTensor::new();
+    contract_landed_kept(device, &slab, &l0, qkv.0, |device| {
+        wz.view().to_dm_view(&mut device.tdma, wz_dm.view_mut());
+    });
+    contract_landed_into(device, &slab, &l1, qkv.1);
+    contract_landed_into(device, &slab, &l2, qkv.2);
+    contract_landed_into(device, &slab, &l3, qkv.3);
+    // SAFETY: the three projections tile their inputs alike, so the landed rows have one physical layout.
+    let l0: FIn<Hidden, Half, Rank> = unsafe { l0.reshape() };
+    let l1: FIn<Hidden, Half, Rank> = unsafe { l1.reshape() };
+    let l2: FIn<Hidden, Half, Rank> = unsafe { l2.reshape() };
+    let l3: FIn<Hidden, Half, Rank> = unsafe { l3.reshape() };
+    let wab: FWeight<Hidden, Experts> = wab.to_dm(&mut device.tdma);
+    contract_landed_into(device, &wz_dm, &l0, z.0);
+    contract_landed_into(device, &wz_dm, &l1, z.1);
+    contract_landed_into(device, &wz_dm, &l2, z.2);
+    contract_landed_into(device, &wz_dm, &l3, z.3);
+    // SAFETY: as above.
+    let l0: FIn<Hidden, Experts, Rank> = unsafe { l0.reshape() };
+    let l1: FIn<Hidden, Experts, Rank> = unsafe { l1.reshape() };
+    let l2: FIn<Hidden, Experts, Rank> = unsafe { l2.reshape() };
+    let l3: FIn<Hidden, Experts, Rank> = unsafe { l3.reshape() };
+    contract_landed_into(device, &wab, &l0, ab.0);
+    contract_landed_into(device, &wab, &l1, ab.1);
+    contract_landed_into(device, &wab, &l2, ab.2);
+    contract_landed_into(device, &wab, &l3, ab.3);
+}
+
+/// A chunk's GDN gate inputs as the front stores them.
+pub type AbPanel = Panel<Experts, FrontKeptOutputs<Hidden, Experts>>;
 
 /// Check kernel for block-FP8 dense row projection: dequantize `codes` with `scales`, then
 /// contract with the landed panel exactly like `project_panel_into` does for BF16 weights.
