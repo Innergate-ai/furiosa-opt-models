@@ -494,6 +494,8 @@ pub struct Qwen4 {
     scratch: Scratch,
     /// The residual streams of a batched decode step, made on first use (`step_batch`).
     batch_streams: tokio::sync::Mutex<Option<HbmBuffer>>,
+    /// The users' row buffers of a batched step's attention layers.
+    batch_attn: tokio::sync::Mutex<Option<super::qwen4_prefill::UserRows>>,
     /// The batched decode step's MoE scratch and routing tables, made on first use.
     batch_moe: tokio::sync::Mutex<
         Option<(
@@ -1263,6 +1265,7 @@ impl Qwen4 {
             }),
             scratch,
             batch_streams: tokio::sync::Mutex::new(None),
+            batch_attn: Default::default(),
             batch_moe: tokio::sync::Mutex::new(None),
             batch_head: tokio::sync::Mutex::new(None),
             second: None,
@@ -1825,10 +1828,23 @@ impl Qwen4 {
         work: &mut Vec<qwen4_arena::Pending>,
     ) -> io::Result<()> {
         let s = &self.scratch;
+        self.submit_attention_row(device, pool, layer, place, (&s.staged, &s.attended), work)
+    }
+
+    /// [`Self::submit_attention`] from the scaled query `staged` into `attended`.
+    fn submit_attention_row(
+        &self,
+        device: &mut Device,
+        pool: &KvPool,
+        layer: usize,
+        place: &Place,
+        (staged, attended): (&HbmBuffer, &HbmBuffer),
+        work: &mut Vec<qwen4_arena::Pending>,
+    ) -> io::Result<()> {
         let table: qwen4_kvattn_decode::Table = qwen4_arena::tensor(&place.decode_table)?;
-        let query: qwen4_attn::Query = qwen4_arena::tensor(&s.staged)?;
+        let query: qwen4_attn::Query = qwen4_arena::tensor(staged)?;
         let bias: qwen4_kvattn_decode::Bias = qwen4_arena::tensor(&place.decode_bias)?;
-        let mut out: qwen4_attn::AttendedRows = qwen4_arena::tensor(&s.attended)?;
+        let mut out: qwen4_attn::AttendedRows = qwen4_arena::tensor(attended)?;
         work.push(qwen4_arena::pending(
             launch(
                 qwen4_kvattn_decode::attend_rows_g8,
@@ -2113,10 +2129,62 @@ impl Qwen4 {
             .output(&mut projected)
             .submit(),
         ));
+        self.index_prep(device, pool, slot, layer, place, &s.index_projected, work)?;
+        if layer == 3
+            && std::env::var_os("QWEN4_INDEX_CHECK").as_deref() == Some(std::ffi::OsStr::new("1"))
+        {
+            let position = slot.position;
+            let decode = slot.index_decode;
+            slot.index_decode += 1;
+            qwen4_arena::finish(device, std::mem::take(work), &[]).await?;
+            let input = qwen4_indexer::read_bf16(device, &hc.x).await?;
+            let projected = s.index_projected.alias(..1280).map_err(other)?;
+            let projected = qwen4_indexer::read_bf16(device, &projected).await?;
+            let (q_norm, k_norm) = self.attentions[&layer].index.download(device).await?;
+            let expected =
+                slot.index[0]
+                    .check
+                    .row(position, &projected, &q_norm, &k_norm, &self.rotary)?;
+            if decode % 64 == 0 {
+                let context = format!("decode {decode} (position {position})");
+                // SAFETY: the alias keeps the padded weight's mapping and lives through the transfer.
+                let weight: qwen4_project::Dense<Hidden, IndexPadded> =
+                    unsafe { self.attentions[&layer].index_weight.view().alias() };
+                let mut weight = weight
+                    .to_host::<m![IndexPadded, Hidden]>(&mut device.pdma)
+                    .await
+                    .map_err(other)?
+                    .into_vec();
+                weight.truncate(640 * HIDDEN);
+                qwen4_indexer::check_projection(&context, &input, &weight, &projected, 640);
+                let query = slot.index[0].query.alias(..4 * 128 * 4).map_err(other)?;
+                let query = qwen4_indexer::read_f32(device, &query).await?;
+                qwen4_indexer::check_queries(&context, &query, &expected);
+                let keys = pool
+                    .read_block_keys(device, 0, slot_index, (position + 1) / 4)
+                    .await?;
+                qwen4_indexer::check_keys(&context, &keys, slot.index[0].check.keys());
+            }
+        }
+        Ok(())
+    }
+    /// The indexer's prep of the row whose index projection is `projected`: its queries, ring entry and block key.
+    #[allow(clippy::too_many_arguments)]
+    fn index_prep(
+        &self,
+        device: &mut Device,
+        pool: &KvPool,
+        slot: &mut Slot,
+        layer: usize,
+        place: &Place,
+        projected: &HbmBuffer,
+        work: &mut Vec<qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        use qwen4_arena::{pending, tensor};
         let at =
             |buffer: &HbmBuffer, range: std::ops::Range<usize>| buffer.alias(range).map_err(other);
-        let q: qwen4_indexer::QueryRow = tensor(&at(&s.index_projected, 0..1024)?)?;
-        let raw_k: qwen4_indexer::RawKeyRow = tensor(&at(&s.index_projected, 1024..1280)?)?;
+        let q: qwen4_indexer::QueryRow = tensor(&at(projected, 0..1024)?)?;
+        let raw_k: qwen4_indexer::RawKeyRow = tensor(&at(projected, 1024..1280)?)?;
         let q_cos: qwen4_indexer::Angles<qwen4_indexer::Ih> =
             tensor(&at(&place.index_angles, 0..512)?)?;
         let q_sin: qwen4_indexer::Angles<qwen4_indexer::Ih> =
@@ -2158,42 +2226,6 @@ impl Qwen4 {
             )
         };
         work.push(prep);
-        if layer == 3
-            && std::env::var_os("QWEN4_INDEX_CHECK").as_deref() == Some(std::ffi::OsStr::new("1"))
-        {
-            let position = slot.position;
-            let decode = slot.index_decode;
-            slot.index_decode += 1;
-            qwen4_arena::finish(device, std::mem::take(work), &[]).await?;
-            let input = qwen4_indexer::read_bf16(device, &hc.x).await?;
-            let projected = s.index_projected.alias(..1280).map_err(other)?;
-            let projected = qwen4_indexer::read_bf16(device, &projected).await?;
-            let (q_norm, k_norm) = self.attentions[&layer].index.download(device).await?;
-            let expected =
-                slot.index[0]
-                    .check
-                    .row(position, &projected, &q_norm, &k_norm, &self.rotary)?;
-            if decode % 64 == 0 {
-                let context = format!("decode {decode} (position {position})");
-                // SAFETY: the alias keeps the padded weight's mapping and lives through the transfer.
-                let weight: qwen4_project::Dense<Hidden, IndexPadded> =
-                    unsafe { self.attentions[&layer].index_weight.view().alias() };
-                let mut weight = weight
-                    .to_host::<m![IndexPadded, Hidden]>(&mut device.pdma)
-                    .await
-                    .map_err(other)?
-                    .into_vec();
-                weight.truncate(640 * HIDDEN);
-                qwen4_indexer::check_projection(&context, &input, &weight, &projected, 640);
-                let query = slot.index[0].query.alias(..4 * 128 * 4).map_err(other)?;
-                let query = qwen4_indexer::read_f32(device, &query).await?;
-                qwen4_indexer::check_queries(&context, &query, &expected);
-                let keys = pool
-                    .read_block_keys(device, 0, slot_index, (position + 1) / 4)
-                    .await?;
-                qwen4_indexer::check_keys(&context, &keys, slot.index[0].check.keys());
-            }
-        }
         Ok(())
     }
 
@@ -4911,6 +4943,19 @@ largest difference {largest:e}, relative rms {rms:e}"
                 "a layer range is non-empty and within the model's layers",
             ));
         }
+        // Attention's front, prologue and back once for all users from this many (QWEN4_ATTN_ROWS_MIN).
+        let attn_min = std::env::var("QWEN4_ATTN_ROWS_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
+        let mut batch_attn = self.batch_attn.lock().await;
+        if batch_attn.is_none() {
+            let workspace = self.prefill.lock().await;
+            *batch_attn = Some(super::qwen4_prefill::UserRows::new(device, &workspace.attn)?);
+        }
+        let attn_rows = batch_attn
+            .as_ref()
+            .filter(|_| users.len() >= attn_min && !self.dense8.is_empty());
         let gdn_min = std::env::var("QWEN4_GDN_ROWS_MIN")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -4965,6 +5010,16 @@ largest difference {largest:e}, relative rms {rms:e}"
                     &self.scratch.places[u],
                 )?);
             }
+            if let Some(b) = attn_rows {
+                let tables = super::qwen4_prefill::row_angles(
+                    users.iter().map(|(_, slot, _)| slot.position),
+                    &self.rotary,
+                );
+                for (bytes, buffer) in tables.into_iter().zip(&b.angles) {
+                    let place = buffer.alias(..bytes.len()).map_err(other)?;
+                    parts.push((bytes, place));
+                }
+            }
             profile::record("step.parts", t0);
             let mut pairs = Vec::with_capacity(parts.len());
             for (bytes, buffer) in parts.iter_mut() {
@@ -4997,7 +5052,46 @@ largest difference {largest:e}, relative rms {rms:e}"
             }
             let at = format!("{P}.layers.{layer}");
             let mixer = format!("{at}.attn_hyper_connection");
-            if is_attention(layer) {
+            if let (true, Some(b)) = (is_attention(layer), attn_rows) {
+                use super::qwen4_prefill::{self as pf, UserRows};
+                let (_, offset, down, up, inject) = self.hyper.parts(&mixer)?;
+                let inject = inject.ok_or_else(|| io::Error::other("no inject"))?;
+                let offsets = self.prefill_offsets(device, &mixer, offset).await?;
+                let a = format!("{at}.self_attn");
+                let host = &self.attentions[&layer];
+                let p = &self.projections;
+                let parts = pf::AttnParts {
+                    offset,
+                    mixer: (down, up, inject),
+                    inputs: (
+                        self.wide_weight(layer, &format!("{a}.q_proj"))?,
+                        p.narrow(&format!("{a}.k_proj"))?,
+                        p.narrow(&format!("{a}.v_proj"))?,
+                    ),
+                    index: &host.index_weight,
+                    index_norms: &host.index,
+                    q_norm: &host.q_rows,
+                    k_norm: &host.k_rows,
+                    rotary: &self.rotary,
+                    out: p.from_half(&format!("{a}.o_proj"))?,
+                };
+                pf::attn_users_front(device, &parts, &offsets, &rows, b, &mut work)?;
+                for (u, (at, slot, _)) in users.iter_mut().enumerate() {
+                    let place = &self.scratch.places[u];
+                    let projected = UserRows::row(&b.index, u, 2048)?;
+                    self.index_prep(device, pool, slot, layer, place, &projected, &mut work)?;
+                    let key: qwen4_attn::Row = qwen4_arena::tensor(&UserRows::row(&b.keys, u, 1024)?)?;
+                    let value: qwen4_attn::Row = qwen4_arena::tensor(&UserRows::row(&b.values, u, 1024)?)?;
+                    let offset = place.index_control.alias(8..12).map_err(other)?;
+                    work.push(pool.submit_commit_row_at(device, layer / 4, &offset, &key, &value)?);
+                    self.sparse_position(device, pool, *at, slot, layer, place, &mut work)
+                        .await?;
+                    let staged = UserRows::row(&b.queries, u, 16384)?;
+                    let attended = UserRows::row(&b.attended, u, 8192)?;
+                    self.submit_attention_row(device, pool, layer / 4, place, (&staged, &attended), &mut work)?;
+                }
+                pf::attn_users_back(device, &parts, &mut rows, b, &mut work)?;
+            } else if is_attention(layer) {
                 // One user's mixer half at a time, on its row's streams and its place.
                 for (u, entry) in users.iter_mut().enumerate() {
                     let hc = self.scratch.hc.with_streams(row_of(u)?)?;

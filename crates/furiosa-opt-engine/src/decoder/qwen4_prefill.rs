@@ -1909,6 +1909,143 @@ pub fn gdn_back_rows_t(
     inject_rows(device, h, &rows, gates);
 }
 
+/// The row buffers of a batched decode step's attention layers (row `u` is user `u`'s): a prefill chunk's, whose
+/// calls never overlap a step's, and the users' rotary tables.
+pub struct UserRows {
+    pub q: HbmBuffer,
+    k: HbmBuffer,
+    v: HbmBuffer,
+    pub keys: HbmBuffer,
+    pub values: HbmBuffer,
+    pub attended: HbmBuffer,
+    core: HbmBuffer,
+    pub index: HbmBuffer,
+    pub queries: HbmBuffer,
+    gates: HbmBuffer,
+    /// Query cos and sin, key cos and sin, as [`row_angles`] lays them out.
+    pub angles: [HbmBuffer; 4],
+}
+
+impl UserRows {
+    pub fn new(device: &mut Device, consts: &AttnConsts) -> io::Result<Self> {
+        let s = &consts.scratch[0];
+        let whole = |b: &HbmBuffer| b.alias(..).map_err(other);
+        Ok(Self {
+            q: whole(&s.q)?,
+            k: whole(&s.k)?,
+            v: whole(&s.v)?,
+            keys: whole(&s.keys)?,
+            values: whole(&s.values)?,
+            attended: whole(&s.attended)?,
+            core: whole(&s.core)?,
+            index: whole(&s.index)?,
+            queries: whole(&s.queries)?,
+            gates: whole(&s.gates)?,
+            angles: [
+                buffer(device, 128 * 2048)?,
+                buffer(device, 128 * 2048)?,
+                buffer(device, 128 * 256)?,
+                buffer(device, 128 * 256)?,
+            ],
+        })
+    }
+
+    /// Row `row` of `buffer`, `bytes` a row.
+    pub fn row(buffer: &HbmBuffer, row: usize, bytes: usize) -> io::Result<HbmBuffer> {
+        buffer.alias(row * bytes..(row + 1) * bytes).map_err(other)
+    }
+}
+
+/// An attention layer's front and prologue for every user of a decode step, a launch each: the projections, the
+/// index projection, the scaled queries and the staged key and value rows.
+pub fn attn_users_front(
+    device: &mut Device,
+    parts: &AttnParts<'_>,
+    offsets: &Rows<Wide>,
+    input: &StreamRows,
+    b: &UserRows,
+    work: &mut Vec<super::qwen4_arena::Pending>,
+) -> io::Result<()> {
+    let (WideWeight::Fp8(codes, scales), wk, wv) = parts.inputs else {
+        return Err(io::Error::other("the users' front takes the FP8 q projection"));
+    };
+    {
+        let mut gates: Rows<Gates> = tensor(&b.gates)?;
+        let (mut q, mut k, mut v): (Rows<Wide>, Rows<Narrow>, Rows<Narrow>) =
+            (tensor(&b.q)?, tensor(&b.k)?, tensor(&b.v)?);
+        let mut index: Rows<IndexPadded> = tensor(&b.index)?;
+        work.push(super::qwen4_arena::pending(
+            launch(
+                attn_front_rows8,
+                (
+                    &mut *device,
+                    offsets,
+                    parts.mixer,
+                    (codes, scales, wk, wv),
+                    parts.index,
+                    input,
+                    &mut gates,
+                    (&mut q, &mut k, &mut v),
+                    &mut index,
+                ),
+            )
+            .submit(),
+        ));
+    }
+    use super::qwen4_rope::{AngleRows, Kh, Qh};
+    let q: super::qwen4_rope::QChunk = tensor(&b.q)?;
+    let k: super::qwen4_rope::KChunk = tensor(&b.k)?;
+    let v: super::qwen4_attn::CacheChunk = tensor(&b.v)?;
+    let [q_cos, q_sin, k_cos, k_sin] = &b.angles;
+    let (q_cos, q_sin): (AngleRows<Qh>, AngleRows<Qh>) = (tensor(q_cos)?, tensor(q_sin)?);
+    let (k_cos, k_sin): (AngleRows<Kh>, AngleRows<Kh>) = (tensor(k_cos)?, tensor(k_sin)?);
+    let mut query: super::qwen4_rope::QueryChunk = tensor(&b.queries)?;
+    let mut key: super::qwen4_rope::KChunk = tensor(&b.keys)?;
+    let mut value: super::qwen4_attn::CacheChunk = tensor(&b.values)?;
+    work.push(super::qwen4_arena::pending(
+        launch(
+            super::qwen4_rope::prologue_rows2,
+            (
+                &mut *device,
+                &q,
+                &k,
+                &v,
+                parts.q_norm,
+                parts.k_norm,
+                (&q_cos, &q_sin),
+                (&k_cos, &k_sin),
+                &mut query,
+                &mut key,
+                &mut value,
+            ),
+        )
+        .submit(),
+    ));
+    Ok(())
+}
+
+/// The users' attended rows through the output gate, the output projection and the inject, a launch each.
+pub fn attn_users_back(
+    device: &mut Device,
+    parts: &AttnParts<'_>,
+    input: &mut StreamRows,
+    b: &UserRows,
+    work: &mut Vec<super::qwen4_arena::Pending>,
+) -> io::Result<()> {
+    let att: super::qwen4_tail::ChunkHeadRows = tensor(&b.attended)?;
+    let q: super::qwen4_tail::ChunkQRows = tensor(&b.q)?;
+    let mut core: super::qwen4_tail::ChunkHeadRows = tensor(&b.core)?;
+    work.push(super::qwen4_arena::pending(
+        launch(super::qwen4_tail::gate_out_rows2, (&mut *device, &att, &q, &mut core)).submit(),
+    ));
+    let core: Rows<Half> = tensor(&b.core)?;
+    let gates: Rows<Gates> = tensor(&b.gates)?;
+    work.push(super::qwen4_arena::pending(
+        launch(out_inject_rows, (&mut *device, &core, parts.out, &gates, &mut *input)).submit(),
+    ));
+    Ok(())
+}
+
 /// A GDN chunk's front, recurrence and back buffers, reused by every layer.
 pub struct GdnScratch {
     ext: HbmBuffer,
@@ -2981,11 +3118,16 @@ pub struct AttnConsts {
 /// The rotary tables of the 128 rows from `start`, as `attn_half` lays them out: per row, every
 /// head's 32 cos (or sin) values, FP32 rounded through BF16.
 fn chunk_angles(start: usize, rotary: &[f32]) -> [Vec<u8>; 4] {
+    row_angles(start..start + 128, rotary)
+}
+
+/// The rotary tables (query cos and sin, key cos and sin) of rows at `positions`.
+pub fn row_angles(positions: impl Iterator<Item = usize>, rotary: &[f32]) -> [Vec<u8>; 4] {
     const ROW: usize = 32 * 4;
     let [mut q_cos, mut q_sin] = [(); 2].map(|_| Vec::with_capacity(128 * 16 * ROW));
     let [mut k_cos, mut k_sin] = [(); 2].map(|_| Vec::with_capacity(128 * 2 * ROW));
-    for r in 0..128 {
-        let position = (start + r) as f32;
+    for position in positions {
+        let position = position as f32;
         let (mut cos, mut sin) = ([0u8; ROW], [0u8; ROW]);
         for (i, (c, s)) in cos.chunks_exact_mut(4).zip(sin.chunks_exact_mut(4)).enumerate() {
             let angle = position * rotary[i];
