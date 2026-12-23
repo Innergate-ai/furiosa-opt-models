@@ -1246,12 +1246,12 @@ impl ScoreScratch {
         if eager {
             encode_decode_operands(host, table, start, tiles);
         } else {
-            std::thread::scope(|scope| {
-                for (worker, picked) in host.picked.chunks_mut(16).enumerate() {
-                    scope.spawn(move || {
+            super::qwen4_union_attn::host_pool().scope(|scope| {
+                for (worker, picked) in host.picked.chunks_mut(4).enumerate() {
+                    scope.spawn(move |_| {
                         let mut row_scores = vec![0.0; tiles * TILE_BLOCKS];
                         for local in 0..picked.len() {
-                            let row = worker * 16 + local;
+                            let row = worker * 4 + local;
                             let row_complete =
                                 (start + row + 1) / super::qwen4_kvpool::QSA_BLOCK;
                             if row_complete > super::qwen4_kvpool::PICKED {

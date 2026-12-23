@@ -506,6 +506,7 @@ dependencies = [
  "furiosa-opt-models",
  "furiosa-opt-std",
  "futures-executor",
+ "rayon",
  "rustix",
  "safetensors",
  "serde_json",

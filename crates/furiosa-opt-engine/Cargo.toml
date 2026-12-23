@@ -11,6 +11,7 @@ readme = "README.md"
 [package.metadata.furiosa-opt]
 
 [dependencies]
+rayon = "1.12.0"
 # innergate profiling: device spans of the Qwen4 engine as a Chrome trace (QWEN4_TRACE).
 tracing-chrometrace = "0.2"
 tracing-subscriber = { version = "0.3", features = ["registry"] }

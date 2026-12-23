@@ -361,12 +361,71 @@ pub fn normalize_windows(
     }
 }
 
+/// Worker threads for the host half of a union chunk-layer (selection and masks), kept alive so a
+/// chunk-layer does not spawn its own.
+pub(super) fn host_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(std::thread::available_parallelism().map_or(8, |n| (n.get() / 4).clamp(4, 32)))
+            .thread_name(|i| format!("qwen4-union-{i}"))
+            .build()
+            .expect("union host pool")
+    })
+}
+
+/// One window's upload image in hugepage memory: the bias rows, then the block offsets. The masks
+/// are written straight into it and pdma reads it in place, with no Vec and no staging copy.
+/// Buffers are recycled across chunk-layers; a recycled one holds stale bytes, so every builder
+/// writes the whole image.
+struct WindowImage(Option<HugeBuf>);
+
+static FREE_IMAGES: std::sync::Mutex<Vec<HugeBuf>> = std::sync::Mutex::new(Vec::new());
+
+impl WindowImage {
+    fn take() -> Self {
+        let free = FREE_IMAGES.lock().unwrap().pop();
+        Self(Some(free.unwrap_or_else(|| {
+            HugeBuf::new(WindowBias::size() + BlockOffsets::size())
+        })))
+    }
+
+    fn bias(&self) -> &[u8] {
+        &self.0.as_ref().unwrap()[..WindowBias::size()]
+    }
+
+    fn offsets(&self) -> &[u8] {
+        &self.0.as_ref().unwrap()[WindowBias::size()..]
+    }
+
+    fn parts_mut(&mut self) -> (&mut [u8], &mut [u8]) {
+        self.0.as_mut().unwrap().split_at_mut(WindowBias::size())
+    }
+
+    fn fill(&mut self, bias: &[bf16], offsets: &[i32]) {
+        let (bias_bytes, offset_bytes) = self.parts_mut();
+        assert_eq!(bias.len() * 2, bias_bytes.len(), "window bias image");
+        assert_eq!(offsets.len() * 4, offset_bytes.len(), "window offsets image");
+        for (word, value) in bias_bytes.chunks_exact_mut(2).zip(bias) {
+            word.copy_from_slice(&value.to_bits().to_le_bytes());
+        }
+        for (word, value) in offset_bytes.chunks_exact_mut(4).zip(offsets) {
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+}
+
+impl Drop for WindowImage {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.0.take() {
+            FREE_IMAGES.lock().unwrap().push(buffer);
+        }
+    }
+}
+
 /// Host offsets and masks for one 512-block window.
 pub struct WindowPlan {
-    blocks: Vec<usize>,
-    offsets: Vec<i32>,
-    valid: usize,
-    bias: Vec<bf16>,
+    image: Option<WindowImage>,
 }
 
 /// The sorted union and all of its windows for one sparse chunk-layer.
@@ -376,29 +435,69 @@ pub struct UnionPlan {
     windows: Vec<WindowPlan>,
 }
 
+/// The sorted, distinct blocks the chunk's rows can see, plus the chunk's own 32 blocks.
 fn union_blocks(start: usize, picked: &[[usize; super::qwen4_kvpool::PICKED]]) -> Vec<usize> {
-    const ROWS: usize = 128;
     let first = start / QSA_BLOCK;
-    let mut max_dense_complete = 0usize;
-    for row in 0..ROWS {
+    let mut words = vec![0u64; (first + 32).div_ceil(64)];
+    let mut mark = |block: usize| words[block / 64] |= 1 << (block % 64);
+    (first..first + 32).for_each(&mut mark);
+    let mut dense = 0;
+    for (row, picked) in picked.iter().enumerate().take(ROWS) {
         let complete = (start + row + 1) / QSA_BLOCK;
         if complete <= super::qwen4_kvpool::PICKED {
-            max_dense_complete = max_dense_complete.max(complete);
+            dense = dense.max(complete);
+        } else {
+            picked.iter().copied().for_each(&mut mark);
         }
     }
-    let mut union =
-        Vec::with_capacity(32 + ROWS * super::qwen4_kvpool::PICKED + max_dense_complete);
-    union.extend(first..first + 32);
-    union.extend(0..max_dense_complete);
-    for row in 0..ROWS {
-        let complete = (start + row + 1) / QSA_BLOCK;
-        if complete > super::qwen4_kvpool::PICKED {
-            union.extend(picked[row].iter().copied());
+    (0..dense).for_each(&mut mark);
+    let mut union = Vec::with_capacity(words.iter().map(|w| w.count_ones() as usize).sum());
+    for (at, mut word) in words.into_iter().enumerate() {
+        while word != 0 {
+            union.push(at * 64 + word.trailing_zeros() as usize);
+            word &= word - 1;
         }
     }
-    union.sort_unstable();
-    union.dedup();
     union
+}
+
+const ROWS: usize = 128;
+/// Bytes of one row's bias in a window: 2,048 BF16 tokens.
+const BIAS_ROW: usize = 2048 * 2;
+/// Bytes of one block's bias: its four tokens.
+const BIAS_BLOCK: usize = QSA_BLOCK * 2;
+
+/// Writes one row's bias over a window's sorted `blocks`: 0 for visible tokens, -1e30 elsewhere.
+fn bias_row(out: &mut [u8], position: usize, picked: &[usize], blocks: &[usize]) {
+    let hidden = bf16::from_f32(-1e30).to_bits().to_le_bytes();
+    for word in out.chunks_exact_mut(2) {
+        word.copy_from_slice(&hidden);
+    }
+    let (Some(&low), Some(&high)) = (blocks.first(), blocks.last()) else {
+        return;
+    };
+    let complete = (position + 1) / QSA_BLOCK;
+    if complete > super::qwen4_kvpool::PICKED {
+        // Both lists ascend, and the union holds every picked block.
+        let from = picked.partition_point(|&block| block < low);
+        let mut at = 0;
+        for &block in picked[from..].iter().take_while(|&&block| block <= high) {
+            while blocks[at] < block {
+                at += 1;
+            }
+            out[at * BIAS_BLOCK..][..BIAS_BLOCK].fill(0);
+        }
+    } else {
+        let dense = blocks.partition_point(|&block| block < complete);
+        out[..dense * BIAS_BLOCK].fill(0);
+    }
+    // The row's own unfinished block, up to the row itself.
+    let seen = (position + 1) % QSA_BLOCK;
+    if seen != 0 {
+        if let Ok(at) = blocks.binary_search(&(position / QSA_BLOCK)) {
+            out[at * BIAS_BLOCK..][..seen * 2].fill(0);
+        }
+    }
 }
 
 impl UnionPlan {
@@ -410,82 +509,61 @@ impl UnionPlan {
         sink_offset: i32,
         max_windows: usize,
     ) -> Self {
+        use rayon::prelude::*;
         let union = union_blocks(start, picked);
-        let union_size = union.len();
-        let mut windows: Vec<WindowPlan> = union
-            .chunks(UnionBlocks::SIZE)
-            .map(|blocks| {
-                let valid = blocks.len();
-                let mut all_blocks = blocks.to_vec();
-                all_blocks.resize(UnionBlocks::SIZE, usize::MAX);
-                let mut offsets: Vec<i32> = blocks.iter().map(|&b| table.block_offset(b)).collect();
-                offsets.resize(UnionBlocks::SIZE, sink_offset);
-                WindowPlan {
-                    blocks: all_blocks,
-                    offsets,
-                    valid,
-                    bias: Vec::new(),
-                }
-            })
-            .collect();
-        if windows.len() > max_windows {
+        let count = union.len().div_ceil(UnionBlocks::SIZE);
+        if count > max_windows {
             return Self {
-                union: union_size,
+                union: union.len(),
                 bytes: 0,
-                windows,
+                windows: (0..count).map(|_| WindowPlan { image: None }).collect(),
             };
         }
-        const ROWS: usize = 128;
-        const ROW_GROUP_SIZE: usize = 32;
-        for window in &mut windows {
-            window.bias = vec![bf16::from_f32(-1e30); ROWS * 2048];
-        }
-        std::thread::scope(|scope| {
-            for window in &mut windows {
-                let blocks = &window.blocks;
-                let valid = window.valid;
-                for (group, bias_chunk) in window.bias.chunks_mut(ROW_GROUP_SIZE * 2048).enumerate() {
-                    scope.spawn(move || {
-                        let base_row = group * ROW_GROUP_SIZE;
-                        for row in base_row..base_row + ROW_GROUP_SIZE {
-                            if row >= ROWS {
-                                break;
-                            }
-                            let position = start + row;
-                            let complete = (position + 1) / QSA_BLOCK;
-                            let tail = position / QSA_BLOCK;
-                            let incomplete = (position + 1) % QSA_BLOCK != 0;
-                            let mut picked_i = 0;
-                            let row_offset = row - base_row;
-                            for at in 0..valid {
-                                let block = blocks[at];
-                                let selected = if complete > super::qwen4_kvpool::PICKED {
-                                    let row_picked = &picked[row];
-                                    while picked_i < row_picked.len() && row_picked[picked_i] < block {
-                                        picked_i += 1;
-                                    }
-                                    picked_i < row_picked.len() && row_picked[picked_i] == block
-                                } else {
-                                    block < complete
-                                };
-                                let base = row_offset * 2048 + at * 4;
-                                if selected {
-                                    bias_chunk[base..base + 4].fill(bf16::from_f32(0.0));
-                                } else if incomplete && block == tail {
-                                    bias_chunk[base..base + position % QSA_BLOCK + 1]
-                                        .fill(bf16::from_f32(0.0));
-                                }
-                            }
+        let mut images: Vec<WindowImage> = (0..count).map(|_| WindowImage::take()).collect();
+        host_pool().install(|| {
+            images
+                .par_iter_mut()
+                .zip(union.par_chunks(UnionBlocks::SIZE))
+                .for_each(|(image, blocks)| {
+                    let (bias, offsets) = image.parts_mut();
+                    for (at, word) in offsets.chunks_exact_mut(4).enumerate() {
+                        let offset = blocks.get(at).map_or(sink_offset, |&b| table.block_offset(b));
+                        word.copy_from_slice(&offset.to_le_bytes());
+                    }
+                    bias.par_chunks_mut(32 * BIAS_ROW).enumerate().for_each(|(group, rows)| {
+                        for (local, out) in rows.chunks_exact_mut(BIAS_ROW).enumerate() {
+                            let row = group * 32 + local;
+                            bias_row(out, start + row, &picked[row], blocks);
                         }
                     });
-                }
-            }
+                });
         });
-        let bytes = windows.len() * (BlockOffsets::size() + WindowBias::size());
+        // QWEN4_PLAN_CHECK=1: compare every byte with the original builder.
+        static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *CHECK.get_or_init(|| std::env::var_os("QWEN4_PLAN_CHECK").is_some_and(|v| v == "1")) {
+            let want = reference::plan(start, picked, table, sink_offset);
+            assert_eq!(want.len(), count, "union plan check: windows at {start}");
+            for (w, (image, (bias, offsets))) in images.iter().zip(&want).enumerate() {
+                let mut expected = WindowImage::take();
+                expected.fill(bias, offsets);
+                assert!(
+                    image.bias() == expected.bias() && image.offsets() == expected.offsets(),
+                    "union plan check: window {w} differs at {start}"
+                );
+            }
+            static CHECKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n % 100 == 0 {
+                eprintln!("qwen4 union plan check: {n} plans identical");
+            }
+        }
         Self {
-            union: union_size,
-            bytes,
-            windows,
+            union: union.len(),
+            bytes: count * (BlockOffsets::size() + WindowBias::size()),
+            windows: images
+                .into_iter()
+                .map(|image| WindowPlan { image: Some(image) })
+                .collect(),
         }
     }
 
@@ -525,34 +603,26 @@ impl UnionPlan {
             visible.push(map);
         }
         let windows_len = offsets.len() / UnionBlocks::SIZE;
-        let mut windows: Vec<WindowPlan> = offsets
+        let windows: Vec<WindowPlan> = offsets
             .chunks_exact(UnionBlocks::SIZE)
             .enumerate()
-            .map(|(w, offsets)| WindowPlan {
-                blocks: vec![usize::MAX; UnionBlocks::SIZE],
-                offsets: offsets.to_vec(),
-                valid: (union - w * UnionBlocks::SIZE).min(UnionBlocks::SIZE),
-                bias: Vec::new(),
-            })
-            .collect();
-        std::thread::scope(|scope| {
-            for window in &mut windows {
-                let visible = &visible;
-                scope.spawn(move || {
-                    window.bias = vec![bf16::from_f32(-1e30); 128 * 2048];
-                    for row in 0..128 {
-                        for at in 0..window.valid {
-                            if let Some(bias) = visible[row].get(&window.offsets[at]) {
-                                for token in 0..QSA_BLOCK {
-                                    window.bias[row * 2048 + at * 4 + token] =
-                                        bf16::from_f32(bias[token]);
-                                }
+            .map(|(w, offsets)| {
+                let valid = (union - w * UnionBlocks::SIZE).min(UnionBlocks::SIZE);
+                let mut values = vec![bf16::from_f32(-1e30); 128 * 2048];
+                for row in 0..128 {
+                    for at in 0..valid {
+                        if let Some(bias) = visible[row].get(&offsets[at]) {
+                            for token in 0..QSA_BLOCK {
+                                values[row * 2048 + at * 4 + token] = bf16::from_f32(bias[token]);
                             }
                         }
                     }
-                });
-            }
-        });
+                }
+                let mut image = WindowImage::take();
+                image.fill(&values, offsets);
+                WindowPlan { image: Some(image) }
+            })
+            .collect();
         let bytes = windows_len * (BlockOffsets::size() + WindowBias::size());
         Ok(Self {
             union,
@@ -566,12 +636,69 @@ impl UnionPlan {
     }
 }
 
+/// The original plan builder, kept for `QWEN4_PLAN_CHECK=1`.
+mod reference {
+    use super::*;
+
+    pub fn plan(
+        start: usize,
+        picked: &[[usize; crate::decoder::qwen4_kvpool::PICKED]],
+        table: &PageTable,
+        sink_offset: i32,
+    ) -> Vec<(Vec<bf16>, Vec<i32>)> {
+        const PICKED: usize = crate::decoder::qwen4_kvpool::PICKED;
+        let first = start / QSA_BLOCK;
+        let mut union: Vec<usize> = (first..first + 32).collect();
+        for row in 0..ROWS {
+            let complete = (start + row + 1) / QSA_BLOCK;
+            if complete > PICKED {
+                union.extend(picked[row].iter().copied());
+            } else {
+                union.extend(0..complete);
+            }
+        }
+        union.sort_unstable();
+        union.dedup();
+        union
+            .chunks(UnionBlocks::SIZE)
+            .map(|blocks| {
+                let mut offsets: Vec<i32> = blocks.iter().map(|&b| table.block_offset(b)).collect();
+                offsets.resize(UnionBlocks::SIZE, sink_offset);
+                let mut bias = vec![bf16::from_f32(-1e30); ROWS * 2048];
+                for row in 0..ROWS {
+                    let position = start + row;
+                    let complete = (position + 1) / QSA_BLOCK;
+                    let tail = position / QSA_BLOCK;
+                    let incomplete = (position + 1) % QSA_BLOCK != 0;
+                    let mut picked_i = 0;
+                    for (at, &block) in blocks.iter().enumerate() {
+                        let selected = if complete > PICKED {
+                            let row_picked = &picked[row];
+                            while picked_i < row_picked.len() && row_picked[picked_i] < block {
+                                picked_i += 1;
+                            }
+                            picked_i < row_picked.len() && row_picked[picked_i] == block
+                        } else {
+                            block < complete
+                        };
+                        let base = row * 2048 + at * 4;
+                        if selected {
+                            bias[base..base + 4].fill(bf16::from_f32(0.0));
+                        } else if incomplete && block == tail {
+                            bias[base..base + position % QSA_BLOCK + 1].fill(bf16::from_f32(0.0));
+                        }
+                    }
+                }
+                (bias, offsets)
+            })
+            .collect()
+    }
+}
+
 /// Reused device operands and two running merge states.
 pub struct UnionScratch {
     offsets: Vec<BlockOffsets>,
     bias: Vec<WindowBias>,
-    offsets_stage: Vec<HugeBuf>,
-    bias_stage: Vec<HugeBuf>,
     partial_accum: WindowAccum,
     partial_peak: WindowStats,
     partial_mass: WindowStats,
@@ -598,19 +725,13 @@ impl UnionScratch {
             .max(24);
         let mut offsets = Vec::with_capacity(slots);
         let mut bias = Vec::with_capacity(slots);
-        let mut offsets_stage = Vec::with_capacity(slots);
-        let mut bias_stage = Vec::with_capacity(slots);
         for _ in 0..slots {
             offsets.push(alloc(device)?);
             bias.push(alloc(device)?);
-            offsets_stage.push(HugeBuf::new(BlockOffsets::size()));
-            bias_stage.push(HugeBuf::new(WindowBias::size()));
         }
         Ok(Self {
             offsets,
             bias,
-            offsets_stage,
-            bias_stage,
             partial_accum: alloc(device)?,
             partial_peak: alloc(device)?,
             partial_mass: alloc(device)?,
@@ -659,48 +780,19 @@ async fn upload_window(
     window: &mut WindowPlan,
     offsets: &mut BlockOffsets,
     bias: &mut WindowBias,
-    offsets_stage: &mut HugeBuf,
-    bias_stage: &mut HugeBuf,
 ) -> io::Result<f64> {
     let start = Instant::now();
-    // Typed HostTensor uploads by default: the hugepage staging below was slower in a clean A/B
-    // (2026-12-20, 131k: 221.9 s typed vs 243.9 s staged); QWEN4_UNION_STAGE=1 selects it.
-    static TYPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *TYPED.get_or_init(|| std::env::var_os("QWEN4_UNION_STAGE").is_none_or(|v| v != "1")) {
-        HostTensor::<i32, m![UnionPages, E2]>::from_vec(std::mem::take(&mut window.offsets))
-            .to_hbm::<Chip, m![UnionPages, E2]>(&mut device.pdma)
-            .output(offsets)
-            .await
-            .map_err(io::Error::other)?;
-        HostTensor::<bf16, m![Chunk, Hidden]>::from_vec(std::mem::take(&mut window.bias))
-            .to_hbm::<Chip, m![Chunk, Hidden]>(&mut device.pdma)
-            .output(bias)
-            .await
-            .map_err(io::Error::other)?;
-        return Ok(elapsed(start));
-    }
-    let offsets_values = std::mem::take(&mut window.offsets);
-    let bias_values = std::mem::take(&mut window.bias);
-    // The slot tensors are dense little-endian images, so the packed staging bytes below are
-    // byte-identical to what HostTensor::from_vec(..).to_hbm(..) wrote; the raw pdma copies run
-    // far faster from hugepage memory.
-    assert_eq!(offsets_values.len() * 4, offsets_stage.len(), "window offsets staging");
-    assert_eq!(bias_values.len() * 2, bias_stage.len(), "window bias staging");
-    for (word, value) in offsets_stage.chunks_exact_mut(4).zip(&offsets_values) {
-        word.copy_from_slice(&value.to_le_bytes());
-    }
-    for (word, value) in bias_stage.chunks_exact_mut(2).zip(&bias_values) {
-        word.copy_from_slice(&value.to_bits().to_le_bytes());
-    }
+    // Read in place from hugepage memory; the image goes back to the free list once both are done.
+    let image = window.image.take().expect("window uploaded once");
     // The pair tuple must be uniform, so the two slots transfer in separate calls.
     device
         .pdma
-        .to_hbm(vec![(&offsets_stage[..], offsets)])
+        .to_hbm(vec![(image.offsets(), offsets)])
         .await
         .map_err(io::Error::other)?;
     device
         .pdma
-        .to_hbm(vec![(&bias_stage[..], bias)])
+        .to_hbm(vec![(image.bias(), bias)])
         .await
         .map_err(io::Error::other)?;
     Ok(elapsed(start))
@@ -732,8 +824,6 @@ pub async fn prefetch_window0(
         &mut plan.windows[0],
         &mut scratch.offsets[0],
         &mut scratch.bias[0],
-        &mut scratch.offsets_stage[0],
-        &mut scratch.bias_stage[0],
     )
     .await?;
     Ok(PrefetchedWindow0 { upload_ms })
@@ -899,8 +989,6 @@ pub async fn attend_overlapped(
                     &mut windows[w],
                     &mut scratch.offsets[slot],
                     &mut scratch.bias[slot],
-                    &mut scratch.offsets_stage[slot],
-                    &mut scratch.bias_stage[slot],
                 )
                 .await?;
             }
@@ -975,8 +1063,6 @@ pub async fn attend_overlapped(
                 &mut windows[0],
                 &mut scratch.offsets[0],
                 &mut scratch.bias[0],
-                &mut scratch.offsets_stage[0],
-                &mut scratch.bias_stage[0],
             )
             .await?;
         }
@@ -1064,8 +1150,6 @@ pub async fn attend_overlapped(
                     &mut windows[w + 1],
                     &mut scratch.offsets[w + 1],
                     &mut scratch.bias[w + 1],
-                    &mut scratch.offsets_stage[w + 1],
-                    &mut scratch.bias_stage[w + 1],
                 )
                 .await?;
             }
