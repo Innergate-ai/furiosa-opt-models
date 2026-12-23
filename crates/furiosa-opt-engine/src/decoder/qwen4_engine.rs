@@ -58,6 +58,10 @@ macro_rules! fused_launch {
 }
 
 static TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Batched decode steps, their users and their milliseconds, for the 64-step report.
+static BATCHED_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BATCHED_USERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BATCHED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 const P: &str = "model.language_model";
 const LAYERS: usize = 40;
@@ -415,6 +419,15 @@ pub struct Qwen4 {
     zeros: Zeros,
     slots: tokio::sync::Mutex<Slots>,
     scratch: Scratch,
+    /// The residual streams of a batched decode step, made on first use (`step_batch`).
+    batch_streams: tokio::sync::Mutex<Option<HbmBuffer>>,
+    /// The batched decode step's MoE scratch and routing tables, made on first use.
+    batch_moe: tokio::sync::Mutex<
+        Option<(
+            super::qwen4_prefill::MoeUsersScratch,
+            (super::qwen4_rows16::RowsRanks, super::qwen4_rows16::RowsShifts),
+        )>,
+    >,
     /// The RMS norm (no weight, epsilon `EPS`) the gated norm kernel applies.
     tail_norm: qwen4_tail::Norm,
 }
@@ -989,6 +1002,8 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
                 pool,
             }),
             scratch,
+            batch_streams: tokio::sync::Mutex::new(None),
+            batch_moe: tokio::sync::Mutex::new(None),
             tail_norm,
         };
         block_on(engine.warm(context.device())).map_err(fail)?;
@@ -3973,6 +3988,236 @@ impl Qwen4 {
         Ok(next)
     }
 
+    /// One token through the model for up to 16 users at once (innergate, `QWEN4_STEP_BATCH`):
+    /// the layers run with the users inside, so a heavy kernel takes every user's row in one
+    /// launch. Each user is its `(slot index, slot, token)`; the result is every user's next
+    /// token, in order. User `u` runs on row `u` of the streams and on `places[u]`.
+    async fn step_batch(
+        &self,
+        device: &mut Device,
+        pool: &mut KvPool,
+        users: &mut [(usize, &mut Slot, i64)],
+    ) -> io::Result<Vec<i32>> {
+        let t0 = Instant::now();
+        if users.is_empty() || users.len() > SLOTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a batch is 1 to 16 users",
+            ));
+        }
+        for (at, slot, token) in users.iter() {
+            if *token < 0 || *token as usize >= VOCABULARY || slot.position >= self.positions {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "token or position out of range",
+                ));
+            }
+            pool.reserve(*at, slot.position + 1)?;
+        }
+        let gdn_min = std::env::var("QWEN4_GDN_ROWS_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
+        let moe_min = std::env::var("QWEN4_MOE_ROWS_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8);
+        // The streams of every user's row, in one persistent buffer; rows of absent users stay zero.
+        let mut streams = self.batch_streams.lock().await;
+        if streams.is_none() {
+            *streams = Some(
+                HbmBuffer::alloc(device, super::qwen4_prefill::StreamRows::size())
+                    .map_err(other)?,
+            );
+        }
+        let rows_b: &HbmBuffer = streams.as_ref().unwrap();
+        let mut rows: super::qwen4_prefill::StreamRows = qwen4_arena::tensor(rows_b)?;
+        let mut h: Vec<bf16> = vec![bf16::from_f32(0.0); PfLines::SIZE * HIDDEN];
+        for (u, (_, _, token)) in users.iter().enumerate() {
+            let embedding = bf16_row(&self.embed, *token as usize, HIDDEN);
+            let mut row = Vec::with_capacity(WIDE);
+            for _ in 0..STREAMS {
+                row.extend(embedding.iter().copied());
+            }
+            h[u * WIDE..(u + 1) * WIDE].copy_from_slice(&to_bf16(&row));
+        }
+        (HostTensor::<bf16, m![PfLines, Hidden]>::from_vec(h)
+            .to_hbm::<m![1], m![PfLines, Hidden]>(&mut device.pdma))
+            .output(&mut rows)
+            .await
+            .map_err(other)?;
+        for (u, (at, slot, _)) in users.iter().enumerate() {
+            self.write_position(device, pool, *at, slot.position, &self.scratch.places[u])
+                .await?;
+        }
+        // The residual streams stay on the chip; the host waits only where it computes.
+        let mut work: Vec<qwen4_arena::Pending> = Vec::new();
+        let row_of = |u: usize| -> io::Result<HbmBuffer> {
+            rows_b.alias(u * WIDE * 2..(u + 1) * WIDE * 2).map_err(other)
+        };
+        for layer in 0..LAYERS {
+            if layer == PLE_LAYER {
+                let t = Instant::now();
+                let read =
+                    qwen4_arena::finish(device, std::mem::take(&mut work), &[rows_b]).await?;
+                let mut all = read.into_iter().next().expect("the streams");
+                for (u, entry) in users.iter_mut().enumerate() {
+                    let mut h = from_bf16(&all[u * WIDE..(u + 1) * WIDE]);
+                    let injected = self.ple(device, &mut entry.1, entry.2, &h).await?;
+                    for (v, p) in h.iter_mut().zip(injected) {
+                        *v = r(*v + p);
+                    }
+                    all[u * WIDE..(u + 1) * WIDE].copy_from_slice(&to_bf16(&h));
+                }
+                (HostTensor::<bf16, m![PfLines, Hidden]>::from_vec(all)
+                    .to_hbm::<m![1], m![PfLines, Hidden]>(&mut device.pdma))
+                    .output(&mut rows)
+                    .await
+                    .map_err(other)?;
+                profile::record("layer.ple", t);
+            }
+            let at = format!("{P}.layers.{layer}");
+            let mixer = format!("{at}.attn_hyper_connection");
+            if is_attention(layer) {
+                // One user's mixer half at a time, on its row's streams and its place.
+                for (u, entry) in users.iter_mut().enumerate() {
+                    let hc = self.scratch.hc.with_streams(row_of(u)?)?;
+                    self.mixer_half(
+                        device,
+                        pool,
+                        entry.0,
+                        &mut entry.1,
+                        layer,
+                        &mixer,
+                        &self.scratch.places[u],
+                        &hc,
+                        &mut work,
+                    )
+                    .await?;
+                }
+            } else {
+                let (_, offset, down, up, inject) = self.hyper.parts(&mixer)?;
+                let inject = inject.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, format!("{mixer} has no inject"))
+                })?;
+                let l = format!("{at}.linear_attn");
+                if users.len() >= gdn_min {
+                    let workspace = self.prefill.lock().await;
+                    let offsets = self.prefill_offsets(device, &mixer, offset).await?;
+                    let host = &self.deltas[&layer];
+                    let p = &self.projections;
+                    let parts = super::qwen4_prefill::GdnParts {
+                        offset,
+                        mixer: (down, up, inject),
+                        inputs: (
+                            self.wide_weight(layer, &format!("{l}.in_proj_qkv"))?,
+                            p.half(&format!("{l}.in_proj_z"))?,
+                            p.experts_leaf(&format!("{l}.in_proj_ab"))?,
+                        ),
+                        conv: &host.weights,
+                        tiled: &host.tiled,
+                        out: p.from_half(&format!("{l}.out_proj"))?,
+                    };
+                    let mut seqs: Vec<&mut GdnSequence> = users
+                        .iter_mut()
+                        .map(|(_, slot, _)| &mut slot.deltas[layer - layer / 4])
+                        .collect();
+                    super::qwen4_prefill::gdn_half_users(
+                        device,
+                        &parts,
+                        &mut seqs,
+                        &offsets,
+                        &mut rows,
+                        &workspace.gdn,
+                        &mut work,
+                    )?;
+                } else {
+                    for (u, entry) in users.iter_mut().enumerate() {
+                        let hc = self.scratch.hc.with_streams(row_of(u)?)?;
+                        self.mixer_half(
+                            device,
+                            pool,
+                            entry.0,
+                            &mut entry.1,
+                            layer,
+                            &mixer,
+                            &self.scratch.places[u],
+                            &hc,
+                            &mut work,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            let t = Instant::now();
+            let mixer = format!("{at}.mlp_hyper_connection");
+            let (_, offset, down, up, inject) = self.hyper.parts(&mixer)?;
+            let inject = inject.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("{mixer} has no inject"))
+            })?;
+            if users.len() >= moe_min {
+                let offsets = self.prefill_offsets(device, &mixer, offset).await?;
+                let (router_weight, (sg, su, sd), bank) = self.projections.moe_parts(layer)?;
+                let gate16 = self.prefill_gate16(device, layer).await?;
+                let parts = super::qwen4_prefill::MoeParts2 {
+                    offset,
+                    mixer: (down, up, inject),
+                    router: router_weight,
+                    gate16: &gate16,
+                    shared: (sg, su, sd),
+                    bank,
+                    tables: self.projections.scale_tables(layer),
+                };
+                let mut moe = self.batch_moe.lock().await;
+                if moe.is_none() {
+                    let scratch = super::qwen4_prefill::MoeUsersScratch::new(device).await?;
+                    let tables = super::qwen4_rows16::tables(device).await?;
+                    *moe = Some((scratch, tables));
+                }
+                let (moe_users, tables) = moe.as_mut().unwrap();
+                super::qwen4_prefill::moe_half_users(
+                    device,
+                    &parts,
+                    tables,
+                    &offsets,
+                    &mut rows,
+                    moe_users,
+                    &mut work,
+                )?;
+            } else {
+                for u in 0..users.len() {
+                    let mut h: qwen4_tail::Streamed = qwen4_arena::tensor(&row_of(u)?)?;
+                    self.moe_half_overlap(device, layer, &mut h, &mut work)?;
+                }
+            }
+            profile::record("layer.moe_submit", t);
+        }
+        for (_, slot, _) in users.iter_mut() {
+            slot.position += 1;
+        }
+        // The final mixer, the LM head and the greedy token of each user's streams, one at a time.
+        let mut next = Vec::with_capacity(users.len());
+        for (u, _) in users.iter().enumerate() {
+            let hc = self.scratch.hc.with_streams(row_of(u)?)?;
+            let token = self
+                .head_tail(device, &hc, std::mem::take(&mut work))
+                .await?
+                .expect("a batched step keeps every user's row");
+            next.push(token);
+        }
+        let steps = BATCHED_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        BATCHED_USERS.fetch_add(users.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        BATCHED_MS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        if steps % 64 == 0 {
+            eprintln!(
+                "qwen4 step batch: {} users, {:.1} ms",
+                BATCHED_USERS.load(std::sync::atomic::Ordering::Relaxed),
+                BATCHED_MS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
+            );
+        }
+        Ok(next)
+    }
+
     /// One user's MoE half as a single launch (the overlap variant) on the streams `h`.
     fn moe_half_overlap(
         &self,
@@ -4171,7 +4416,114 @@ impl Decoder for Qwen4 {
         async move {
             let mut tokens_out = vec![0i32; Calls::SIZE];
             let mut slots = self.slots.lock().await;
-            for sequence in &sequences {
+            // QWEN4_STEP_BATCH=1: one-token continuations of found slots at their position, kept,
+            // run through step_batch in groups of up to 16 distinct slots; the rest follow below.
+            let mut done = vec![false; sequences.len()];
+            if std::env::var_os("QWEN4_STEP_BATCH").is_some() {
+                let mut candidates: Vec<(usize, usize)> = Vec::new();
+                for (si, sequence) in sequences.iter().enumerate() {
+                    if sequence.tokens.len() != 1 || sequence.cached == 0 {
+                        continue;
+                    }
+                    let key = match sequence
+                        .blocks
+                        .get(1)
+                        .and_then(|ids| ids.first())
+                        .copied()
+                    {
+                        Some(key) => key,
+                        None => continue,
+                    };
+                    let at =
+                        match slots.slots.iter().position(|slot| slot.key == Some(key)) {
+                            Some(at) => at,
+                            None => continue,
+                        };
+                    if slots.slots[at].position != sequence.cached
+                        || !kept.contains(&sequence.rows.start)
+                    {
+                        continue;
+                    }
+                    candidates.push((si, at));
+                }
+                // A slot two candidates hold would run twice in a row; leave both to the loop.
+                let mut held = [0usize; SLOTS];
+                for &(_, at) in &candidates {
+                    held[at] += 1;
+                }
+                candidates.retain(|&(_, at)| held[at] == 1);
+                if candidates.len() >= 2 {
+                    // The candidates' single tokens, read from the device, and their slots as used
+                    // now, as the single loop below does.
+                    let mut picked: Vec<(usize, usize, i64)> =
+                        Vec::with_capacity(candidates.len());
+                    for &(si, at) in &candidates {
+                        let mut bytes = [0u8; 4];
+                        (sequences[si].tokens.buffer().slice(0, ..).map_err(other)?)
+                            .to_host(&mut device.pdma)
+                            .output(&mut bytes)
+                            .await
+                            .map_err(other)?;
+                        let token = i32::from_le_bytes(bytes) as i64;
+                        slots.clock += 1;
+                        let clock = slots.clock;
+                        let key = sequences[si]
+                            .blocks
+                            .get(1)
+                            .and_then(|ids| ids.first())
+                            .copied()
+                            .expect("a candidate holds a delta-net block");
+                        slots.slots[at].key = Some(key);
+                        slots.slots[at].used = clock;
+                        picked.push((si, at, token));
+                    }
+                    let mut groups: Vec<Vec<(usize, usize, i64)>> = Vec::new();
+                    for candidate in picked {
+                        match groups.last_mut() {
+                            Some(group)
+                                if group.len() < SLOTS
+                                    && !group.iter().any(|&(_, at, _)| at == candidate.1) =>
+                            {
+                                group.push(candidate);
+                            }
+                            _ => groups.push(vec![candidate]),
+                        }
+                    }
+                    for group in groups {
+                        let Slots {
+                            slots,
+                            pool,
+                            ..
+                        } = &mut *slots;
+                        let mut users: Vec<(usize, &mut Slot, i64)> =
+                            Vec::with_capacity(group.len());
+                        for (at, slot) in slots.iter_mut().enumerate() {
+                            if let Some(&(_, _, token)) =
+                                group.iter().find(|&&(_, a, _)| a == at)
+                            {
+                                users.push((at, slot, token));
+                            }
+                        }
+                        let next = self.step_batch(device, pool, &mut users).await?;
+                        for &(si, at, _) in &group {
+                            let u = users
+                                .iter()
+                                .position(|&(a, _, _)| a == at)
+                                .expect("the group's slot");
+                            let place = kept
+                                .iter()
+                                .position(|&k| k == sequences[si].rows.start)
+                                .expect("a candidate's row");
+                            tokens_out[place] = next[u];
+                            done[si] = true;
+                        }
+                    }
+                }
+            }
+            for (si, sequence) in sequences.iter().enumerate() {
+                if done[si] {
+                    continue;
+                }
                 let key = (sequence.blocks.get(1).and_then(|ids| ids.first()).copied())
                     .ok_or_else(|| {
                         io::Error::new(
