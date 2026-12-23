@@ -1652,3 +1652,219 @@ pub fn expert1(
     let term = scaled(device, &r, &w);
     term.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
+
+// ---- Many users' routed experts in one launch (innergate, 2026-12-23) ----
+//
+// One expert's weights take ~5.7k cycles to load and ~5k to compute, but a one-row launch hardly
+// overlaps the two. Here a launch runs 16 rows' 8 picks as 32 groups of four; each group's compute
+// hides the next group's loads. Every row keeps `four_batched`'s arithmetic and order, so its bits.
+
+axes![U16 = 16];
+
+/// 16 rows of `x`, picks, weights and sums, in row order.
+pub type RowsX = HbmTensor<bf16, Chip, m![U16, Hidden]>;
+/// Each row's picks as two words of four experts, 8 bits each, the first pick lowest: a scalar read
+/// from HBM stalls the launch ~2.7k cycles, so a group of four takes one.
+pub type RowsPicked = HbmTensor<i32, Chip, m![U16, PickHalf, 1 # 2]>;
+pub type RowsWeights = HbmTensor<f32, Chip, m![U16, Picks, 1 # 8]>;
+
+/// One group of four experts' operands.
+struct QuadLoads {
+    xd: XGroups,
+    weights: Weights,
+    gu: [GateUp; 4],
+    down: [Down; 4],
+}
+
+impl QuadLoads {
+    fn new() -> Self {
+        let gu = || GateUp {
+            codes: DmTensor::new(),
+            scales: DmTensor::new(),
+        };
+        let down = || Down {
+            codes: DmTensor::new(),
+            scales: DmTensor::new(),
+        };
+        Self {
+            xd: DmTensor::new(),
+            weights: DmTensor::new(),
+            gu: [gu(), gu(), gu(), gu()],
+            down: [down(), down(), down(), down()],
+        }
+    }
+}
+
+/// Row `u`'s picks `4 pair..4 pair + 4` packed.
+fn rows_word(device: &mut Device, picked: &RowsPicked, u: usize, pair: usize) -> usize {
+    let word: i32 = picked
+        .view()
+        .tile::<m![U16], 1, m![U16 = 1 # 16, PickHalf, 1 # 2]>(u)
+        .tile::<m![PickHalf], 1, m![U16 = 1 # 16, PickHalf = 1 # 2, 1 # 2]>(pair)
+        .to_spm(&mut device.tdma);
+    word as u32 as usize
+}
+
+/// The stages of `load_quad`.
+const QUAD_STAGES: usize = 17;
+
+/// DMA `stage` of loading row `u`'s picks `word`: the row, then each expert's gate/up codes and
+/// scales, down codes and scales. One transfer a stage: the next transfer's issue waits for the
+/// engine and holds back the compute after it, so the caller puts compute between stages.
+#[allow(clippy::too_many_arguments)]
+fn load_quad(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    word: usize,
+    weights: &RowsWeights,
+    x: &RowsX,
+    u: usize,
+    q: &mut QuadLoads,
+    stage: usize,
+) {
+    if stage == 0 {
+        // SAFETY: 2048 inputs are 16 blocks of 128 in order.
+        let xv: HbmTensorView<'_, bf16, Chip, m![U16, Blk, G128]> = unsafe { x.view().reshape() };
+        xv.tile::<m![U16], 1, m![U16 = 1 # 16, Blk, G128]>(u)
+            .to_dm_view(&mut device.tdma, q.xd.view_mut());
+        weights
+            .view()
+            .tile::<m![U16], 1, m![U16 = 1 # 16, Picks, 1 # 8]>(u)
+            .to_dm_view(&mut device.tdma, q.weights.view_mut());
+        return;
+    }
+    let (k, part) = ((stage - 1) / 4, (stage - 1) % 4);
+    let expert = match k {
+        0 => word % 256,
+        1 => word / 256 % 256,
+        2 => word / 65536 % 256,
+        _ => word / 16777216,
+    };
+    let base = expert * EXPERT_STRIDE;
+    let at = base + 2 * PART_STRIDE;
+    match part {
+        0 => HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, base)
+            .to_dm_view(&mut device.tdma, q.gu[k].codes.view_mut()),
+        1 => HbmTensorView::<f32, Chip, m![Proj, Narrow / 4 # 16512, Blk]>::new(
+            bank,
+            base + SCALES_AT,
+        )
+        .to_dm_view(&mut device.tdma, q.gu[k].scales.view_mut()),
+        2 => HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, at)
+            .to_dm_view(&mut device.tdma, q.down[k].codes.view_mut()),
+        _ => HbmTensorView::<f32, Chip, m![Hidden / 4, NBlk]>::new(bank, at + SCALES_AT)
+            .to_dm_view(&mut device.tdma, q.down[k].scales.view_mut()),
+    }
+}
+
+/// `four_batched` on loaded operands, `prefetch`'s stages issued one at a time between its passes.
+fn quad(
+    device: &mut Device,
+    q: &QuadLoads,
+    pair: usize,
+    acc: Option<Run>,
+    mut prefetch: impl FnMut(&mut Device, usize),
+) -> Run {
+    prefetch(device, 0);
+    let xq = quantize(device, &q.xd);
+    let mut sums: Sums4 = DmTensor::new();
+    prefetch(device, 1);
+    gate_up_sums_into(device, &q.gu[0], &xq, &mut sums, 0);
+    prefetch(device, 2);
+    gate_up_sums_into(device, &q.gu[1], &xq, &mut sums, 1);
+    prefetch(device, 3);
+    gate_up_sums_into(device, &q.gu[2], &xq, &mut sums, 2);
+    prefetch(device, 4);
+    gate_up_sums_into(device, &q.gu[3], &xq, &mut sums, 3);
+    drop(xq);
+    let gu = gather4(device, sums);
+    prefetch(device, 5);
+    let h = activate4(device, &gu);
+    let first = spread4(device, &h);
+    prefetch(device, 6);
+    prefetch(device, 7);
+    let g = replicate4(device, &first);
+    let of = |k: usize| {
+        g.view()
+            .tile::<m![E4], 1, m![1 # 4, 1 # 8, G128 % 16]>(k)
+            .tile::<m![1 # 8], 1, m![1 # 4, 1 # 8, G128 % 16]>(0)
+    };
+    prefetch(device, 8);
+    let q0 = quantize_hv(device, of(0));
+    prefetch(device, 9);
+    let q1 = quantize_hv(device, of(1));
+    let q2 = quantize_hv(device, of(2));
+    prefetch(device, 10);
+    let q3 = quantize_hv(device, of(3));
+    let mut y: Quad4 = DmTensor::new();
+    prefetch(device, 11);
+    down_rows_into(device, &q.down[0], &q0, &mut y, 0);
+    prefetch(device, 12);
+    prefetch(device, 13);
+    down_rows_into(device, &q.down[1], &q1, &mut y, 1);
+    prefetch(device, 14);
+    prefetch(device, 15);
+    down_rows_into(device, &q.down[2], &q2, &mut y, 2);
+    prefetch(device, 16);
+    down_rows_into(device, &q.down[3], &q3, &mut y, 3);
+    let r = runs4(device, &y);
+    let terms = scaled4(device, &r, &q.weights, pair);
+    let term = |k: usize| terms.view().tile::<m![E4], 1, m![1 # 4, Hidden % 128]>(k);
+    let acc = match acc {
+        None => plus_v(device, term(0), term(1)),
+        Some(a) => {
+            let a = plus_v(device, a.view(), term(0));
+            plus_v(device, a.view(), term(1))
+        }
+    };
+    let acc = plus_v(device, acc.view(), term(2));
+    plus_v(device, acc.view(), term(3))
+}
+
+fn store_row(device: &mut Device, run: &Run, out: &mut RowsX, u: usize) {
+    run.view().to_hbm_view(
+        &mut device.tdma,
+        out.view_mut()
+            .tile::<m![U16], 1, m![U16 = 1 #{!} 16, Hidden]>(u),
+    );
+}
+
+/// The routed experts' weighted sums of 16 rows, each the bits of `bank_first_batched` then
+/// `bank_rest_batched`'s routed part.
+#[device(chip = 1)]
+pub fn bank_rows16(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    picked: &RowsPicked,
+    weights: &RowsWeights,
+    x: &RowsX,
+    out: &mut RowsX,
+) {
+    let mut a = QuadLoads::new();
+    let word = rows_word(device, picked, 0, 0);
+    #[unroll]
+    for stage in 0..QUAD_STAGES {
+        load_quad(device, bank, word, weights, x, 0, &mut a, stage);
+    }
+    for u in 0..U16::SIZE - 1 {
+        let mut b = QuadLoads::new();
+        let word = rows_word(device, picked, u, 1);
+        let first = quad(device, &a, 0, None, |device: &mut Device, stage| {
+            load_quad(device, bank, word, weights, x, u, &mut b, stage)
+        });
+        let mut c = QuadLoads::new();
+        let word = rows_word(device, picked, u + 1, 0);
+        let run = quad(device, &b, 1, Some(first), |device: &mut Device, stage| {
+            load_quad(device, bank, word, weights, x, u + 1, &mut c, stage)
+        });
+        store_row(device, &run, out, u);
+        a = c;
+    }
+    let mut b = QuadLoads::new();
+    let word = rows_word(device, picked, U16::SIZE - 1, 1);
+    let first = quad(device, &a, 0, None, |device: &mut Device, stage| {
+        load_quad(device, bank, word, weights, x, U16::SIZE - 1, &mut b, stage)
+    });
+    let run = quad(device, &b, 1, Some(first), |_: &mut Device, _| {});
+    store_row(device, &run, out, U16::SIZE - 1);
+}
