@@ -3883,10 +3883,63 @@ impl Qwen4 {
         Ok(next)
     }
 
+    /// Gives a sequence its slot as the request loop does: the clock, `found`, the least recently
+    /// used slot when `cached == 0`, `clear` when `cached == 0`, and the position check. `hold`
+    /// refuses a slot: one taken in this group or keyed to a sequence of this call that has not
+    /// run yet, so a group never gives two sequences one slot.
+    async fn assign_slot(
+        &self,
+        device: &mut Device,
+        slots: &mut Slots,
+        key: u32,
+        cached: usize,
+        hold: impl Fn(usize, &Slot) -> bool,
+    ) -> io::Result<usize> {
+        slots.clock += 1;
+        let clock = slots.clock;
+        let found = slots
+            .slots
+            .iter()
+            .position(|slot| slot.key == Some(key))
+            .filter(|&at| !hold(at, &slots.slots[at]));
+        let at = match (found, cached) {
+            (Some(at), _) => at,
+            (None, 0) => (0..SLOTS)
+                .filter(|&at| !hold(at, &slots.slots[at]))
+                .min_by_key(|&at| (slots.slots[at].key.is_some(), slots.slots[at].used))
+                // Every slot held by another sequence of the call: take the least recently used,
+                // as the loop alone would.
+                .or_else(|| {
+                    (0..SLOTS)
+                        .min_by_key(|&at| (slots.slots[at].key.is_some(), slots.slots[at].used))
+                })
+                .expect("slots"),
+            (None, _) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "a continued sequence has no slot",
+                ));
+            }
+        };
+        let Slots { slots: all, pool, .. } = slots;
+        let slot = &mut all[at];
+        slot.key = Some(key);
+        slot.used = clock;
+        if cached == 0 {
+            self.clear(device, pool, at, slot).await?;
+        }
+        if slot.position != cached {
+            return Err(io::Error::other(format!(
+                "sequence holds {} positions, the request {}",
+                slot.position, cached
+            )));
+        }
+        Ok(at)
+    }
+
     /// Prefills every run's chunks through every layer, advancing each run's `slot.position` past
     /// its valid rows, and returns each run's next token where its `keep` entry is true: the token
     /// the head selects for the run's last chunk at row `(valid - 1) % 128`.
-    #[allow(dead_code)]
     async fn prefill_runs(
         &self,
         device: &mut Device,
@@ -6105,8 +6158,183 @@ impl Decoder for Qwen4 {
                     }
                 }
             }
+            // QWEN4_PREFILL_USERS=0 off: the call's users' prompt chunks run, several sequences at
+            // a time, in groups of at most min(QWEN4_PREFILL_BATCH, 16) chunks through one
+            // prefill_runs batch each; the pass's sequences continue below from begun[si].
+            let mut begun = vec![0usize; sequences.len()];
+            let batched = std::env::var("QWEN4_PREFILL_BATCH")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            if std::env::var("QWEN4_PREFILL_USERS").map_or(true, |v| v != "0")
+                && std::env::var_os("QWEN4_PREFILL").is_some()
+                && batched >= 2
+                && std::env::var("QWEN4_PREFILL_TAIL").map_or(true, |v| v != "0")
+                && self.second.is_none()
+                && split_layer().is_none()
+                && !["QWEN4_PLE_HOST", "QWEN4_PLE_PER_CHUNK", "QWEN4_ATTN_PER_ROW"]
+                    .iter()
+                    .any(|name| std::env::var_os(name).is_some())
+                && !std::env::vars_os().any(|(k, _)| {
+                    let k = k.to_string_lossy();
+                    k.starts_with("QWEN4_") && k.ends_with("_CHECK")
+                })
+                && std::env::var("QWEN4_STEP_BATCH").map_or(true, |v| v != "all")
+            {
+                // Candidates: their prompt a whole number of 128-token chunks plus a tail of at
+                // least 8 rows, starting on a chunk boundary within the window, with no kept row
+                // but the last.
+                let mut candidates: Vec<(usize, usize, usize)> = Vec::new();
+                for (si, sequence) in sequences.iter().enumerate() {
+                    if done[si] {
+                        continue;
+                    }
+                    let len = sequence.tokens.len();
+                    let full = len / 128;
+                    let rest = (len % 128) / 4 * 4;
+                    let tail = rest >= 8;
+                    let chunks = full + tail as usize;
+                    let valid = full * 128 + if tail { rest } else { 0 };
+                    if chunks < 1
+                        || sequence.cached % 128 != 0
+                        || sequence.cached + chunks * 128 > qwen4_attn::POSITIONS
+                        || sequence.cached + chunks * 128 > self.positions
+                        || (0..valid - 1).any(|j| kept.contains(&(sequence.rows.start + j)))
+                    {
+                        continue;
+                    }
+                    candidates.push((si, valid, chunks));
+                }
+                // Greedy groups of at most min(QWEN4_PREFILL_BATCH, 16) chunks; a group of one
+                // candidate is left to the loop below.
+                let cap = batched.min(SLOTS);
+                let mut groups: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+                let mut group: Vec<(usize, usize, usize)> = Vec::new();
+                let mut chunks = 0;
+                for candidate in candidates {
+                    if !group.is_empty() && chunks + candidate.2 > cap {
+                        groups.push(std::mem::take(&mut group));
+                        chunks = 0;
+                    }
+                    group.push(candidate);
+                    chunks += candidate.2;
+                }
+                if !group.is_empty() {
+                    groups.push(group);
+                }
+                groups.retain(|group| group.len() > 1);
+                // The keys of the call's sequences that have not run yet: the least recently used
+                // choice must not take their slots.
+                let pending: Vec<u32> = sequences
+                    .iter()
+                    .enumerate()
+                    .filter(|(si, _)| !done[*si])
+                    .filter_map(|(_, sequence)| {
+                        sequence.blocks.get(1).and_then(|ids| ids.first()).copied()
+                    })
+                    .collect();
+                for group in groups {
+                    // Every sequence of the group its slot, as the loop below gives it; no slot
+                    // twice in a group.
+                    let mut picks: Vec<(usize, usize, usize, usize)> =
+                        Vec::with_capacity(group.len());
+                    let mut taken: Vec<usize> = Vec::with_capacity(group.len());
+                    for (si, valid, chunks) in group {
+                        let key = sequences[si]
+                            .blocks
+                            .get(1)
+                            .and_then(|ids| ids.first())
+                            .copied()
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "a request holds a delta-net block",
+                                )
+                            })?;
+                        let at = self
+                            .assign_slot(
+                                device,
+                                &mut *slots,
+                                key,
+                                sequences[si].cached,
+                                |at, slot| {
+                                    taken.contains(&at)
+                                        || slot.key
+                                            .is_some_and(|k| k != key && pending.contains(&k))
+                                },
+                            )
+                            .await?;
+                        taken.push(at);
+                        picks.push((si, at, valid, chunks));
+                    }
+                    // The runs go in slot order, as prefill_runs zips them with their keep.
+                    picks.sort_by_key(|&(_, at, _, _)| at);
+                    // The group's tokens in one transfer, as the batched decode step reads its
+                    // candidates'.
+                    let mut read: Vec<Vec<u8>> = picks
+                        .iter()
+                        .map(|&(_, _, valid, _)| vec![0u8; valid * 4])
+                        .collect();
+                    {
+                        let mut pairs = Vec::with_capacity(picks.len());
+                        for (&(si, _, valid, _), bytes) in picks.iter().zip(read.iter_mut()) {
+                            let token = sequences[si]
+                                .tokens
+                                .buffer()
+                                .slice(0, ..(valid * 4))
+                                .map_err(other)?;
+                            pairs.push((token, bytes.as_mut_slice()));
+                        }
+                        device.pdma.to_host(pairs).await.map_err(other)?;
+                    }
+                    // One run per sequence: its real rows padded with zeros to its whole chunks.
+                    let mut run_tokens: Vec<Vec<i64>> = Vec::with_capacity(picks.len());
+                    for (&(_, _, _, chunks), bytes) in picks.iter().zip(read.iter_mut()) {
+                        let mut tokens: Vec<i64> = bytes
+                            .chunks_exact(4)
+                            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64)
+                            .collect();
+                        tokens.resize(chunks * 128, 0);
+                        run_tokens.push(tokens);
+                    }
+                    let keep: Vec<bool> = picks
+                        .iter()
+                        .map(|&(si, _, valid, _)| {
+                            kept.contains(&(sequences[si].rows.start + valid - 1))
+                        })
+                        .collect();
+                    let Slots {
+                        slots: all,
+                        pool,
+                        ..
+                    } = &mut *slots;
+                    let mut runs: Vec<Run<'_>> = Vec::with_capacity(picks.len());
+                    for (at, slot) in all.iter_mut().enumerate() {
+                        if let Some(i) = picks.iter().position(|&(_, a, _, _)| a == at) {
+                            runs.push(Run {
+                                at,
+                                slot,
+                                tokens: std::mem::take(&mut run_tokens[i]),
+                                valid: picks[i].2,
+                            });
+                        }
+                    }
+                    let next = self.prefill_runs(device, pool, &mut runs, &keep).await?;
+                    for &(si, at, valid, _) in &picks {
+                        let u = runs.iter().position(|r| r.at == at).expect("the group's run");
+                        begun[si] = valid;
+                        if let Some(token) = next[u] {
+                            let place = kept
+                                .iter()
+                                .position(|&k| k == sequences[si].rows.start + valid - 1)
+                                .expect("a kept row");
+                            tokens_out[place] = token;
+                        }
+                    }
+                }
+            }
             for (si, sequence) in sequences.iter().enumerate() {
-                if done[si] {
+                if done[si] || begun[si] == sequence.tokens.len() {
                     continue;
                 }
                 let key = (sequence.blocks.get(1).and_then(|ids| ids.first()).copied())
@@ -6125,39 +6353,22 @@ impl Decoder for Qwen4 {
                 let tokens: Vec<i64> = (bytes.chunks_exact(4))
                     .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64)
                     .collect();
-                slots.clock += 1;
-                let clock = slots.clock;
-                let found = slots.slots.iter().position(|slot| slot.key == Some(key));
-                let at = match (found, sequence.cached) {
-                    (Some(at), _) => at,
-                    (None, 0) => (0..SLOTS)
-                        .min_by_key(|&at| (slots.slots[at].key.is_some(), slots.slots[at].used))
-                        .expect("slots"),
-                    (None, _) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            "a continued sequence has no slot",
-                        ));
-                    }
-                };
+                let at = self
+                    .assign_slot(
+                        device,
+                        &mut *slots,
+                        key,
+                        sequence.cached + begun[si],
+                        |_, _| false,
+                    )
+                    .await?;
                 let Slots {
                     slots: sequences,
                     pool,
                     ..
                 } = &mut *slots;
                 let slot = &mut sequences[at];
-                slot.key = Some(key);
-                slot.used = clock;
-                if sequence.cached == 0 {
-                    self.clear(device, pool, at, slot).await?;
-                }
-                if slot.position != sequence.cached {
-                    return Err(io::Error::other(format!(
-                        "sequence holds {} positions, the request {}",
-                        slot.position, sequence.cached
-                    )));
-                }
-                let mut i = 0;
+                let mut i = begun[si];
                 while i < tokens.len() {
                     let row = sequence.rows.start + i;
                     // QWEN4_PREFILL_BATCH=K: up to K chunks of 128 at once — the prompt's full
