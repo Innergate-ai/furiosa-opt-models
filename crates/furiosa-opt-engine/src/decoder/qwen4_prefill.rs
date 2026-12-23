@@ -2211,6 +2211,95 @@ pub async fn gdn_half(
     Ok(())
 }
 
+/// The GDN half for one step's users (innergate, `QWEN4_STEP_BATCH`): the chunk front over the
+/// batch's rows, one recurrence token per user on its row's aliases, and the chunk back, all
+/// submitted into `work` without waiting (the device runs one queue in order). User `u` takes row
+/// `u`; rows of absent users hold zeros and never reach a recurrence.
+pub fn gdn_half_users(
+    device: &mut Device,
+    parts: &GdnParts<'_>,
+    sequences: &mut [&mut GdnSequence],
+    offsets: &Rows<Wide>,
+    input: &mut StreamRows,
+    scratch: &GdnScratch,
+    work: &mut Vec<super::qwen4_arena::Pending>,
+) -> io::Result<()> {
+    // The projected rows from row 3 of `ext`, as `gdn_half`'s per-row path.
+    let ext = scratch.ext.alias(..).map_err(other)?;
+    let qkv_b = ext.alias(3 * 16384..).map_err(other)?;
+    let (z_b, ab_b, o_b) = (
+        scratch.z.alias(..).map_err(other)?,
+        scratch.ab.alias(..).map_err(other)?,
+        scratch.o.alias(..).map_err(other)?,
+    );
+    let mut gates: Rows<Gates> = tensor(&scratch.gates)?;
+    let mut qkv: Rows<Wide> = tensor(&qkv_b)?;
+    let mut z: Rows<Half> = tensor(&z_b)?;
+    let mut ab: Rows<Experts> = tensor(&ab_b)?;
+    let (wqkv, wz, wab) = parts.inputs;
+    match wqkv {
+        WideWeight::Bf16(wqkv) => work.push(super::qwen4_arena::pending(
+            launch(
+                gdn_front_rows,
+                (
+                    &mut *device,
+                    offsets,
+                    parts.mixer,
+                    (wqkv, wz, wab),
+                    &*input,
+                    &mut gates,
+                    (&mut qkv, &mut z, &mut ab),
+                ),
+            )
+            .submit(),
+        )),
+        WideWeight::Fp8(codes, scales) => work.push(super::qwen4_arena::pending(
+            launch(
+                gdn_front_rows8,
+                (
+                    &mut *device,
+                    offsets,
+                    parts.mixer,
+                    (codes, scales, wz, wab),
+                    &*input,
+                    &mut gates,
+                    (&mut qkv, &mut z, &mut ab),
+                ),
+            )
+            .submit(),
+        )),
+    }
+    let alias = |b: &HbmBuffer, r: usize, bytes: usize| {
+        b.alias(r * bytes..(r + 1) * bytes).map_err(other)
+    };
+    for (u, seq) in sequences.iter_mut().enumerate() {
+        seq.submit_token(
+            device,
+            parts.conv,
+            &alias(&qkv_b, u, 8192 * 2)?,
+            &alias(&ab_b, u, 256 * 2)?,
+            &alias(&o_b, u, 4096 * 2)?,
+            work,
+        )?;
+    }
+    let o: Rows<Half> = tensor(&o_b)?;
+    work.push(super::qwen4_arena::pending(
+        launch(
+            gdn_back_rows,
+            (
+                &mut *device,
+                parts.tiled,
+                (&o, &z),
+                parts.out,
+                &gates,
+                &mut *input,
+            ),
+        )
+        .submit(),
+    ));
+    Ok(())
+}
+
 /// An attention layer's chunk front: the hyper-connection read, then `q`, `k`, `v` and the packed
 /// QSA index projection of every row.
 #[device(chip = 1)]
@@ -4677,6 +4766,39 @@ impl MoeScratch {
     }
 }
 
+/// The MoE half's buffers for one step's users (innergate, `QWEN4_STEP_BATCH`): the chunk front's
+/// outputs, the 16 rows' routing and their routed sums. `routed` starts zero: `qwen4_bank::bank_rows16`
+/// writes only the 16 users' rows and the combine reads all 128.
+pub struct MoeUsersScratch {
+    x: HbmBuffer,
+    gates: HbmBuffer,
+    logits: HbmBuffer,
+    shared: HbmBuffer,
+    sgl: HbmBuffer,
+    routed: HbmBuffer,
+    picked: HbmBuffer,
+    weights: HbmBuffer,
+}
+
+impl MoeUsersScratch {
+    pub async fn new(device: &mut Device) -> io::Result<Self> {
+        const ROW: usize = 2048 * 2;
+        let routed = buffer(device, 128 * ROW)?;
+        let mut zeros: Rows<Hidden> = tensor(&routed)?;
+        write_into(device, vec![bf16::from_f32(0.0); 128 * Hidden::SIZE], &mut zeros).await?;
+        Ok(Self {
+            x: buffer(device, 128 * ROW)?,
+            gates: buffer(device, 128 * Gates::SIZE * 2)?,
+            logits: buffer(device, 128 * Experts::SIZE * 2)?,
+            shared: buffer(device, 128 * ROW)?,
+            sgl: buffer(device, 128 * G16::SIZE * 2)?,
+            routed,
+            picked: buffer(device, 16 * 2 * 8)?,
+            weights: buffer(device, 16 * 8 * 32)?,
+        })
+    }
+}
+
 /// A MoE layer's weights for a chunk (v1).
 pub struct MoeParts2<'a> {
     pub offset: &'a Row<Wide>,
@@ -4898,6 +5020,73 @@ pub async fn moe_half_rows2(
             ms(t3)
         ),
     );
+    Ok(())
+}
+
+/// The MoE half for one step's users (innergate, `QWEN4_STEP_BATCH`): the chunk front, the first
+/// 16 rows' routing in one launch, their routed experts in one launch and the combine, all
+/// submitted into `work` without waiting.
+pub fn moe_half_users(
+    device: &mut Device,
+    parts: &MoeParts2<'_>,
+    tables: &(super::qwen4_rows16::RowsRanks, super::qwen4_rows16::RowsShifts),
+    offsets: &Rows<Wide>,
+    h: &mut StreamRows,
+    scratch: &MoeUsersScratch,
+    work: &mut Vec<super::qwen4_arena::Pending>,
+) -> io::Result<()> {
+    use super::qwen4_bank::{RowsPicked, RowsWeights, RowsX};
+    let mut x: Rows<Hidden> = tensor(&scratch.x)?;
+    let mut gates: Rows<Gates> = tensor(&scratch.gates)?;
+    let mut logits: Rows<Experts> = tensor(&scratch.logits)?;
+    let mut shared: Rows<Hidden> = tensor(&scratch.shared)?;
+    let mut sgl: Rows<G16> = tensor(&scratch.sgl)?;
+    work.push(super::qwen4_arena::pending(
+        launch(
+            moe_front_rows2,
+            (
+                &mut *device,
+                offsets,
+                parts.mixer,
+                parts.router,
+                parts.gate16,
+                parts.shared,
+                &*h,
+                (&mut x, &mut gates, &mut logits, &mut shared, &mut sgl),
+            ),
+        )
+        .submit(),
+    ));
+    let (ranks, shifts) = tables;
+    let mut picked: RowsPicked = tensor(&scratch.picked)?;
+    let mut weights: RowsWeights = tensor(&scratch.weights)?;
+    work.push(super::qwen4_arena::pending(
+        launch(
+            super::qwen4_rows16::route_rows16,
+            (&mut *device, ranks, shifts, &logits, &mut picked, &mut weights),
+        )
+        .submit(),
+    ));
+    const X16: usize = 16 * 2048 * 2;
+    let x16_b = scratch.x.alias(..X16).map_err(other)?;
+    let routed16_b = scratch.routed.alias(..X16).map_err(other)?;
+    let x16: RowsX = tensor(&x16_b)?;
+    let mut routed16: RowsX = tensor(&routed16_b)?;
+    work.push(super::qwen4_arena::pending(
+        launch(
+            super::qwen4_bank::bank_rows16,
+            (&mut *device, parts.bank, &picked, &weights, &x16, &mut routed16),
+        )
+        .submit(),
+    ));
+    let routed: Rows<Hidden> = tensor(&scratch.routed)?;
+    work.push(super::qwen4_arena::pending(
+        launch(
+            moe_combine_routed,
+            (&mut *device, &routed, &shared, &sgl, &gates, &mut *h),
+        )
+        .submit(),
+    ));
     Ok(())
 }
 
