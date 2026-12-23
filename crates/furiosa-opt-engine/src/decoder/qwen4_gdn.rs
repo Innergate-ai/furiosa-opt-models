@@ -1395,24 +1395,28 @@ axes![
     PGroups = 32,
     PGroup4 = 4,
     Qkv = 4,
-    QkvHalf = 2
+    QkvHalf = 2,
+    PHalf = 2,
+    PLanes = 8
 ];
 
-/// A chunk's normalized, scaled q or k rows, replicated for the two clusters.
-pub type PreparedKeyChunk = HbmTensor<f32, Chip, m![PRows, Vg, Kh, Kd]>;
-/// A chunk's activated values.
-pub type PreparedValueChunk = HbmTensor<f32, Chip, m![PRows, Kh, Vg, Vc, Vr]>;
-/// A chunk's k.q dots, each padded to eight lanes.
-pub type PreparedDotChunk = HbmTensor<f32, Chip, m![PRows, Vg, Kh, { One }]>;
+/// A chunk's normalized, scaled q or k rows by 32-row group and then slice-major: a slice stores and loads its
+/// 32 rows as one run (innergate 2026-12-23; row-major before, in pieces of 512, 32 and 4 bytes).
+pub type PreparedKeyChunk = HbmTensor<f32, Chip, m![PGroup4, Vg, Kh, GRows, Kd]>;
+/// A chunk's activated values, laid out alike.
+pub type PreparedValueChunk = HbmTensor<f32, Chip, m![PGroup4, Kh, Vg, Vc, GRows, Vr]>;
+/// A chunk's k.q dots, laid out alike: lane 0 of eight, all eight stored (skipping the padding makes the
+/// transfer one of 4-byte pieces).
+pub type PreparedDotChunk = HbmTensor<f32, Chip, m![PGroup4, Vg, Kh, GRows, PLanes]>;
 /// A chunk's gate pairs, still in the eight-lane gate layout, by 32-row group and then slice-major
 /// (`[Kh, Vg, row, Gab]`): a slice stores and loads its 32 rows as one 1 KB run.
 pub type PreparedGateChunk = HbmTensor<f32, Chip, m![PGroup4, Kh, Vg, GRows, Gab]>;
 /// A chunk's BF16 gate inputs, as `gdn_front_rows_t` writes them: `[Kh, Vg, row, Gab]`.
 pub type GateInputChunk = HbmTensor<bf16, Chip, m![Kh, Vg, PRows, Gab]>;
 
-type PreparedKeyRows = HbmTensor<f32, Chip, m![GRows, Vg, Kh, Kd]>;
-type PreparedValueRows = HbmTensor<f32, Chip, m![GRows, Kh, Vg, Vc, Vr]>;
-type PreparedDotRows = HbmTensor<f32, Chip, m![GRows, Vg, Kh, { One }]>;
+type PreparedKeyRows = HbmTensor<f32, Chip, m![Vg, Kh, GRows, Kd]>;
+type PreparedValueRows = HbmTensor<f32, Chip, m![Kh, Vg, Vc, GRows, Vr]>;
+type PreparedDotRows = HbmTensor<f32, Chip, m![Vg, Kh, GRows, PLanes]>;
 type PreparedGateRows = HbmTensor<f32, Chip, m![Kh, Vg, GRows, Gab]>;
 
 fn key_conv_rows<R: AxisName, S: M>(
@@ -1700,18 +1704,137 @@ fn prep_value_phase(
     unsafe { dm.reshape() }
 }
 
-fn prep_phase_output<'l, E: M>(
-    out: &'l mut HbmTensor<f32, Chip, m![PRows, { E }]>,
-    phase: usize,
-    group: usize,
-) -> HbmTensorViewMut<'l, f32, Chip, m![PGroups = 16 #{!} PGroups, PPhase = 1 #{!} PPhase, { E }]> {
-    // SAFETY: prepared rows have the same row-major order as the phase/group view.
-    let out: HbmTensorViewMut<'l, f32, Chip, m![PGroups, PPhase, { E }]> =
-        unsafe { out.view_mut().reshape() };
-    out.tile::<m![PPhase], 1, m![PGroups, PPhase = 1 #{!} PPhase, { E }]>(phase)
-        .tile::<m![PGroups], 16, m![PGroups = 16 #{!} PGroups, PPhase = 1 #{!} PPhase, { E }]>(
-            group * BRows::SIZE,
+/// The 128 rows of a prepared output in DM, by 64-row half, batch row and phase: row order.
+type PrepDm<S, E> = DmTensor<f32, Chip, Cl, S, m![PHalf, BRows, PPhase, { E }]>;
+
+/// A phase's 16 rows of `rows`' half `group`, to write.
+macro_rules! prep_rows_mut {
+    ($rows:expr, $phase:expr, $group:expr, $e:ty) => {
+        $rows
+            .view_mut()
+            .tile::<m![PHalf], 1, m![1 #{!} 2, BRows, PPhase, { $e }]>($group)
+            .tile::<m![PPhase], 1, m![1 #{!} 2, BRows, 1 #{!} 4, { $e }]>($phase)
+    };
+}
+
+/// The same, to read.
+macro_rules! prep_rows {
+    ($rows:expr, $phase:expr, $group:expr, $e:ty) => {
+        $rows
+            .view()
+            .tile::<m![PHalf], 1, m![1 # 2, BRows, PPhase, { $e }]>($group)
+            .tile::<m![PPhase], 1, m![1 # 2, BRows, 1 # 4, { $e }]>($phase)
+    };
+}
+
+/// Stores a chunk's prepared rows, each tensor in one transfer.
+#[allow(clippy::too_many_arguments)]
+fn store_prepared(
+    device: &mut Device,
+    q: PrepDm<KeySl, m![Kd]>,
+    k: PrepDm<KeySl, m![Kd]>,
+    v: PrepDm<Sl, m![Vr]>,
+    kq: PrepDm<KeySl, One>,
+    q_out: &mut PreparedKeyChunk,
+    k_out: &mut PreparedKeyChunk,
+    v_out: &mut PreparedValueChunk,
+    kq_out: &mut PreparedDotChunk,
+) {
+    // SAFETY: 2 halves of 16 batch rows of 4 phases are 4 groups of 32 rows in order; a dot's padding lanes are
+    // allocated.
+    let q: KeyDm<m![PGroup4, GRows, Kd]> = unsafe { q.reshape() };
+    let k: KeyDm<m![PGroup4, GRows, Kd]> = unsafe { k.reshape() };
+    let v: Dm<m![PGroup4, GRows, Vr]> = unsafe { v.reshape() };
+    let kq: KeyDm<m![PGroup4, GRows, PLanes]> = unsafe { kq.reshape() };
+    q.view().to_hbm_view(&mut device.tdma, q_out.view_mut());
+    k.view().to_hbm_view(&mut device.tdma, k_out.view_mut());
+    v.view().to_hbm_view(&mut device.tdma, v_out.view_mut());
+    kq.view().to_hbm_view(&mut device.tdma, kq_out.view_mut());
+}
+
+/// [`l2_normalized_rows`] of 16 rows into phase `phase` of half `group` of `out`.
+fn l2_normalized_into(
+    device: &mut Device,
+    x: &KeyDm<m![BRows, Kd]>,
+    scale: f32,
+    out: &mut PrepDm<KeySl, m![Kd]>,
+    (phase, group): (usize, usize),
+) {
+    let xv = vrf_key_rows(device, x);
+    let squares = key_dot_rows(device, x, &xv);
+    let inverse = inverse_norm_rows(device, &squares, scale);
+    let inverse = vrf_one_rows(device, &inverse);
+    device
+        .main
+        .begin(x.view())
+        .fetch::<m![BRows, Kd / 8], m![Kd % 8]>()
+        .collect::<m![BRows, Kd / 8], m![Kd % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![BRows, Kd / 4], m![Kd % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inverse)
+        .vector_widen_concat::<m![BRows, Kd / 8], m![Kd % 8]>()
+        .vector_final()
+        .commit_trim::<m![Kd % 8]>()
+        .commit_view(prep_rows_mut!(out, phase, group, m![Kd]));
+}
+
+/// [`key_dot_rows`] of a phase's prepared q and k rows into `out`.
+fn prepared_dots_into(
+    device: &mut Device,
+    q: &PrepDm<KeySl, m![Kd]>,
+    k: &PrepDm<KeySl, m![Kd]>,
+    out: &mut PrepDm<KeySl, One>,
+    (phase, group): (usize, usize),
+) {
+    let kv: VrfTensor<f32, Chip, Cl, KeySl, m![BRows, Kd]> = device
+        .sub
+        .begin(prep_rows!(k, phase, group, m![Kd]))
+        .fetch::<m![BRows, Kd / 8], m![Kd % 8]>()
+        .collect::<m![BRows, Kd / 8], m![Kd % 8]>()
+        .to_vrf();
+    device
+        .main
+        .begin(prep_rows!(q, phase, group, m![Kd]))
+        .fetch::<m![BRows, Kd / 8], m![Kd % 8]>()
+        .collect::<m![BRows, Kd / 8], m![Kd % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![BRows, Kd / 4], m![Kd % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &kv)
+        .vector_intra_slice_reduce::<Kd, m![BRows], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+        .vector_widen_pad::<One>()
+        .vector_final()
+        .commit_trim::<One>()
+        .commit_view(prep_rows_mut!(out, phase, group, One));
+}
+
+/// [`value_silu_rows`] of 16 rows into `out`.
+fn value_silu_into(
+    device: &mut Device,
+    x: &Dm<m![BRows, Vr]>,
+    out: &mut PrepDm<Sl, m![Vr]>,
+    (phase, group): (usize, usize),
+) {
+    device
+        .main
+        .begin(x.view())
+        .fetch::<m![BRows], m![Vr]>()
+        .collect::<m![BRows], m![Vr]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![BRows, Vr / 4], m![Vr % 4]>()
+        .vector_stash()
+        .vector_fp_unary(FpUnaryOp::Sigmoid)
+        .vector_fp_binary_with_mode(
+            FpBinaryOp::MulF(FpMulAlu::Mul0),
+            BinaryArgMode::Mode10,
+            Stash,
         )
+        .vector_widen_concat::<m![BRows], m![Vr]>()
+        .vector_final()
+        .commit_trim::<m![Vr]>()
+        .commit_view(prep_rows_mut!(out, phase, group, m![Vr]));
 }
 
 /// All state-independent work for 128 rows. Gates use the original 32-row chain; eight 16-row
@@ -1868,6 +1991,10 @@ fn gdn_prep_body(
                     .tile::<m![PGroup4], 1, m![PGroup4 = 1 #{!} 4, Kh, Vg, GRows, Gab]>(group),
             );
     }
+    let mut q_all: PrepDm<KeySl, m![Kd]> = DmTensor::new();
+    let mut k_all: PrepDm<KeySl, m![Kd]> = DmTensor::new();
+    let mut v_all: PrepDm<Sl, m![Vr]> = DmTensor::new();
+    let mut kq_all: PrepDm<KeySl, One> = DmTensor::new();
     macro_rules! prep_phase {
         ($phase:expr, $qr:ident, $kr:ident, $vr:ident) => {{
             let phase = $phase;
@@ -1937,38 +2064,18 @@ fn gdn_prep_body(
                 let k = vrf_key_rows(device, &kn);
                 let kq = key_dot_rows(device, &qn, &k);
 
-                // SAFETY: each relabel changes only the row axis's name, retaining order and size.
-                let qn: Dm<m![PGroups = 16, Kd]> = unsafe { qn.reshape() };
-                let kn: Dm<m![PGroups = 16, Kd]> = unsafe { kn.reshape() };
-                let value: Dm<m![PGroups = 16, Vr]> = unsafe { value.reshape() };
-                let kq: Dm<m![PGroups = 16, { One }]> = unsafe { kq.reshape() };
                 qn.view()
                     .slice_tile::<m![Vc], 1, m![Kh, 1 # Vc]>(0)
-                    .to_hbm_view(
-                        &mut device.tdma,
-                        prep_phase_output(q_out, phase, group),
-                    );
+                    .to_dm_view(&mut device.tdma, prep_rows_mut!(q_all, phase, group, m![Kd]));
                 kn.view()
                     .slice_tile::<m![Vc], 1, m![Kh, 1 # Vc]>(0)
-                    .to_hbm_view(
-                        &mut device.tdma,
-                        prep_phase_output(k_out, phase, group),
-                    );
-                let mut value_runs: DmTensor<f32, Chip, Cl, m![Kh, PGroups = 16], m![Vc, Vr]> =
-                    DmTensor::new();
+                    .to_dm_view(&mut device.tdma, prep_rows_mut!(k_all, phase, group, m![Kd]));
                 value
                     .view()
-                    .to_dm_view(&mut device.tdma, value_runs.view_mut());
-                value_runs.view().to_hbm_view(
-                    &mut device.tdma,
-                    prep_phase_output(v_out, phase, group),
-                );
+                    .to_dm_view(&mut device.tdma, prep_rows_mut!(v_all, phase, group, m![Vr]));
                 kq.view()
                     .slice_tile::<m![Vc], 1, m![Kh, 1 # Vc]>(0)
-                    .to_hbm_view(
-                        &mut device.tdma,
-                        prep_phase_output(kq_out, phase, group),
-                    );
+                    .to_dm_view(&mut device.tdma, prep_rows_mut!(kq_all, phase, group, One));
             }
         }};
     }
@@ -1976,6 +2083,7 @@ fn gdn_prep_body(
     prep_phase!(1, q1, k1, v1);
     prep_phase!(2, q2, k2, v2);
     prep_phase!(3, q3, k3, v3);
+    store_prepared(device, q_all, k_all, v_all, kq_all, q_out, k_out, v_out, kq_out);
 }
 
 /// The key path's slices: one per key head (value channel 0's), not all 16 value channels' (innergate
@@ -2056,26 +2164,28 @@ fn gdn_prep_body_once(
                     .tile::<m![PGroup4], 1, m![PGroup4 = 1 #{!} 4, Kh, Vg, GRows, Gab]>(group),
             );
     }
+    let mut q_all: PrepDm<KeySl, m![Kd]> = DmTensor::new();
+    let mut k_all: PrepDm<KeySl, m![Kd]> = DmTensor::new();
+    let mut v_all: PrepDm<Sl, m![Vr]> = DmTensor::new();
+    let mut kq_all: PrepDm<KeySl, One> = DmTensor::new();
     macro_rules! prep_phase {
-        ($phase:expr, $qr:ident, $kr:ident, $vr:ident) => {{
+        ($phase:expr, $group:ident, $slots:expr, ($qw:ident, $kw:ident, $vw:ident), $qr:ident, $kr:ident, $vr:ident) => {{
             let phase = $phase;
-            for group in 0..2 {
-                let mut qw: DmTensor<bf16, Chip, Cl, KeySl, m![BRows, Tap, Kd]> = DmTensor::new();
-                let mut kw: DmTensor<bf16, Chip, Cl, KeySl, m![BRows, Tap, Kd]> = DmTensor::new();
-                let mut vw: DmTensor<bf16, Chip, Cl, Sl, m![BRows, Tap, Vr]> = DmTensor::new();
-                for slot in 0..4 {
-                    let shift = (slot + 4 - phase) % 4;
-                    prep_key_window(device, ext, (shift, phase, group, 0), &mut qw, slot);
-                    prep_key_window(device, ext, (shift, phase, group, 1), &mut kw, slot);
-                    prep_value_window(device, ext, (shift, phase, group), &mut vw, slot);
-                }
+            // Phase 0 fills all four slots; phase p >= 1 re-loads only slot p - 1, the one whose
+            // row stepped forward while the other slots still hold phase p - 1's rows.
+            for slot in $slots {
+                let shift = (slot + 4 - phase) % 4;
+                prep_key_window(device, ext, (shift, phase, $group, 0), &mut $qw, slot);
+                prep_key_window(device, ext, (shift, phase, $group, 1), &mut $kw, slot);
+                prep_value_window(device, ext, (shift, phase, $group), &mut $vw, slot);
+            }
                 let qt = device
                     .sub
                     .begin($qr.view())
                     .fetch::<m![Tap, Kd / 8], m![Kd % 8]>()
                     .collect::<m![Tap, Kd / 8], m![Kd % 8]>()
                     .to_vrf();
-                let qc = key_conv_rows(device, &qw, &qt);
+                let qc = key_conv_rows(device, &$qw, &qt);
                 drop(qt);
                 let kt = device
                     .sub
@@ -2083,7 +2193,7 @@ fn gdn_prep_body_once(
                     .fetch::<m![Tap, Kd / 8], m![Kd % 8]>()
                     .collect::<m![Tap, Kd / 8], m![Kd % 8]>()
                     .to_vrf();
-                let kc = key_conv_rows(device, &kw, &kt);
+                let kc = key_conv_rows(device, &$kw, &kt);
                 drop(kt);
                 let vt = device
                     .sub
@@ -2091,42 +2201,27 @@ fn gdn_prep_body_once(
                     .fetch::<m![Tap], m![Vr]>()
                     .collect::<m![Tap], m![Vr]>()
                     .to_vrf();
-                let vc = value_conv_rows(device, &vw, &vt);
+                let vc = value_conv_rows(device, &$vw, &vt);
                 drop(vt);
                 let qa = key_silu_rows(device, &qc);
                 let ka = key_silu_rows(device, &kc);
-                let value = value_silu_rows(device, &vc);
-                let qn = l2_normalized_rows(device, &qa, 0.088_388_35);
-                let kn = l2_normalized_rows(device, &ka, 1.0);
-                let k = vrf_key_rows(device, &kn);
-                let kq = key_dot_rows(device, &qn, &k);
-
-                // SAFETY: each relabel changes only the row axis's name, retaining order and size.
-                let qn: KeyDm<m![PGroups = 16, Kd]> = unsafe { qn.reshape() };
-                let kn: KeyDm<m![PGroups = 16, Kd]> = unsafe { kn.reshape() };
-                let value: Dm<m![PGroups = 16, Vr]> = unsafe { value.reshape() };
-                let kq: KeyDm<m![PGroups = 16, { One }]> = unsafe { kq.reshape() };
-                qn.view()
-                    .to_hbm_view(&mut device.tdma, prep_phase_output(q_out, phase, group));
-                kn.view()
-                    .to_hbm_view(&mut device.tdma, prep_phase_output(k_out, phase, group));
-                let mut value_runs: DmTensor<f32, Chip, Cl, m![Kh, PGroups = 16], m![Vc, Vr]> =
-                    DmTensor::new();
-                value
-                    .view()
-                    .to_dm_view(&mut device.tdma, value_runs.view_mut());
-                value_runs
-                    .view()
-                    .to_hbm_view(&mut device.tdma, prep_phase_output(v_out, phase, group));
-                kq.view()
-                    .to_hbm_view(&mut device.tdma, prep_phase_output(kq_out, phase, group));
-            }
+                let at = (phase, $group);
+                value_silu_into(device, &vc, &mut v_all, at);
+                l2_normalized_into(device, &qa, 0.088_388_35, &mut q_all, at);
+                l2_normalized_into(device, &ka, 1.0, &mut k_all, at);
+                prepared_dots_into(device, &q_all, &k_all, &mut kq_all, at);
         }};
     }
-    prep_phase!(0, q0, k0, v0);
-    prep_phase!(1, q1, k1, v1);
-    prep_phase!(2, q2, k2, v2);
-    prep_phase!(3, q3, k3, v3);
+    for group in 0..2 {
+        let mut qw: DmTensor<bf16, Chip, Cl, KeySl, m![BRows, Tap, Kd]> = DmTensor::new();
+        let mut kw: DmTensor<bf16, Chip, Cl, KeySl, m![BRows, Tap, Kd]> = DmTensor::new();
+        let mut vw: DmTensor<bf16, Chip, Cl, Sl, m![BRows, Tap, Vr]> = DmTensor::new();
+        prep_phase!(0, group, 0..4, (qw, kw, vw), q0, k0, v0);
+        prep_phase!(1, group, 0..1, (qw, kw, vw), q1, k1, v1);
+        prep_phase!(2, group, 1..2, (qw, kw, vw), q2, k2, v2);
+        prep_phase!(3, group, 2..3, (qw, kw, vw), q3, k3, v3);
+    }
+    store_prepared(device, q_all, k_all, v_all, kq_all, q_out, k_out, v_out, kq_out);
 }
 
 /// The state recurrence of 32 prepared rows. All prepared inputs and outputs make one DMA each;
@@ -2143,7 +2238,9 @@ fn gdn_recur_rows_body(
     let queries: Dm<m![GRows, Kd]> = query.to_dm(&mut device.tdma);
     let keys: Dm<m![GRows, Kd]> = key.to_dm(&mut device.tdma);
     let values: Dm<m![GRows, Vr]> = value.to_dm(&mut device.tdma);
-    let dots: Dm<m![GRows, { One }]> = kq.to_dm(&mut device.tdma);
+    let dots: Dm<m![GRows, PLanes]> = kq.to_dm(&mut device.tdma);
+    // SAFETY: a dot is lane 0 of its eight.
+    let dots: Dm<m![GRows, { One }]> = unsafe { dots.reshape() };
     let pairs: Dm<m![GRows, Gab]> = gates.to_dm(&mut device.tdma);
     // SAFETY: [32, 8] is 256 values in order.
     let pairs: Dm<m![GAll]> = unsafe { pairs.reshape() };
@@ -2384,42 +2481,28 @@ pub fn gdn_recur_chunk_f(
         Dm<m![GAll]>,
     );
     let load = |device: &mut Device, group: usize| -> Inputs {
-        let at = group * GRows::SIZE;
-        // SAFETY: each tile is 32 rows; only the row axis's name changes.
-        let qv: HbmTensorView<'_, f32, Chip, m![GRows # PRows, Vg, Kh, Kd]> = unsafe {
-            query
-                .view()
-                .tile::<m![PRows], 32, m![PRows = 32 # PRows, Vg, Kh, Kd]>(at)
-                .reshape()
-        };
-        let kv: HbmTensorView<'_, f32, Chip, m![GRows # PRows, Vg, Kh, Kd]> = unsafe {
-            key.view()
-                .tile::<m![PRows], 32, m![PRows = 32 # PRows, Vg, Kh, Kd]>(at)
-                .reshape()
-        };
-        let vv: HbmTensorView<'_, f32, Chip, m![GRows # PRows, Kh, Vg, Vc, Vr]> = unsafe {
-            value
-                .view()
-                .tile::<m![PRows], 32, m![PRows = 32 # PRows, Kh, Vg, Vc, Vr]>(at)
-                .reshape()
-        };
-        let dv: HbmTensorView<'_, f32, Chip, m![GRows # PRows, Vg, Kh, { One }]> = unsafe {
-            kq.view()
-                .tile::<m![PRows], 32, m![PRows = 32 # PRows, Vg, Kh, { One }]>(at)
-                .reshape()
-        };
         let gv = gates
             .view()
             .tile::<m![PGroup4], 1, m![PGroup4 = 1 # 4, Kh, Vg, GRows, Gab]>(group);
         let pairs: Dm<m![GRows, Gab]> = gv.to_dm(&mut device.tdma);
-        (
-            qv.to_dm(&mut device.tdma),
-            kv.to_dm(&mut device.tdma),
-            vv.to_dm(&mut device.tdma),
-            dv.to_dm(&mut device.tdma),
-            // SAFETY: [32, 8] is 256 values in order.
-            unsafe { pairs.reshape() },
-        )
+        let dots: Dm<m![GRows, PLanes]> = kq
+            .view()
+            .tile::<m![PGroup4], 1, m![1 # 4, Vg, Kh, GRows, PLanes]>(group)
+            .to_dm(&mut device.tdma);
+        let values: Dm<m![GRows, Vr]> = value
+            .view()
+            .tile::<m![PGroup4], 1, m![1 # 4, Kh, Vg, Vc, GRows, Vr]>(group)
+            .to_dm(&mut device.tdma);
+        let queries: Dm<m![GRows, Kd]> = query
+            .view()
+            .tile::<m![PGroup4], 1, m![1 # 4, Vg, Kh, GRows, Kd]>(group)
+            .to_dm(&mut device.tdma);
+        let keys: Dm<m![GRows, Kd]> = key
+            .view()
+            .tile::<m![PGroup4], 1, m![1 # 4, Vg, Kh, GRows, Kd]>(group)
+            .to_dm(&mut device.tdma);
+        // SAFETY: a dot is lane 0 of its eight; [32, 8] gates are 256 values in order.
+        unsafe { (queries, keys, values, dots.reshape(), pairs.reshape()) }
     };
     let mut s: Dm<m![Kd, Vr]> = state.to_dm(&mut device.tdma);
     let mut cur = load(device, 0);
@@ -2498,42 +2581,28 @@ pub fn gdn_recur_chunk_t(
         Dm<m![GAll]>,
     );
     let load = |device: &mut Device, group: usize| -> Inputs {
-        let at = group * GRows::SIZE;
-        // SAFETY: each tile is 32 rows; only the row axis's name changes.
-        let qv: HbmTensorView<'_, f32, Chip, m![GRows # PRows, Vg, Kh, Kd]> = unsafe {
-            query
-                .view()
-                .tile::<m![PRows], 32, m![PRows = 32 # PRows, Vg, Kh, Kd]>(at)
-                .reshape()
-        };
-        let kv: HbmTensorView<'_, f32, Chip, m![GRows # PRows, Vg, Kh, Kd]> = unsafe {
-            key.view()
-                .tile::<m![PRows], 32, m![PRows = 32 # PRows, Vg, Kh, Kd]>(at)
-                .reshape()
-        };
-        let vv: HbmTensorView<'_, f32, Chip, m![GRows # PRows, Kh, Vg, Vc, Vr]> = unsafe {
-            value
-                .view()
-                .tile::<m![PRows], 32, m![PRows = 32 # PRows, Kh, Vg, Vc, Vr]>(at)
-                .reshape()
-        };
-        let dv: HbmTensorView<'_, f32, Chip, m![GRows # PRows, Vg, Kh, { One }]> = unsafe {
-            kq.view()
-                .tile::<m![PRows], 32, m![PRows = 32 # PRows, Vg, Kh, { One }]>(at)
-                .reshape()
-        };
         let gv = gates
             .view()
             .tile::<m![PGroup4], 1, m![PGroup4 = 1 # 4, Kh, Vg, GRows, Gab]>(group);
         let pairs: Dm<m![GRows, Gab]> = gv.to_dm(&mut device.tdma);
-        (
-            qv.to_dm(&mut device.tdma),
-            kv.to_dm(&mut device.tdma),
-            vv.to_dm(&mut device.tdma),
-            dv.to_dm(&mut device.tdma),
-            // SAFETY: [32, 8] is 256 values in order.
-            unsafe { pairs.reshape() },
-        )
+        let dots: Dm<m![GRows, PLanes]> = kq
+            .view()
+            .tile::<m![PGroup4], 1, m![1 # 4, Vg, Kh, GRows, PLanes]>(group)
+            .to_dm(&mut device.tdma);
+        let values: Dm<m![GRows, Vr]> = value
+            .view()
+            .tile::<m![PGroup4], 1, m![1 # 4, Kh, Vg, Vc, GRows, Vr]>(group)
+            .to_dm(&mut device.tdma);
+        let queries: Dm<m![GRows, Kd]> = query
+            .view()
+            .tile::<m![PGroup4], 1, m![1 # 4, Vg, Kh, GRows, Kd]>(group)
+            .to_dm(&mut device.tdma);
+        let keys: Dm<m![GRows, Kd]> = key
+            .view()
+            .tile::<m![PGroup4], 1, m![1 # 4, Vg, Kh, GRows, Kd]>(group)
+            .to_dm(&mut device.tdma);
+        // SAFETY: a dot is lane 0 of its eight; [32, 8] gates are 256 values in order.
+        unsafe { (queries, keys, values, dots.reshape(), pairs.reshape()) }
     };
     let mut s: Dm<m![Kd, Vr]> = state.to_dm(&mut device.tdma);
     let mut cur = load(device, 0);
