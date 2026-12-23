@@ -28,7 +28,8 @@ axes![
     PageBlocks = 4,
     Blocks = 1024,
     QueryRows = 512,
-    ScoreTiles = 4
+    ScoreTiles = 4,
+    QueryBlocks = 2
 ];
 
 type Chip = m![1];
@@ -173,29 +174,46 @@ type IOffsets = VrfTensor<
         Blocks % 8
     ],
 >;
-type IInputF32 = DmTensor<f32, Chip, ICluster, ISlices, m![BlockRows % HalfRows, Dim % ({ IK })]>;
 
-fn convert_queries(device: &mut Device, queries: &Queries<R128>, block: usize) -> IInput {
+/// Both 256-row blocks of the queries as BF16, 16 rows a slice, each slice's dimensions in runs of eight for its
+/// 16 rows: [`land_queries`] then loads runs of 256 bytes (innergate 2026-12-23; straight from the FP32 rows
+/// they were 32 bytes, 42k cycles a block).
+type QueryRuns = HbmTensor<bf16, Chip, m![QueryBlocks, BlockRows / 16, Dim / 8, BlockRows % 16, Dim % 8]>;
+
+fn query_runs(device: &mut Device, queries: &Queries<R128>) -> QueryRuns {
     // SAFETY: 128 rows of four heads are two 256-row matrix-input blocks in the same order.
-    let blocked: HbmTensorView<'_, f32, Chip, m![{ IBlocks }, BlockRows, Dim]> =
+    let blocked: HbmTensorView<'_, f32, Chip, m![QueryBlocks, BlockRows, Dim]> =
         unsafe { queries.view().reshape() };
-    let queries: IInputF32 = blocked
-        .tile::<IBlocks, 1, m![{ IBlocks } = 1 # ({ IBlocks }), BlockRows, Dim]>(block)
-        .to_dm(&mut device.tdma);
-    device
+    let rows: DmTensor<f32, Chip, ICluster, m![QueryBlocks, BlockRows % 128 / 16 # 128], m![BlockRows % 16, Dim]> =
+        blocked.to_dm(&mut device.tdma);
+    let runs: DmTensor<
+        bf16,
+        Chip,
+        ICluster,
+        m![QueryBlocks, BlockRows % 128 / 16 # 128],
+        m![Dim / 8, BlockRows % 16, Dim % 8],
+    > = device
         .main
-        .begin(queries.view())
-        .fetch::<m![BlockRows % HalfRows, Dim % ({ IK }) / 8], m![Dim % 8]>()
-        .collect::<m![BlockRows % HalfRows, Dim % ({ IK }) / 8], m![Dim % 8]>()
+        .begin(rows.view())
+        .fetch::<m![Dim / 8, BlockRows % 16], m![Dim % 8]>()
+        .collect::<m![Dim / 8, BlockRows % 16], m![Dim % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![BlockRows % HalfRows, Dim % ({ IK }) / 4], m![Dim % 4]>()
+        .vector_narrow_split::<m![Dim / 8, BlockRows % 16, Dim % 8 / 4], m![Dim % 4]>()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 1.0f32)
-        .vector_widen_concat::<m![BlockRows % HalfRows, Dim % ({ IK }) / 8], m![Dim % 8]>()
+        .vector_widen_concat::<m![Dim / 8, BlockRows % 16], m![Dim % 8]>()
         .vector_final()
         .cast::<bf16, m![Dim % 8 # 16]>()
         .commit_trim::<m![Dim % 8]>()
-        .commit()
+        .commit();
+    runs.to_hbm(&mut device.tdma)
+}
+
+fn land_queries(device: &mut Device, runs: &QueryRuns, block: usize) -> IInput {
+    const { assert!(IK::SIZE == 8) };
+    runs.view()
+        .tile::<m![QueryBlocks], 1, m![1 # 2, BlockRows / 16, Dim / 8, BlockRows % 16, Dim % 8]>(block)
+        .to_dm(&mut device.tdma)
 }
 
 fn query_register(device: &mut Device, landed: &IInput) -> IRegister {
@@ -315,8 +333,9 @@ fn project_queries(
         assert!(index_tile(Dim::SIZE, Blocks::SIZE).2 == 1);
         assert!(IBlocks::SIZE == 2);
     }
-    let first = convert_queries(device, queries, 0);
-    let second = convert_queries(device, queries, 1);
+    let runs = query_runs(device, queries);
+    let first = land_queries(device, &runs, 0);
+    let second = land_queries(device, &runs, 1);
     let slab: IWeight = weight.to_dm(&mut device.tdma);
     let offsets = query_offsets(device, bias);
     let mut kept: IResult = DmTensor::new();
@@ -479,11 +498,15 @@ fn reduce_rows_into<R: AxisName, O: M>(
     output: HbmTensorViewMut<'_, f32, Chip, O>,
 ) {
     let dots: RowDots<m![R # 256]> = dots.to_dm(&mut device.tdma);
-    let mut sum = positive_row(device, &dots, 0);
-    for head in 1..Heads::SIZE {
-        let term = positive_row(device, &dots, head);
-        sum = add_row(device, &sum, &term);
-    }
+    // Written out: a loop copies the running sum every pass.
+    const { assert!(Heads::SIZE == 4) };
+    let sum = positive_row(device, &dots, 0);
+    let term = positive_row(device, &dots, 1);
+    let sum = add_row(device, &sum, &term);
+    let term = positive_row(device, &dots, 2);
+    let sum = add_row(device, &sum, &term);
+    let term = positive_row(device, &dots, 3);
+    let sum = add_row(device, &sum, &term);
     let scores: RowScores<m![R # 256]> = device
         .main
         .begin(sum.view())
@@ -514,11 +537,15 @@ fn reduce_rows_many(
     dots: &HbmTensor<f32, Chip, m![ScoreTiles, R128, Heads, Blocks]>,
 ) -> ScoresMany {
     let dots: RowDots<m![ScoreTiles / 4, R128 # 256]> = dots.to_dm(&mut device.tdma);
-    let mut sum = positive_row(device, &dots, 0);
-    for head in 1..Heads::SIZE {
-        let term = positive_row(device, &dots, head);
-        sum = add_row(device, &sum, &term);
-    }
+    // Written out: a loop copies the running sum every pass.
+    const { assert!(Heads::SIZE == 4) };
+    let sum = positive_row(device, &dots, 0);
+    let term = positive_row(device, &dots, 1);
+    let sum = add_row(device, &sum, &term);
+    let term = positive_row(device, &dots, 2);
+    let sum = add_row(device, &sum, &term);
+    let term = positive_row(device, &dots, 3);
+    let sum = add_row(device, &sum, &term);
     let scores: RowScores<m![ScoreTiles / 4, R128 # 256]> = device
         .main
         .begin(sum.view())
@@ -595,8 +622,9 @@ pub fn index_scores128x4(
     offsets3: &PageOffsets,
     zeros: &Zeros,
 ) -> ScoresMany {
-    let first = convert_queries(device, queries, 0);
-    let second = convert_queries(device, queries, 1);
+    let runs = query_runs(device, queries);
+    let first = land_queries(device, &runs, 0);
+    let second = land_queries(device, &runs, 1);
     let bias_offsets = query_offsets(device, zeros);
     let register = query_register(device, &first);
     let next = query_register(device, &second);
