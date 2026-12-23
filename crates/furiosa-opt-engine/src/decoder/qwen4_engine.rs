@@ -62,6 +62,8 @@ static TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 static BATCHED_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BATCHED_USERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BATCHED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Batched steps the `QWEN4_ROWS_CHECK` front comparison has run on (the check runs at most 4).
+static ROWS_CHECK_STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 const P: &str = "model.language_model";
 const LAYERS: usize = 40;
@@ -4074,6 +4076,120 @@ impl Qwen4 {
         Ok(next)
     }
 
+    /// `QWEN4_ROWS_CHECK` on a GDN layer: the batched front (`gdn_front_rows8`) against the
+    /// one-user front (`qwen4_fused::gdn_front8`) on the same rows, compared bit for bit. It only
+    /// reads the rows; `rows` and every user's state are left untouched.
+    async fn gdn_front_check(
+        &self,
+        device: &mut Device,
+        layer: usize,
+        mixer: &str,
+        n: usize,
+        rows_b: &HbmBuffer,
+        rows: &mut super::qwen4_prefill::StreamRows,
+        offsets: &super::qwen4_prefill::Rows<Wide>,
+        parts: &super::qwen4_prefill::GdnParts<'_>,
+        scratch: &super::qwen4_prefill::GdnScratch,
+        work: &mut Vec<qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        // The earlier layers' work is done first: the check reads `rows`, so nothing may write it.
+        qwen4_arena::finish(device, std::mem::take(work), &[]).await?;
+        // The one-user front, one user at a time, launched exactly as `mixer_half` launches it.
+        let (norm, offset, down, up, inject) = self.hyper.parts(mixer)?;
+        let inject = inject.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("{mixer} has no inject"))
+        })?;
+        let d8 = self.dense8.get(&layer).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("QWEN4_ROWS_CHECK needs layer {layer}'s qkv in block FP8"),
+            )
+        })?;
+        let l = format!("{P}.layers.{layer}.linear_attn");
+        let (wz, wab) = (
+            self.projections.half(&format!("{l}.in_proj_z"))?,
+            self.projections.experts_leaf(&format!("{l}.in_proj_ab"))?,
+        );
+        let c8 = d8.decode_codes();
+        let mut one: Vec<Vec<bf16>> = Vec::with_capacity(4 * n);
+        for u in 0..n {
+            let hc = self
+                .scratch
+                .hc
+                .with_streams(rows_b.alias(u * WIDE * 2..(u + 1) * WIDE * 2).map_err(other)?)?;
+            let h: qwen4_tail::Streamed = qwen4_arena::tensor(hc.h())?;
+            let mut x: Row<Hidden> = qwen4_arena::tensor(&hc.x)?;
+            let mut gates: Row<Gates> = qwen4_arena::tensor(&hc.gates)?;
+            let mut qkv: Row<Wide> = qwen4_arena::tensor(&self.scratch.qkv)?;
+            let mut z: Row<Half> = qwen4_arena::tensor(&self.scratch.z)?;
+            let mut ab: Row<qwen4_project::Experts> = qwen4_arena::tensor(&self.scratch.ab)?;
+            work.push(qwen4_arena::pending(
+                launch(
+                    qwen4_fused::gdn_front8,
+                    (
+                        &mut *device,
+                        (norm, offset),
+                        (down, up, inject),
+                        ((&c8, &d8.decode_scales), wz, wab),
+                        &h,
+                        (&mut x, &mut gates),
+                        (&mut qkv, &mut z, &mut ab),
+                    ),
+                )
+                .submit(),
+            ));
+            // The four rows of this user, as BF16.
+            one.extend(qwen4_arena::finish(
+                device,
+                std::mem::take(work),
+                &[&hc.gates, &self.scratch.qkv, &self.scratch.z, &self.scratch.ab],
+            )
+            .await?);
+        }
+        // The batched front alone, on `rows`, into the prefill scratch.
+        let (gates_b, qkv_b, z_b, ab_b) = super::qwen4_prefill::gdn_front_rows8_check(
+            device,
+            parts,
+            offsets,
+            rows,
+            scratch,
+            work,
+        )?;
+        let batched = qwen4_arena::finish(
+            device,
+            std::mem::take(work),
+            &[&gates_b, &qkv_b, &z_b, &ab_b],
+        )
+        .await?;
+        // Bit for bit, one user's row against the batched row `u`.
+        let sizes = [Gates::SIZE, Wide::SIZE, Half::SIZE, qwen4_project::Experts::SIZE];
+        for (i, name) in ["gates", "qkv", "z", "ab"].into_iter().enumerate() {
+            let size = sizes[i];
+            let (mut differ, mut total, mut largest, mut sq_diff, mut sq_a) =
+                (0usize, 0usize, 0f32, 0f64, 0f64);
+            for u in 0..n {
+                let a = &one[u * 4 + i];
+                let b = &batched[i][u * size..(u + 1) * size];
+                for (x, y) in a.iter().zip(b) {
+                    total += 1;
+                    if x.to_bits() != y.to_bits() {
+                        differ += 1;
+                    }
+                    let (av, bv) = (x.to_f32(), y.to_f32());
+                    largest = largest.max((av - bv).abs());
+                    sq_diff += f64::from((av - bv) * (av - bv));
+                    sq_a += f64::from(av * av);
+                }
+            }
+            let rms = if sq_a > 0.0 { (sq_diff / sq_a).sqrt() } else { f64::NAN };
+            eprintln!(
+                "qwen4 rows check layer {layer} {name}: {differ} of {total} values differ, \
+largest difference {largest:e}, relative rms {rms:e}"
+            );
+        }
+        Ok(())
+    }
+
     /// One token through the model for up to 16 users at once (innergate, `QWEN4_STEP_BATCH`):
     /// the layers run with the users inside, so a heavy kernel takes every user's row in one
     /// launch. Each user is its `(slot index, slot, token)`; the result is every user's next
@@ -4197,6 +4313,29 @@ impl Qwen4 {
                         tiled: &host.tiled,
                         out: p.from_half(&format!("{l}.out_proj"))?,
                     };
+                    // QWEN4_ROWS_CHECK: the batched front against the one-user front, in bits, on
+                    // the first four non-warming batched steps of this layer.
+                    let rows_check = std::env::var("QWEN4_ROWS_CHECK").ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        == Some(layer)
+                        && !users.iter().all(|(_, slot, _)| slot.position == 0);
+                    if rows_check
+                        && ROWS_CHECK_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4
+                    {
+                        self.gdn_front_check(
+                            device,
+                            layer,
+                            &mixer,
+                            users.len(),
+                            rows_b,
+                            &mut rows,
+                            &offsets,
+                            &parts,
+                            &workspace.gdn,
+                            &mut work,
+                        )
+                        .await?;
+                    }
                     let mut seqs: Vec<&mut GdnSequence> = users
                         .iter_mut()
                         .map(|(_, slot, _)| &mut slot.deltas[layer - layer / 4])

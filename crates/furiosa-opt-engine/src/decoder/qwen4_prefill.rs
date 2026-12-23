@@ -2236,39 +2236,15 @@ pub fn gdn_half_users(
     let mut qkv: Rows<Wide> = tensor(&qkv_b)?;
     let mut z: Rows<Half> = tensor(&z_b)?;
     let mut ab: Rows<Experts> = tensor(&ab_b)?;
-    let (wqkv, wz, wab) = parts.inputs;
-    match wqkv {
-        WideWeight::Bf16(wqkv) => work.push(super::qwen4_arena::pending(
-            launch(
-                gdn_front_rows,
-                (
-                    &mut *device,
-                    offsets,
-                    parts.mixer,
-                    (wqkv, wz, wab),
-                    &*input,
-                    &mut gates,
-                    (&mut qkv, &mut z, &mut ab),
-                ),
-            )
-            .submit(),
-        )),
-        WideWeight::Fp8(codes, scales) => work.push(super::qwen4_arena::pending(
-            launch(
-                gdn_front_rows8,
-                (
-                    &mut *device,
-                    offsets,
-                    parts.mixer,
-                    (codes, scales, wz, wab),
-                    &*input,
-                    &mut gates,
-                    (&mut qkv, &mut z, &mut ab),
-                ),
-            )
-            .submit(),
-        )),
-    }
+    gdn_front_rows_launch(
+        device,
+        parts,
+        offsets,
+        input,
+        &mut gates,
+        (&mut qkv, &mut z, &mut ab),
+        work,
+    );
     let alias = |b: &HbmBuffer, r: usize, bytes: usize| {
         b.alias(r * bytes..(r + 1) * bytes).map_err(other)
     };
@@ -2298,6 +2274,88 @@ pub fn gdn_half_users(
         .submit(),
     ));
     Ok(())
+}
+
+/// The GDN front's launch: `gdn_front_rows`, or `gdn_front_rows8` with the qkv projection in
+/// block FP8. Shared by [`gdn_half_users`] and [`gdn_front_rows8_check`].
+#[allow(clippy::too_many_arguments)]
+fn gdn_front_rows_launch(
+    device: &mut Device,
+    parts: &GdnParts<'_>,
+    offsets: &Rows<Wide>,
+    input: &StreamRows,
+    gates: &mut Rows<Gates>,
+    (qkv, z, ab): (&mut Rows<Wide>, &mut Rows<Half>, &mut Rows<Experts>),
+    work: &mut Vec<super::qwen4_arena::Pending>,
+) {
+    let (wqkv, wz, wab) = parts.inputs;
+    match wqkv {
+        WideWeight::Bf16(wqkv) => work.push(super::qwen4_arena::pending(
+            launch(
+                gdn_front_rows,
+                (
+                    &mut *device,
+                    offsets,
+                    parts.mixer,
+                    (wqkv, wz, wab),
+                    input,
+                    gates,
+                    (qkv, z, ab),
+                ),
+            )
+            .submit(),
+        )),
+        WideWeight::Fp8(codes, scales) => work.push(super::qwen4_arena::pending(
+            launch(
+                gdn_front_rows8,
+                (
+                    &mut *device,
+                    offsets,
+                    parts.mixer,
+                    (codes, scales, wz, wab),
+                    input,
+                    gates,
+                    (qkv, z, ab),
+                ),
+            )
+            .submit(),
+        )),
+    }
+}
+
+/// The GDN front alone on a chunk of rows (`QWEN4_ROWS_CHECK`): the same launch as
+/// [`gdn_half_users`]'s front, into the same scratch, returning the four output buffers so the
+/// caller can read them back. It writes nothing else; the caller finishes `work` and compares.
+pub fn gdn_front_rows8_check(
+    device: &mut Device,
+    parts: &GdnParts<'_>,
+    offsets: &Rows<Wide>,
+    input: &StreamRows,
+    scratch: &GdnScratch,
+    work: &mut Vec<super::qwen4_arena::Pending>,
+) -> io::Result<(HbmBuffer, HbmBuffer, HbmBuffer, HbmBuffer)> {
+    // The projected rows from row 3 of `ext`, as `gdn_half_users` aliases them.
+    let ext = scratch.ext.alias(..).map_err(other)?;
+    let qkv_b = ext.alias(3 * 16384..).map_err(other)?;
+    let (gates_b, z_b, ab_b) = (
+        scratch.gates.alias(..).map_err(other)?,
+        scratch.z.alias(..).map_err(other)?,
+        scratch.ab.alias(..).map_err(other)?,
+    );
+    let mut gates: Rows<Gates> = tensor(&gates_b)?;
+    let mut qkv: Rows<Wide> = tensor(&qkv_b)?;
+    let mut z: Rows<Half> = tensor(&z_b)?;
+    let mut ab: Rows<Experts> = tensor(&ab_b)?;
+    gdn_front_rows_launch(
+        device,
+        parts,
+        offsets,
+        input,
+        &mut gates,
+        (&mut qkv, &mut z, &mut ab),
+        work,
+    );
+    Ok((gates_b, qkv_b, z_b, ab_b))
 }
 
 /// An attention layer's chunk front: the hyper-connection read, then `q`, `k`, `v` and the packed
