@@ -492,7 +492,7 @@ impl Place {
             decode_bias: arena.take(qwen4_kvattn_decode::Bias::size())?,
             angles: arena.take(2 * (16 + 2) * 32 * 4)?,
             index_angles: arena.take(2 * (4 + 1) * 32 * 4)?,
-            index_control: arena.take(2 * 4)?,
+            index_control: arena.take(3 * 4)?,
         })
     }
 }
@@ -1712,6 +1712,7 @@ impl Qwen4 {
         let control = [
             (position % qwen4_kvpool::QSA_BLOCK) as i32,
             block_key_offset,
+            pool.table(slot)?.token_offset(position),
         ]
         .into_iter()
         .flat_map(i32::to_le_bytes)
@@ -2011,10 +2012,9 @@ impl Qwen4 {
             )
             .submit(),
         ));
-        work.push(
-            pool.submit_commit_row(device, index, slot_index, slot.position, &key, &value)
-                .await?,
-        );
+        // `write_position` put the row's cache offset behind the index controls.
+        let offset = place.index_control.alias(8..12).map_err(other)?;
+        work.push(pool.submit_commit_row_at(device, index, &offset, &key, &value)?);
         self.sparse_position(device, pool, slot_index, slot, layer, place, work)
             .await?;
         self.submit_attention(device, pool, index, place, work)?;

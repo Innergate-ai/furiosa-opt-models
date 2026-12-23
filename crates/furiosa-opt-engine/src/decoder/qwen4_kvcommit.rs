@@ -475,7 +475,6 @@ impl KvPool {
         key: &Row,
         value: &Row,
     ) -> io::Result<super::qwen4_arena::Pending> {
-        let (key_pool, value_pool) = (self.key_pool(layer)?, self.value_pool(layer)?);
         let table = self.table(slot)?;
         if position >= table.capacity() {
             return Err(invalid("row position out of range"));
@@ -483,7 +482,22 @@ impl KvPool {
         let offset_value = [table.token_offset(position)];
         let control = (layer * 16 + (position / 128) % 16) * 128 + position % 128;
         write_i32(device, &self.row_offsets[control], &offset_value).await?;
-        let offset: RowOffset = super::qwen4_arena::tensor(&self.row_offsets[control])?;
+        self.submit_commit_row_at(device, layer, &self.row_offsets[control], key, value)
+    }
+
+    /// [`Self::submit_commit_row`] with the token's byte offset already in `offset` on the device:
+    /// every layer's pool has the same layout, so a token's layers share one. Uploading it for each
+    /// layer left the device idle ~120 us a layer.
+    pub fn submit_commit_row_at(
+        &self,
+        device: &mut Device,
+        layer: usize,
+        offset: &HbmBuffer,
+        key: &Row,
+        value: &Row,
+    ) -> io::Result<super::qwen4_arena::Pending> {
+        let (key_pool, value_pool) = (self.key_pool(layer)?, self.value_pool(layer)?);
+        let offset: RowOffset = super::qwen4_arena::tensor(offset)?;
         let mut key_pool = key_pool.alias(..).map_err(io::Error::other)?;
         let mut value_pool = value_pool.alias(..).map_err(io::Error::other)?;
         Ok(super::qwen4_arena::pending(
