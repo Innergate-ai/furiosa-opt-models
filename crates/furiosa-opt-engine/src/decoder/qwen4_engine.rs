@@ -1341,26 +1341,34 @@ impl Qwen4 {
         out
     }
 
-    /// The n-gram injection of every user's token into their streams, in one batch: each user's
-    /// embedding (which advances the slot's context), one `project_many_rows` of the keys and
-    /// values, the injection and addition per user on its own thread, then each slot's conv history
-    /// advanced and the rows written into `all` at `u * WIDE..(u + 1) * WIDE`.
-    async fn ple_users(
+    /// Every user's projected n-gram key and value, in one batch: each user's embedding (which
+    /// advances the slot's context), then one `project_many_rows`.
+    async fn ple_project_users(
         &self,
         device: &mut Device,
         users: &mut [(usize, &mut Slot, i64)],
-        all: &mut [bf16],
-    ) -> io::Result<()> {
+    ) -> io::Result<Vec<Vec<Vec<bf16>>>> {
         let at = format!("{P}.layers.{PLE_LAYER}.ple");
         let (key_name, value_name) = (format!("{at}.key_proj"), format!("{at}.value_proj"));
         let mut inputs = Vec::with_capacity(users.len());
         for (_, slot, token) in users.iter_mut() {
             inputs.push(to_bf16(&self.ngram_embedding(slot, *token)));
         }
-        let rows = self
-            .projections
+        self.projections
             .project_many_rows(device, &[&key_name, &value_name], inputs)
-            .await?;
+            .await
+    }
+
+    /// The n-gram injection of every user's token into their streams from
+    /// [`Self::ple_project_users`]' rows: the injection and addition per user on its own thread, then
+    /// each slot's conv history advanced and the rows written into `all` at
+    /// `u * WIDE..(u + 1) * WIDE`.
+    fn ple_inject_users(
+        &self,
+        users: &mut [(usize, &mut Slot, i64)],
+        rows: &[Vec<Vec<bf16>>],
+        all: &mut [bf16],
+    ) {
         let ple = &self.ple;
         let parts: Vec<(Vec<bf16>, Vec<f32>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = users
@@ -1390,7 +1398,6 @@ impl Qwen4 {
             slot.conv.push(normed);
             all[u * WIDE..(u + 1) * WIDE].copy_from_slice(&row);
         }
-        Ok(())
     }
 
     /// [`Self::ple_tail`] over all `h` rows (`WIDE` each) on every host core, and each row's injection
@@ -1672,6 +1679,23 @@ impl Qwen4 {
         position: usize,
         place: &Place,
     ) -> io::Result<()> {
+        let mut parts = self.position_parts(pool, slot, position, place)?;
+        let mut pairs = Vec::with_capacity(parts.len());
+        for (bytes, buffer) in parts.iter_mut() {
+            pairs.push((bytes.as_slice(), buffer.slice_mut(0, ..).map_err(other)?));
+        }
+        device.pdma.to_hbm(pairs).await.map_err(other)
+    }
+
+    /// What [`Self::write_position`] sends: each buffer of `place` with its bytes, so that a batched
+    /// step can send every user's in one transfer.
+    fn position_parts(
+        &self,
+        pool: &KvPool,
+        slot: usize,
+        position: usize,
+        place: &Place,
+    ) -> io::Result<Vec<(Vec<u8>, HbmBuffer)>> {
         let floats = |values: &mut dyn Iterator<Item = f32>| {
             values.flat_map(f32::to_le_bytes).collect::<Vec<u8>>()
         };
@@ -1727,38 +1751,16 @@ impl Qwen4 {
         .into_iter()
         .flat_map(i32::to_le_bytes)
         .collect::<Vec<_>>();
-        let (mut table_place, mut bias_place, mut angle_place) = (
-            place.decode_table.alias(..).map_err(other)?,
-            place.decode_bias.alias(..).map_err(other)?,
-            place.angles.alias(..).map_err(other)?,
-        );
-        let (mut index_angle_place, mut control_place) = (
-            place.index_angles.alias(..).map_err(other)?,
-            place.index_control.alias(..).map_err(other)?,
-        );
-        let mut pairs = Vec::with_capacity(5);
+        let whole = |buffer: &HbmBuffer| buffer.alias(..).map_err(other);
+        let mut parts = Vec::with_capacity(5);
         if listed <= qwen4_kvpool::PICKED {
-            pairs.push((
-                table.as_slice(),
-                table_place.slice_mut(0, ..).map_err(other)?,
-            ));
-            pairs.push((bias.as_slice(), bias_place.slice_mut(0, ..).map_err(other)?));
+            parts.push((table, whole(&place.decode_table)?));
+            parts.push((bias, whole(&place.decode_bias)?));
         }
-        pairs.extend([
-            (
-                angles.as_slice(),
-                angle_place.slice_mut(0, ..).map_err(other)?,
-            ),
-            (
-                index_angles.as_slice(),
-                index_angle_place.slice_mut(0, ..).map_err(other)?,
-            ),
-            (
-                control.as_slice(),
-                control_place.slice_mut(0, ..).map_err(other)?,
-            ),
-        ]);
-        device.pdma.to_hbm(pairs).await.map_err(other)
+        parts.push((angles, whole(&place.angles)?));
+        parts.push((index_angles, whole(&place.index_angles)?));
+        parts.push((control, whole(&place.index_control)?));
+        Ok(parts)
     }
 
     /// Scores and selects a sparse row's blocks, then writes its pooled attention table and bias.
@@ -4259,15 +4261,25 @@ largest difference {largest:e}, relative rms {rms:e}"
             }
             h[u * WIDE..(u + 1) * WIDE].copy_from_slice(&to_bf16(&row));
         }
-        (HostTensor::<bf16, m![PfLines, Hidden]>::from_vec(h)
-            .to_hbm::<m![1], m![PfLines, Hidden]>(&mut device.pdma))
-            .output(&mut rows)
-            .await
-            .map_err(other)?;
-        for (u, (at, slot, _)) in users.iter().enumerate() {
-            self.write_position(device, pool, *at, slot.position, &self.scratch.places[u])
-                .await?;
+        // The streams and every user's position in one transfer: the device idles through each.
+        {
+            let bytes: Vec<u8> = h.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
+            let mut parts = vec![(bytes, rows_b.alias(..).map_err(other)?)];
+            for (u, (at, slot, _)) in users.iter().enumerate() {
+                parts.extend(self.position_parts(
+                    pool,
+                    *at,
+                    slot.position,
+                    &self.scratch.places[u],
+                )?);
+            }
+            let mut pairs = Vec::with_capacity(parts.len());
+            for (bytes, buffer) in parts.iter_mut() {
+                pairs.push((bytes.as_slice(), buffer.slice_mut(0, ..).map_err(other)?));
+            }
+            device.pdma.to_hbm(pairs).await.map_err(other)?;
         }
+        profile::record("step.positions", t0);
         // The residual streams stay on the chip; the host waits only where it computes.
         let mut work: Vec<qwen4_arena::Pending> = Vec::new();
         let row_of = |u: usize| -> io::Result<HbmBuffer> {
@@ -4276,10 +4288,13 @@ largest difference {largest:e}, relative rms {rms:e}"
         for layer in 0..LAYERS {
             if layer == PLE_LAYER {
                 let t = Instant::now();
+                // The projections need the tokens only: the host looks the n-grams up while the
+                // device still runs the layers before.
+                let projected = self.ple_project_users(device, users).await?;
                 let read =
                     qwen4_arena::finish(device, std::mem::take(&mut work), &[rows_b]).await?;
                 let mut all = read.into_iter().next().expect("the streams");
-                self.ple_users(device, users, &mut all).await?;
+                self.ple_inject_users(users, &projected, &mut all);
                 (HostTensor::<bf16, m![PfLines, Hidden]>::from_vec(all)
                     .to_hbm::<m![1], m![PfLines, Hidden]>(&mut device.pdma))
                     .output(&mut rows)
