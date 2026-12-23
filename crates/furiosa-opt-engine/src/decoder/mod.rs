@@ -31,6 +31,7 @@ pub mod qwen4_dense8;
 pub mod qwen4_engine;
 pub mod qwen4_fused;
 pub mod qwen4_gdn;
+pub mod qwen4_gdn_block;
 pub mod qwen4_gemv;
 pub mod qwen4_gemv8;
 pub mod qwen4_hc;

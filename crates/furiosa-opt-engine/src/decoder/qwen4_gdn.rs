@@ -680,6 +680,8 @@ pub struct GdnWeights {
     pub shift: GateConstants,
     pub sign: GateConstants,
     pub factor: GateConstants,
+    /// The constant tables of the 32-token recurrence.
+    pub masks: super::qwen4_gdn_block::BlockMasks,
 }
 
 /// One sequence's state for one gated delta-net layer: the recurrence and the conv ring.
@@ -703,6 +705,9 @@ pub struct GdnSnapshot {
 }
 
 impl GdnSnapshot {
+    pub fn state(&self) -> &[f32] {
+        &self.state
+    }
     pub fn state_bits(&self) -> Vec<u32> {
         self.state.iter().map(|x| x.to_bits()).collect()
     }
@@ -806,6 +811,7 @@ impl GdnWeights {
             shift: put_as(device, shift).await?,
             sign: put_as(device, sign).await?,
             factor: put_as(device, factor).await?,
+            masks: put_as(device, super::qwen4_gdn_block::block_masks()).await?,
         })
     }
 }
@@ -1083,7 +1089,7 @@ pub type OutputRows = HbmTensor<bf16, Chip, m![GRows, Kh, Vg, Vc, Vr]>;
 /// A chunk's outputs, with each slice's rows contiguous.
 pub type OutputChunkT = HbmTensor<bf16, Chip, m![Kh, Vg, Vc, Chunk, Vr]>;
 
-fn output_chunk_group(
+pub(super) fn output_chunk_group(
     out: &mut OutputChunkT,
     group: usize,
 ) -> HbmTensorViewMut<'_, bf16, Chip, m![Kh, Vg, Vc, GRows #{!} Chunk, Vr]> {
@@ -2953,7 +2959,25 @@ impl GdnSequence {
             },
         ));
         let one_launch = transposed && std::env::var_os("QWEN4_GDN_RECUR_GROUPS").is_none();
-        if one_launch {
+        // 32 tokens at a time (innergate 2026-12-23; rounds in another order); QWEN4_GDN_BLOCKS=0: token by token.
+        let blocks = one_launch
+            && std::env::var_os("QWEN4_GDN_BLOCKS").as_deref() != Some(std::ffi::OsStr::new("0"));
+        if blocks {
+            use super::qwen4_gdn_block::{BlockCoefs, gdn_block_coefs, gdn_recur_blocks};
+            let q: PreparedKeyChunk = tensor(&q_b)?;
+            let k: PreparedKeyChunk = tensor(&k_b)?;
+            let v: PreparedValueChunk = tensor(&v_b)?;
+            let gates: PreparedGateChunk = tensor(&gates_b)?;
+            let coefs_b = HbmBuffer::alloc(device, BlockCoefs::size()).map_err(other)?;
+            let mut coefs: BlockCoefs = tensor(&coefs_b)?;
+            let mut o: OutputChunkT = tensor(out)?;
+            work.push(pending(
+                launch(gdn_block_coefs, (&mut *device, &q, &k, &gates, &weights.masks, &mut coefs)).submit(),
+            ));
+            work.push(pending(
+                launch(gdn_recur_blocks, (&mut *device, &mut self.state, &q, &k, &v, &coefs, &mut o)).submit(),
+            ));
+        } else if one_launch {
             let q: PreparedKeyChunk = tensor(&q_b)?;
             let k: PreparedKeyChunk = tensor(&k_b)?;
             let v: PreparedValueChunk = tensor(&v_b)?;
