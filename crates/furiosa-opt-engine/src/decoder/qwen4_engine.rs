@@ -4338,6 +4338,19 @@ impl Qwen4 {
                 top(&b)
             );
         }
+        // QWEN4_LOGITS_LOG=path (accuracy runs): the 8 largest logits of every head call, a line each.
+        if let Some(path) = std::env::var_os("QWEN4_LOGITS_LOG") {
+            use std::io::Write;
+            let all = qwen4_arena::finish(device, std::mem::take(&mut work), &[&head]).await?;
+            let logits = from_bf16(&all[0]);
+            let mut order: Vec<usize> = (0..logits.len()).collect();
+            order.select_nth_unstable_by(8, |&a, &b| logits[b].total_cmp(&logits[a]));
+            order.truncate(8);
+            order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+            let line: Vec<String> = order.iter().map(|&t| format!("{t}:{}", logits[t])).collect();
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+            writeln!(file, "{}", line.join(" "))?;
+        }
         if std::env::var_os("QWEN4_HOST_ARGMAX").is_none() {
             let logits: Row<qwen4_project::Padded> = qwen4_arena::tensor(&s.lm)?;
             let mut token: qwen4_project::Token = qwen4_arena::tensor(&s.token)?;
