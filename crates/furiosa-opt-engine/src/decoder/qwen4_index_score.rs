@@ -939,6 +939,37 @@ fn alias<D: Scalar, A: M>(
     )
 }
 
+/// One decode row's score-tile page byte offsets for its `complete` blocks: each tile's 256 page
+/// offsets, sink pages past the complete blocks. `max_tiles` bounds the row's tiles. The caller
+/// pads for grouped launches.
+fn score_offsets(
+    pool: &super::qwen4_kvcommit::KvPool,
+    slot: usize,
+    complete: usize,
+    max_tiles: usize,
+) -> io::Result<(Vec<i32>, usize)> {
+    if complete <= super::qwen4_kvpool::PICKED || complete > max_tiles * TILE_BLOCKS {
+        return Err(invalid("sparse QSA block count out of range"));
+    }
+    let table = sparse_site("sparse tile page table", pool.table(slot))?;
+    if complete * super::qwen4_kvpool::QSA_BLOCK > table.capacity() {
+        return Err(invalid("sparse QSA blocks exceed the slot's pages"));
+    }
+    let tiles = complete.div_ceil(TILE_BLOCKS);
+    let mut offsets = Vec::with_capacity(tiles * TILE_PAGES);
+    for tile in 0..tiles {
+        for page in 0..TILE_PAGES {
+            let block = tile * TILE_BLOCKS + page * super::qwen4_kvpool::PAGE_BLOCKS;
+            offsets.push(if block < complete {
+                table.block_key_offset(block)
+            } else {
+                pool.block_key_sink_offset()
+            });
+        }
+    }
+    Ok((offsets, tiles))
+}
+
 /// Encodes the selection's 128-row decode tables and biases into `host`, threading the rows.
 /// Rows past the dense threshold take their sparse entries/bias; dense rows keep their dense ones.
 fn encode_decode_operands(
@@ -1038,25 +1069,7 @@ impl ScoreScratch {
         slot: usize,
         complete: usize,
     ) -> io::Result<usize> {
-        if complete <= super::qwen4_kvpool::PICKED || complete > self.tiles * TILE_BLOCKS {
-            return Err(invalid("sparse QSA block count out of range"));
-        }
-        let table = sparse_site("sparse tile page table", pool.table(slot))?;
-        if complete * super::qwen4_kvpool::QSA_BLOCK > table.capacity() {
-            return Err(invalid("sparse QSA blocks exceed the slot's pages"));
-        }
-        let tiles = complete.div_ceil(TILE_BLOCKS);
-        let mut offsets = Vec::with_capacity(tiles * TILE_PAGES);
-        for tile in 0..tiles {
-            for page in 0..TILE_PAGES {
-                let block = tile * TILE_BLOCKS + page * super::qwen4_kvpool::PAGE_BLOCKS;
-                offsets.push(if block < complete {
-                    table.block_key_offset(block)
-                } else {
-                    pool.block_key_sink_offset()
-                });
-            }
-        }
+        let (mut offsets, tiles) = score_offsets(pool, slot, complete, self.tiles)?;
         offsets.resize(
             tiles.next_multiple_of(SCORE_TILE_GROUP) * TILE_PAGES,
             pool.block_key_sink_offset(),
@@ -1439,6 +1452,196 @@ impl ScoreScratch {
             row * size..(row + 1) * size,
             &format!("sparse prefill row {row} bias view"),
         )
+    }
+}
+
+/// The batched decode users a [`UserScores`] holds score regions for: the chip's sequence slots.
+const USERS: usize = super::qwen4_engine::SLOTS;
+
+/// The batched decode step's score storage: every user's page offsets and score tiles in a fixed
+/// region of `tiles` tiles, so one layer uploads every user's offsets, launches every user's score
+/// tiles and downloads every user's scores in one transfer each instead of one per user.
+pub struct UserScores {
+    offsets: HbmBuffer,
+    scores1: HbmBuffer,
+    tiles: usize,
+    host: tokio::sync::Mutex<UserScoresHost>,
+}
+
+struct UserScoresHost {
+    bytes: HugeBuf,
+}
+
+impl UserScores {
+    /// Allocates every user's score regions for the tiles a row before `max_positions` can need.
+    pub async fn new(device: &mut Device, max_positions: usize) -> io::Result<Self> {
+        let tiles = max_positions
+            .div_ceil(super::qwen4_kvpool::QSA_BLOCK)
+            .div_ceil(TILE_BLOCKS);
+        if tiles == 0 {
+            return Err(invalid("QSA scratch needs at least one score tile"));
+        }
+        let offsets_bytes = USERS * tiles * PageOffsets::size();
+        let scores1_bytes = USERS * tiles * Scores1::size();
+        Ok(Self {
+            offsets: HbmBuffer::alloc(device, offsets_bytes).map_err(io::Error::other)?,
+            scores1: HbmBuffer::alloc(device, scores1_bytes).map_err(io::Error::other)?,
+            tiles,
+            host: tokio::sync::Mutex::new(UserScoresHost {
+                bytes: HugeBuf::new(scores1_bytes),
+            }),
+        })
+    }
+
+    /// Uploads every user's page byte offsets in one transfer: users are (row u, slot index,
+    /// complete), and each user's offsets are the ones [`ScoreScratch::write_offsets`] builds for
+    /// its row, minus the padding the grouped launches never read.
+    pub async fn upload_offsets(
+        &self,
+        device: &mut Device,
+        pool: &super::qwen4_kvcommit::KvPool,
+        users: &[(usize, usize, usize)],
+    ) -> io::Result<()> {
+        let region = self.tiles * PageOffsets::size();
+        let mut parts = Vec::with_capacity(users.len());
+        for &(u, slot, complete) in users {
+            let (offsets, _) = score_offsets(pool, slot, complete, self.tiles)?;
+            let bytes = offsets
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect::<Vec<_>>();
+            let at = u * region;
+            let place = sparse_site(
+                "user score tile offsets buffer view",
+                self.offsets.alias(at..at + bytes.len()),
+            )?;
+            parts.push((bytes, place));
+        }
+        let mut pairs = Vec::with_capacity(parts.len());
+        for (bytes, buffer) in parts.iter_mut() {
+            pairs.push((
+                bytes.as_slice(),
+                sparse_site("user score tile offsets target slice", buffer.slice_mut(0, ..))?,
+            ));
+        }
+        sparse_site(
+            "user score tile offsets upload",
+            device.pdma.to_hbm(pairs).await,
+        )?;
+        Ok(())
+    }
+
+    /// Queues every score tile of user `u`'s region on `work`, after its offsets are uploaded;
+    /// no waiting. `layer` is the block-key layer, as in [`ScoreScratch::score1`].
+    pub fn submit(
+        &self,
+        device: &mut Device,
+        pool: &super::qwen4_kvcommit::KvPool,
+        layer: usize,
+        u: usize,
+        query: &HbmBuffer,
+        complete: usize,
+        work: &mut Vec<super::qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        let tiles = complete.div_ceil(TILE_BLOCKS);
+        if tiles > self.tiles {
+            return Err(invalid("sparse QSA block count out of range"));
+        }
+        let query: Queries<R1> = alias(
+            query,
+            0..Queries::<R1>::size(),
+            "index_scores1 one-row query view",
+        )?;
+        for tile in 0..tiles {
+            let offsets: PageOffsets = alias(
+                &self.offsets,
+                (u * self.tiles + tile) * PageOffsets::size()
+                    ..(u * self.tiles + tile + 1) * PageOffsets::size(),
+                &format!("index_scores1 tile {tile} offsets view"),
+            )?;
+            let mut scores: Scores1 = alias(
+                &self.scores1,
+                (u * self.tiles + tile) * Scores1::size()
+                    ..(u * self.tiles + tile + 1) * Scores1::size(),
+                &format!("index_scores1 tile {tile} output view"),
+            )?;
+            work.push(super::qwen4_arena::pending(
+                launch(
+                    index_scores1,
+                    (&mut *device, &query, pool.block_key_pool(layer)?, &offsets),
+                )
+                .output(&mut scores)
+                .submit(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Downloads every user's used score bytes in one transfer, then selects each user's top
+    /// [`PICKED`](super::qwen4_kvpool::PICKED) blocks in parallel, decoding the scores as
+    /// [`ScoreScratch::select1`] does for one row: users are (row u, complete) and the result holds
+    /// one selection per user, in their order. The caller has waited for the score launches.
+    pub async fn select(
+        &self,
+        device: &mut Device,
+        users: &[(usize, usize)],
+    ) -> io::Result<Vec<[usize; super::qwen4_kvpool::PICKED]>> {
+        let region = self.tiles * Scores1::size();
+        let mut picked: Vec<[usize; super::qwen4_kvpool::PICKED]> =
+            vec![[0; super::qwen4_kvpool::PICKED]; users.len()];
+        let mut host = self.host.lock().await;
+        let mut views = Vec::with_capacity(users.len());
+        for &(u, complete) in users {
+            if complete <= super::qwen4_kvpool::PICKED || complete > self.tiles * TILE_BLOCKS {
+                return Err(invalid("sparse QSA block count out of range"));
+            }
+            let used = complete.div_ceil(TILE_BLOCKS) * Scores1::size();
+            let at = u * region;
+            let view =
+                sparse_site("user scores read-back view", self.scores1.alias(at..at + used))?;
+            views.push((view, used));
+        }
+        let bytes = &mut host.bytes[..];
+        let mut pairs = Vec::with_capacity(users.len());
+        for ((view, used), &(u, _)) in views.iter().zip(users) {
+            let source = sparse_site("user scores read-back slice", view.slice(0, ..))?;
+            // SAFETY: the users' rows are distinct, so their fixed host regions are disjoint
+            // in-bounds ranges of this buffer, and `used` never exceeds one region.
+            let target =
+                unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().add(u * region), *used) };
+            pairs.push((source, target));
+        }
+        sparse_site(
+            "user scores download",
+            device.pdma.to_host(pairs).await,
+        )?;
+        let bytes = &host.bytes[..];
+        let tiles = self.tiles;
+        super::qwen4_union_attn::host_pool().scope(|scope| {
+            for (worker, chunk) in picked.chunks_mut(4).enumerate() {
+                scope.spawn(move |_| {
+                    let mut row_scores = vec![0.0; tiles * TILE_BLOCKS];
+                    for (local, row) in chunk.iter_mut().enumerate() {
+                        let (u, complete) = users[worker * 4 + local];
+                        let at = u * region;
+                        for tile in 0..complete.div_ceil(TILE_BLOCKS) {
+                            for block in 0..TILE_BLOCKS {
+                                let b = at + tile * Scores1::size() + block * 8 * 4;
+                                row_scores[tile * TILE_BLOCKS + block] =
+                                    f32::from_le_bytes([
+                                        bytes[b],
+                                        bytes[b + 1],
+                                        bytes[b + 2],
+                                        bytes[b + 3],
+                                    ]);
+                            }
+                        }
+                        *row = super::qwen4_kvpool::top_picked(&row_scores[..complete]);
+                    }
+                });
+            }
+        });
+        Ok(picked)
     }
 }
 

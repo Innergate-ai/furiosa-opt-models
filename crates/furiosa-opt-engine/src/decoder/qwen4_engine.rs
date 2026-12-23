@@ -496,6 +496,8 @@ pub struct Qwen4 {
     batch_streams: tokio::sync::Mutex<Option<HbmBuffer>>,
     /// The users' row buffers of a batched step's attention layers.
     batch_attn: tokio::sync::Mutex<Option<super::qwen4_prefill::UserRows>>,
+    /// The batched step's per-user sparse score regions, made by the warm-up.
+    batch_scores: tokio::sync::Mutex<Option<super::qwen4_index_score::UserScores>>,
     /// The batched step's GDN group indices and spare sequences, made on first use.
     batch_gdn: tokio::sync::Mutex<Option<super::qwen4_gdn::GdnUsers>>,
     /// The batched decode step's MoE scratch and routing tables, made on first use.
@@ -1268,6 +1270,7 @@ impl Qwen4 {
             scratch,
             batch_streams: tokio::sync::Mutex::new(None),
             batch_attn: Default::default(),
+            batch_scores: tokio::sync::Mutex::new(None),
             batch_gdn: Default::default(),
             batch_moe: tokio::sync::Mutex::new(None),
             batch_head: tokio::sync::Mutex::new(None),
@@ -1438,6 +1441,9 @@ impl Qwen4 {
         )?;
         sparse_context("warm final clear", self.clear(device, pool, 0, slot).await)?;
         if step_batching() {
+            // Before the serving pool takes the free HBM.
+            *self.batch_scores.lock().await =
+                Some(super::qwen4_index_score::UserScores::new(device, self.positions).await?);
             // A kernel image's first launch in a process can miscompute: run the row kernels here.
             for (at, slot) in slots.iter_mut().enumerate() {
                 self.clear(device, pool, at, slot).await?;
@@ -5113,6 +5119,8 @@ largest difference {largest:e}, relative rms {rms:e}"
         let row_of = |u: usize| -> io::Result<HbmBuffer> {
             rows_b.alias(u * WIDE * 2..(u + 1) * WIDE * 2).map_err(other)
         };
+        // The step's first attention layer: where the batched sparse offsets and biases upload once.
+        let first_attention = layers.clone().find(|layer| is_attention(*layer));
         for layer in layers.clone() {
             if layer == PLE_LAYER {
                 let t = Instant::now();
@@ -5156,19 +5164,153 @@ largest difference {largest:e}, relative rms {rms:e}"
                     out: p.from_half(&format!("{a}.o_proj"))?,
                 };
                 pf::attn_users_front(device, &parts, &offsets, &rows, b, &mut work)?;
-                for (u, (at, slot, _)) in users.iter_mut().enumerate() {
-                    let place = &self.scratch.places[u];
-                    let projected = UserRows::row(&b.index, u, 2048)?;
-                    self.index_prep(device, pool, slot, layer, place, &projected, &mut work)?;
-                    let key: qwen4_attn::Row = qwen4_arena::tensor(&UserRows::row(&b.keys, u, 1024)?)?;
-                    let value: qwen4_attn::Row = qwen4_arena::tensor(&UserRows::row(&b.values, u, 1024)?)?;
-                    let offset = place.index_control.alias(8..12).map_err(other)?;
-                    work.push(pool.submit_commit_row_at(device, layer / 4, &offset, &key, &value)?);
-                    self.sparse_position(device, pool, *at, slot, layer, place, &mut work)
-                        .await?;
-                    let staged = UserRows::row(&b.queries, u, 16384)?;
-                    let attended = UserRows::row(&b.attended, u, 8192)?;
-                    self.submit_attention_row(device, pool, layer / 4, place, (&staged, &attended), &mut work)?;
+                // QWEN4_SPARSE_USERS=0 or QWEN4_QSA_CHECK keeps the per-user sparse loop; else the
+                // users' score tiles, selections and tables go together: one wait a layer.
+                if std::env::var("QWEN4_SPARSE_USERS").as_deref() != Ok("0")
+                    && std::env::var_os("QWEN4_QSA_CHECK").is_none()
+                {
+                    for (u, (_, slot, _)) in users.iter_mut().enumerate() {
+                        let place = &self.scratch.places[u];
+                        let projected = UserRows::row(&b.index, u, 2048)?;
+                        self.index_prep(device, pool, slot, layer, place, &projected, &mut work)?;
+                        let key: qwen4_attn::Row = qwen4_arena::tensor(&UserRows::row(&b.keys, u, 1024)?)?;
+                        let value: qwen4_attn::Row = qwen4_arena::tensor(&UserRows::row(&b.values, u, 1024)?)?;
+                        let offset = place.index_control.alias(8..12).map_err(other)?;
+                        work.push(pool.submit_commit_row_at(device, layer / 4, &offset, &key, &value)?);
+                    }
+                    // Sparse users: past the dense bound, their scores, selections and tables go
+                    // together; dense users keep the table and bias `position_parts` uploaded.
+                    let sparse: Vec<(usize, usize, usize, usize)> = users
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(u, (at, slot, _))| {
+                            let complete = (slot.position + 1) / qwen4_kvpool::QSA_BLOCK;
+                            (complete > qwen4_kvpool::PICKED)
+                                .then_some((u, *at, slot.position, complete))
+                        })
+                        .collect();
+                    if !sparse.is_empty() {
+                        let batch_scores = self.batch_scores.lock().await;
+                        let batch_scores = batch_scores
+                            .as_ref()
+                            .ok_or_else(|| other("the warm-up makes the users' score regions"))?;
+                        if first_attention == Some(layer) {
+                            // The offsets and biases depend only on the slot and position, not the
+                            // layer: upload every sparse user's once, at the step's first attention
+                            // layer.
+                            sparse_context(
+                                "batched sparse pre-offset wait",
+                                qwen4_arena::finish(device, std::mem::take(&mut work), &[])
+                                    .await,
+                            )?;
+                            batch_scores
+                                .upload_offsets(
+                                    device,
+                                    pool,
+                                    &sparse
+                                        .iter()
+                                        .map(|(u, at, _, complete)| (*u, *at, *complete))
+                                        .collect::<Vec<_>>(),
+                                )
+                                .await
+                                .map_err(|error| {
+                                    other(format!("batched sparse offsets: {error}"))
+                                })?;
+                            let mut parts = Vec::with_capacity(sparse.len());
+                            for (u, _, position, _) in &sparse {
+                                let bias = qwen4_kvattn_decode::decode_bias(
+                                    &qwen4_kvpool::sparse_bias(*position),
+                                )
+                                .into_iter()
+                                .flat_map(f32::to_le_bytes)
+                                .collect::<Vec<_>>();
+                                parts.push((
+                                    bias,
+                                    self.scratch.places[*u]
+                                        .decode_bias
+                                        .alias(..)
+                                        .map_err(other)?,
+                                ));
+                            }
+                            let mut pairs = Vec::with_capacity(parts.len());
+                            for (bytes, buffer) in parts.iter_mut() {
+                                pairs.push((bytes.as_slice(), buffer.slice_mut(0, ..).map_err(other)?));
+                            }
+                            sparse_context(
+                                "batched sparse bias upload",
+                                device.pdma.to_hbm(pairs).await,
+                            )?;
+                        }
+                        for (u, _, _, complete) in &sparse {
+                            let query = &users[*u].1.index[layer / 4].query;
+                            batch_scores
+                                .submit(device, pool, layer / 4, *u, query, *complete, &mut work)
+                                .map_err(|error| {
+                                    other(format!("batched sparse score submission: {error}"))
+                                })?;
+                        }
+                        sparse_context(
+                            "batched sparse score wait",
+                            qwen4_arena::finish(device, std::mem::take(&mut work), &[]).await,
+                        )?;
+                        let picked = batch_scores
+                            .select(
+                                device,
+                                &sparse
+                                    .iter()
+                                    .map(|(u, _, _, complete)| (*u, *complete))
+                                    .collect::<Vec<_>>(),
+                            )
+                            .await
+                            .map_err(|error| {
+                                other(format!("batched sparse score selection: {error}"))
+                            })?;
+                        let mut parts = Vec::with_capacity(sparse.len());
+                        for ((u, at, position, _), row) in sparse.iter().zip(&picked) {
+                            let entries =
+                                qwen4_kvpool::sparse_entries(pool.table(*at)?, row, *position);
+                            let table = qwen4_kvattn_decode::decode_table(&entries)
+                                .into_iter()
+                                .flat_map(i32::to_le_bytes)
+                                .collect::<Vec<_>>();
+                            parts.push((
+                                table,
+                                self.scratch.places[*u]
+                                    .decode_table
+                                    .alias(..)
+                                    .map_err(other)?,
+                            ));
+                        }
+                        let mut pairs = Vec::with_capacity(parts.len());
+                        for (bytes, buffer) in parts.iter_mut() {
+                            pairs.push((bytes.as_slice(), buffer.slice_mut(0, ..).map_err(other)?));
+                        }
+                        sparse_context(
+                            "batched sparse table upload",
+                            device.pdma.to_hbm(pairs).await,
+                        )?;
+                    }
+                    for (u, _) in users.iter().enumerate() {
+                        let place = &self.scratch.places[u];
+                        let staged = UserRows::row(&b.queries, u, 16384)?;
+                        let attended = UserRows::row(&b.attended, u, 8192)?;
+                        self.submit_attention_row(device, pool, layer / 4, place, (&staged, &attended), &mut work)?;
+                    }
+                } else {
+                    for (u, (at, slot, _)) in users.iter_mut().enumerate() {
+                        let place = &self.scratch.places[u];
+                        let projected = UserRows::row(&b.index, u, 2048)?;
+                        self.index_prep(device, pool, slot, layer, place, &projected, &mut work)?;
+                        let key: qwen4_attn::Row = qwen4_arena::tensor(&UserRows::row(&b.keys, u, 1024)?)?;
+                        let value: qwen4_attn::Row = qwen4_arena::tensor(&UserRows::row(&b.values, u, 1024)?)?;
+                        let offset = place.index_control.alias(8..12).map_err(other)?;
+                        work.push(pool.submit_commit_row_at(device, layer / 4, &offset, &key, &value)?);
+                        self.sparse_position(device, pool, *at, slot, layer, place, &mut work)
+                            .await?;
+                        let staged = UserRows::row(&b.queries, u, 16384)?;
+                        let attended = UserRows::row(&b.attended, u, 8192)?;
+                        self.submit_attention_row(device, pool, layer / 4, place, (&staged, &attended), &mut work)?;
+                    }
                 }
                 pf::attn_users_back(device, &parts, &mut rows, b, &mut work)?;
             } else if is_attention(layer) {
