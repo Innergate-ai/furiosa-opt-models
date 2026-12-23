@@ -4491,35 +4491,15 @@ fn combine_op(device: &mut Device, a: &CDm, b: &CDm, op: FpBinaryOp) -> CDm {
         .commit()
 }
 
-/// The MoE half's end over a chunk: each row's 8 terms summed in choice order
-/// (`acc = bf16(acc + term)`), plus `bf16(shared bf16(sigmoid(logit)))`, then injected into the
-/// streams, as `qwen4_bank::moe_body_shared` and `qwen4_hc::inject_core`.
-#[device(chip = 1)]
-pub fn moe_combine_rows(
+/// The end of the MoE half's end: `acc` plus the gated shared expert, injected into the streams.
+fn combine_tail(
     device: &mut Device,
-    terms: &Terms,
-    picks: &PickOffsets,
+    acc: CDm,
     shared: &Rows<Hidden>,
     sgl: &Rows<G16>,
     gates: &Rows<Gates>,
     h: &mut StreamRows,
 ) {
-    let term = |device: &mut Device, k: usize| -> CDm {
-        let mut idx: HbmTensor<i32, Chip, m![Chunk]> = HbmTensor::new();
-        picks
-            .view()
-            .tile::<m![Picks], 1, m![Picks = 1 # 8, Chunk]>(k)
-            .to_hbm_view(&mut device.tdma, idx.view_mut());
-        let rows: Rows<Hidden> = Gather.forward(device, (terms, &idx));
-        rows.to_dm(&mut device.tdma)
-    };
-    let t0 = term(device, 0);
-    let t1 = term(device, 1);
-    let mut acc = combine_op(device, &t0, &t1, FpBinaryOp::AddF);
-    for k in 2..8 {
-        let t = term(device, k);
-        acc = combine_op(device, &acc, &t, FpBinaryOp::AddF);
-    }
     // The shared gate: bf16(sigmoid(logit)), the logit in lane 0 of each row's 16.
     let mut l8: HbmTensor<bf16, Chip, m![Chunk, G8]> = HbmTensor::new();
     {
@@ -4576,6 +4556,52 @@ pub fn moe_combine_rows(
     inject_rows(device, h, &y, gates);
 }
 
+/// `moe_combine_rows` on rows whose routed sums `qwen4_bank::bank_rows16` finished.
+#[device(chip = 1)]
+pub fn moe_combine_routed(
+    device: &mut Device,
+    routed: &Rows<Hidden>,
+    shared: &Rows<Hidden>,
+    sgl: &Rows<G16>,
+    gates: &Rows<Gates>,
+    h: &mut StreamRows,
+) {
+    let acc: CDm = routed.to_dm(&mut device.tdma);
+    combine_tail(device, acc, shared, sgl, gates, h);
+}
+
+/// The MoE half's end over a chunk: each row's 8 terms summed in choice order
+/// (`acc = bf16(acc + term)`), plus `bf16(shared bf16(sigmoid(logit)))`, then injected into the
+/// streams, as `qwen4_bank::moe_body_shared` and `qwen4_hc::inject_core`.
+#[device(chip = 1)]
+pub fn moe_combine_rows(
+    device: &mut Device,
+    terms: &Terms,
+    picks: &PickOffsets,
+    shared: &Rows<Hidden>,
+    sgl: &Rows<G16>,
+    gates: &Rows<Gates>,
+    h: &mut StreamRows,
+) {
+    let term = |device: &mut Device, k: usize| -> CDm {
+        let mut idx: HbmTensor<i32, Chip, m![Chunk]> = HbmTensor::new();
+        picks
+            .view()
+            .tile::<m![Picks], 1, m![Picks = 1 # 8, Chunk]>(k)
+            .to_hbm_view(&mut device.tdma, idx.view_mut());
+        let rows: Rows<Hidden> = Gather.forward(device, (terms, &idx));
+        rows.to_dm(&mut device.tdma)
+    };
+    let t0 = term(device, 0);
+    let t1 = term(device, 1);
+    let mut acc = combine_op(device, &t0, &t1, FpBinaryOp::AddF);
+    for k in 2..8 {
+        let t = term(device, k);
+        acc = combine_op(device, &acc, &t, FpBinaryOp::AddF);
+    }
+    combine_tail(device, acc, shared, sgl, gates, h);
+}
+
 /// `moe_combine_rows` over a batch's terms (innergate batch prefill). The MoE half's end over a chunk: each row's 8 terms summed in choice order
 /// (`acc = bf16(acc + term)`), plus `bf16(shared bf16(sigmoid(logit)))`, then injected into the
 /// streams, as `qwen4_bank::moe_body_shared` and `qwen4_hc::inject_core`.
@@ -4607,60 +4633,7 @@ pub fn moe_combine_batch(
         let t = term(device, k);
         acc = combine_op(device, &acc, &t, FpBinaryOp::AddF);
     }
-    // The shared gate: bf16(sigmoid(logit)), the logit in lane 0 of each row's 16.
-    let mut l8: HbmTensor<bf16, Chip, m![Chunk, G8]> = HbmTensor::new();
-    {
-        // SAFETY: 256 lanes are 32 groups of 8 in order.
-        let v: HbmTensorView<'_, bf16, Chip, m![Chunk, G16 / 8, G8]> =
-            unsafe { sgl.view().reshape() };
-        v.tile::<m![G16 / 8], 1, m![Chunk, G16 / 8 = 1 # 32, G8]>(0)
-            .to_hbm_view(&mut device.tdma, l8.view_mut());
-    }
-    let ld: CDm<m![G8]> = l8.to_dm(&mut device.tdma);
-    let sg: CDm<m![G8]> = device
-        .main
-        .begin(ld.view())
-        .fetch::<m![1], m![G8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![1], m![G8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![G8 / 4], m![G8 % 4]>()
-        .vector_fp_unary(FpUnaryOp::Sigmoid)
-        .vector_widen_concat::<m![1], m![G8]>()
-        .vector_final()
-        .cast::<bf16, m![G8 # 16]>()
-        .commit_trim::<m![G8]>()
-        .commit();
-    // SAFETY: lane 0 holds the gate; `[1 # 8]` reads it as the row's scalar.
-    let sg: CDm<m![1 # 8]> = unsafe { sg.reshape() };
-    let sgv: VrfTensor<f32, Chip, CCl, CSl2, m![1 # 8]> = device
-        .sub
-        .begin(sg.view())
-        .fetch::<m![1], m![1 # 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![1], m![1 # 8]>()
-        .to_vrf();
-    let sh: CDm = shared.to_dm(&mut device.tdma);
-    let s: CDm = device
-        .main
-        .begin(sh.view())
-        .fetch::<m![Hidden % 512 / 8], m![Hidden % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![Hidden % 512 / 8], m![Hidden % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Hidden % 512 / 4], m![Hidden % 4]>()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &sgv)
-        .vector_widen_concat::<m![Hidden % 512 / 8], m![Hidden % 8]>()
-        .vector_final()
-        .cast::<bf16, m![Hidden % 8 # 16]>()
-        .commit_trim::<m![Hidden % 8]>()
-        .commit();
-    drop(sgv);
-    let y = combine_op(device, &acc, &s, FpBinaryOp::AddF);
-    let y: Rows<Hidden> = y.to_hbm(&mut device.tdma);
-    inject_rows(device, h, &y, gates);
+    combine_tail(device, acc, shared, sgl, gates, h);
 }
 
 /// One chunk MoE half's buffers, sized for the maximum routing table.

@@ -49,6 +49,7 @@ pub mod qwen4_profile;
 pub mod qwen4_project;
 pub mod qwen4_rope;
 pub mod qwen4_route;
+pub mod qwen4_rows16;
 pub mod qwen4_rows8;
 pub mod qwen4_tail;
 pub mod qwen4_union_attn;

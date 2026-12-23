@@ -977,7 +977,11 @@ fn rows16_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String
     Ok(py.detach(|| {
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
-        runtime.block_on(engine::decoder::qwen4_bank::rows16_check(device, n))
+        runtime.block_on(async {
+            let mut report = engine::decoder::qwen4_rows16::check(device, n).await?;
+            report.extend(engine::decoder::qwen4_bank::rows16_check(device, n).await?);
+            Ok::<_, std::io::Error>(report)
+        })
     })?)
 }
 
