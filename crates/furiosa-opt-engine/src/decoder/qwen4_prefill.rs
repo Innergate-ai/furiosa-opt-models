@@ -1995,6 +1995,7 @@ async fn gdn_t_check(
     }
     let o_ref: Rows<Half> = tensor(&scratch_b)?;
     let o_ref = fetch(device, o_ref).await?;
+    let after_ref = seq.snapshot(device).await?;
 
     seq.restore(device, &before).await?;
     let mut work = Vec::new();
@@ -2027,7 +2028,26 @@ async fn gdn_t_check(
         .zip(&row_major)
         .filter(|(x, y)| x.to_bits() != y.to_bits())
         .count();
-    eprintln!("qwen4 gdn t check: {differ} of {} differ", o_ref.len());
+    // Largest and root mean square difference over the reference's root mean square.
+    let distance = |x: &mut dyn Iterator<Item = (f32, f32)>| {
+        let (mut most, mut error, mut size, mut n) = (0f64, 0f64, 0f64, 0f64);
+        for (a, b) in x {
+            let d = f64::from(a) - f64::from(b);
+            most = if d.is_nan() { f64::NAN } else { most.max(d.abs()) };
+            error += d * d;
+            size += f64::from(a) * f64::from(a);
+            n += 1.0;
+        }
+        let rms = (size / n).sqrt().max(f64::MIN_POSITIVE);
+        (most / rms, (error / n).sqrt() / rms)
+    };
+    let outs = distance(&mut o_ref.iter().zip(&row_major).map(|(a, b)| (a.to_f32(), b.to_f32())));
+    let after = seq.snapshot(device).await?;
+    let state = distance(&mut after_ref.state().iter().zip(after.state()).map(|(a, b)| (*a, *b)));
+    eprintln!(
+        "qwen4 gdn t check: {differ} of {} differ; outputs max {:.1e} rms {:.1e}, state max {:.1e} rms {:.1e} (of the rms value)",
+        o_ref.len(), outs.0, outs.1, state.0, state.1
+    );
     Ok(())
 }
 
