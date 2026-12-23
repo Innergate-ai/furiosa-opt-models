@@ -824,7 +824,8 @@ pub async fn g8_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, 
         seed
     };
     let unit = |r: u64| (r >> 40) as f32 / (1u64 << 24) as f32;
-    const PAGES: usize = 64;
+    // 16,384 blocks: a user's cache at 64k tokens.
+    const PAGES: usize = 16384 * BlockPayload::SIZE / PAGE_BYTES;
     let attention = KvDecodeAttention {
         keys: vec![HbmBuffer::alloc(device, PAGES * PAGE_BYTES).map_err(io::Error::other)?],
         values: vec![HbmBuffer::alloc(device, PAGES * PAGE_BYTES).map_err(io::Error::other)?],
