@@ -6031,6 +6031,152 @@ pub fn experts_rows6(
     }
 }
 
+/// Check of `qwen4_experts_wide` (`QWEN4_WIDE_CHECK=1`, the first 3 full batches): the 8 busiest experts of the
+/// batch through the new kernel against the terms `experts_batch` just wrote, and both kernels' times.
+async fn wide_check(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    tables: (&HbmBuffer, &HbmBuffer),
+    scratch: &BatchScratch,
+    items: &[(usize, Vec<(usize, usize, f32)>)],
+) -> io::Result<()> {
+    use super::qwen4_batch as qb;
+    use super::qwen4_experts_wide as qw;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    const ROW: usize = 2048 * 2;
+    let rows_used = items.iter().flat_map(|(_, l)| l).map(|r| r.0 + 1).max().unwrap_or(0);
+    if rows_used != qb::Tok::SIZE || RUNS.fetch_add(1, Ordering::Relaxed) >= 3 {
+        return Ok(());
+    }
+    // The scale tables, regrouped (a block scale covers 128 features, so groups share values).
+    let host = super::qwen4_arena::finish(device, Vec::new(), &[tables.0, tables.1]).await?;
+    let f32s = |v: &[bf16]| -> Vec<f32> {
+        (v.chunks_exact(2))
+            .map(|p| f32::from_bits(p[0].to_bits() as u32 | (p[1].to_bits() as u32) << 16))
+            .collect()
+    };
+    let (old_gu, old_dn) = (f32s(&host[0]), f32s(&host[1]));
+    let (mut gu, mut dn) = (Vec::new(), Vec::new());
+    for e in 0..256 {
+        let (g, d) = (&old_gu[e * qb::GU_SCALES / 4..], &old_dn[e * qb::DOWN_SCALES / 4..]);
+        for at in 0..2 * 4 * 16 * 2 {
+            let (cl, fg, blk, p) = (at / 128, at / 32 % 4, at / 2 % 16, at % 2);
+            gu.extend([g[(((cl * 16 + fg * 4) * 16 + blk) * 2 + p) * 2], 0.0]);
+        }
+        for at in 0..2 * 32 * 2 * 2 {
+            let (group, block, half) = (at / 4, at / 2 % 2, at % 2);
+            dn.extend([d[((half * 128 + group * 2) * 2 + block) * 2], 0.0]);
+        }
+    }
+    let gu_b = buffer(device, 256 * qw::GU_SCALES)?;
+    let dn_b = buffer(device, 256 * qw::DOWN_SCALES)?;
+    // Items: (expert, its rows, each with the place of its term from `experts_batch`).
+    let mut by: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); 256];
+    for (i, (e, list)) in items.iter().enumerate() {
+        by[*e].extend(list.iter().enumerate().map(|(j, r)| (r.0, i * 64 + j, r.2)));
+    }
+    let mut order: Vec<usize> = (0..256).collect();
+    order.sort_by_key(|&e| std::cmp::Reverse(by[e].len()));
+    let picked = &order[..8];
+    let (mut ex, mut src, mut ws) = (vec![0i32; 16], vec![0i32; 8 * 256], vec![0f32; 8 * 256 * 8]);
+    for (i, &e) in picked.iter().enumerate() {
+        ex[2 * i] = e as i32;
+        for (j, r) in by[e].iter().take(256).enumerate() {
+            src[i * 256 + j] = (r.0 * qw::RECORDS) as i32;
+            ws[(i * 256 + j) * 8] = r.2;
+        }
+    }
+    let ex: qw::BatchExperts = upload_i32(device, ex).await?;
+    let src: qw::BatchSrc = upload_i32(device, src).await?;
+    let ws: qw::BatchW = upload_f32(device, ws).await?;
+    {
+        let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let (g, d) = (bytes(&gu), bytes(&dn));
+        let (mut gp, mut dp) = (gu_b.alias(..).map_err(other)?, dn_b.alias(..).map_err(other)?);
+        let pairs = vec![
+            (g.as_slice(), gp.slice_mut(0, ..).map_err(other)?),
+            (d.as_slice(), dp.slice_mut(0, ..).map_err(other)?),
+        ];
+        device.pdma.to_hbm(pairs).await.map_err(other)?;
+    }
+    let records_b = buffer(device, 8192 * qw::RECORDS)?;
+    let mut quant_ms = 0.0;
+    // Twice: a kernel image's first use in a process can miscompute.
+    for _ in 0..2 {
+        let t = std::time::Instant::now();
+        for c in 0..16 {
+            let x: qw::QuantIn = tensor(&scratch.pass.alias(c * 128 * ROW..(c + 1) * 128 * ROW).map_err(other)?)?;
+            let size = 128 * qw::RECORDS;
+            let mut out: qw::QuantOut = tensor(&records_b.alias(c * size..(c + 1) * size).map_err(other)?)?;
+            launch(qw::quantize_rows, (&mut *device, &x, &mut out)).await.map_err(other)?;
+        }
+        quant_ms = t.elapsed().as_secs_f64() * 1e3;
+    }
+    let records: qw::Records = tensor(&records_b)?;
+    let terms_b = buffer(device, 8 * 256 * ROW)?;
+    let mut wide_us = Vec::new();
+    for _ in 0..6 {
+        let mut out: qw::BatchTerms = tensor(&terms_b)?;
+        let t = std::time::Instant::now();
+        launch(
+            qw::experts_wide,
+            (&mut *device, bank, (&gu_b, &dn_b), &ex, &records, &src, &ws, &mut out),
+        )
+        .await
+        .map_err(other)?;
+        wide_us.push(t.elapsed().as_micros());
+    }
+    // Today's kernel on the batch's first launch, for time.
+    let mut old_us = Vec::new();
+    let spare = buffer(device, 8 * 64 * ROW)?;
+    for _ in 0..6 {
+        let al = |b: &HbmBuffer, per: usize| b.alias(0..8 * per).map_err(other);
+        let t_ex: qb::BatchExperts = tensor(&al(&scratch.table, 8)?)?;
+        let pass: qb::PassRows = tensor(&scratch.pass)?;
+        let s_in: qb::BatchSrc = tensor(&al(&scratch.src, 256)?)?;
+        let w_in: qb::BatchW = tensor(&al(&scratch.ws, 64 * 32)?)?;
+        let mut p: qb::Partials = tensor(&scratch.partials[0])?;
+        let mut o: qb::BatchTerms = tensor(&spare)?;
+        let t = std::time::Instant::now();
+        launch(
+            qb::experts_batch,
+            (&mut *device, bank, tables, &t_ex, &pass, &s_in, &w_in, &mut p, &mut o),
+        )
+        .await
+        .map_err(other)?;
+        old_us.push(t.elapsed().as_micros());
+    }
+    let host = super::qwen4_arena::finish(device, Vec::new(), &[&terms_b, &scratch.terms]).await?;
+    let (mut err, mut norm, mut worst, mut differ, mut n) = (0f64, 0f64, 0f64, 0usize, 0usize);
+    for (i, &e) in picked.iter().enumerate() {
+        for (j, r) in by[e].iter().take(256).enumerate() {
+            let got = &host[0][(i * 256 + j) * 2048..][..2048];
+            let want = &host[1][r.1 * 2048..][..2048];
+            let (mut e2, mut n2) = (0f64, 0f64);
+            for (g, w) in got.iter().zip(want) {
+                let d = (g.to_f32() - w.to_f32()) as f64;
+                e2 += d * d;
+                n2 += (w.to_f32() as f64).powi(2);
+                differ += (g.to_bits() != w.to_bits()) as usize;
+            }
+            worst = worst.max((e2 / n2.max(1e-30)).sqrt());
+            err += e2;
+            norm += n2;
+            n += 1;
+        }
+    }
+    eprintln!(
+        "qwen4 wide check: {n} rows of 8 experts ({:?} rows each), rms error {:.3e}, worst row {:.3e}, {:.2}% of values \
+         differ; wide {wide_us:?} us for 8 x 256, today {old_us:?} us for 8 x 64, quantize 2,048 rows {quant_ms:.2} ms",
+        picked.iter().map(|&e| by[e].len()).collect::<Vec<_>>(),
+        (err / norm).sqrt(),
+        worst,
+        100.0 * differ as f64 / (n * 2048) as f64,
+    );
+    Ok(())
+}
+
 /// `moe_half_batch`'s device buffers, made once a batch and reused by every layer.
 pub struct BatchScratch {
     fronts: HbmBuffer,
@@ -6424,6 +6570,12 @@ pub async fn moe_half_batch(
         for w in std::mem::take(&mut work) {
             w.await?;
         }
+    }
+    if std::env::var_os("QWEN4_WIDE_CHECK").is_some() {
+        for w in std::mem::take(&mut work) {
+            w.await?;
+        }
+        wide_check(device, parts.bank, tables, scratch, &items).await?;
     }
     let experts = ms(t2);
     let t3 = std::time::Instant::now();
