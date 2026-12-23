@@ -18,7 +18,7 @@ use std::io;
 mod host;
 pub use host::{decode_bias, decode_table, reference};
 
-axes![P16 = 16, E4 = 4, E2 = 2, E1 = 1, B4 = 4, R128 = 128];
+axes![P16 = 16, E4 = 4, E2 = 2, E1 = 1, B4 = 4, R16 = 16, R128 = 128];
 
 type Chip = m![1];
 type Cl = m![Kv];
@@ -428,6 +428,14 @@ fn weighted8(
 
 /// `attend_loaded_row` with the groups together.
 fn attend_loaded_row8(device: &mut Device, row: LoadedRow, out: &mut AttendedRows) {
+    let o = attend_groups(device, row);
+    o.view().to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
+fn attend_groups(
+    device: &mut Device,
+    row: LoadedRow,
+) -> DmTensor<bf16, Chip, Cl, m![1 # 256], m![G, D]> {
     let gathered = Convert::<bf16>::default().forward(device, row.keys);
     // SAFETY: as in `attend_loaded_row`.
     let keys: DmTensor<bf16, Chip, Cl, Sl, m![P16, D]> = unsafe { gathered.reshape() };
@@ -448,8 +456,32 @@ fn attend_loaded_row8(device: &mut Device, row: LoadedRow, out: &mut AttendedRow
     let e = exponent8(device, &s, &m);
     let l = total8(device, &e, IntraSliceReduceOpF32::Add, InterSliceReduceOpF32::Add);
     let w = weights8(device, &e, &l);
-    let o = weighted8(device, &values, &w);
-    o.view().to_hbm_view(&mut device.tdma, out.view_mut());
+    weighted8(device, &values, &w)
+}
+
+/// The query in every slice, through the switch: a DMA to 256 slices writes 256 copies (4 MB, ~220 us
+/// measured, though the mapping estimates 16k cycles).
+fn spread_query(device: &mut Device, query: &Query) -> Dm<m![G, D]> {
+    let pieces = query.to_dm(&mut device.tdma);
+    spread_pieces(device, &pieces)
+}
+
+fn spread_pieces(
+    device: &mut Device,
+    pieces: &DmTensor<f32, Chip, Cl, m![G, D / 8], m![D % 8]>,
+) -> Dm<m![G, D]> {
+    device
+        .main
+        .begin(pieces.view())
+        .fetch::<m![1], m![D % 8]>()
+        .switch::<Sl, m![G, D / 8]>(SwitchConfig::Broadcast01 {
+            slice1: 256,
+            slice0: 1,
+            time0: 1,
+        })
+        .collect::<m![G, D / 8], m![D % 8]>()
+        .commit_trim::<m![D % 8]>()
+        .commit()
 }
 
 /// `attend_rows` with the groups together.
@@ -463,10 +495,90 @@ pub fn attend_rows_g8(
     bias: &Bias,
     out: &mut AttendedRows,
 ) {
-    let query = query.to_dm(&mut device.tdma);
+    let query = spread_query(device, query);
     let bias = bias.to_dm(&mut device.tdma);
     let row = load_row(device, key_pool, value_pool, table, query, bias);
     attend_loaded_row8(device, row, out);
+}
+
+fn load_row16(
+    device: &mut Device,
+    key_pool: &HbmBuffer,
+    value_pool: &HbmBuffer,
+    tables: &Tables<R16>,
+    biases: &Biases<R16>,
+    row: usize,
+) -> (GatheredKeys<f8e4m3>, GatheredValues<f8e4m3>, Dm<m![P16]>) {
+    let mut table = Table::new();
+    tables
+        .view()
+        .tile::<m![R16], 1, m![R16 = 1 # R16, Ps, E4]>(row)
+        .to_hbm_view(&mut device.tdma, table.view_mut());
+    let bias: Dm<m![P16]> = biases
+        .view()
+        .tile::<m![R16], 1, m![R16 = 1 # R16, Ps, P16]>(row)
+        .to_dm(&mut device.tdma);
+    let keys: GatheredKeys<f8e4m3> =
+        HbmTensorView::<f8e4m3, Chip, BlockPayload>::gather_buffer(key_pool)
+            .by_byte_offsets(&table)
+            .to_dm(&mut device.tdma);
+    let values: GatheredValues<f8e4m3> =
+        HbmTensorView::<f8e4m3, Chip, BlockPayload>::gather_buffer(value_pool)
+            .by_byte_offsets(&table)
+            .to_dm(&mut device.tdma);
+    (keys, values, bias)
+}
+
+fn attend_row16(
+    device: &mut Device,
+    (keys, values, bias): (GatheredKeys<f8e4m3>, GatheredValues<f8e4m3>, Dm<m![P16]>),
+    queries: &Queries<R16>,
+    out: &mut AttendedMany<R16>,
+    row: usize,
+) {
+    let pieces: DmTensor<f32, Chip, Cl, m![G, D / 8], m![D % 8]> = queries
+        .view()
+        .tile::<m![R16], 1, m![R16 = 1 # R16, Kv, G, D]>(row)
+        .to_dm(&mut device.tdma);
+    let query = spread_pieces(device, &pieces);
+    let o = attend_groups(
+        device,
+        LoadedRow {
+            keys,
+            values,
+            query,
+            bias,
+        },
+    );
+    o.view().to_hbm_view(
+        &mut device.tdma,
+        out.view_mut()
+            .tile::<m![R16], 1, m![R16 = 1 #{!} R16, Kv, G, D]>(row),
+    );
+}
+
+/// `attend_rows_g8` for 16 users in one launch, each row's compute over the next row's loads.
+#[device(chip = 1)]
+pub fn attend_rows16(
+    device: &mut Device,
+    key_pool: &HbmBuffer,
+    value_pool: &HbmBuffer,
+    tables: &Tables<R16>,
+    queries: &Queries<R16>,
+    biases: &Biases<R16>,
+    out: &mut AttendedMany<R16>,
+) {
+    let mut a = load_row16(device, key_pool, value_pool, tables, biases, 0);
+    let mut b = load_row16(device, key_pool, value_pool, tables, biases, 1);
+    for pair in 0..R16::SIZE / 2 - 1 {
+        let row = pair * 2;
+        attend_row16(device, a, queries, out, row);
+        a = load_row16(device, key_pool, value_pool, tables, biases, row + 2);
+        attend_row16(device, b, queries, out, row + 1);
+        b = load_row16(device, key_pool, value_pool, tables, biases, row + 3);
+    }
+    attend_row16(device, a, queries, out, R16::SIZE - 2);
+    attend_row16(device, b, queries, out, R16::SIZE - 1);
 }
 
 /// Timing probe: `attend_rows`' two gathers alone, stored so they have a use.
@@ -1047,5 +1159,74 @@ pub async fn g8_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, 
             report.push((format!("{name} probe_whole1 us"), us));
         }
     }
+    // 16 users with their own tables, queries and biases, together and one by one.
+    let (mut tables, mut biases, mut queries) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..R16::SIZE {
+        let entries: Vec<i32> = (0..ENTRIES)
+            .map(|_| (next() as usize % blocks * BlockPayload::SIZE) as i32)
+            .collect();
+        tables.push(decode_table(&entries.try_into().expect("entries")));
+        let mut bias = vec![0f32; ENTRIES * B4::SIZE];
+        let hidden = next() as usize % 4;
+        bias[ENTRIES * B4::SIZE - hidden..].fill(-1e30);
+        biases.push(decode_bias(&bias));
+        queries.push(
+            (0..Kv::SIZE * G::SIZE * D::SIZE)
+                .map(|_| 0.4 * unit(next()) - 0.2)
+                .collect::<Vec<f32>>(),
+        );
+    }
+    let (key_pool, value_pool) = (&attention.keys[0], &attention.values[0]);
+    let all_tables: Tables<R16> = upload(device, tables.concat()).await?;
+    let all_biases: Biases<R16> = upload(device, biases.concat()).await?;
+    let all_queries: Queries<R16> = upload(device, queries.concat()).await?;
+    let mut all: AttendedMany<R16> = HbmTensor::alloc(device).map_err(io::Error::other)?;
+    let mut us = 0.0;
+    for round in 0..=n {
+        let t = Instant::now();
+        launch(
+            attend_rows16,
+            (
+                &mut *device,
+                key_pool,
+                value_pool,
+                &all_tables,
+                &all_queries,
+                &all_biases,
+                &mut all,
+            ),
+        )
+        .await
+        .map_err(io::Error::other)?;
+        if round > 0 {
+            us += t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        }
+    }
+    let all = all
+        .to_host::<m![R16, Kv, G, D]>(&mut device.pdma)
+        .await
+        .map_err(io::Error::other)?
+        .into_vec();
+    let mut differ = 0;
+    for (row, got) in all.chunks_exact(Kv::SIZE * G::SIZE * D::SIZE).enumerate() {
+        let query: Query = upload(device, queries[row].clone()).await?;
+        let table: Table = upload(device, tables[row].clone()).await?;
+        let bias: Bias = upload(device, biases[row].clone()).await?;
+        let mut out: AttendedRows = HbmTensor::alloc(device).map_err(io::Error::other)?;
+        launch(
+            attend_rows,
+            (&mut *device, key_pool, value_pool, &table, &query, &bias, &mut out),
+        )
+        .await
+        .map_err(io::Error::other)?;
+        let want = out
+            .to_host::<m![Kv, G, D]>(&mut device.pdma)
+            .await
+            .map_err(io::Error::other)?
+            .into_vec();
+        differ += got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    }
+    report.push(("16 users values that differ (of 65536)".into(), differ as f64));
+    report.push(("16 users attend_rows16 us".into(), us));
     Ok(report)
 }
