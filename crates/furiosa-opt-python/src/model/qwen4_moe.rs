@@ -32,6 +32,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(gemv_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(dense8_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(rows16_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(attend_g8_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(mix_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(route_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(trace_stop, module)?)?;
@@ -982,6 +983,17 @@ fn rows16_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String
             report.extend(engine::decoder::qwen4_bank::rows16_check(device, n).await?);
             Ok::<_, std::io::Error>(report)
         })
+    })?)
+}
+
+/// Decode attention with its query groups together against one by one (innergate).
+#[pyo3::pyfunction]
+fn attend_g8_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_kvattn_decode::g8_check(device, n))
     })?)
 }
 

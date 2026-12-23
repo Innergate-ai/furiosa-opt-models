@@ -1527,7 +1527,7 @@ impl Qwen4 {
         let mut out: qwen4_attn::AttendedRows = qwen4_arena::tensor(&s.attended)?;
         work.push(qwen4_arena::pending(
             launch(
-                qwen4_kvattn_decode::attend_rows,
+                qwen4_kvattn_decode::attend_rows_g8,
                 (
                     &mut *device,
                     pool.key_pool(layer)?,
