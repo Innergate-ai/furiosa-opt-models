@@ -2535,17 +2535,21 @@ impl Qwen4 {
         Ok(next)
     }
 
-    async fn prefill_batch(
+    /// Layers `layers` of [`Self::prefill_batch`] over `tokens`: from their embeddings, or from the
+    /// residual streams `streams` (one host vector a 128-token chunk) that the layers before left. Returns every
+    /// chunk's streams, resident in the workspace's rows. Leaves `slot.position` to the caller.
+    #[allow(clippy::too_many_arguments)]
+    async fn prefill_layers(
         &self,
         device: &mut Device,
         pool: &mut KvPool,
         slot_index: usize,
         slot: &mut Slot,
         tokens: &[i64],
-        keep: bool,
-    ) -> io::Result<Option<i32>> {
+        streams: Option<Vec<Vec<bf16>>>,
+        layers: std::ops::Range<usize>,
+    ) -> io::Result<Vec<super::qwen4_prefill::StreamRows>> {
         use super::qwen4_prefill as pf;
-        let t0 = Instant::now();
         let chunks = tokens.len() / 128;
         if tokens.len() % 128 != 0
             || chunks == 0
@@ -2557,11 +2561,18 @@ impl Qwen4 {
                 "a batch is 1 to 16 chunks of 128 valid tokens",
             ));
         }
+        if layers.is_empty() || layers.end > LAYERS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a layer range is non-empty and within the model's layers",
+            ));
+        }
         pool.reserve(slot_index, slot.position + tokens.len())?;
         let start = slot.position;
         // The n-gram rows depend only on the tokens: built on the host while layer 0 runs
         // (QWEN4_NGRAM_LATE=1: at the PLE layer).
-        let mut ngram_early = (std::env::var_os("QWEN4_NGRAM_LATE").is_none()
+        let mut ngram_early = (layers.contains(&PLE_LAYER)
+            && std::env::var_os("QWEN4_NGRAM_LATE").is_none()
             && std::env::var_os("QWEN4_PLE_PER_CHUNK").is_none())
         .then(|| {
             let table = self.ple.ngram.clone();
@@ -2585,44 +2596,54 @@ impl Qwen4 {
             && std::env::var_os("QWEN4_BATCH_MOE_CHECK").is_none();
         let mut carry: Vec<qwen4_arena::Pending> = Vec::new();
         let expand = std::env::var_os("QWEN4_UPLOAD_STREAMS").is_none();
-        let mut first_rows = Vec::with_capacity(chunks);
-        for chunk in tokens.chunks(128) {
-            let mut h: Vec<bf16> =
-                Vec::with_capacity(128 * if expand { 1 } else { STREAMS } * HIDDEN);
-            for &token in chunk {
-                let embedding = to_bf16(&bf16_row(&self.embed, token as usize, HIDDEN));
-                for _ in 0..if expand { 1 } else { STREAMS } {
-                    h.extend_from_slice(&embedding);
-                }
+        if let Some(rows) = streams {
+            if rows.len() != chunks || rows.iter().any(|r| r.len() != 128 * WIDE) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "one residual stream per 128-token chunk",
+                ));
             }
-            first_rows.push(h);
-        }
-        // Every chunk's rows in one transfer: the embeddings, copied into the four streams on the device
-        // (QWEN4_UPLOAD_STREAMS=1: the streams themselves).
-        if expand {
-            all_rows.extend(
-                pf::upload_embeddings(
-                    device,
-                    first_rows,
-                    &mut carry,
-                    &workspace.ple,
-                    &workspace.rows,
-                )
-                .await?,
-            );
-            // The checks read rows back on the host before layer 0's MoE half awaits the copies.
-            if std::env::vars_os().any(|(k, _)| {
-                k.to_string_lossy().starts_with("QWEN4_") && k.to_string_lossy().ends_with("_CHECK")
-            }) {
-                for w in std::mem::take(&mut carry) {
-                    w.await?;
-                }
-            }
+            all_rows.extend(pf::upload_rows(device, rows, &workspace.rows).await?);
         } else {
-            all_rows.extend(pf::upload_rows(device, first_rows, &workspace.rows).await?);
+            let mut first_rows = Vec::with_capacity(chunks);
+            for chunk in tokens.chunks(128) {
+                let mut h: Vec<bf16> =
+                    Vec::with_capacity(128 * if expand { 1 } else { STREAMS } * HIDDEN);
+                for &token in chunk {
+                    let embedding = to_bf16(&bf16_row(&self.embed, token as usize, HIDDEN));
+                    for _ in 0..if expand { 1 } else { STREAMS } {
+                        h.extend_from_slice(&embedding);
+                    }
+                }
+                first_rows.push(h);
+            }
+            // Every chunk's rows in one transfer: the embeddings, copied into the four streams on the device
+            // (QWEN4_UPLOAD_STREAMS=1: the streams themselves).
+            if expand {
+                all_rows.extend(
+                    pf::upload_embeddings(
+                        device,
+                        first_rows,
+                        &mut carry,
+                        &workspace.ple,
+                        &workspace.rows,
+                    )
+                    .await?,
+                );
+                // The checks read rows back on the host before layer 0's MoE half awaits the copies.
+                if std::env::vars_os().any(|(k, _)| {
+                    k.to_string_lossy().starts_with("QWEN4_") && k.to_string_lossy().ends_with("_CHECK")
+                }) {
+                    for w in std::mem::take(&mut carry) {
+                        w.await?;
+                    }
+                }
+            } else {
+                all_rows.extend(pf::upload_rows(device, first_rows, &workspace.rows).await?);
+            }
         }
         let p = &self.projections;
-        for layer in 0..LAYERS {
+        for layer in layers.clone() {
             if layer == PLE_LAYER {
                 for w in std::mem::take(&mut carry) {
                     w.await?;
@@ -3120,8 +3141,48 @@ impl Qwen4 {
         for w in carry {
             w.await?;
         }
-        slot.position += chunks * 128;
-        pf::note_rows(t0, chunks * 128);
+        Ok(all_rows)
+    }
+
+    /// Prefills a batch of `tokens` through every layer, returning the next token when `keep`.
+    /// `QWEN4_SPLIT_LAYER=<at>` runs layers `0..at` and `at..LAYERS` as two calls, reading the residual
+    /// streams back to the host between them.
+    async fn prefill_batch(
+        &self,
+        device: &mut Device,
+        pool: &mut KvPool,
+        slot_index: usize,
+        slot: &mut Slot,
+        tokens: &[i64],
+        keep: bool,
+    ) -> io::Result<Option<i32>> {
+        use super::qwen4_prefill as pf;
+        let t0 = Instant::now();
+        let split_at = std::env::var("QWEN4_SPLIT_LAYER")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&at| at > 0 && at < LAYERS);
+        let mut all_rows = match split_at {
+            Some(at) => {
+                let first = self
+                    .prefill_layers(device, pool, slot_index, slot, tokens, None, 0..at)
+                    .await?;
+                let t = Instant::now();
+                let mut host: Vec<Vec<bf16>> = Vec::with_capacity(first.len());
+                for rows in first {
+                    host.push(pf::fetch(device, rows).await?);
+                }
+                profile::record("prefill.split_fetch", t);
+                self.prefill_layers(device, pool, slot_index, slot, tokens, Some(host), at..LAYERS)
+                    .await?
+            }
+            None => {
+                self.prefill_layers(device, pool, slot_index, slot, tokens, None, 0..LAYERS)
+                    .await?
+            }
+        };
+        slot.position += tokens.len();
+        pf::note_rows(t0, tokens.len());
         let next = if keep {
             let last = all_rows.pop().expect("a chunk");
             let all = pf::fetch(device, last).await?;
