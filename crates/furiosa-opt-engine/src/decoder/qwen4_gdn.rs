@@ -1171,6 +1171,152 @@ impl GdnSequence {
     }
 }
 
+/// The batched decode step's GDN users: the four group indices [`gdn_tokens4`] writes its rows
+/// against, and spare sequences that pad a group the batch does not fill.
+pub struct GdnUsers {
+    groups: [HbmScalar<usize>; 4],
+    spares: [GdnSequence; 3],
+}
+
+impl GdnUsers {
+    pub async fn new(device: &mut Device) -> io::Result<Self> {
+        let mut groups = Vec::new();
+        for group in 0..4 {
+            groups.push(
+                HbmScalar::from_host(group, &mut device.pdma)
+                    .await
+                    .map_err(io::Error::other)?,
+            );
+        }
+        let mut spares = Vec::new();
+        for _ in 0..3 {
+            spares.push(GdnSequence::new(device).await?);
+        }
+        Ok(Self {
+            groups: as_array(groups),
+            spares: spares.try_into().unwrap_or_else(|_| unreachable!("three spares")),
+        })
+    }
+}
+
+/// One decode step's tokens of 1 to 16 users: [`gdn_tokens4`] per group of four (row `4 g + u` of
+/// `qkv` and `ab` is user `4 g + u`'s, padding rows included), the outputs landing as rows
+/// `4 g..4 g + 4` of `out`, the whole [`OutputChunkT`]. A group the batch does not fill takes
+/// distinct spares; every sequence used, spares included, advances its `seen`.
+#[allow(clippy::too_many_arguments)]
+pub fn submit_tokens4(
+    device: &mut Device,
+    weights: &GdnWeights,
+    users: &mut GdnUsers,
+    sequences: &mut [&mut GdnSequence],
+    qkv: &furiosa_opt_std::runtime::HbmBuffer,
+    ab: &furiosa_opt_std::runtime::HbmBuffer,
+    out: &furiosa_opt_std::runtime::HbmBuffer,
+    work: &mut Vec<super::qwen4_arena::Pending>,
+) -> io::Result<()> {
+    if sequences.is_empty() || sequences.len() > 16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a batch is 1 to 16 users",
+        ));
+    }
+    let mut o: OutputChunkT = super::qwen4_arena::tensor(out)?;
+    let rows = |u: usize| -> io::Result<(KeyRow, KeyRow, ValueRow)> {
+        let row = qkv.alias(u * QKV_ROW..(u + 1) * QKV_ROW).map_err(io::Error::other)?;
+        let part = |range: std::ops::Range<usize>| row.alias(range).map_err(io::Error::other);
+        Ok((
+            HbmTensor::try_from(part(0..4096)?).map_err(io::Error::other)?,
+            HbmTensor::try_from(part(4096..8192)?).map_err(io::Error::other)?,
+            HbmTensor::try_from(part(8192..16384)?).map_err(io::Error::other)?,
+        ))
+    };
+    let gates = |u: usize| -> io::Result<GateInputs> {
+        let row = ab.alias(u * 512..(u + 1) * 512).map_err(io::Error::other)?;
+        Ok(super::qwen4_arena::tensor(&row)?)
+    };
+    for g in 0..sequences.len().div_ceil(4) {
+        // The group's four sequences: the batch's from row `4 g`, then distinct spares.
+        let [s0, s1, s2, s3] = sequences[4 * g..]
+            .iter_mut()
+            .map(|s| &mut **s)
+            .chain(users.spares.iter_mut())
+            .take(4)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("four sequences"));
+        let (q0, k0, v0) = rows(4 * g)?;
+        let (q1, k1, v1) = rows(4 * g + 1)?;
+        let (q2, k2, v2) = rows(4 * g + 2)?;
+        let (q3, k3, v3) = rows(4 * g + 3)?;
+        let (ab0, ab1, ab2, ab3) = (
+            gates(4 * g)?,
+            gates(4 * g + 1)?,
+            gates(4 * g + 2)?,
+            gates(4 * g + 3)?,
+        );
+        let at0 = s0.seen % 4;
+        let order0 = [(at0 + 1) % 4, (at0 + 2) % 4, (at0 + 3) % 4];
+        let (q0_next, q0_hist) = split(&mut s0.q, at0, order0);
+        let (k0_next, k0_hist) = split(&mut s0.k, at0, order0);
+        let (v0_next, v0_hist) = split(&mut s0.v, at0, order0);
+        let at1 = s1.seen % 4;
+        let order1 = [(at1 + 1) % 4, (at1 + 2) % 4, (at1 + 3) % 4];
+        let (q1_next, q1_hist) = split(&mut s1.q, at1, order1);
+        let (k1_next, k1_hist) = split(&mut s1.k, at1, order1);
+        let (v1_next, v1_hist) = split(&mut s1.v, at1, order1);
+        let at2 = s2.seen % 4;
+        let order2 = [(at2 + 1) % 4, (at2 + 2) % 4, (at2 + 3) % 4];
+        let (q2_next, q2_hist) = split(&mut s2.q, at2, order2);
+        let (k2_next, k2_hist) = split(&mut s2.k, at2, order2);
+        let (v2_next, v2_hist) = split(&mut s2.v, at2, order2);
+        let at3 = s3.seen % 4;
+        let order3 = [(at3 + 1) % 4, (at3 + 2) % 4, (at3 + 3) % 4];
+        let (q3_next, q3_hist) = split(&mut s3.q, at3, order3);
+        let (k3_next, k3_hist) = split(&mut s3.k, at3, order3);
+        let (v3_next, v3_hist) = split(&mut s3.v, at3, order3);
+        work.push(super::qwen4_arena::pending(
+            launch(
+                gdn_tokens4,
+                (
+                    &mut *device,
+                    &users.groups[g],
+                    (&mut s0.state, &mut s1.state, &mut s2.state, &mut s3.state),
+                    (
+                        (q0_hist[0], q0_hist[1], q0_hist[2], &q0),
+                        (q1_hist[0], q1_hist[1], q1_hist[2], &q1),
+                        (q2_hist[0], q2_hist[1], q2_hist[2], &q2),
+                        (q3_hist[0], q3_hist[1], q3_hist[2], &q3),
+                    ),
+                    (
+                        (k0_hist[0], k0_hist[1], k0_hist[2], &k0),
+                        (k1_hist[0], k1_hist[1], k1_hist[2], &k1),
+                        (k2_hist[0], k2_hist[1], k2_hist[2], &k2),
+                        (k3_hist[0], k3_hist[1], k3_hist[2], &k3),
+                    ),
+                    (
+                        (v0_hist[0], v0_hist[1], v0_hist[2], &v0),
+                        (v1_hist[0], v1_hist[1], v1_hist[2], &v1),
+                        (v2_hist[0], v2_hist[1], v2_hist[2], &v2),
+                        (v3_hist[0], v3_hist[1], v3_hist[2], &v3),
+                    ),
+                    (&ab0, &ab1, &ab2, &ab3),
+                    (q0_next, q1_next, q2_next, q3_next),
+                    (k0_next, k1_next, k2_next, k3_next),
+                    (v0_next, v1_next, v2_next, v3_next),
+                    (&weights.q_taps, &weights.k_taps, &weights.v_taps),
+                    (&weights.shift, &weights.sign, &weights.factor),
+                    &mut o,
+                ),
+            )
+            .submit(),
+        ));
+        for s in [s0, s1, s2, s3] {
+            s.seen += 1;
+        }
+    }
+    Ok(())
+}
+
 fn as_array<T>(rows: Vec<T>) -> [T; 4] {
     rows.try_into()
         .unwrap_or_else(|_| unreachable!("four slots"))

@@ -496,6 +496,8 @@ pub struct Qwen4 {
     batch_streams: tokio::sync::Mutex<Option<HbmBuffer>>,
     /// The users' row buffers of a batched step's attention layers.
     batch_attn: tokio::sync::Mutex<Option<super::qwen4_prefill::UserRows>>,
+    /// The batched step's GDN group indices and spare sequences, made on first use.
+    batch_gdn: tokio::sync::Mutex<Option<super::qwen4_gdn::GdnUsers>>,
     /// The batched decode step's MoE scratch and routing tables, made on first use.
     batch_moe: tokio::sync::Mutex<
         Option<(
@@ -1266,6 +1268,7 @@ impl Qwen4 {
             scratch,
             batch_streams: tokio::sync::Mutex::new(None),
             batch_attn: Default::default(),
+            batch_gdn: Default::default(),
             batch_moe: tokio::sync::Mutex::new(None),
             batch_head: tokio::sync::Mutex::new(None),
             second: None,
@@ -5163,6 +5166,15 @@ largest difference {largest:e}, relative rms {rms:e}"
                         .iter_mut()
                         .map(|(_, slot, _)| &mut slot.deltas[layer - layer / 4])
                         .collect();
+                    // QWEN4_GDN_TOKENS4=0 keeps the per-user gdn_token loop; else gdn_tokens4 does four users a launch.
+                    let mut batch_gdn = self.batch_gdn.lock().await;
+                    if batch_gdn.is_none() {
+                        *batch_gdn = Some(super::qwen4_gdn::GdnUsers::new(device).await?);
+                    }
+                    let together = match std::env::var("QWEN4_GDN_TOKENS4").as_deref() {
+                        Ok("0") => None,
+                        _ => batch_gdn.as_mut(),
+                    };
                     super::qwen4_prefill::gdn_half_users(
                         device,
                         &parts,
@@ -5171,6 +5183,7 @@ largest difference {largest:e}, relative rms {rms:e}"
                         &mut rows,
                         &workspace.gdn,
                         &mut work,
+                        together,
                     )?;
                 } else {
                     for (u, entry) in users.iter_mut().enumerate() {
