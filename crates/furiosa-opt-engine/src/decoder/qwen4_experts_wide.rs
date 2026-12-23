@@ -3,8 +3,8 @@
 //! A switch costs (packets a slice) x (slices in its ring). `qwen4_batch` sends every 64 rows round a ring
 //! of 256; here a cluster is four rings of 64 slices, each with its own copy of the expert and a quarter of
 //! the rows. The rows come in already quantized, once a layer.
-use super::qwen4_bank::{Blk, G128, Proj};
-use super::qwen4_project::{EXPERT_STRIDE, Narrow};
+use super::qwen4_bank::{Blk, G128, NBlk, Proj};
+use super::qwen4_project::{EXPERT_STRIDE, Hidden, Narrow, PART_STRIDE};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
 
@@ -19,20 +19,30 @@ type GSl = m![R / 16, Narrow % 256 / 64, Blk];
 /// Gate/up sums: (ring, 64 features, 8 features, 8 rows).
 type SSl = m![R / 16, Narrow % 256 / 64, Narrow % 64 / 8, R % 16 / 8];
 
+const RECIPROCAL: f32 = 1.0 / 448.0;
+const FLOOR: f32 = 1e-10 / 448.0;
+const MAGNITUDE: f32 = f32::from_bits(0x7fff_ffff);
+/// Down cluster: half of the outputs; every cluster reads all of `h`.
+type OCl = m![Hidden / 1024];
+/// Down slices: (ring, 32 outputs, input block of either half).
+type DSl = m![R / 16, Hidden % 1024 / 32, NBlk % 2];
+/// Down sums: (ring, 32 outputs, 8 rows).
+type YSl = m![R / 16, Hidden % 1024 / 32, R % 16 / 8];
+/// Terms: (ring, 256 outputs, row).
+type TSl = m![R / 16, Hidden % 1024 / 256, R % 8, R % 16 / 8];
+pub type DownScales = HbmTensor<f32, Chip, m![Hidden / 1024, Hidden % 1024 / 32, NBlk % 2, NBlk / 2, 1 # 2]>;
+pub type Weights = HbmTensor<f32, Chip, m![Grp, R, 1 # 8]>;
+pub type Terms = HbmTensor<bf16, Chip, m![Grp, R, Hidden]>;
+
 /// The pass's rows of `x` as FP8 codes, and their scales a block, each twice (a gather moves 8 bytes at least).
 pub type Codes = HbmTensor<f8e4m3, Chip, m![Tok, Blk, G128]>;
 pub type Scales = HbmTensor<f32, Chip, m![Tok, Blk, Twice]>;
 pub type Src = HbmTensor<i32, Chip, m![Grp, R]>;
 pub type GuScales = HbmTensor<f32, Chip, m![Narrow / 256, Narrow % 256 / 64, Blk, Proj, 1 # 2]>;
-pub type Sums = HbmTensor<
-    f32,
-    Chip,
-    m![Narrow / 256, R / 16, Narrow % 256 / 64, Narrow % 64 / 8, R % 16 / 8, Grp, R % 4, R / 4 % 2, Proj, Narrow % 8],
->;
+type SumsDm = DmTensor<f32, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, Proj, Narrow % 8]>;
 
-/// Probe: one expert's gate and up sums of 256 rows.
-#[device(chip = 1)]
-pub fn wide_gate_up(
+/// One expert's gate and up sums of 256 rows.
+fn gate_up(
     device: &mut Device,
     bank: &HbmBuffer,
     table: &GuScales,
@@ -40,8 +50,7 @@ pub fn wide_gate_up(
     scales: &Scales,
     src: &Src,
     scale_src: &Src,
-    out: &mut Sums,
-) {
+) -> SumsDm {
     let wv = HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, EXPERT_STRIDE);
     let w: DmTensor<f8e4m3, Chip, Cl, GSl, m![Proj, Narrow % 64, G128]> = wv.to_dm(&mut device.tdma);
     let sw: DmTensor<f32, Chip, Cl, GSl, m![Proj, 1 # 2]> = table.to_dm(&mut device.tdma);
@@ -87,7 +96,7 @@ pub fn wide_gate_up(
         .fetch::<m![Narrow % 8, Proj, Narrow % 64 / 8, G128 / 32], m![G128 % 32]>()
         .collect::<m![Narrow % 8, Proj, Narrow % 64 / 8, G128 / 32], m![G128 % 32]>()
         .to_trf();
-    let sums: DmTensor<f32, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, Proj, Narrow % 8]> = device
+    device
         .main
         .begin(xd.view())
         .fetch::<m![Grp, R % 4, G128 / 32], m![G128 % 32]>()
@@ -113,6 +122,262 @@ pub fn wide_gate_up(
         .vector_inter_slice_reduce::<SSl, m![Grp, R % 4, R / 4 % 2, Proj]>(InterSliceReduceOpF32::Add)
         .vector_final()
         .commit_trim::<m![Narrow % 8]>()
+        .commit()
+}
+
+/// h = bf16(bf16(silu(bf16 g)) bf16 u), as `qwen4_batch`.
+fn swiglu(device: &mut Device, sums: &SumsDm) -> DmTensor<bf16, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, Narrow % 8]> {
+    type T = m![Grp, R % 4, R / 4 % 2];
+    type P = m![Narrow % 8];
+    let rounded: DmTensor<bf16, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, Proj, Narrow % 8]> = device
+        .main
+        .begin(sums.view())
+        .fetch::<m![Grp, R % 4, R / 4 % 2, Proj], P>()
+        .collect::<m![Grp, R % 4, R / 4 % 2, Proj], P>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Grp, R % 4, R / 4 % 2, Proj, Narrow % 8 / 4], m![Narrow % 4]>()
+        .vector_widen_concat::<m![Grp, R % 4, R / 4 % 2, Proj], P>()
+        .vector_final()
+        .cast::<bf16, m![Narrow % 8 # 16]>()
+        .commit_trim::<P>()
         .commit();
-    sums.view().to_hbm_view(&mut device.tdma, out.view_mut());
+    let side = |p: usize| {
+        rounded
+            .view()
+            .tile::<m![Proj], 1, m![Grp, R % 4, R / 4 % 2, Proj = 1 # 2, Narrow % 8]>(p)
+    };
+    let activated: DmTensor<bf16, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, Narrow % 8]> = device
+        .main
+        .begin(side(0))
+        .fetch::<T, P>()
+        .fetch_cast::<f32>()
+        .collect::<T, P>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Grp, R % 4, R / 4 % 2, Narrow % 8 / 4], m![Narrow % 4]>()
+        .vector_stash()
+        .vector_fp_unary(FpUnaryOp::Sigmoid)
+        .vector_fp_binary_with_mode(FpBinaryOp::MulF(FpMulAlu::Mul0), BinaryArgMode::Mode10, Stash)
+        .vector_widen_concat::<T, P>()
+        .vector_final()
+        .cast::<bf16, m![Narrow % 8 # 16]>()
+        .commit_trim::<P>()
+        .commit();
+    let u: VrfTensor<f32, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, Narrow % 8]> = device
+        .sub
+        .begin(side(1))
+        .fetch::<T, P>()
+        .fetch_cast::<f32>()
+        .collect::<T, P>()
+        .to_vrf();
+    device
+        .main
+        .begin(activated.view())
+        .fetch::<T, P>()
+        .fetch_cast::<f32>()
+        .collect::<T, P>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Grp, R % 4, R / 4 % 2, Narrow % 8 / 4], m![Narrow % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &u)
+        .vector_widen_concat::<T, P>()
+        .vector_final()
+        .cast::<bf16, m![Narrow % 8 # 16]>()
+        .commit_trim::<P>()
+        .commit()
+}
+
+/// The terms `bf16(w bf16(down(h)))`.
+fn down(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    table: &DownScales,
+    h: &DmTensor<bf16, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, Narrow % 8]>,
+    weights: &Weights,
+) -> DmTensor<bf16, Chip, OCl, TSl, m![Grp, Hidden % 256]> {
+    let dv = HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, EXPERT_STRIDE + 2 * PART_STRIDE);
+    let dw: DmTensor<f8e4m3, Chip, OCl, DSl, m![NBlk / 2, Hidden % 32, G128]> = dv.to_dm(&mut device.tdma);
+    let dsd: DmTensor<f32, Chip, OCl, DSl, m![NBlk / 2, 1 # 2]> = table.to_dm(&mut device.tdma);
+    let wd: DmTensor<f32, Chip, OCl, YSl, m![Grp, R % 8, 1 # 8]> = weights.to_dm(&mut device.tdma);
+    // Both clusters get both halves of h.
+    let both: DmTensor<bf16, Chip, OCl, SSl, m![Narrow / 256, Grp, R % 4, R / 4 % 2, Narrow % 8]> =
+        h.to_dm(&mut device.tdma);
+    let hd: DmTensor<
+        bf16,
+        Chip,
+        OCl,
+        m![R / 16, Hidden % 1024 / 32, Narrow % 256 / 128],
+        m![Narrow / 256, Grp, R % 4, Narrow % 128 / 64, Narrow % 64 / 8, R % 16 / 8, R / 4 % 2, Narrow % 8],
+    > = device
+        .main
+        .begin(both.view())
+        .fetch::<m![Narrow / 256, Grp, R % 4], m![R / 4 % 2, Narrow % 8]>()
+        .switch::<
+            m![R / 16, Hidden % 1024 / 32, Narrow % 256 / 128],
+            m![Narrow / 256, Grp, R % 4, Narrow % 128 / 64, Narrow % 64 / 8, R % 16 / 8],
+        >(SwitchConfig::TransposedBroadcast1 { slice1: 2, slice0: 32 })
+        .collect::<
+            m![Narrow / 256, Grp, R % 4, Narrow % 128 / 64, Narrow % 64 / 8, R % 16 / 8],
+            m![R / 4 % 2, Narrow % 8],
+        >()
+        .commit_trim::<m![R / 4 % 2, Narrow % 8]>()
+        .commit();
+    // SAFETY: 512 features are 4 blocks of 128, in order.
+    let hd: DmTensor<
+        bf16,
+        Chip,
+        OCl,
+        DSl,
+        m![NBlk / 2, Grp, R % 4, G128 / 64, G128 % 64 / 8, R % 16 / 8, R / 4 % 2, G128 % 8],
+    > = unsafe { hd.reshape() };
+    type Row = m![NBlk / 2, Grp, R % 16 / 8, R / 4 % 2, R % 4];
+    type HT = m![NBlk / 2, Grp, R % 16 / 8, R / 4 % 2, R % 4, G128 / 64, G128 % 64 / 8];
+    let hscale: DmTensor<f32, Chip, OCl, DSl, m![NBlk / 2, Grp, R % 16, 1 # 8]> = device
+        .main
+        .begin(hd.view())
+        .fetch::<HT, m![G128 % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<HT, m![G128 % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_logic(LogicBinaryOpF32::BitAnd, MAGNITUDE)
+        .vector_narrow_split::<m![NBlk / 2, Grp, R % 16 / 8, R / 4 % 2, R % 4, G128 / 4], m![G128 % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), RECIPROCAL)
+        .vector_intra_slice_reduce::<G128, Row, m![1 # 4]>(IntraSliceReduceOpF32::Max)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_clip(ClipBinaryOpF32::Max, FLOOR)
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+    let hsv: VrfTensor<f32, Chip, OCl, DSl, m![NBlk / 2, Grp, R % 16, 1 # 8]> = device
+        .sub
+        .begin(hscale.view())
+        .fetch::<m![NBlk / 2, Grp, R % 16], m![1 # 8]>()
+        .collect::<m![NBlk / 2, Grp, R % 16], m![1 # 8]>()
+        .to_vrf();
+    let hcodes: DmTensor<f8e4m3, Chip, OCl, DSl, m![NBlk / 2, Grp, R % 16, G128]> = device
+        .main
+        .begin(hd.view())
+        .fetch::<HT, m![G128 % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<HT, m![G128 % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![NBlk / 2, Grp, R % 16 / 8, R / 4 % 2, R % 4, G128 / 4], m![G128 % 4]>()
+        .vector_fp_div(&hsv)
+        .vector_widen_concat::<HT, m![G128 % 8]>()
+        .vector_final()
+        .cast::<f8e4m3, m![G128 % 8 # 32]>()
+        .commit_trim::<m![G128 % 8]>()
+        .commit();
+    let dt: TrfTensor<f8e4m3, Chip, OCl, DSl, m![Hidden % 8], m![NBlk / 2, Hidden % 32 / 8, G128]> = device
+        .sub
+        .begin(dw.view())
+        .fetch::<m![Hidden % 8, NBlk / 2, Hidden % 32 / 8, G128 / 32], m![G128 % 32]>()
+        .collect::<m![Hidden % 8, NBlk / 2, Hidden % 32 / 8, G128 / 32], m![G128 % 32]>()
+        .to_trf();
+    let dsv: VrfTensor<f32, Chip, OCl, DSl, m![NBlk / 2, 1 # 8]> = device
+        .sub
+        .begin(dsd.view())
+        .fetch::<m![NBlk / 2], m![1 # 8]>()
+        .collect::<m![NBlk / 2], m![1 # 8]>()
+        .to_vrf();
+    let ysum: DmTensor<f32, Chip, OCl, YSl, m![NBlk / 2, Grp, R % 8, Hidden % 32]> = device
+        .main
+        .begin(hcodes.view())
+        .fetch::<m![NBlk / 2, Grp, R % 16, G128 / 32], m![G128 % 32]>()
+        .collect::<m![NBlk / 2, Grp, R % 16, G128 / 32], m![G128 % 32]>()
+        .contract_outer::<m![NBlk / 2, Grp, R % 16, G128 / 32, Hidden % 32 / 8], m![G128 % 32], _, _, _>(&dt)
+        .contract_packet::<m![1]>()
+        .contract_time::<m![NBlk / 2, Grp, R % 16, Hidden % 32 / 8]>()
+        .contract_lane::<m![NBlk / 2, Grp, R % 16, Hidden % 32 / 8], m![Hidden % 8]>(LaneMode::Interleaved)
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![NBlk / 2, Grp, R % 16, Hidden % 32 / 4], m![Hidden % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &hsv)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &dsv)
+        .vector_widen_concat::<m![NBlk / 2, Grp, R % 16, Hidden % 32 / 8], m![Hidden % 8]>()
+        .vector_inter_slice_reduce::<YSl, m![NBlk / 2, Grp, R % 8, Hidden % 32 / 8]>(InterSliceReduceOpF32::Add)
+        .vector_final()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit();
+    let half = |p: usize| {
+        ysum.view()
+            .tile::<m![NBlk / 2], 1, m![NBlk / 2 = 1 # 2, Grp, R % 8, Hidden % 32]>(p)
+    };
+    type YT = m![Grp, R % 8, Hidden % 32 / 8];
+    let y1: VrfTensor<f32, Chip, OCl, YSl, m![Grp, R % 8, Hidden % 32]> = device
+        .sub
+        .begin(half(1))
+        .fetch::<YT, m![Hidden % 8]>()
+        .collect::<YT, m![Hidden % 8]>()
+        .to_vrf();
+    let y: DmTensor<bf16, Chip, OCl, YSl, m![Grp, R % 8, Hidden % 32]> = device
+        .main
+        .begin(half(0))
+        .fetch::<YT, m![Hidden % 8]>()
+        .collect::<YT, m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Grp, R % 8, Hidden % 32 / 4], m![Hidden % 4]>()
+        .vector_fp_binary(FpBinaryOp::AddF, &y1)
+        .vector_widen_concat::<YT, m![Hidden % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Hidden % 8 # 16]>()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit();
+    let wv: VrfTensor<f32, Chip, OCl, YSl, m![Grp, R % 8, 1 # 8]> = device
+        .sub
+        .begin(wd.view())
+        .fetch::<m![Grp, R % 8], m![1 # 8]>()
+        .collect::<m![Grp, R % 8], m![1 # 8]>()
+        .to_vrf();
+    let t: DmTensor<bf16, Chip, OCl, YSl, m![Grp, R % 8, Hidden % 32]> = device
+        .main
+        .begin(y.view())
+        .fetch::<YT, m![Hidden % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<YT, m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Grp, R % 8, Hidden % 32 / 4], m![Hidden % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &wv)
+        .vector_widen_concat::<YT, m![Hidden % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Hidden % 8 # 16]>()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit();
+    // A slice holds 256 outputs of one row, so the store moves whole pieces.
+    device
+        .main
+        .begin(t.view())
+        .fetch::<m![Grp, R % 8, Hidden % 32 / 16], m![Hidden % 16]>()
+        .switch::<TSl, m![Grp, Hidden % 32 / 16, Hidden % 256 / 32]>(SwitchConfig::InterTranspose {
+            slice1: 8,
+            slice0: 2,
+            time0: 2,
+        })
+        .collect::<m![Grp, Hidden % 32 / 16, Hidden % 256 / 32], m![Hidden % 16]>()
+        .commit_trim::<m![Hidden % 16]>()
+        .commit()
+}
+
+/// Probe: one expert's terms of 256 rows.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn wide_expert(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    tables: (&GuScales, &DownScales),
+    codes: &Codes,
+    scales: &Scales,
+    src: (&Src, &Src),
+    weights: &Weights,
+    out: &mut Terms,
+) {
+    let sums = gate_up(device, bank, tables.0, codes, scales, src.0, src.1);
+    let h = swiglu(device, &sums);
+    let t = down(device, bank, tables.1, &h, weights);
+    t.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
