@@ -2071,8 +2071,67 @@ pub async fn gdn_half_rows(
     let offsets = row_offsets(device, parts.offset).await?;
     let mut input: StreamRows = upload::<m![Lines, Hidden]>(device, h).await?;
     let scratch = GdnScratch::new(device)?;
-    gdn_half(device, parts, seq, &offsets, &mut input, &scratch, None).await?;
+    gdn_half(device, parts, seq, &offsets, &mut input, &scratch, None, false).await?;
     fetch(device, input).await
+}
+
+/// Whether [`gdn_fronts4`] can run a layer's fronts: FP8 qkv and none of the other GDN paths asked for
+/// (`QWEN4_GDN_FRONT4=0` = off).
+pub fn gdn_fronts4_on(parts: &GdnParts<'_>) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        std::env::var("QWEN4_GDN_FRONT4").map_or(true, |v| v != "0")
+            && [
+                "QWEN4_GDN_PER_ROW",
+                "QWEN4_GDN_T_CHECK",
+                "QWEN4_GDN_SPLIT_CHECK",
+                "QWEN4_GDN_UNSPLIT",
+                "QWEN4_GDN_ROWMAJOR",
+                "QWEN4_GDN_AWAIT_EACH",
+            ]
+            .iter()
+            .all(|name| std::env::var_os(name).is_none())
+    });
+    on && matches!(parts.inputs.0, WideWeight::Fp8(..))
+}
+
+/// Queues the fronts of four chunks in one launch; each chunk's [`gdn_half`] then takes its `scratch` with
+/// `front_queued`.
+pub fn gdn_fronts4(
+    device: &mut Device,
+    parts: &GdnParts<'_>,
+    offsets: &Rows<Wide>,
+    inputs: &[StreamRows],
+    scratch: &[GdnScratch; 4],
+) -> io::Result<super::qwen4_arena::Pending> {
+    let (WideWeight::Fp8(codes, scales), wz, wab) = parts.inputs else {
+        return Err(io::Error::other("four fronts take the FP8 qkv projection"));
+    };
+    let qkv = |s: &GdnScratch| -> io::Result<Rows<Wide>> { tensor(&s.ext.alias(3 * 16384..).map_err(other)?) };
+    let [s0, s1, s2, s3] = scratch;
+    let mut g: [Rows<Gates>; 4] = [tensor(&s0.gates)?, tensor(&s1.gates)?, tensor(&s2.gates)?, tensor(&s3.gates)?];
+    let mut q = [qkv(s0)?, qkv(s1)?, qkv(s2)?, qkv(s3)?];
+    let mut z: [Rows<Half>; 4] = [tensor(&s0.z)?, tensor(&s1.z)?, tensor(&s2.z)?, tensor(&s3.z)?];
+    let mut a: [AbPanel; 4] = [tensor(&s0.abt)?, tensor(&s1.abt)?, tensor(&s2.abt)?, tensor(&s3.abt)?];
+    let ([g0, g1, g2, g3], [q0, q1, q2, q3]) = (&mut g, &mut q);
+    let ([z0, z1, z2, z3], [a0, a1, a2, a3]) = (&mut z, &mut a);
+    Ok(super::qwen4_arena::pending(
+        launch(
+            gdn_front_rows_t8x4,
+            (
+                &mut *device,
+                offsets,
+                parts.mixer,
+                (codes, scales, wz, wab),
+                (&inputs[0], &inputs[1], &inputs[2], &inputs[3]),
+                (g0, g1, g2, g3),
+                (q0, q1, q2, q3),
+                (z0, z1, z2, z3),
+                (a0, a1, a2, a3),
+            ),
+        )
+        .submit(),
+    ))
 }
 
 /// `gdn_half_rows` with the streams in place on the device.
@@ -2086,6 +2145,7 @@ pub async fn gdn_half(
     input: &mut StreamRows,
     scratch: &GdnScratch,
     defer: Option<&mut Vec<super::qwen4_arena::Pending>>,
+    front_queued: bool,
 ) -> io::Result<()> {
     let t0 = std::time::Instant::now();
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
@@ -2154,7 +2214,10 @@ pub async fn gdn_half(
             }
         }
     }
-    if panel_ab {
+    if front_queued && !(chained && panel_ab) {
+        return Err(io::Error::other("a queued GDN front needs the chained split path"));
+    }
+    if panel_ab && !front_queued {
         let mut abt: Panel<Experts, FrontKeptOutputs<Hidden, Experts>> = tensor(&abt_b)?;
         // The two kernels are different types, so each arm submits or awaits on its own.
         if chained {
@@ -5926,6 +5989,8 @@ pub async fn upload_rows(
 pub struct PrefillWorkspace {
     pub attn: AttnConsts,
     pub gdn: GdnScratch,
+    /// Four chunks' buffers for `gdn_fronts4`.
+    pub gdn4: [GdnScratch; 4],
     pub moe: MoeScratch,
     pub batch: BatchScratch,
     pub ple: PleScratch,
@@ -5937,6 +6002,12 @@ impl PrefillWorkspace {
         Ok(Self {
             attn: AttnConsts::new(device).await?,
             gdn: GdnScratch::new(device)?,
+            gdn4: [
+                GdnScratch::new(device)?,
+                GdnScratch::new(device)?,
+                GdnScratch::new(device)?,
+                GdnScratch::new(device)?,
+            ],
             moe: MoeScratch::new(device)?,
             batch: BatchScratch::new(device)?,
             ple: PleScratch::new(device)?,
