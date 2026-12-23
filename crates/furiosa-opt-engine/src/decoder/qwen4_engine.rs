@@ -2799,6 +2799,7 @@ impl Qwen4 {
                     &mut rows,
                     &workspace.gdn,
                     None,
+                    false,
                 )
                 .await?;
                 profile::record("prefill.gdn", t);
@@ -3340,15 +3341,23 @@ impl Qwen4 {
                         out: p.from_half(&format!("{l}.out_proj"))?,
                         wide16: None,
                     };
+                    // Whole groups of four chunks take their fronts in one launch, ahead of the group's first.
+                    let in_four =
+                        c / 4 * 4 + 4 <= chunks && defer.is_some() && pf::gdn_fronts4_on(&parts);
+                    if let (true, 0, Some(queue)) = (in_four, c % 4, defer.as_mut()) {
+                        let inputs = &all_rows[c..c + 4];
+                        queue.push(pf::gdn_fronts4(device, &parts, &offsets, inputs, &workspace.gdn4)?);
+                    }
                     let seq = &mut slot.deltas[layer - layer / 4];
                     pf::gdn_half(
                         device,
                         &parts,
                         seq,
                         &offsets,
-                        rows,
-                        &workspace.gdn,
+                        &mut all_rows[c],
+                        if in_four { &workspace.gdn4[c % 4] } else { &workspace.gdn },
                         defer.as_mut(),
+                        in_four,
                     )
                     .await?;
                     profile::record("prefill.gdn", t);
