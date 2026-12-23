@@ -1568,22 +1568,21 @@ fn flash_stat(device: &mut Device, stat: &FPeak, op: InterSliceReduceOpF32) -> F
         .commit()
 }
 
-/// One union window using key-stationary contractions and on-chip intermediates.
-#[device(chip = 1)]
+type FStatLanes = DmTensor<f32, Chip, FCluster, FQuerySlices, m![Chunk % 4, StatLanes]>;
+type FStatV = VrfTensor<f32, Chip, FCluster, FQuerySlices, m![Chunk % 4, { StatWidth }]>;
+/// A union state in DM: accumulators, peaks, masses.
+type FState = (FProduct, FStat, FStat);
+
+/// One window's unnormalized state; `prefetch` is called ahead of its last three passes.
 #[allow(clippy::too_many_arguments)]
-pub fn attn_window_v2(
+fn flash_window(
     device: &mut Device,
     keys: &Cache,
     values: &Cache,
     queries: &Queries,
     bias: &ChunkBias,
-    identity: &Identity,
-    zeros: &Zeros,
-    zeros_d: &ZerosD,
-    out: &mut WindowAccum,
-    peak: &mut WindowStats,
-    mass: &mut WindowStats,
-) {
+    mut prefetch: impl FnMut(&mut Device, usize),
+) -> FState {
     let qf: DmTensor<f32, Chip, m![Kv], m![G, Chunk % 32], m![Chunk / 32, D]> =
         queries.to_dm(&mut device.tdma);
     let qb: DmTensor<bf16, Chip, m![Kv], m![G, Chunk % 32], m![Chunk / 32, D]> = device
@@ -1605,28 +1604,20 @@ pub fn attn_window_v2(
     // SAFETY: Flatten only [Ps, P8]; TDMA maps the interleaved KV heads to clusters.
     let keys: HbmTensorView<'_, bf16, Chip, m![Hidden, Kv, D]> = unsafe { keys.view().reshape() };
     let keys: FKey = keys.to_dm(&mut device.tdma);
+    // Loads run under the passes before them, one waiting at a time.
+    let bias: FScore<bf16> = bias.to_dm(&mut device.tdma);
     let key_register: FKeyRegister = device
         .sub
         .begin(keys.view())
         .fetch::<m![Hidden % 8, Hidden % 64 / 16, D / 16, Hidden % 16 / 8], m![D % 16]>()
         .collect::<m![Hidden % 8, Hidden % 64 / 16, D / 16, Hidden % 16 / 8], m![D % 16]>()
         .to_trf();
+    let scores = flash_score(device, key_register, &query);
     // SAFETY: as for the keys.
     let values: HbmTensorView<'_, bf16, Chip, m![Hidden, Kv, D]> =
         unsafe { values.view().reshape() };
     let values: FKey = values.to_dm(&mut device.tdma);
-    let transposed = flash_values(device, &values);
-    let value_register: FValueRegister = device
-        .main
-        .begin(transposed.view())
-        .fetch::<m![D % 8, Hidden % 64 / 16, D / 8], m![Hidden % 16]>()
-        .collect::<m![D % 8, Hidden % 64 / 16, D / 8], m![Hidden % 16]>()
-        .to_trf();
-
-    let bias: FScore<bf16> = bias.to_dm(&mut device.tdma);
     let bias = flash_upcast(device, &bias);
-
-    let scores = flash_score(device, key_register, &query);
     let masked = flash_mask(device, &scores, &bias);
     // Dropping Hidden from the slice axes broadcasts one maximum across the
     // group's 32 key slices. Mass stays local until flash_stat sums the slices.
@@ -1648,23 +1639,221 @@ pub fn attn_window_v2(
     let hi = flash_hi(device, &e);
     let hi_rounded = flash_upcast(device, &hi);
     let lo = flash_lo(device, &e, &hi_rounded);
+    let transposed = flash_values(device, &values);
+    let value_register: FValueRegister = device
+        .main
+        .begin(transposed.view())
+        .fetch::<m![D % 8, Hidden % 64 / 16, D / 8], m![Hidden % 16]>()
+        .collect::<m![D % 8, Hidden % 64 / 16, D / 8], m![Hidden % 16]>()
+        .to_trf();
+    prefetch(device, 0);
     let hi = flash_product(device, &hi, &value_register);
+    prefetch(device, 1);
     let lo = flash_product(device, &lo, &value_register);
+    prefetch(device, 2);
     let accum = flash_sum(device, &hi, &lo);
-    type Stats = DmTensor<f32, Chip, FCluster, FQuerySlices, m![Chunk % 4, StatLanes]>;
-    // SAFETY (both): a statistic's padding lanes are allocated.
-    let peak_rows: Stats = unsafe { flash_stat(device, &peak_local, InterSliceReduceOpF32::Max).reshape() };
-    let mass_rows: Stats = unsafe { flash_stat(device, &mass_local, InterSliceReduceOpF32::Add).reshape() };
-    // SAFETY: group-major rows and statistics already match the public output layout.
-    let accum_out: HbmTensorViewMut<'_, f32, Chip, m![Kv, G, Chunk, D]> =
-        unsafe { out.view_mut().reshape() };
+    let peak_rows = flash_stat(device, &peak_local, InterSliceReduceOpF32::Max);
+    let mass_rows = flash_stat(device, &mass_local, InterSliceReduceOpF32::Add);
+    (accum, peak_rows, mass_rows)
+}
+
+fn store_state(
+    device: &mut Device,
+    (accum, peak, mass): FState,
+    out: (&mut WindowAccum, &mut WindowStats, &mut WindowStats),
+) {
+    // SAFETY: group-major rows and statistics already match the public output layout; a statistic's padding
+    // lanes are allocated.
+    let peak: FStatLanes = unsafe { peak.reshape() };
+    let mass: FStatLanes = unsafe { mass.reshape() };
+    let accum_out: HbmTensorViewMut<'_, f32, Chip, m![Kv, G, Chunk, D]> = unsafe { out.0.view_mut().reshape() };
     accum.view().to_hbm_view(&mut device.tdma, accum_out);
     let peak_out: HbmTensorViewMut<'_, f32, Chip, m![Kv, G, Chunk, StatLanes]> =
-        unsafe { peak.view_mut().reshape() };
-    peak_rows.view().to_hbm_view(&mut device.tdma, peak_out);
+        unsafe { out.1.view_mut().reshape() };
+    peak.view().to_hbm_view(&mut device.tdma, peak_out);
     let mass_out: HbmTensorViewMut<'_, f32, Chip, m![Kv, G, Chunk, StatLanes]> =
-        unsafe { mass.view_mut().reshape() };
-    mass_rows.view().to_hbm_view(&mut device.tdma, mass_out);
+        unsafe { out.2.view_mut().reshape() };
+    mass.view().to_hbm_view(&mut device.tdma, mass_out);
+}
+
+/// One union window using key-stationary contractions and on-chip intermediates.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_window_v2(
+    device: &mut Device,
+    keys: &Cache,
+    values: &Cache,
+    queries: &Queries,
+    bias: &ChunkBias,
+    identity: &Identity,
+    zeros: &Zeros,
+    zeros_d: &ZerosD,
+    out: &mut WindowAccum,
+    peak: &mut WindowStats,
+    mass: &mut WindowStats,
+) {
+    let state = flash_window(device, keys, values, queries, bias, |_, _| {});
+    store_state(device, state, (out, peak, mass));
+}
+
+/// [`attn_window_v2`] merged into the running state `old` on the chip (innergate 2026-12-23): the arithmetic of
+/// `merge_windows` after it, without storing and reloading the window's own state.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_window_merge(
+    device: &mut Device,
+    keys: &Cache,
+    values: &Cache,
+    queries: &Queries,
+    bias: &ChunkBias,
+    old_accum: &WindowAccum,
+    old_peak: &WindowStats,
+    old_mass: &WindowStats,
+    out: &mut WindowAccum,
+    peak: &mut WindowStats,
+    mass: &mut WindowStats,
+) {
+    let mut accum0: FProduct = DmTensor::new();
+    let mut peak0: FStatLanes = DmTensor::new();
+    let mut mass0: FStatLanes = DmTensor::new();
+    let new = flash_window(device, keys, values, queries, bias, |device, step| {
+        // SAFETY: as in `store_state`.
+        match step {
+            0 => {
+                let v: HbmTensorView<'_, f32, Chip, m![Kv, G, Chunk, D]> = unsafe { old_accum.view().reshape() };
+                v.to_dm_view(&mut device.tdma, accum0.view_mut());
+            }
+            1 => {
+                let v: HbmTensorView<'_, f32, Chip, m![Kv, G, Chunk, StatLanes]> =
+                    unsafe { old_peak.view().reshape() };
+                v.to_dm_view(&mut device.tdma, peak0.view_mut());
+            }
+            _ => {
+                let v: HbmTensorView<'_, f32, Chip, m![Kv, G, Chunk, StatLanes]> =
+                    unsafe { old_mass.view().reshape() };
+                v.to_dm_view(&mut device.tdma, mass0.view_mut());
+            }
+        }
+    });
+    // SAFETY: a statistic is lane 0 of its eight.
+    let old: FState = unsafe { (accum0, peak0.reshape(), mass0.reshape()) };
+    let state = merge_states(device, &old, &new);
+    store_state(device, state, (out, peak, mass));
+}
+
+fn fstat_vrf(device: &mut Device, x: &FStat) -> FStatV {
+    device
+        .sub
+        .begin(x.view())
+        .fetch::<m![Chunk % 4], StatWidth>()
+        .collect::<m![Chunk % 4], StatWidth>()
+        .to_vrf()
+}
+
+/// `exp(peak - top)`, or 0 for a state with no mass.
+fn fstat_scale(device: &mut Device, peak: &FStat, mass: &FStat, top: &FStatV) -> FStatV {
+    const EMPTY: TagGuard = TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
+    let present: FStat = device
+        .main
+        .begin(mass.view())
+        .fetch::<m![Chunk % 4], StatWidth>()
+        .collect::<m![Chunk % 4], StatWidth>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(0.0f32); 4]))
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0f32)
+        .vector_fp_binary(
+            FpBinaryOp::AddF,
+            Branched::imm(EMPTY, 0.0f32).imm(TagGuard::all(), 1.0f32),
+        )
+        .vector_widen_pad::<StatWidth>()
+        .vector_final()
+        .commit_trim::<StatWidth>()
+        .commit();
+    let present = fstat_vrf(device, &present);
+    let scale: FStat = device
+        .main
+        .begin(peak.view())
+        .fetch::<m![Chunk % 4], StatWidth>()
+        .collect::<m![Chunk % 4], StatWidth>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_binary(FpBinaryOp::SubF, top)
+        .vector_fp_unary(FpUnaryOp::Exp)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &present)
+        .vector_widen_pad::<StatWidth>()
+        .vector_final()
+        .commit_trim::<StatWidth>()
+        .commit();
+    fstat_vrf(device, &scale)
+}
+
+/// Two states at the larger peak's scale, added.
+fn merge_states(device: &mut Device, old: &FState, new: &FState) -> FState {
+    let new_peak = fstat_vrf(device, &new.1);
+    let top: FStat = device
+        .main
+        .begin(old.1.view())
+        .fetch::<m![Chunk % 4], StatWidth>()
+        .collect::<m![Chunk % 4], StatWidth>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_clip(ClipBinaryOpF32::Max, &new_peak)
+        .vector_final()
+        .commit_trim::<StatWidth>()
+        .commit();
+    let top_v = fstat_vrf(device, &top);
+    let old_scale = fstat_scale(device, &old.1, &old.2, &top_v);
+    let new_scale = fstat_scale(device, &new.1, &new.2, &top_v);
+    let mut weighted = |mass: &FStat, scale: &FStatV| -> FStat {
+        device
+            .main
+            .begin(mass.view())
+            .fetch::<m![Chunk % 4], StatWidth>()
+            .collect::<m![Chunk % 4], StatWidth>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
+            .vector_widen_pad::<StatWidth>()
+            .vector_final()
+            .commit_trim::<StatWidth>()
+            .commit()
+    };
+    let old_mass = weighted(&old.2, &old_scale);
+    let new_mass = weighted(&new.2, &new_scale);
+    let new_mass = fstat_vrf(device, &new_mass);
+    let mass: FStat = device
+        .main
+        .begin(old_mass.view())
+        .fetch::<m![Chunk % 4], StatWidth>()
+        .collect::<m![Chunk % 4], StatWidth>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_clip(ClipBinaryOpF32::Add, &new_mass)
+        .vector_final()
+        .commit_trim::<StatWidth>()
+        .commit();
+    let mut weighted = |values: &FProduct, scale: &FStatV| -> FProduct {
+        device
+            .main
+            .begin(values.view())
+            .fetch::<m![Chunk % 4, D / 8], m![D % 8]>()
+            .collect::<m![Chunk % 4, D / 8], m![D % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Chunk % 4, D / 4], m![D % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
+            .vector_widen_concat::<m![Chunk % 4, D / 8], m![D % 8]>()
+            .vector_final()
+            .commit_trim::<m![D % 8]>()
+            .commit()
+    };
+    let old_accum = weighted(&old.0, &old_scale);
+    let new_accum = weighted(&new.0, &new_scale);
+    let accum = flash_sum(device, &old_accum, &new_accum);
+    (accum, top, mass)
 }
 
 /// Dense chunk attention with key-stationary contractions; opt-in because its reduction order differs.

@@ -889,6 +889,17 @@ fn submit_attention(
     }
 }
 
+/// Whether a window after the first merges into the running state in its own launch (default; the arithmetic is
+/// `merge_windows`'). `QWEN4_ATTN_MERGE_IN_WINDOW=0`, or the V1 window, runs the two kernels.
+fn merge_in_window() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        ["QWEN4_ATTN_MERGE_IN_WINDOW", "QWEN4_ATTN_WINDOW_V2"]
+            .iter()
+            .all(|name| std::env::var(name).map_or(true, |v| v != "0"))
+    })
+}
+
 fn submit_merge(
     device: &mut Device,
     old_accum: &WindowAccum,
@@ -1098,53 +1109,81 @@ pub async fn attend_overlapped(
             ));
             gather_starts.push(gather_start);
 
-            // Submit attention for window w.
-            let attention_start = Instant::now();
-            let (attn_accum, attn_peak, attn_mass) = if w == 0 {
-                (&mut scratch.accum[0], &mut scratch.peak[0], &mut scratch.mass[0])
-            } else {
-                (
-                    &mut scratch.partial_accum,
-                    &mut scratch.partial_peak,
-                    &mut scratch.partial_mass,
-                )
-            };
-            pending.push(submit_attention(
-                device,
-                keys,
-                values,
-                queries,
-                &scratch.bias[w],
-                identity,
-                zeros,
-                zeros_d,
-                attn_accum,
-                attn_peak,
-                attn_mass,
-            ));
-            attention_starts.push(attention_start);
-
-            // Submit the running-state merge for window w if there is a previous window.
-            if w > 0 {
-                let merge_start = Instant::now();
-                let old = (w - 1) % 2;
-                let new = w % 2;
-                let (old_accum, out_accum) = two(&mut scratch.accum, old, new);
-                let (old_peak, out_peak) = two(&mut scratch.peak, old, new);
-                let (old_mass, out_mass) = two(&mut scratch.mass, old, new);
-                pending.push(submit_merge(
-                    device,
-                    old_accum,
-                    old_peak,
-                    old_mass,
-                    &scratch.partial_accum,
-                    &scratch.partial_peak,
-                    &scratch.partial_mass,
-                    out_accum,
-                    out_peak,
-                    out_mass,
+            // Submit window w; after the first, merged into the running state in the same launch.
+            if w > 0 && merge_in_window() {
+                let attention_start = Instant::now();
+                let (old_accum, out_accum) = two(&mut scratch.accum, (w - 1) % 2, w % 2);
+                let (old_peak, out_peak) = two(&mut scratch.peak, (w - 1) % 2, w % 2);
+                let (old_mass, out_mass) = two(&mut scratch.mass, (w - 1) % 2, w % 2);
+                pending.push(super::qwen4_arena::pending(
+                    launch(
+                        super::qwen4_chunk_attn::attn_window_merge,
+                        (
+                            &mut *device,
+                            &*keys,
+                            &*values,
+                            queries,
+                            &scratch.bias[w],
+                            old_accum,
+                            old_peak,
+                            old_mass,
+                            out_accum,
+                            out_peak,
+                            out_mass,
+                        ),
+                    )
+                    .submit(),
                 ));
-                merge_starts.push(merge_start);
+                attention_starts.push(attention_start);
+            } else {
+                // Submit attention for window w.
+                let attention_start = Instant::now();
+                let (attn_accum, attn_peak, attn_mass) = if w == 0 {
+                    (&mut scratch.accum[0], &mut scratch.peak[0], &mut scratch.mass[0])
+                } else {
+                    (
+                        &mut scratch.partial_accum,
+                        &mut scratch.partial_peak,
+                        &mut scratch.partial_mass,
+                    )
+                };
+                pending.push(submit_attention(
+                    device,
+                    keys,
+                    values,
+                    queries,
+                    &scratch.bias[w],
+                    identity,
+                    zeros,
+                    zeros_d,
+                    attn_accum,
+                    attn_peak,
+                    attn_mass,
+                ));
+                attention_starts.push(attention_start);
+
+                // Submit the running-state merge for window w if there is a previous window.
+                if w > 0 {
+                    let merge_start = Instant::now();
+                    let old = (w - 1) % 2;
+                    let new = w % 2;
+                    let (old_accum, out_accum) = two(&mut scratch.accum, old, new);
+                    let (old_peak, out_peak) = two(&mut scratch.peak, old, new);
+                    let (old_mass, out_mass) = two(&mut scratch.mass, old, new);
+                    pending.push(submit_merge(
+                        device,
+                        old_accum,
+                        old_peak,
+                        old_mass,
+                        &scratch.partial_accum,
+                        &scratch.partial_peak,
+                        &scratch.partial_mass,
+                        out_accum,
+                        out_peak,
+                        out_mass,
+                    ));
+                    merge_starts.push(merge_start);
+                }
             }
 
             // Upload window w+1 into its own slot; the awaited host copy overlaps
@@ -1172,7 +1211,7 @@ pub async fn attend_overlapped(
             timing.gather += elapsed(gather_starts[w]);
             pending.next().unwrap().await.map_err(io::Error::other)?;
             timing.attention += elapsed(attention_starts[w]);
-            if w > 0 {
+            if w > 0 && !merge_in_window() {
                 pending.next().unwrap().await.map_err(io::Error::other)?;
                 timing.merge += elapsed(merge_starts[w - 1]);
             }
