@@ -661,11 +661,72 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
 /// two chips must agree on it.
 enum Upper {
     Clear(usize),
-    Batch { at: usize, position: usize, tokens: Vec<i64>, streams: Vec<Vec<bf16>>, keep: bool },
+    Batch { at: usize, position: usize, tokens: Vec<i64>, streams: StreamImage, keep: bool },
     Chunk { at: usize, position: usize, tokens: Vec<i64>, streams: Vec<bf16>, keep: bool },
     Step { at: usize, position: usize, token: i64, stream: Vec<bf16>, keep: bool },
     /// Every user's `(slot index, position, token)` of a batched step.
     Users { users: Vec<(usize, usize, i64)>, streams: Vec<bf16> },
+}
+
+/// A prompt batch's residual streams on the host, chunk after chunk, in hugepage memory that pdma reads
+/// and writes in place. Buffers are recycled: at most the few batches on their way exist.
+struct StreamImage {
+    /// `None` once dropped.
+    bytes: Option<super::qwen4_hugebuf::HugeBuf>,
+    chunks: usize,
+}
+
+static FREE_STREAMS: std::sync::Mutex<Vec<super::qwen4_hugebuf::HugeBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+impl StreamImage {
+    /// Bytes of one 128-token chunk's streams.
+    const CHUNK: usize = 128 * WIDE * 2;
+
+    /// Reads `rows` in one transfer, once the launches that write them ended.
+    async fn fetch(
+        device: &mut Device,
+        rows: Vec<super::qwen4_prefill::StreamRows>,
+    ) -> io::Result<Self> {
+        let free = FREE_STREAMS.lock().unwrap().pop();
+        let mut image = Self {
+            bytes: Some(free.unwrap_or_else(|| super::qwen4_hugebuf::HugeBuf::new(16 * Self::CHUNK))),
+            chunks: rows.len(),
+        };
+        let buffers: Vec<HbmBuffer> = rows.into_iter().map(HbmTensor::into_buffer).collect();
+        let bytes = image.bytes.as_mut().expect("held until dropped");
+        let pairs = (buffers.iter().zip(bytes.chunks_exact_mut(Self::CHUNK)))
+            .map(|(rows, bytes)| Ok((rows.slice(0, ..).map_err(other)?, bytes)))
+            .collect::<io::Result<Vec<_>>>()?;
+        device.pdma.to_host(pairs).await.map_err(other)?;
+        Ok(image)
+    }
+
+    /// Writes the chunks into `outputs`, in one transfer.
+    async fn upload(
+        self,
+        device: &mut Device,
+        outputs: &[HbmBuffer],
+    ) -> io::Result<Vec<super::qwen4_prefill::StreamRows>> {
+        let outputs = &outputs[..self.chunks];
+        let mut places = (outputs.iter())
+            .map(|b| b.alias(..).map_err(other))
+            .collect::<io::Result<Vec<_>>>()?;
+        let bytes = self.bytes.as_ref().expect("held until dropped");
+        let pairs = (bytes.chunks_exact(Self::CHUNK).zip(places.iter_mut()))
+            .map(|(bytes, place)| Ok((bytes, place.slice_mut(0, ..).map_err(other)?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        device.pdma.to_hbm(pairs).await.map_err(other)?;
+        outputs.iter().map(qwen4_arena::tensor).collect()
+    }
+}
+
+impl Drop for StreamImage {
+    fn drop(&mut self) {
+        if let Some(bytes) = self.bytes.take() {
+            FREE_STREAMS.lock().unwrap().push(bytes);
+        }
+    }
 }
 
 /// The tokens a job selects: none unless it keeps its last row, one a user for a batched step.
@@ -2764,7 +2825,7 @@ impl Qwen4 {
     }
 
     /// Layers `layers` of [`Self::prefill_batch`] over `tokens`: from their embeddings, or from the
-    /// residual streams `streams` (one host vector a 128-token chunk) that the layers before left. Returns every
+    /// residual streams `streams` that the layers before left. Returns every
     /// chunk's streams, resident in the workspace's rows. Leaves `slot.position` to the caller.
     #[allow(clippy::too_many_arguments)]
     async fn prefill_layers(
@@ -2774,7 +2835,7 @@ impl Qwen4 {
         slot_index: usize,
         slot: &mut Slot,
         tokens: &[i64],
-        streams: Option<Vec<Vec<bf16>>>,
+        streams: Option<StreamImage>,
         layers: std::ops::Range<usize>,
     ) -> io::Result<Vec<super::qwen4_prefill::StreamRows>> {
         use super::qwen4_prefill as pf;
@@ -2825,13 +2886,13 @@ impl Qwen4 {
         let mut carry: Vec<qwen4_arena::Pending> = Vec::new();
         let expand = std::env::var_os("QWEN4_UPLOAD_STREAMS").is_none();
         if let Some(rows) = streams {
-            if rows.len() != chunks || rows.iter().any(|r| r.len() != 128 * WIDE) {
+            if rows.chunks != chunks {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "one residual stream per 128-token chunk",
                 ));
             }
-            all_rows.extend(pf::upload_rows(device, rows, &workspace.rows).await?);
+            all_rows.extend(rows.upload(device, &workspace.rows).await?);
         } else {
             let mut first_rows = Vec::with_capacity(chunks);
             for chunk in tokens.chunks(128) {
@@ -3391,10 +3452,7 @@ impl Qwen4 {
                 .prefill_layers(device, pool, slot_index, slot, tokens, None, 0..second.split)
                 .await?;
             let t = Instant::now();
-            let mut streams = Vec::with_capacity(rows.len());
-            for rows in rows {
-                streams.push(pf::fetch(device, rows).await?);
-            }
+            let streams = StreamImage::fetch(device, rows).await?;
             profile::record("prefill.split_fetch", t);
             let job = Upper::Batch {
                 at: slot_index,
@@ -3414,10 +3472,7 @@ impl Qwen4 {
                     .prefill_layers(device, pool, slot_index, slot, tokens, None, 0..at)
                     .await?;
                 let t = Instant::now();
-                let mut host: Vec<Vec<bf16>> = Vec::with_capacity(first.len());
-                for rows in first {
-                    host.push(pf::fetch(device, rows).await?);
-                }
+                let host = StreamImage::fetch(device, first).await?;
                 profile::record("prefill.split_fetch", t);
                 self.prefill_layers(device, pool, slot_index, slot, tokens, Some(host), at..LAYERS)
                     .await?
