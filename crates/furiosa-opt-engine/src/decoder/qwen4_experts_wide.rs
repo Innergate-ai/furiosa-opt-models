@@ -37,16 +37,30 @@ pub type Records = HbmTensor<f8e4m3, Chip, m![Tok, Blk, Rec]>;
 /// Bytes of a row's records.
 pub const RECORDS: usize = 16 * 160;
 pub type Src = HbmTensor<i32, Chip, m![Grp, R]>;
-struct GuLoads {
+type RowsDm = DmTensor<f8e4m3, Chip, Cl, XSl, m![Grp, R % 4, Rec]>;
+
+/// An item's operands. The controller holds one waiting transfer: a second one blocks every launch behind it
+/// until the first ends. So the pieces are loaded one at a time, each under a stretch of computing.
+struct Loads {
     w: DmTensor<f8e4m3, Chip, Cl, GSl, m![Proj, Narrow % 64, G128]>,
     sw: DmTensor<f32, Chip, Cl, GSl, m![Proj, 1 # 2]>,
-}
-
-struct RestLoads {
-    xr: DmTensor<f8e4m3, Chip, Cl, XSl, m![Grp, R % 4, Rec]>,
     dw: DmTensor<f8e4m3, Chip, OCl, DSl, m![NBlk / 2, Hidden % 32, G128]>,
     dsd: DmTensor<f32, Chip, OCl, DSl, m![NBlk / 2, 1 # 2]>,
     wd: DmTensor<f32, Chip, OCl, YSl, m![Grp, R % 8, 1 # 8]>,
+    rows: RowsDm,
+}
+
+impl Loads {
+    fn new() -> Self {
+        Self {
+            w: DmTensor::new(),
+            sw: DmTensor::new(),
+            dw: DmTensor::new(),
+            dsd: DmTensor::new(),
+            wd: DmTensor::new(),
+            rows: DmTensor::new(),
+        }
+    }
 }
 
 type GuScalesOf = m![Narrow / 256, Narrow % 256 / 64, Blk, Proj, 1 # 2];
@@ -55,47 +69,14 @@ type DownScalesOf = m![Hidden / 1024, Hidden % 1024 / 32, NBlk % 2, NBlk / 2, 1 
 pub const GU_SCALES: usize = 2 * 4 * 16 * 2 * 8;
 pub const DOWN_SCALES: usize = 2 * 32 * 2 * 2 * 8;
 
-fn load_gu(device: &mut Device, bank: &HbmBuffer, table: &HbmBuffer, e: usize) -> GuLoads {
-    let w = HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, e * EXPERT_STRIDE);
-    let sw = HbmTensorView::<f32, Chip, GuScalesOf>::new(table, e * GU_SCALES);
-    GuLoads {
-        w: w.to_dm(&mut device.tdma),
-        sw: sw.to_dm(&mut device.tdma),
-    }
-}
-
-fn load_rest(
-    device: &mut Device,
-    bank: &HbmBuffer,
-    table: &HbmBuffer,
-    e: usize,
-    records: &Records,
-    src: &Src,
-    wd: DmTensor<f32, Chip, OCl, YSl, m![Grp, R % 8, 1 # 8]>,
-) -> RestLoads {
-    let one: DmTensor<f8e4m3, Chip, m![1 # 2], XSl, m![Grp, R % 4, Rec]> = records
-        .gather::<m![Tok], m![Blk, Rec]>()
-        .by_byte_offsets(src)
-        .to_dm(&mut device.tdma);
-    let xr = one.to_dm(&mut device.tdma);
-    let dw = HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, e * EXPERT_STRIDE + 2 * PART_STRIDE);
-    let ds = HbmTensorView::<f32, Chip, DownScalesOf>::new(table, e * DOWN_SCALES);
-    RestLoads {
-        xr,
-        dw: dw.to_dm(&mut device.tdma),
-        dsd: ds.to_dm(&mut device.tdma),
-        wd,
-    }
-}
-
 type SumsDm = DmTensor<f32, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, Proj, Narrow % 8]>;
 
 /// One expert's gate and up sums of 256 rows.
-fn gate_up(device: &mut Device, GuLoads { w, sw }: &GuLoads, xr: DmTensor<f8e4m3, Chip, Cl, XSl, m![Grp, R % 4, Rec]>) -> SumsDm {
+fn gate_up(device: &mut Device, Loads { w, sw, rows, .. }: &Loads, prefetch: &mut impl FnMut(&mut Device, usize)) -> SumsDm {
     // SAFETY: a record is 128 codes and 32 bytes more.
-    let xd: DmTensor<f8e4m3, Chip, Cl, XSl, m![Grp, R % 4, G128 # 160]> = unsafe { xr.reshape() };
+    let xd = unsafe { rows.view().reshape::<Chip, Cl, XSl, m![Grp, R % 4, G128 # 160]>() };
     // SAFETY: the record's last 32 bytes hold FP32 values, the scale first.
-    let xs = unsafe { xd.view().reinterpret::<f32, m![Grp, R % 4, Flits, 1 # 8]>() };
+    let xs = unsafe { rows.view().reinterpret::<f32, m![Grp, R % 4, Flits, 1 # 8]>() };
     let xs = xs.tile::<m![Flits], 1, m![Grp, R % 4, Flits = 1 # 5, 1 # 8]>(4);
     let sx: DmTensor<f32, Chip, Cl, GSl, m![Grp, R % 4, R % 16 / 4, 1 # 8]> = device
         .main
@@ -108,6 +89,7 @@ fn gate_up(device: &mut Device, GuLoads { w, sw }: &GuLoads, xr: DmTensor<f8e4m3
         .collect::<m![Grp, R % 4, R % 16 / 4], m![1 # 8]>()
         .commit_trim::<m![1 # 8]>()
         .commit();
+    prefetch(device, 0);
     let sxv: VrfTensor<f32, Chip, Cl, GSl, m![Grp, R % 4, R % 16 / 4, 1 # 8]> = device
         .sub
         .begin(sx.view())
@@ -128,7 +110,7 @@ fn gate_up(device: &mut Device, GuLoads { w, sw }: &GuLoads, xr: DmTensor<f8e4m3
         .to_trf();
     device
         .main
-        .begin(xd.view())
+        .begin(xd)
         .fetch::<m![Grp, R % 4, G128 / 32], m![G128 % 32]>()
         .switch::<GSl, m![Grp, R % 4, G128 / 32, R % 16 / 4]>(SwitchConfig::TransposedBroadcast1 {
             slice1: 16,
@@ -221,16 +203,13 @@ fn swiglu(device: &mut Device, sums: &SumsDm) -> DmTensor<bf16, Chip, Cl, SSl, m
 /// The terms `bf16(w bf16(down(h)))`.
 fn down(
     device: &mut Device,
-    dw: &DmTensor<f8e4m3, Chip, OCl, DSl, m![NBlk / 2, Hidden % 32, G128]>,
-    dsd: &DmTensor<f32, Chip, OCl, DSl, m![NBlk / 2, 1 # 2]>,
-    wd: &DmTensor<f32, Chip, OCl, YSl, m![Grp, R % 8, 1 # 8]>,
+    Loads { dw, dsd, wd, .. }: &Loads,
     h: &DmTensor<bf16, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, Narrow % 8]>,
-    prefetch: impl FnOnce(&mut Device),
+    prefetch: &mut impl FnMut(&mut Device, usize),
 ) -> DmTensor<bf16, Chip, OCl, TSl, m![Grp, Hidden % 256]> {
     // Both clusters get both halves of h.
     let both: DmTensor<bf16, Chip, OCl, SSl, m![Narrow / 256, Grp, R % 4, R / 4 % 2, Narrow % 8]> =
         h.to_dm(&mut device.tdma);
-    prefetch(device);
     let hd: DmTensor<
         bf16,
         Chip,
@@ -251,6 +230,7 @@ fn down(
         >()
         .commit_trim::<m![R / 4 % 2, Narrow % 8]>()
         .commit();
+    prefetch(device, 2);
     // SAFETY: 512 features are 4 blocks of 128, in order.
     let hd: DmTensor<
         bf16,
@@ -299,6 +279,7 @@ fn down(
         .cast::<f8e4m3, m![G128 % 8 # 32]>()
         .commit_trim::<m![G128 % 8]>()
         .commit();
+    prefetch(device, 3);
     let dt: TrfTensor<f8e4m3, Chip, OCl, DSl, m![Hidden % 8], m![NBlk / 2, Hidden % 32 / 8, G128]> = device
         .sub
         .begin(dw.view())
@@ -417,40 +398,81 @@ pub fn experts_wide(
             .to_spm(&mut device.tdma);
         e as usize
     };
-    let rest = |device: &mut Device, i: usize, e: usize| {
-        let mut s: Src = HbmTensor::new();
-        src.view()
-            .tile::<m![Items8], 1, m![Items8 = 1 # 8, Grp, R]>(i)
-            .to_hbm_view(&mut device.tdma, s.view_mut());
-        let wd = ws
-            .view()
-            .tile::<m![Items8], 1, m![Items8 = 1 # 8, Grp, R, 1 # 8]>(i)
-            .to_dm(&mut device.tdma);
-        load_rest(device, bank, tables.1, e, records, &s, wd)
+    // Pieces of item `i`: 0 the gate weights, 1 the routing weights, 2 the up weights, 3 the down weights, 4 the rows.
+    let load = |device: &mut Device, i: usize, e: usize, piece: usize, l: &mut Loads| {
+        let base = e * EXPERT_STRIDE;
+        let gu = |device: &mut Device, p: usize, l: &mut Loads| {
+            HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, base)
+                .tile::<m![Proj], 1, m![Proj = 1 # 2, Narrow # 516, Blk, G128]>(p)
+                .to_dm_view(
+                    &mut device.tdma,
+                    l.w.view_mut().tile::<m![Proj], 1, m![Proj = 1 #{!} 2, Narrow % 64, G128]>(p),
+                );
+        };
+        match piece {
+            0 => {
+                HbmTensorView::<f32, Chip, GuScalesOf>::new(tables.0, e * GU_SCALES)
+                    .to_dm_view(&mut device.tdma, l.sw.view_mut());
+                gu(device, 0, l);
+            }
+            1 => ws
+                .view()
+                .tile::<m![Items8], 1, m![Items8 = 1 # 8, Grp, R, 1 # 8]>(i)
+                .to_dm_view(&mut device.tdma, l.wd.view_mut()),
+            2 => {
+                HbmTensorView::<f32, Chip, DownScalesOf>::new(tables.1, e * DOWN_SCALES)
+                    .to_dm_view(&mut device.tdma, l.dsd.view_mut());
+                gu(device, 1, l);
+            }
+            3 => HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, base + 2 * PART_STRIDE)
+                .to_dm_view(&mut device.tdma, l.dw.view_mut()),
+            _ => {
+                let mut s: Src = HbmTensor::new();
+                src.view()
+                    .tile::<m![Items8], 1, m![Items8 = 1 # 8, Grp, R]>(i)
+                    .to_hbm_view(&mut device.tdma, s.view_mut());
+                let one: DmTensor<f8e4m3, Chip, m![1 # 2], XSl, m![Grp, R % 4, Rec]> = records
+                    .gather::<m![Tok], m![Blk, Rec]>()
+                    .by_byte_offsets(&s)
+                    .to_dm(&mut device.tdma);
+                one.view().to_dm_view(&mut device.tdma, l.rows.view_mut());
+            }
+        }
     };
-    let e = expert(device, 0);
-    let mut gu = load_gu(device, bank, tables.0, e);
-    let mut more = rest(device, 0, e);
+    // Read before any launch: a read in the loop waits for the engines.
+    let e0 = expert(device, 0);
+    let e1 = expert(device, 1);
+    let e2 = expert(device, 2);
+    let e3 = expert(device, 3);
+    let e4 = expert(device, 4);
+    let e5 = expert(device, 5);
+    let e6 = expert(device, 6);
+    let e7 = expert(device, 7);
+    let e = [e0, e1, e2, e3, e4, e5, e6, e7];
+    let mut cur = Loads::new();
+    load(device, 0, e[0], 0, &mut cur);
+    load(device, 0, e[0], 1, &mut cur);
+    load(device, 0, e[0], 2, &mut cur);
+    load(device, 0, e[0], 3, &mut cur);
+    load(device, 0, e[0], 4, &mut cur);
     #[unroll]
     for i in 0..7 {
-        let e = expert(device, i + 1);
-        let next_gu = load_gu(device, bank, tables.0, e);
-        let RestLoads { xr, dw, dsd, wd } = more;
-        let sums = gate_up(device, &gu, xr);
+        let mut next = Loads::new();
+        let mut prefetch = |device: &mut Device, piece: usize| load(device, i + 1, e[i + 1], piece, &mut next);
+        let sums = gate_up(device, &cur, &mut prefetch);
+        prefetch(device, 1);
         let h = swiglu(device, &sums);
-        let mut next = None;
-        let t = down(device, &dw, &dsd, &wd, &h, |device| next = Some(rest(device, i + 1, e)));
+        let t = down(device, &cur, &h, &mut prefetch);
+        prefetch(device, 4);
         t.view().to_hbm_view(
             &mut device.tdma,
             out.view_mut().tile::<m![Items8], 1, m![Items8 = 1 #{!} 8, Grp, R, Hidden]>(i),
         );
-        gu = next_gu;
-        more = next.unwrap();
+        cur = next;
     }
-    let RestLoads { xr, dw, dsd, wd } = more;
-    let sums = gate_up(device, &gu, xr);
+    let sums = gate_up(device, &cur, &mut |_, _| {});
     let h = swiglu(device, &sums);
-    let t = down(device, &dw, &dsd, &wd, &h, |_| {});
+    let t = down(device, &cur, &h, &mut |_, _| {});
     t.view().to_hbm_view(
         &mut device.tdma,
         out.view_mut().tile::<m![Items8], 1, m![Items8 = 1 #{!} 8, Grp, R, Hidden]>(7),
