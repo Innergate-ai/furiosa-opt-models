@@ -6031,7 +6031,7 @@ pub fn experts_rows6(
     }
 }
 
-/// Check of `qwen4_experts_wide` (`QWEN4_WIDE_CHECK=1`, the first 3 full batches): the 8 busiest experts of the
+/// Check of `qwen4_experts_wide` (`QWEN4_WIDE_CHECK=1`, 12 layers of real batches): the 8 busiest experts of the
 /// batch through the new kernel against the terms `experts_batch` just wrote, and both kernels' times.
 async fn wide_check(
     device: &mut Device,
@@ -6046,7 +6046,9 @@ async fn wide_check(
     static RUNS: AtomicUsize = AtomicUsize::new(0);
     const ROW: usize = 2048 * 2;
     let rows_used = items.iter().flat_map(|(_, l)| l).map(|r| r.0 + 1).max().unwrap_or(0);
-    if rows_used != qb::Tok::SIZE || RUNS.fetch_add(1, Ordering::Relaxed) >= 3 {
+    // The warm-up repeats one token, so its rows share 8 experts: not a check.
+    let distinct = items.iter().map(|i| i.0).collect::<std::collections::BTreeSet<_>>().len();
+    if rows_used != qb::Tok::SIZE || distinct < 64 || RUNS.fetch_add(1, Ordering::Relaxed) >= 12 {
         return Ok(());
     }
     // The scale tables, regrouped (a block scale covers 128 features, so groups share values).
