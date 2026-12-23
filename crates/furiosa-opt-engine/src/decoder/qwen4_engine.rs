@@ -1065,6 +1065,12 @@ async fn put<D: MaterializableScalar, A: M>(
         .map_err(io::Error::other)
 }
 
+/// Whether batched GDN steps take the qkv projection in the one-user kernel's arithmetic
+/// (`QWEN4_GDN_WIDE16=0` keeps the prefill projection).
+fn batch_wide16() -> bool {
+    std::env::var("QWEN4_GDN_WIDE16").map_or(true, |v| v != "0")
+}
+
 impl Qwen4 {
     async fn project(&self, device: &mut Device, name: &str, x: &[f32]) -> io::Result<Vec<f32>> {
         Ok(from_bf16(
@@ -2473,6 +2479,7 @@ impl Qwen4 {
                     conv: &host.weights,
                     tiled: &host.tiled,
                     out: p.from_half(&format!("{l}.out_proj"))?,
+                    wide16: None,
                 };
                 let seq = &mut slot.deltas[layer - layer / 4];
                 pf::gdn_half(
@@ -3009,6 +3016,7 @@ impl Qwen4 {
                         conv: &host.weights,
                         tiled: &host.tiled,
                         out: p.from_half(&format!("{l}.out_proj"))?,
+                        wide16: None,
                     };
                     let seq = &mut slot.deltas[layer - layer / 4];
                     pf::gdn_half(
@@ -3244,6 +3252,7 @@ impl Qwen4 {
             conv: &host.weights,
             tiled: &host.tiled,
             out: p.from_half(&format!("{l}.out_proj"))?,
+            wide16: None,
         };
         let mut seq = qwen4_gdn::GdnSequence::new(device).await?;
         let t = Instant::now();
@@ -4173,7 +4182,9 @@ impl Qwen4 {
             for u in 0..n {
                 let a = &one[u * 4 + i];
                 let b = &batched[i][u * size..(u + 1) * size];
-                for (x, y) in a.iter().zip(b) {
+                // A gates row holds 4 values and padding.
+                let live = if name == "gates" { 4 } else { size };
+                for (x, y) in a.iter().zip(b).take(live) {
                     total += 1;
                     if x.to_bits() != y.to_bits() {
                         differ += 1;
@@ -4315,6 +4326,11 @@ largest difference {largest:e}, relative rms {rms:e}"
                         conv: &host.weights,
                         tiled: &host.tiled,
                         out: p.from_half(&format!("{l}.out_proj"))?,
+                        wide16: self
+                            .dense8
+                            .get(&layer)
+                            .filter(|_| batch_wide16())
+                            .map(|d8| (d8.decode_codes(), &d8.decode_scales)),
                     };
                     // QWEN4_ROWS_CHECK: the batched front against the one-user front, in bits, on
                     // the first four non-warming batched steps of this layer.

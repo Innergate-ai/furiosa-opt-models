@@ -5,6 +5,7 @@
 
 use super::qwen4_arena::{Pending, finish, pending, tensor};
 use super::qwen4_gemv::{HeadBlock, HeadChunk, HeadFix, HeadFixRow, HeadIn};
+use super::qwen4_gemv8::{B16, G, WIDE8Codes, WIDE8Scales};
 use super::qwen4_head8::{Chunk, HB, HG, HeadCodes, HeadScales};
 use super::qwen4_project::{Greedy, Hidden, Padded, Row, Token, Wide, greedy};
 use furiosa_opt_std::prelude::*;
@@ -230,6 +231,43 @@ fn chunk16(device: &mut Device, w: Chunk, x: &X, logits: &mut HeadLogits, c: usi
     let second = group(device, &w, x, 1);
     store(device, &first, logits, 0, c);
     store(device, &second, logits, 1, c);
+}
+
+/// 16 users' rows of a [Wide, Hidden] projection.
+pub type WideRows = HbmTensor<bf16, Chip, m![HU, HR, Wide]>;
+
+/// `qwen4_gemv8::wide8_body` of 16 rows, in its bits: the weight has the shape of one vocabulary
+/// chunk and the two kernels share their arithmetic.
+#[device(chip = 1)]
+pub fn wide16(
+    device: &mut Device,
+    codes: &WIDE8Codes,
+    scales: &WIDE8Scales,
+    x: &HeadRows,
+    out: &mut WideRows,
+) {
+    let x = quantize16(device, x);
+    // SAFETY: both name 16 blocks of 128 in order.
+    let scales: HbmTensorView<'_, f32, Chip, m![Wide / 16, HB]> = unsafe { scales.view().reshape() };
+    let scales = scales.to_dm(&mut device.tdma);
+    // SAFETY: as above.
+    let codes: HbmTensorView<'_, f8e4m3, Chip, m![Wide, HB, HG]> = unsafe { codes.view().reshape() };
+    let codes = codes.to_dm(&mut device.tdma);
+    let w = Chunk { codes, scales };
+    let first = group(device, &w, &x, 0);
+    let second = group(device, &w, &x, 1);
+    store_wide(device, &first, out, 0);
+    store_wide(device, &second, out, 1);
+}
+
+fn store_wide(device: &mut Device, rows: &Out, out: &mut WideRows, u: usize) {
+    let mut runs: DmTensor<bf16, Chip, Cl, m![Wide / 128 % 32 # 256], m![HR, Wide % 128]> =
+        DmTensor::new();
+    rows.view().to_dm_view(&mut device.tdma, runs.view_mut());
+    runs.view().to_hbm_view(
+        &mut device.tdma,
+        out.view_mut().tile::<m![HU], 1, m![1 #{!} 2, HR, Wide]>(u),
+    );
 }
 
 type Fill = DmTensor<bf16, Chip, m![1 # 2], m![HU, HR # 128], m![HeadFix, HeadIn]>;

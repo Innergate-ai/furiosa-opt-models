@@ -1461,6 +1461,33 @@ pub fn gdn_front_rows8(
     store_panel_rows(device, &o, ab.view_mut());
 }
 
+/// [`gdn_front_rows`] without the qkv projection, which `qwen4_head16::wide16` does from `x`.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_front_rows_x(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wz, wab): (&Dense<Hidden, Half>, &Dense<Hidden, Experts>),
+    input: &StreamRows,
+    (x, gates): (&mut Rows<Hidden>, &mut Rows<Gates>),
+    (z, ab): (&mut Rows<Half>, &mut Rows<Experts>),
+) {
+    let (down, up, inject) = mixer;
+    let normed = hc_norm_rows(device, offsets, input);
+    let (low, injected) = project_two_rows(device, (down, inject), &normed);
+    let low = Silu.forward(device, &low);
+    let weights = project_panel_rows(device, up, &low);
+    let mixed = mix_tail_rows(device, &weights, &normed);
+    let mixed_panel: Panel<Hidden, Rank> = rows_panel(device, &mixed);
+    let g = Sigmoid.forward(device, &injected);
+    store_panel_rows(device, &g, gates.view_mut());
+    project_panel_into(device, wz, &mixed_panel, z);
+    let o = project_panel(device, wab, &mixed_panel);
+    store_panel_rows(device, &o, ab.view_mut());
+    mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
+}
+
 /// [`gdn_front_rows`] with `ab` as a panel, `[Kh, Vg, row, Gab]` (innergate 2026-12-16): the split path's prep
 /// then loads each (Kh, Vg) slice's 32 rows of gate inputs as one 512-byte run (row-major they were 16-byte runs
 /// copied to 16 slices, 4 x 100k cycles). The same arithmetic; only the `ab` store differs.
@@ -1746,6 +1773,8 @@ pub struct GdnScratch {
     o: HbmBuffer,
     abt: HbmBuffer,
     gates: HbmBuffer,
+    /// The mixed rows, between `gdn_front_rows_x` and `wide16`.
+    x: HbmBuffer,
 }
 
 impl GdnScratch {
@@ -1757,6 +1786,7 @@ impl GdnScratch {
             o: buffer(device, 128 * 4096 * 2)?,
             abt: buffer(device, 128 * 256 * 2)?,
             gates: buffer(device, 128 * Gates::SIZE * 2)?,
+            x: buffer(device, 128 * 2048 * 2)?,
         })
     }
 }
@@ -1777,6 +1807,12 @@ pub struct GdnParts<'a> {
     pub conv: &'a GdnWeights,
     pub tiled: &'a Row<Half>,
     pub out: &'a Dense<Half, Hidden>,
+    /// The qkv projection as decode's block FP8, for a front of up to 16 users that keeps the
+    /// one-user kernel's bits (`qwen4_head16::wide16`).
+    pub wide16: Option<(
+        super::qwen4_gemv8::WIDE8Codes,
+        &'a super::qwen4_gemv8::WIDE8Scales,
+    )>,
 }
 
 /// `offset` repeated for every row of a chunk.
@@ -2233,7 +2269,6 @@ pub fn gdn_half_users(
         scratch.o.alias(..).map_err(other)?,
     );
     let mut gates: Rows<Gates> = tensor(&scratch.gates)?;
-    let mut qkv: Rows<Wide> = tensor(&qkv_b)?;
     let mut z: Rows<Half> = tensor(&z_b)?;
     let mut ab: Rows<Experts> = tensor(&ab_b)?;
     gdn_front_rows_launch(
@@ -2242,9 +2277,10 @@ pub fn gdn_half_users(
         offsets,
         input,
         &mut gates,
-        (&mut qkv, &mut z, &mut ab),
+        (&qkv_b, &scratch.x),
+        (&mut z, &mut ab),
         work,
-    );
+    )?;
     let alias = |b: &HbmBuffer, r: usize, bytes: usize| {
         b.alias(r * bytes..(r + 1) * bytes).map_err(other)
     };
@@ -2285,10 +2321,37 @@ fn gdn_front_rows_launch(
     offsets: &Rows<Wide>,
     input: &StreamRows,
     gates: &mut Rows<Gates>,
-    (qkv, z, ab): (&mut Rows<Wide>, &mut Rows<Half>, &mut Rows<Experts>),
+    (qkv_b, x_b): (&HbmBuffer, &HbmBuffer),
+    (z, ab): (&mut Rows<Half>, &mut Rows<Experts>),
     work: &mut Vec<super::qwen4_arena::Pending>,
-) {
+) -> io::Result<()> {
     let (wqkv, wz, wab) = parts.inputs;
+    if let Some((codes, scales)) = &parts.wide16 {
+        let mut x: Rows<Hidden> = tensor(x_b)?;
+        work.push(super::qwen4_arena::pending(
+            launch(
+                gdn_front_rows_x,
+                (
+                    &mut *device,
+                    offsets,
+                    parts.mixer,
+                    (wz, wab),
+                    input,
+                    (&mut x, gates),
+                    (z, ab),
+                ),
+            )
+            .submit(),
+        ));
+        use super::qwen4_head16::{HeadRows, WideRows, wide16};
+        let x: HeadRows = tensor(&x_b.alias(..HeadRows::size()).map_err(other)?)?;
+        let mut qkv: WideRows = tensor(&qkv_b.alias(..WideRows::size()).map_err(other)?)?;
+        work.push(super::qwen4_arena::pending(
+            launch(wide16, (&mut *device, codes, *scales, &x, &mut qkv)).submit(),
+        ));
+        return Ok(());
+    }
+    let qkv: &mut Rows<Wide> = &mut tensor(qkv_b)?;
     match wqkv {
         WideWeight::Bf16(wqkv) => work.push(super::qwen4_arena::pending(
             launch(
@@ -2321,6 +2384,7 @@ fn gdn_front_rows_launch(
             .submit(),
         )),
     }
+    Ok(())
 }
 
 /// The GDN front alone on a chunk of rows (`QWEN4_ROWS_CHECK`): the same launch as
@@ -2343,7 +2407,6 @@ pub fn gdn_front_rows8_check(
         scratch.ab.alias(..).map_err(other)?,
     );
     let mut gates: Rows<Gates> = tensor(&gates_b)?;
-    let mut qkv: Rows<Wide> = tensor(&qkv_b)?;
     let mut z: Rows<Half> = tensor(&z_b)?;
     let mut ab: Rows<Experts> = tensor(&ab_b)?;
     gdn_front_rows_launch(
@@ -2352,9 +2415,10 @@ pub fn gdn_front_rows8_check(
         offsets,
         input,
         &mut gates,
-        (&mut qkv, &mut z, &mut ab),
+        (&qkv_b, &scratch.x),
+        (&mut z, &mut ab),
         work,
-    );
+    )?;
     Ok((gates_b, qkv_b, z_b, ab_b))
 }
 
