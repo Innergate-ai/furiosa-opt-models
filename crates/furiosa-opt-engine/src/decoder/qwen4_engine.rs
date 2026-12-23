@@ -86,6 +86,21 @@ fn step_batching() -> bool {
     !std::env::var("QWEN4_STEP_BATCH").is_ok_and(|v| v == "0")
 }
 
+/// Counts a batched step of `users` that began at `t0`; every 64 steps, prints the counters.
+fn note_step(users: usize, t0: Instant) {
+    let steps = BATCHED_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    BATCHED_USERS.fetch_add(users as u64, std::sync::atomic::Ordering::Relaxed);
+    BATCHED_MS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    if steps % 64 == 0 {
+        eprintln!(
+            "qwen4 step batch: {} users, {:.1} ms",
+            BATCHED_USERS.load(std::sync::atomic::Ordering::Relaxed),
+            BATCHED_MS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
+        );
+        profile::report(64);
+    }
+}
+
 /// The layer `QWEN4_SPLIT_LAYER` splits the model at, if it is inside the model.
 fn split_layer() -> Option<usize> {
     std::env::var("QWEN4_SPLIT_LAYER")
@@ -488,6 +503,8 @@ pub struct Qwen4 {
     >,
     /// The batched step's head buffers, made at its first use.
     batch_head: tokio::sync::Mutex<Option<super::qwen4_head16::HeadUsers>>,
+    /// The chip that runs the upper layers, if this one runs only the lower ones.
+    second: Option<SecondChip>,
     /// The RMS norm (no weight, epsilon `EPS`) the gated norm kernel applies.
     tail_norm: qwen4_tail::Norm,
 }
@@ -611,8 +628,129 @@ impl Implements for Qwen4 {
 }
 
 impl<'a> Load<&'a Checkpoint> for Qwen4 {
+    /// With `QWEN4_SECOND_CHIP=N`, chip N loads the model too, at the same time, and runs the layers
+    /// from `QWEN4_SPLIT_LAYER` (default: the middle) and the head for this one ([`SecondChip`]).
     fn load(context: &mut Context<'_>, checkpoint: &'a Checkpoint) -> Result<Self, LoadError> {
         profile::trace_start();
+        let Some(chip) = std::env::var("QWEN4_SECOND_CHIP").ok() else {
+            return Self::load_one(context, checkpoint);
+        };
+        let chip: u8 = (chip.parse()).map_err(|_| invalid("QWEN4_SECOND_CHIP", "expected a chip index"))?;
+        let split = split_layer().unwrap_or(LAYERS / 2);
+        let (first, second) = std::thread::scope(|scope| {
+            let second = scope.spawn(move || -> Result<(Device, Self), LoadError> {
+                let placement = furiosa_opt_std::Placement { chips: vec![chip], pes: 0..8 };
+                let mut device = Device::new(placement)
+                    .map_err(|e| invalid("QWEN4_SECOND_CHIP", e.to_string()))?;
+                let engine = Self::load_one(&mut Context::new(&mut device), checkpoint)?;
+                Ok((device, engine))
+            });
+            (Self::load_one(context, checkpoint), second.join().expect("the second chip's load"))
+        });
+        let (mut first, (device, second)) = (first?, second?);
+        use std::sync::atomic::Ordering::Relaxed;
+        first.cache_blocks.fetch_min(second.cache_blocks.load(Relaxed), Relaxed);
+        eprintln!("qwen4: layers {split}..{LAYERS} and the head on chip {chip}");
+        first.second = Some(SecondChip::start(device, second, split)?);
+        Ok(first)
+    }
+}
+
+/// The part of a call the second chip runs: the layers from the split on, for the slots the first chip
+/// names, over the residual streams its layers left. `position` is the slot's before the job; the
+/// two chips must agree on it.
+enum Upper {
+    Clear(usize),
+    Batch { at: usize, position: usize, tokens: Vec<i64>, streams: Vec<Vec<bf16>>, keep: bool },
+    Chunk { at: usize, position: usize, tokens: Vec<i64>, streams: Vec<bf16>, keep: bool },
+    Step { at: usize, position: usize, token: i64, stream: Vec<bf16>, keep: bool },
+    /// Every user's `(slot index, position, token)` of a batched step.
+    Users { users: Vec<(usize, usize, i64)>, streams: Vec<bf16> },
+}
+
+/// The tokens a job selects: none unless it keeps its last row, one a user for a batched step.
+type UpperReply = io::Result<Vec<i32>>;
+
+/// The second chip: a thread that owns its device and a whole engine, and runs [`Upper`] jobs in the
+/// order they come. The first chip goes on while a job whose tokens nobody needs runs, so
+/// consecutive prompt batches overlap.
+struct SecondChip {
+    split: usize,
+    /// `None` once dropped. Two jobs may wait, each up to 32 MB of streams.
+    jobs: Option<std::sync::mpsc::SyncSender<(Upper, tokio::sync::oneshot::Sender<UpperReply>)>>,
+    /// Replies of jobs nobody awaited yet, oldest first: they carry only failures.
+    waiting: std::sync::Mutex<Vec<tokio::sync::oneshot::Receiver<UpperReply>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SecondChip {
+    fn start(mut device: Device, engine: Qwen4, split: usize) -> Result<Self, LoadError> {
+        let (jobs, queue) = std::sync::mpsc::sync_channel::<(
+            Upper,
+            tokio::sync::oneshot::Sender<UpperReply>,
+        )>(2);
+        let worker = std::thread::Builder::new()
+            .name("qwen4-second-chip".into())
+            .spawn(move || {
+                for (job, reply) in queue {
+                    // The first chip may have failed and gone: nobody to tell.
+                    let _ = reply.send(block_on(engine.upper(&mut device, split, job)));
+                }
+            })
+            .map_err(|e| invalid("QWEN4_SECOND_CHIP", e.to_string()))?;
+        Ok(Self {
+            split,
+            jobs: Some(jobs),
+            waiting: Default::default(),
+            worker: Some(worker),
+        })
+    }
+
+    /// Queues `job`; with `wait`, returns its tokens once it and every job before it ended. Without, a
+    /// failure shows at a later call.
+    async fn run(&self, job: Upper, wait: bool) -> UpperReply {
+        let gone = || io::Error::other("the second chip's thread ended");
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let t = Instant::now();
+        (self.jobs.as_ref().ok_or_else(gone)?)
+            .send((job, reply))
+            .map_err(|_| gone())?;
+        profile::record("second.queue", t);
+        let before = std::mem::take(&mut *self.waiting.lock().unwrap());
+        let mut running = Vec::new();
+        for mut answer in before {
+            if wait {
+                answer.await.map_err(|_| gone())??;
+                continue;
+            }
+            match answer.try_recv() {
+                Ok(ended) => drop(ended?),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => running.push(answer),
+                Err(_) => return Err(gone()),
+            }
+        }
+        if wait {
+            let tokens = answer.await.map_err(|_| gone())?;
+            profile::record("second.wait", t);
+            return tokens;
+        }
+        running.push(answer);
+        *self.waiting.lock().unwrap() = running;
+        Ok(Vec::new())
+    }
+}
+
+impl Drop for SecondChip {
+    fn drop(&mut self) {
+        self.jobs = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Qwen4 {
+    fn load_one(context: &mut Context<'_>, checkpoint: &Checkpoint) -> Result<Self, LoadError> {
         let device = context.device();
         let mut projections = Projections::load(device, checkpoint, |layer| {
             eprintln!("qwen4: layer {layer} projections loaded")
@@ -1065,6 +1203,7 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
             batch_streams: tokio::sync::Mutex::new(None),
             batch_moe: tokio::sync::Mutex::new(None),
             batch_head: tokio::sync::Mutex::new(None),
+            second: None,
             tail_norm,
         };
         block_on(engine.warm(context.device())).map_err(fail)?;
@@ -1270,6 +1409,9 @@ impl Qwen4 {
         slot_index: usize,
         slot: &mut Slot,
     ) -> io::Result<()> {
+        if let Some(second) = &self.second {
+            second.run(Upper::Clear(slot_index), false).await?;
+        }
         pool.release(slot_index)?;
         for sequence in &mut slot.deltas {
             launch(
@@ -2353,6 +2495,21 @@ impl Qwen4 {
     ) -> io::Result<Option<i32>> {
         use super::qwen4_prefill as pf;
         let t0 = Instant::now();
+        if let Some(second) = &self.second {
+            let rows = self
+                .prefill_chunk_layers(device, pool, slot_index, slot, tokens, None, 0..second.split)
+                .await?;
+            let job = Upper::Chunk {
+                at: slot_index,
+                position: slot.position,
+                tokens: tokens.to_vec(),
+                streams: pf::fetch(device, rows).await?,
+                keep,
+            };
+            slot.position += 128;
+            pf::note_chunk(t0);
+            return Ok(second.run(job, keep).await?.first().copied());
+        }
         let rows = match split_layer() {
             Some(at) => {
                 let first = self
@@ -2380,9 +2537,7 @@ impl Qwen4 {
         slot.position += 128;
         pf::note_chunk(t0);
         let next = if keep {
-            let all = pf::fetch(device, rows).await?;
-            HyperConnections::upload(device, all[127 * WIDE..].to_vec(), &self.scratch.hc).await?;
-            self.head_tail(device, &self.scratch.hc, Vec::new()).await?
+            self.last_row_token(device, rows).await?
         } else {
             None
         };
@@ -3231,6 +3386,27 @@ impl Qwen4 {
     ) -> io::Result<Option<i32>> {
         use super::qwen4_prefill as pf;
         let t0 = Instant::now();
+        if let Some(second) = &self.second {
+            let rows = self
+                .prefill_layers(device, pool, slot_index, slot, tokens, None, 0..second.split)
+                .await?;
+            let t = Instant::now();
+            let mut streams = Vec::with_capacity(rows.len());
+            for rows in rows {
+                streams.push(pf::fetch(device, rows).await?);
+            }
+            profile::record("prefill.split_fetch", t);
+            let job = Upper::Batch {
+                at: slot_index,
+                position: slot.position,
+                tokens: tokens.to_vec(),
+                streams,
+                keep,
+            };
+            slot.position += tokens.len();
+            pf::note_rows(t0, tokens.len());
+            return Ok(second.run(job, keep).await?.first().copied());
+        }
         let split_at = split_layer();
         let mut all_rows = match split_at {
             Some(at) => {
@@ -3254,10 +3430,7 @@ impl Qwen4 {
         slot.position += tokens.len();
         pf::note_rows(t0, tokens.len());
         let next = if keep {
-            let last = all_rows.pop().expect("a chunk");
-            let all = pf::fetch(device, last).await?;
-            HyperConnections::upload(device, all[127 * WIDE..].to_vec(), &self.scratch.hc).await?;
-            self.head_tail(device, &self.scratch.hc, Vec::new()).await?
+            self.last_row_token(device, all_rows.pop().expect("a chunk")).await?
         } else {
             None
         };
@@ -3453,6 +3626,21 @@ impl Qwen4 {
         token: i64,
         keep: bool,
     ) -> io::Result<Option<i32>> {
+        if let Some(second) = &self.second {
+            let work = self
+                .step_layers(device, pool, slot_index, slot, token, None, 0..second.split)
+                .await?;
+            let mut read = qwen4_arena::finish(device, work, &[self.scratch.hc.h()]).await?;
+            let job = Upper::Step {
+                at: slot_index,
+                position: slot.position,
+                token,
+                stream: read.remove(0),
+                keep,
+            };
+            slot.position += 1;
+            return Ok(second.run(job, keep).await?.first().copied());
+        }
         let work = match split_layer() {
             Some(at) => {
                 let work = self
@@ -4417,7 +4605,28 @@ largest difference {largest:e}, relative rms {rms:e}"
         users: &mut [(usize, &mut Slot, i64)],
     ) -> io::Result<Vec<i32>> {
         let t0 = Instant::now();
-        let mut work = match split_layer() {
+        if let Some(second) = &self.second {
+            let work = self
+                .step_batch_layers(device, pool, users, None, 0..second.split)
+                .await?;
+            let streams = {
+                let guard = self.batch_streams.lock().await;
+                let mut read =
+                    qwen4_arena::finish(device, work, &[guard.as_ref().unwrap()]).await?;
+                read.remove(0)
+            };
+            let job = Upper::Users {
+                users: (users.iter()).map(|(at, slot, token)| (*at, slot.position, *token)).collect(),
+                streams,
+            };
+            for (_, slot, _) in users.iter_mut() {
+                slot.position += 1;
+            }
+            let next = second.run(job, true).await?;
+            note_step(users.len(), t0);
+            return Ok(next);
+        }
+        let work = match split_layer() {
             Some(at) => {
                 let work = self
                     .step_batch_layers(device, pool, users, None, 0..at)
@@ -4439,6 +4648,19 @@ largest difference {largest:e}, relative rms {rms:e}"
         for (_, slot, _) in users.iter_mut() {
             slot.position += 1;
         }
+        let next = self.users_head(device, users.len(), work).await?;
+        note_step(users.len(), t0);
+        Ok(next)
+    }
+
+    /// The final mixer, the LM head and the greedy token of the first `users` rows of the batched
+    /// step's streams, once `work` ended.
+    async fn users_head(
+        &self,
+        device: &mut Device,
+        users: usize,
+        mut work: Vec<qwen4_arena::Pending>,
+    ) -> io::Result<Vec<i32>> {
         let streams = self.batch_streams.lock().await;
         let rows_b: &HbmBuffer = streams.as_ref().unwrap();
         let row_of = |u: usize| -> io::Result<HbmBuffer> {
@@ -4450,9 +4672,9 @@ largest difference {largest:e}, relative rms {rms:e}"
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(2);
-        let mut next = Vec::with_capacity(users.len());
+        let mut next = Vec::with_capacity(users);
         let together = self.head8.as_ref().filter(|_| {
-            users.len() >= head_min
+            users >= head_min
                 && ["QWEN4_LOGITS_LOG", "QWEN4_HEAD_CHECK", "QWEN4_HOST_ARGMAX"]
                     .iter()
                     .all(|k| std::env::var_os(k).is_none())
@@ -4464,7 +4686,7 @@ largest difference {largest:e}, relative rms {rms:e}"
                 *head = Some(super::qwen4_head16::HeadUsers::new(device).await?);
             }
             let head = head.as_ref().unwrap();
-            for u in 0..users.len() {
+            for u in 0..users {
                 let hc = self.scratch.hc.with_row(row_of(u)?, head.row(u)?)?;
                 self.hyper.submit_resident(
                     device,
@@ -4478,13 +4700,13 @@ largest difference {largest:e}, relative rms {rms:e}"
                     device,
                     (codes, scales, fill),
                     &self.greedy,
-                    users.len(),
+                    users,
                     std::mem::take(&mut work),
                 )
                 .await?;
             profile::record("head.users", t);
         } else {
-            for (u, _) in users.iter().enumerate() {
+            for u in 0..users {
                 let hc = self.scratch.hc.with_streams(row_of(u)?)?;
                 let token = self
                     .head_tail(device, &hc, std::mem::take(&mut work))
@@ -4493,18 +4715,95 @@ largest difference {largest:e}, relative rms {rms:e}"
                 next.push(token);
             }
         }
-        let steps = BATCHED_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        BATCHED_USERS.fetch_add(users.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        BATCHED_MS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        if steps % 64 == 0 {
-            eprintln!(
-                "qwen4 step batch: {} users, {:.1} ms",
-                BATCHED_USERS.load(std::sync::atomic::Ordering::Relaxed),
-                BATCHED_MS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
-            );
-            profile::report(64);
-        }
         Ok(next)
+    }
+
+    /// The token the head selects for the last row of a chunk's streams.
+    async fn last_row_token(
+        &self,
+        device: &mut Device,
+        rows: super::qwen4_prefill::StreamRows,
+    ) -> io::Result<Option<i32>> {
+        let all = super::qwen4_prefill::fetch(device, rows).await?;
+        HyperConnections::upload(device, all[127 * WIDE..].to_vec(), &self.scratch.hc).await?;
+        self.head_tail(device, &self.scratch.hc, Vec::new()).await
+    }
+
+    /// Runs `job` as the second chip: this engine's layers from `split` on, and the head.
+    async fn upper(&self, device: &mut Device, split: usize, job: Upper) -> UpperReply {
+        let mut slots = self.slots.lock().await;
+        let Slots { slots, pool, .. } = &mut *slots;
+        let agree = |slot: &Slot, position: usize| {
+            (slot.position == position).then_some(()).ok_or_else(|| {
+                io::Error::other(format!(
+                    "the second chip's sequence holds {} positions, the first's {position}",
+                    slot.position
+                ))
+            })
+        };
+        let token = match job {
+            Upper::Clear(at) => {
+                self.clear(device, pool, at, &mut slots[at]).await?;
+                None
+            }
+            Upper::Batch { at, position, tokens, streams, keep } => {
+                let slot = &mut slots[at];
+                agree(slot, position)?;
+                let mut rows = self
+                    .prefill_layers(device, pool, at, slot, &tokens, Some(streams), split..LAYERS)
+                    .await?;
+                slot.position += tokens.len();
+                match keep {
+                    true => self.last_row_token(device, rows.pop().expect("a chunk")).await?,
+                    false => None,
+                }
+            }
+            Upper::Chunk { at, position, tokens, streams, keep } => {
+                let slot = &mut slots[at];
+                agree(slot, position)?;
+                let rows = self
+                    .prefill_chunk_layers(device, pool, at, slot, &tokens, Some(streams), split..LAYERS)
+                    .await?;
+                slot.position += tokens.len();
+                match keep {
+                    true => self.last_row_token(device, rows).await?,
+                    false => None,
+                }
+            }
+            Upper::Step { at, position, token, stream, keep } => {
+                let slot = &mut slots[at];
+                agree(slot, position)?;
+                let work = self
+                    .step_layers(device, pool, at, slot, token, Some(stream), split..LAYERS)
+                    .await?;
+                slot.position += 1;
+                match keep {
+                    true => self.head_tail(device, &self.scratch.hc, work).await?,
+                    false => {
+                        qwen4_arena::finish(device, work, &[]).await?;
+                        None
+                    }
+                }
+            }
+            Upper::Users { users, streams } => {
+                // In the first chip's order: a user's row is its place there.
+                let mut held: Vec<Option<&mut Slot>> = slots.iter_mut().map(Some).collect();
+                let mut rows = Vec::with_capacity(users.len());
+                for (at, position, token) in users {
+                    let slot = held[at].take().expect("a slot runs once a step");
+                    agree(slot, position)?;
+                    rows.push((at, slot, token));
+                }
+                let work = self
+                    .step_batch_layers(device, pool, &mut rows, Some(streams), split..LAYERS)
+                    .await?;
+                for (_, slot, _) in rows.iter_mut() {
+                    slot.position += 1;
+                }
+                return self.users_head(device, rows.len(), work).await;
+            }
+        };
+        Ok(token.into_iter().collect())
     }
 
     /// Layers `layers` of [`Self::step_batch`] for every user: from the embeddings uploaded in one
