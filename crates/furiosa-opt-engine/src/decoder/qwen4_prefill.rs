@@ -2981,25 +2981,26 @@ pub struct AttnConsts {
 /// The rotary tables of the 128 rows from `start`, as `attn_half` lays them out: per row, every
 /// head's 32 cos (or sin) values, FP32 rounded through BF16.
 fn chunk_angles(start: usize, rotary: &[f32]) -> [Vec<u8>; 4] {
-    let floats =
-        |v: &mut dyn Iterator<Item = f32>| v.flat_map(f32::to_le_bytes).collect::<Vec<u8>>();
-    let (mut q_cos, mut q_sin, mut k_cos, mut k_sin) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    const ROW: usize = 32 * 4;
+    let [mut q_cos, mut q_sin] = [(); 2].map(|_| Vec::with_capacity(128 * 16 * ROW));
+    let [mut k_cos, mut k_sin] = [(); 2].map(|_| Vec::with_capacity(128 * 2 * ROW));
     for r in 0..128 {
-        let position = start + r;
-        let (cos, sin): (Vec<f32>, Vec<f32>) = (0..32)
-            .map(|i| {
-                let angle = position as f32 * rotary[i];
-                (round(angle.cos()), round(angle.sin()))
-            })
-            .unzip();
-        for (out, table, heads) in [
+        let position = (start + r) as f32;
+        let (mut cos, mut sin) = ([0u8; ROW], [0u8; ROW]);
+        for (i, (c, s)) in cos.chunks_exact_mut(4).zip(sin.chunks_exact_mut(4)).enumerate() {
+            let angle = position * rotary[i];
+            c.copy_from_slice(&round(angle.cos()).to_le_bytes());
+            s.copy_from_slice(&round(angle.sin()).to_le_bytes());
+        }
+        for (out, row, heads) in [
             (&mut q_cos, &cos, 16),
             (&mut q_sin, &sin, 16),
             (&mut k_cos, &cos, 2),
             (&mut k_sin, &sin, 2),
         ] {
-            out.extend(floats(&mut (0..heads).flat_map(|_| table.iter().copied())));
+            for _ in 0..heads {
+                out.extend_from_slice(row);
+            }
         }
     }
     [q_cos, q_sin, k_cos, k_sin]
@@ -3157,7 +3158,10 @@ impl AttnConsts {
             self.angles[chunk].0 = at;
             self.index[chunk].0 = at;
             self.decode[chunk].0 = at;
-            write_into(device, chunk_bias(at), &mut self.biases[chunk].1).await?;
+            // Only chunks within the dense window read their bias (`full_chunk` in `attn_half`).
+            if at <= super::qwen4_attn::POSITIONS - 128 {
+                write_into(device, chunk_bias(at), &mut self.biases[chunk].1).await?;
+            }
         }
         if std::env::var_os("QWEN4_ATTN_PER_ROW").is_some() {
             self.add_decode(device, pool, slot, start, chunks).await?;

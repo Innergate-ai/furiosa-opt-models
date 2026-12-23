@@ -2859,6 +2859,7 @@ impl Qwen4 {
                 "a layer range is non-empty and within the model's layers",
             ));
         }
+        let entered = Instant::now();
         pool.reserve(slot_index, slot.position + tokens.len())?;
         let start = slot.position;
         // The n-gram rows depend only on the tokens: built on the host while layer 0 runs
@@ -2881,6 +2882,7 @@ impl Qwen4 {
         if std::env::var_os("QWEN4_ANGLES_PER_LAYER").is_none() {
             workspace.attn.add_angles(device, &self.rotary).await?;
         }
+        profile::record("prefill.batch_tables", entered);
         let scratch = &workspace.batch;
         let mut all_rows: Vec<pf::StreamRows> = Vec::with_capacity(chunks);
         // The last MoE half's combines, pending until the next host read (QWEN4_MOE_WAIT=1: awaited in the half).
