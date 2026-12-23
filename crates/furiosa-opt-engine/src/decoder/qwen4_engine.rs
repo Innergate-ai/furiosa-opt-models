@@ -1411,7 +1411,7 @@ impl Qwen4 {
 
         sparse_context(
             "warm dense prefill chunk",
-            self.prefill_chunk(device, pool, 0, slot, &[0; 128], false)
+            self.prefill_chunk(device, pool, 0, slot, &[0; 128], 128, false)
                 .await,
         )?;
         sparse_context(
@@ -1421,9 +1421,17 @@ impl Qwen4 {
         )?;
         sparse_context(
             "warm sparse per-row prefill chunk",
-            self.prefill_chunk(device, pool, 0, slot, &[0; 128], false)
+            self.prefill_chunk(device, pool, 0, slot, &[0; 128], 128, false)
                 .await,
         )?;
+        if self.second.is_none() {
+            // A padded last chunk: its row-major GDN back is no other default path's kernel.
+            sparse_context(
+                "warm padded prefill chunk",
+                self.prefill_chunk(device, pool, 0, slot, &[0; 128], 16, true)
+                    .await,
+            )?;
+        }
         sparse_context(
             "warm sparse decode",
             self.step_inner(device, pool, 0, slot, 0, false).await,
@@ -2580,7 +2588,9 @@ impl Qwen4 {
     /// (`qwen4_prefill`); PLE runs on the host a row at a time; the last row's streams go through
     /// the LM head if `keep`.
     /// `QWEN4_SPLIT_LAYER=<at>` runs layers `0..at` and `at..LAYERS` as two calls, reading the
-    /// residual streams back to the host between them.
+    /// residual streams back to the host between them. The chunk is 128 rows of `tokens`, of which
+    /// only the first `valid` (a multiple of 4) are real; the rest are padding.
+    #[allow(clippy::too_many_arguments)]
     async fn prefill_chunk(
         &self,
         device: &mut Device,
@@ -2588,13 +2598,23 @@ impl Qwen4 {
         slot_index: usize,
         slot: &mut Slot,
         tokens: &[i64],
+        valid: usize,
         keep: bool,
     ) -> io::Result<Option<i32>> {
         use super::qwen4_prefill as pf;
         let t0 = Instant::now();
         if let Some(second) = &self.second {
             let rows = self
-                .prefill_chunk_layers(device, pool, slot_index, slot, tokens, None, 0..second.split)
+                .prefill_chunk_layers(
+                    device,
+                    pool,
+                    slot_index,
+                    slot,
+                    tokens,
+                    valid,
+                    None,
+                    0..second.split,
+                )
                 .await?;
             let job = Upper::Chunk {
                 at: slot_index,
@@ -2603,14 +2623,23 @@ impl Qwen4 {
                 streams: pf::fetch(device, rows).await?,
                 keep,
             };
-            slot.position += 128;
+            slot.position += valid;
             pf::note_chunk(t0);
             return Ok(second.run(job, keep).await?.first().copied());
         }
         let rows = match split_layer() {
             Some(at) => {
                 let first = self
-                    .prefill_chunk_layers(device, pool, slot_index, slot, tokens, None, 0..at)
+                    .prefill_chunk_layers(
+                        device,
+                        pool,
+                        slot_index,
+                        slot,
+                        tokens,
+                        valid,
+                        None,
+                        0..at,
+                    )
                     .await?;
                 let t = Instant::now();
                 let host = pf::fetch(device, first).await?;
@@ -2621,20 +2650,30 @@ impl Qwen4 {
                     slot_index,
                     slot,
                     tokens,
+                    valid,
                     Some(host),
                     at..LAYERS,
                 )
                 .await?
             }
             None => {
-                self.prefill_chunk_layers(device, pool, slot_index, slot, tokens, None, 0..LAYERS)
-                    .await?
+                self.prefill_chunk_layers(
+                    device,
+                    pool,
+                    slot_index,
+                    slot,
+                    tokens,
+                    valid,
+                    None,
+                    0..LAYERS,
+                )
+                .await?
             }
         };
-        slot.position += 128;
+        slot.position += valid;
         pf::note_chunk(t0);
         let next = if keep {
-            self.last_row_token(device, rows).await?
+            self.last_row_token(device, rows, valid - 1).await?
         } else {
             None
         };
@@ -2652,6 +2691,7 @@ impl Qwen4 {
         slot_index: usize,
         slot: &mut Slot,
         tokens: &[i64],
+        valid: usize,
         streams: Option<Vec<bf16>>,
         layers: std::ops::Range<usize>,
     ) -> io::Result<super::qwen4_prefill::StreamRows> {
@@ -2660,6 +2700,12 @@ impl Qwen4 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a chunk is 128 valid tokens",
+            ));
+        }
+        if valid == 0 || valid > 128 || valid % 4 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a chunk's valid rows are 1 to 128, a multiple of 4",
             ));
         }
         if layers.is_empty() || layers.end > LAYERS {
@@ -2705,8 +2751,13 @@ impl Qwen4 {
                 let t = Instant::now();
                 let all = pf::fetch(device, rows).await?;
                 let mut embeddings = Vec::with_capacity(128 * HIDDEN);
-                for &token in tokens {
-                    embeddings.extend(to_bf16(&self.ngram_embedding(slot, token)));
+                for (row, &token) in tokens.iter().enumerate() {
+                    if row < valid {
+                        embeddings.extend(to_bf16(&self.ngram_embedding(slot, token)));
+                    } else {
+                        // A padding row takes no n-gram context: a zero embedding row.
+                        embeddings.extend(vec![bf16::from_bits(0); HIDDEN]);
+                    }
                 }
                 let at = format!("{P}.layers.{PLE_LAYER}.ple");
                 let (keys, values) = pf::ple_rows(
@@ -2748,14 +2799,16 @@ impl Qwen4 {
                 let mut out = Vec::with_capacity(all.len());
                 for row in 0..tokens.len() {
                     let mut hr = from_bf16(&all[row * WIDE..(row + 1) * WIDE]);
-                    let injected = self.ple_tail(
-                        slot,
-                        &keys[row * WIDE..(row + 1) * WIDE],
-                        &values[row * HIDDEN..(row + 1) * HIDDEN],
-                        &hr,
-                    );
-                    for (v, q) in hr.iter_mut().zip(injected) {
-                        *v = r(*v + q);
+                    if row < valid {
+                        let injected = self.ple_tail(
+                            slot,
+                            &keys[row * WIDE..(row + 1) * WIDE],
+                            &values[row * HIDDEN..(row + 1) * HIDDEN],
+                            &hr,
+                        );
+                        for (v, q) in hr.iter_mut().zip(injected) {
+                            *v = r(*v + q);
+                        }
                     }
                     out.extend(to_bf16(&hr));
                 }
@@ -2826,17 +2879,34 @@ impl Qwen4 {
                     wide16: None,
                 };
                 let seq = &mut slot.deltas[layer - layer / 4];
-                pf::gdn_half(
-                    device,
-                    &parts,
-                    seq,
-                    &offsets,
-                    &mut rows,
-                    &workspace.gdn,
-                    None,
-                    false,
-                )
-                .await?;
+                if valid == 128 {
+                    pf::gdn_half(
+                        device,
+                        &parts,
+                        seq,
+                        &offsets,
+                        &mut rows,
+                        &workspace.gdn,
+                        None,
+                        false,
+                    )
+                    .await?;
+                } else {
+                    // The padded chunk's recurrence stops at `valid` rows; wait for the work before
+                    // the next layer reads the rows.
+                    let mut work = Vec::new();
+                    pf::gdn_half_tail(
+                        device,
+                        &parts,
+                        seq,
+                        valid,
+                        &offsets,
+                        &mut rows,
+                        &workspace.gdn,
+                        &mut work,
+                    )?;
+                    qwen4_arena::finish(device, work, &[]).await?;
+                }
                 profile::record("prefill.gdn", t);
             }
             let t = Instant::now();
@@ -3535,7 +3605,8 @@ impl Qwen4 {
         slot.position += tokens.len();
         pf::note_rows(t0, tokens.len());
         let next = if keep {
-            self.last_row_token(device, all_rows.pop().expect("a chunk")).await?
+            self.last_row_token(device, all_rows.pop().expect("a chunk"), 127)
+                .await?
         } else {
             None
         };
@@ -4824,14 +4895,20 @@ largest difference {largest:e}, relative rms {rms:e}"
         Ok(next)
     }
 
-    /// The token the head selects for the last row of a chunk's streams.
+    /// The token the head selects for row `row` of a chunk's streams.
     async fn last_row_token(
         &self,
         device: &mut Device,
         rows: super::qwen4_prefill::StreamRows,
+        row: usize,
     ) -> io::Result<Option<i32>> {
         let all = super::qwen4_prefill::fetch(device, rows).await?;
-        HyperConnections::upload(device, all[127 * WIDE..].to_vec(), &self.scratch.hc).await?;
+        HyperConnections::upload(
+            device,
+            all[row * WIDE..(row + 1) * WIDE].to_vec(),
+            &self.scratch.hc,
+        )
+        .await?;
         self.head_tail(device, &self.scratch.hc, Vec::new()).await
     }
 
@@ -4860,7 +4937,7 @@ largest difference {largest:e}, relative rms {rms:e}"
                     .await?;
                 slot.position += tokens.len();
                 match keep {
-                    true => self.last_row_token(device, rows.pop().expect("a chunk")).await?,
+                    true => self.last_row_token(device, rows.pop().expect("a chunk"), 127).await?,
                     false => None,
                 }
             }
@@ -4868,11 +4945,11 @@ largest difference {largest:e}, relative rms {rms:e}"
                 let slot = &mut slots[at];
                 agree(slot, position)?;
                 let rows = self
-                    .prefill_chunk_layers(device, pool, at, slot, &tokens, Some(streams), split..LAYERS)
+                    .prefill_chunk_layers(device, pool, at, slot, &tokens, 128, Some(streams), split..LAYERS)
                     .await?;
                 slot.position += tokens.len();
                 match keep {
-                    true => self.last_row_token(device, rows).await?,
+                    true => self.last_row_token(device, rows, 127).await?,
                     false => None,
                 }
             }
@@ -5679,6 +5756,7 @@ impl Decoder for Qwen4 {
                                 at,
                                 slot,
                                 &tokens[i..i + 128],
+                                128,
                                 place.is_some(),
                             )
                             .await?;
@@ -5686,6 +5764,32 @@ impl Decoder for Qwen4 {
                             tokens_out[place.expect("kept")] = next;
                         }
                         i += 128;
+                        continue;
+                    }
+                    // The last partial chunk through the 128-row kernels as one padded chunk of
+                    // `valid` rows; QWEN4_PREFILL_TAIL=0 turns it off.
+                    let left = tokens.len() - i;
+                    let valid = left / 4 * 4;
+                    if std::env::var_os("QWEN4_PREFILL").is_some()
+                        && std::env::var("QWEN4_PREFILL_TAIL").map_or(true, |v| v != "0")
+                        && boundary
+                        && left < 128
+                        && valid >= 16
+                        && slot.position + 128 <= self.positions
+                        && self.second.is_none()
+                        && split_layer().is_none()
+                        && (0..valid - 1).all(|j| !kept.contains(&(row + j)))
+                    {
+                        let mut padded = tokens[i..i + valid].to_vec();
+                        padded.resize(128, 0);
+                        let place = kept.iter().position(|&k| k == row + valid - 1);
+                        let next = self
+                            .prefill_chunk(device, pool, at, slot, &padded, valid, place.is_some())
+                            .await?;
+                        if let Some(next) = next {
+                            tokens_out[place.expect("kept")] = next;
+                        }
+                        i += valid;
                         continue;
                     }
                     let place = kept.iter().position(|&k| k == row);

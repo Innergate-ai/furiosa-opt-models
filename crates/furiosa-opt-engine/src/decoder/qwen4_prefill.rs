@@ -2627,6 +2627,70 @@ pub fn gdn_half_users(
     work: &mut Vec<super::qwen4_arena::Pending>,
     together: Option<&mut super::qwen4_gdn::GdnUsers>,
 ) -> io::Result<()> {
+    gdn_half_body(
+        device,
+        parts,
+        offsets,
+        input,
+        scratch,
+        work,
+        GdnRecurrence::Users {
+            sequences,
+            together,
+        },
+    )
+}
+
+/// The GDN half over one padded chunk's first `valid` rows (innergate, `QWEN4_PREFILL` tail): the
+/// same front and back launches as [`gdn_half_users`] without `together`, but the recurrence is this
+/// ONE sequence's token per row `0..valid`. The padding rows compute garbage the recurrence never
+/// reads; later tokens overwrite their cache rows. All the work goes into `work` without waiting.
+pub fn gdn_half_tail(
+    device: &mut Device,
+    parts: &GdnParts<'_>,
+    seq: &mut GdnSequence,
+    valid: usize,
+    offsets: &Rows<Wide>,
+    input: &mut StreamRows,
+    scratch: &GdnScratch,
+    work: &mut Vec<super::qwen4_arena::Pending>,
+) -> io::Result<()> {
+    gdn_half_body(
+        device,
+        parts,
+        offsets,
+        input,
+        scratch,
+        work,
+        GdnRecurrence::Rows { seq, valid },
+    )
+}
+
+/// The recurrence part of [`gdn_half_body`]: the batch's users, or one sequence's first `valid` rows.
+enum GdnRecurrence<'a, 'b> {
+    Users {
+        sequences: &'a mut [&'b mut GdnSequence],
+        together: Option<&'a mut super::qwen4_gdn::GdnUsers>,
+    },
+    Rows {
+        seq: &'a mut GdnSequence,
+        valid: usize,
+    },
+}
+
+/// The front, recurrence and back launches shared by [`gdn_half_users`] and [`gdn_half_tail`]: the
+/// chunk front over all 128 rows, the recurrence in `recurrence` on the rows it names, and the
+/// chunk back over all 128 rows, all submitted into `work` without waiting (the device runs one
+/// queue in order).
+fn gdn_half_body(
+    device: &mut Device,
+    parts: &GdnParts<'_>,
+    offsets: &Rows<Wide>,
+    input: &mut StreamRows,
+    scratch: &GdnScratch,
+    work: &mut Vec<super::qwen4_arena::Pending>,
+    recurrence: GdnRecurrence<'_, '_>,
+) -> io::Result<()> {
     // The projected rows from row 3 of `ext`, as `gdn_half`'s per-row path.
     let ext = scratch.ext.alias(..).map_err(other)?;
     let qkv_b = ext.alias(3 * 16384..).map_err(other)?;
@@ -2648,64 +2712,86 @@ pub fn gdn_half_users(
         (&mut z, &mut ab),
         work,
     )?;
-    match together {
-        Some(users) => {
-            super::qwen4_gdn::submit_tokens4(
-                device,
-                parts.conv,
-                users,
-                sequences,
-                &qkv_b,
-                &ab_b,
-                &o_b,
-                work,
-            )?;
-            let o: OutputChunkT = tensor(&o_b)?;
-            work.push(super::qwen4_arena::pending(
-                launch(
-                    gdn_back_rows_t,
-                    (
-                        &mut *device,
-                        parts.tiled,
-                        (&o, &z),
-                        parts.out,
-                        &gates,
-                        &mut *input,
-                    ),
-                )
-                .submit(),
-            ));
-        }
-        None => {
-            let alias = |b: &HbmBuffer, r: usize, bytes: usize| {
-                b.alias(r * bytes..(r + 1) * bytes).map_err(other)
-            };
-            for (u, seq) in sequences.iter_mut().enumerate() {
+    let alias = |b: &HbmBuffer, r: usize, bytes: usize| {
+        b.alias(r * bytes..(r + 1) * bytes).map_err(other)
+    };
+    // Whether the back reads the outputs as an `OutputChunkT` (`submit_tokens4`'s whole chunk) or
+    // as rows.
+    let chunked = match recurrence {
+        GdnRecurrence::Users { sequences, together } => match together {
+            Some(users) => {
+                super::qwen4_gdn::submit_tokens4(
+                    device,
+                    parts.conv,
+                    users,
+                    sequences,
+                    &qkv_b,
+                    &ab_b,
+                    &o_b,
+                    work,
+                )?;
+                true
+            }
+            None => {
+                for (u, seq) in sequences.iter_mut().enumerate() {
+                    seq.submit_token(
+                        device,
+                        parts.conv,
+                        &alias(&qkv_b, u, 8192 * 2)?,
+                        &alias(&ab_b, u, 256 * 2)?,
+                        &alias(&o_b, u, 4096 * 2)?,
+                        work,
+                    )?;
+                }
+                false
+            }
+        },
+        GdnRecurrence::Rows { seq, valid } => {
+            for r in 0..valid {
                 seq.submit_token(
                     device,
                     parts.conv,
-                    &alias(&qkv_b, u, 8192 * 2)?,
-                    &alias(&ab_b, u, 256 * 2)?,
-                    &alias(&o_b, u, 4096 * 2)?,
+                    &alias(&qkv_b, r, 8192 * 2)?,
+                    &alias(&ab_b, r, 256 * 2)?,
+                    &alias(&o_b, r, 4096 * 2)?,
                     work,
                 )?;
             }
-            let o: Rows<Half> = tensor(&o_b)?;
-            work.push(super::qwen4_arena::pending(
-                launch(
-                    gdn_back_rows,
-                    (
-                        &mut *device,
-                        parts.tiled,
-                        (&o, &z),
-                        parts.out,
-                        &gates,
-                        &mut *input,
-                    ),
-                )
-                .submit(),
-            ));
+            false
         }
+    };
+    if chunked {
+        let o: OutputChunkT = tensor(&o_b)?;
+        work.push(super::qwen4_arena::pending(
+            launch(
+                gdn_back_rows_t,
+                (
+                    &mut *device,
+                    parts.tiled,
+                    (&o, &z),
+                    parts.out,
+                    &gates,
+                    &mut *input,
+                ),
+            )
+            .submit(),
+        ));
+    } else {
+        let o: Rows<Half> = tensor(&o_b)?;
+        work.push(super::qwen4_arena::pending(
+            launch(
+                gdn_back_rows,
+                (
+                    &mut *device,
+                    parts.tiled,
+                    (&o, &z),
+                    parts.out,
+                    &gates,
+                    &mut *input,
+                ),
+            )
+            .submit(),
+        ));
     }
     Ok(())
 }
