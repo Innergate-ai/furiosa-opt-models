@@ -2169,16 +2169,16 @@ fn gdn_prep_body_once(
     let mut v_all: PrepDm<Sl, m![Vr]> = DmTensor::new();
     let mut kq_all: PrepDm<KeySl, One> = DmTensor::new();
     macro_rules! prep_phase {
-        ($phase:expr, $group:ident, $slots:expr, ($qw:ident, $kw:ident, $vw:ident), $qr:ident, $kr:ident, $vr:ident) => {{
+        ($phase:expr, $group:ident, [$($slot:expr),*], ($qw:ident, $kw:ident, $vw:ident), $qr:ident, $kr:ident, $vr:ident) => {{
             let phase = $phase;
             // Phase 0 fills all four slots; phase p >= 1 re-loads only slot p - 1, the one whose
             // row stepped forward while the other slots still hold phase p - 1's rows.
-            for slot in $slots {
-                let shift = (slot + 4 - phase) % 4;
-                prep_key_window(device, ext, (shift, phase, $group, 0), &mut $qw, slot);
-                prep_key_window(device, ext, (shift, phase, $group, 1), &mut $kw, slot);
-                prep_value_window(device, ext, (shift, phase, $group), &mut $vw, slot);
-            }
+            $({
+                let shift = ($slot + 4 - phase) % 4;
+                prep_key_window(device, ext, (shift, phase, $group, 0), &mut $qw, $slot);
+                prep_key_window(device, ext, (shift, phase, $group, 1), &mut $kw, $slot);
+                prep_value_window(device, ext, (shift, phase, $group), &mut $vw, $slot);
+            })*
                 let qt = device
                     .sub
                     .begin($qr.view())
@@ -2216,10 +2216,10 @@ fn gdn_prep_body_once(
         let mut qw: DmTensor<bf16, Chip, Cl, KeySl, m![BRows, Tap, Kd]> = DmTensor::new();
         let mut kw: DmTensor<bf16, Chip, Cl, KeySl, m![BRows, Tap, Kd]> = DmTensor::new();
         let mut vw: DmTensor<bf16, Chip, Cl, Sl, m![BRows, Tap, Vr]> = DmTensor::new();
-        prep_phase!(0, group, 0..4, (qw, kw, vw), q0, k0, v0);
-        prep_phase!(1, group, 0..1, (qw, kw, vw), q1, k1, v1);
-        prep_phase!(2, group, 1..2, (qw, kw, vw), q2, k2, v2);
-        prep_phase!(3, group, 2..3, (qw, kw, vw), q3, k3, v3);
+        prep_phase!(0, group, [0, 1, 2, 3], (qw, kw, vw), q0, k0, v0);
+        prep_phase!(1, group, [0], (qw, kw, vw), q1, k1, v1);
+        prep_phase!(2, group, [1], (qw, kw, vw), q2, k2, v2);
+        prep_phase!(3, group, [2], (qw, kw, vw), q3, k3, v3);
     }
     store_prepared(device, q_all, k_all, v_all, kq_all, q_out, k_out, v_out, kq_out);
 }
