@@ -6079,14 +6079,14 @@ pub struct BatchScratch {
     /// Each chunk's pick offsets (`PickOffsets`, 1,024 i32 a chunk).
     picks: HbmBuffer,
     partials: Vec<HbmBuffer>,
-    /// The rows' FP8 records (`qwen4_experts_wide`), with `QWEN4_MOE_WIDE=1`.
+    /// The rows' FP8 records (`qwen4_experts_wide`), unless `QWEN4_MOE_WIDE=0`.
     records: Option<HbmBuffer>,
 }
 
-/// The routed experts of a batch through `qwen4_experts_wide`, 256 rows a weight load (`QWEN4_MOE_WIDE=1`).
+/// The routed experts of a batch through `qwen4_experts_wide`, 256 rows a weight load, unless `QWEN4_MOE_WIDE=0`.
 fn moe_wide() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("QWEN4_MOE_WIDE").is_ok_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var("QWEN4_MOE_WIDE").map_or(true, |v| v != "0"))
 }
 
 impl BatchScratch {
