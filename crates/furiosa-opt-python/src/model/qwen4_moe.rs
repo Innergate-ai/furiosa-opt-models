@@ -981,6 +981,7 @@ fn rows16_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String
         runtime.block_on(async {
             let mut report = engine::decoder::qwen4_rows16::check(device, n).await?;
             report.extend(engine::decoder::qwen4_bank::rows16_check(device, n).await?);
+            report.extend(engine::decoder::qwen4_head16::check(device, n).await?);
             Ok::<_, std::io::Error>(report)
         })
     })?)

@@ -467,6 +467,8 @@ pub struct Qwen4 {
             (super::qwen4_rows16::RowsRanks, super::qwen4_rows16::RowsShifts),
         )>,
     >,
+    /// The batched step's head buffers, made at its first use.
+    batch_head: tokio::sync::Mutex<Option<super::qwen4_head16::HeadUsers>>,
     /// The RMS norm (no weight, epsilon `EPS`) the gated norm kernel applies.
     tail_norm: qwen4_tail::Norm,
 }
@@ -1043,6 +1045,7 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
             scratch,
             batch_streams: tokio::sync::Mutex::new(None),
             batch_moe: tokio::sync::Mutex::new(None),
+            batch_head: tokio::sync::Mutex::new(None),
             tail_norm,
         };
         block_on(engine.warm(context.device())).map_err(fail)?;
@@ -4271,15 +4274,54 @@ impl Qwen4 {
         for (_, slot, _) in users.iter_mut() {
             slot.position += 1;
         }
-        // The final mixer, the LM head and the greedy token of each user's streams, one at a time.
+        // The final mixer, the LM head and the greedy token of every user.
+        // From `head_min` users the head runs once for all (its weight loads are ~85% of a row's).
+        let head_min = std::env::var("QWEN4_HEAD_ROWS_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
         let mut next = Vec::with_capacity(users.len());
-        for (u, _) in users.iter().enumerate() {
-            let hc = self.scratch.hc.with_streams(row_of(u)?)?;
-            let token = self
-                .head_tail(device, &hc, std::mem::take(&mut work))
-                .await?
-                .expect("a batched step keeps every user's row");
-            next.push(token);
+        let together = self.head8.as_ref().filter(|_| {
+            users.len() >= head_min
+                && ["QWEN4_LOGITS_LOG", "QWEN4_HEAD_CHECK", "QWEN4_HOST_ARGMAX"]
+                    .iter()
+                    .all(|k| std::env::var_os(k).is_none())
+        });
+        if let Some((codes, scales, fill)) = together {
+            let t = Instant::now();
+            let mut head = self.batch_head.lock().await;
+            if head.is_none() {
+                *head = Some(super::qwen4_head16::HeadUsers::new(device).await?);
+            }
+            let head = head.as_ref().unwrap();
+            for u in 0..users.len() {
+                let hc = self.scratch.hc.with_row(row_of(u)?, head.row(u)?)?;
+                self.hyper.submit_resident(
+                    device,
+                    &format!("{P}.hyper_connection_mixer"),
+                    &hc,
+                    &mut work,
+                )?;
+            }
+            next = head
+                .tokens(
+                    device,
+                    (codes, scales, fill),
+                    &self.greedy,
+                    users.len(),
+                    std::mem::take(&mut work),
+                )
+                .await?;
+            profile::record("head.users", t);
+        } else {
+            for (u, _) in users.iter().enumerate() {
+                let hc = self.scratch.hc.with_streams(row_of(u)?)?;
+                let token = self
+                    .head_tail(device, &hc, std::mem::take(&mut work))
+                    .await?
+                    .expect("a batched step keeps every user's row");
+                next.push(token);
+            }
         }
         let steps = BATCHED_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         BATCHED_USERS.fetch_add(users.len() as u64, std::sync::atomic::Ordering::Relaxed);

@@ -265,6 +265,14 @@ impl HcScratch {
         })
     }
 
+    /// [`Self::with_streams`] with the mixed row going to `x` instead.
+    pub fn with_row(&self, streams: HbmBuffer, x: HbmBuffer) -> io::Result<Self> {
+        Ok(Self {
+            x,
+            ..self.with_streams(streams)?
+        })
+    }
+
     pub fn new(arena: &mut Arena) -> io::Result<Self> {
         Ok(Self {
             input: arena.take(Wide::SIZE * 2)?,

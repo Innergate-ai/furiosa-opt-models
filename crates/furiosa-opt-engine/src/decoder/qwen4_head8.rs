@@ -31,9 +31,9 @@ struct X {
     lanes: [Lanes; 2],
 }
 
-struct Chunk {
-    codes: DmTensor<f8e4m3, Chip, Cl, Sl, m![Wide % 16, HB, HG]>,
-    scales: DmTensor<f32, Chip, Cl, Sl, m![HB]>,
+pub(crate) struct Chunk {
+    pub(crate) codes: DmTensor<f8e4m3, Chip, Cl, Sl, m![Wide % 16, HB, HG]>,
+    pub(crate) scales: DmTensor<f32, Chip, Cl, Sl, m![HB]>,
 }
 
 fn quantize(device: &mut Device, x: &Row<super::qwen4_project::Hidden>) -> X {
