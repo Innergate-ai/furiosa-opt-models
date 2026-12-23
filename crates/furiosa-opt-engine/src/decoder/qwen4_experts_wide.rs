@@ -39,6 +39,32 @@ pub const RECORDS: usize = 16 * 160;
 pub type Src = HbmTensor<i32, Chip, m![Grp, R]>;
 type RowsDm = DmTensor<f8e4m3, Chip, Cl, XSl, m![Grp, R % 4, Rec]>;
 
+/// `qwen4_batch::scale_tables` in this layout: from each expert's 128 x 128 block scales (`gate`, `up` `[4][16]`,
+/// `down` `[16][4]`), gate/up then down.
+pub fn scale_tables(blocks: &[([f32; 64], [f32; 64], [f32; 64])]) -> (Vec<f32>, Vec<f32>) {
+    let mut gu = Vec::with_capacity(blocks.len() * GU_SCALES / 4);
+    let mut dn = Vec::with_capacity(blocks.len() * DOWN_SCALES / 4);
+    for (gate, up, down) in blocks {
+        for features in 0..8 {
+            // 64 features a group, 128 a scale.
+            let row = features / 2;
+            for block in 0..16 {
+                gu.extend([gate[row * 16 + block], 0.0, up[row * 16 + block], 0.0]);
+            }
+        }
+        for outputs in 0..64 {
+            // 32 outputs a group, 128 a scale; the block within a half before the half.
+            let row = outputs / 4;
+            for block in 0..2 {
+                for half in 0..2 {
+                    dn.extend([down[row * 4 + half * 2 + block], 0.0]);
+                }
+            }
+        }
+    }
+    (gu, dn)
+}
+
 /// An item's operands. The controller holds one waiting transfer: a second one blocks every launch behind it
 /// until the first ends. So the pieces are loaded one at a time, each under a stretch of computing.
 struct Loads {

@@ -220,6 +220,8 @@ pub struct Projections {
     banks: Vec<HbmBuffer>,
     /// Each layer's expert weight scale tables for `qwen4_batch` (gate/up, down).
     scale_tables: Vec<(HbmBuffer, HbmBuffer)>,
+    /// Each layer's `qwen4_experts_wide` scale tables (gate/up, down).
+    wide_tables: Vec<(HbmBuffer, HbmBuffer)>,
 }
 
 /// One block-FP8 projection's bytes in a bank: 1 MiB of codes, then 8 KiB of scales.
@@ -361,6 +363,7 @@ impl Projections {
             rows: std::sync::Mutex::new(rows),
             banks,
             scale_tables: Vec::new(),
+            wide_tables: Vec::new(),
         })
     }
 
@@ -386,12 +389,13 @@ impl Projections {
         Ok(())
     }
 
-    /// Appends the next layer's `qwen4_batch` scale tables, built on the host.
+    /// Appends the next layer's scale tables, built on the host: `qwen4_batch`'s (gate/up, down), then
+    /// `qwen4_experts_wide`'s.
     pub async fn push_scale_tables(
         &mut self,
         device: &mut Device,
-        gate_up: Vec<f32>,
-        down: Vec<f32>,
+        (gate_up, down): (Vec<f32>, Vec<f32>),
+        wide: (Vec<f32>, Vec<f32>),
     ) -> io::Result<()> {
         let mut put = async |values: Vec<f32>| -> io::Result<HbmBuffer> {
             let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -407,12 +411,19 @@ impl Projections {
         let gu = put(gate_up).await?;
         let dn = put(down).await?;
         self.scale_tables.push((gu, dn));
+        let wide = (put(wide.0).await?, put(wide.1).await?);
+        self.wide_tables.push(wide);
         Ok(())
     }
 
     /// Layer `layer`'s `qwen4_batch` scale tables (gate/up, down).
     pub fn scale_tables(&self, layer: usize) -> Option<(&HbmBuffer, &HbmBuffer)> {
         self.scale_tables.get(layer).map(|(g, d)| (g, d))
+    }
+
+    /// Layer `layer`'s `qwen4_experts_wide` scale tables (gate/up, down).
+    pub fn wide_tables(&self, layer: usize) -> Option<(&HbmBuffer, &HbmBuffer)> {
+        self.wide_tables.get(layer).map(|(g, d)| (g, d))
     }
 
     /// Layer `layer`'s bank of routed experts.

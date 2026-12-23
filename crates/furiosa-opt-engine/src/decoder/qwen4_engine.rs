@@ -829,8 +829,9 @@ impl Qwen4 {
                 };
                 blocks.push((block("gate_proj")?, block("up_proj")?, block("down_proj")?));
             }
-            let (gu, dn) = super::qwen4_batch::scale_tables(&blocks);
-            block_on(projections.push_scale_tables(device, gu, dn)).map_err(fail)?;
+            let tables = super::qwen4_batch::scale_tables(&blocks);
+            let wide = super::qwen4_experts_wide::scale_tables(&blocks);
+            block_on(projections.push_scale_tables(device, tables, wide)).map_err(fail)?;
         }
         let mut hyper = block_on(HyperConnections::new(device, EPS)).map_err(fail)?;
         let raw = |v: Vec<f32>| to_bf16(&v);
@@ -2817,6 +2818,7 @@ impl Qwen4 {
                 shared: (sg, su, sd),
                 bank,
                 tables: self.projections.scale_tables(layer),
+                wide: self.projections.wide_tables(layer),
             };
             pf::moe_half_rows2(device, &parts, &offsets, &mut rows, &workspace.moe).await?;
             profile::record("prefill.moe", t);
@@ -3371,6 +3373,7 @@ impl Qwen4 {
                 shared: (sg, su, sd),
                 bank,
                 tables: self.projections.scale_tables(layer),
+                wide: self.projections.wide_tables(layer),
             };
             let check = std::env::var_os("QWEN4_BATCH_MOE_CHECK").is_some();
             let mut before = Vec::new();
@@ -4113,6 +4116,7 @@ impl Qwen4 {
                             shared: (sg, su, sd),
                             bank,
                             tables: self.projections.scale_tables(layer),
+                            wide: self.projections.wide_tables(layer),
                         };
                         let t = Instant::now();
                         let got = super::qwen4_prefill::moe_half_rows2_host(
@@ -5098,6 +5102,7 @@ largest difference {largest:e}, relative rms {rms:e}"
                     shared: (sg, su, sd),
                     bank,
                     tables: self.projections.scale_tables(layer),
+                    wide: self.projections.wide_tables(layer),
                 };
                 let mut moe = self.batch_moe.lock().await;
                 if moe.is_none() {
