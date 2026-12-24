@@ -562,6 +562,28 @@ fn project_narrow_pair(
     output
 }
 
+/// [`project_narrow_pair`]'s joint slab on its own: the two `Narrow` weights loaded straight into
+/// their halves once, for the four chunks' contractions.
+fn narrow_pair_slab(
+    device: &mut Device,
+    weights: (&Dense<Hidden, Narrow>, &Dense<Hidden, Narrow>),
+) -> FWeight<Hidden, KeyValue> {
+    let mut slab: FWeight<Hidden, KeyValue> = DmTensor::new();
+    {
+        // SAFETY: a weight's 512 outputs are one half of the joint outputs, in order.
+        let half: HbmTensorView<'_, bf16, Chip, m![KeyValue % 512, Hidden]> =
+            unsafe { weights.0.view().reshape() };
+        half.to_dm_view(&mut device.tdma, slab.view_mut().slice_tile::<m![KeyValue / 512], 1, m![KeyValue / 512 = 1 #{!} 2, KeyValue % 512 / 32, Hidden / 256]>(0));
+    }
+    {
+        // SAFETY: a weight's 512 outputs are one half of the joint outputs, in order.
+        let half: HbmTensorView<'_, bf16, Chip, m![KeyValue % 512, Hidden]> =
+            unsafe { weights.1.view().reshape() };
+        half.to_dm_view(&mut device.tdma, slab.view_mut().slice_tile::<m![KeyValue / 512], 1, m![KeyValue / 512 = 1 #{!} 2, KeyValue % 512 / 32, Hidden / 256]>(1));
+    }
+    slab
+}
+
 /// [`project_pair`] of the router's two weights over [`land_hidden`], each weight loaded straight
 /// into its half of the slab.
 fn project_routes(
@@ -3382,6 +3404,100 @@ pub fn attn_front_rows8_sw(
         index,
         None,
     );
+}
+
+/// [`attn_front_rows8_sw`] over four chunks (innergate, the `gdn_front_rows_t8x4_sw` pattern): each
+/// weight loads once for the 512 rows, each chunk's mixed rows land once for the projections. Same
+/// arithmetic a chunk.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_front_rows8_sw_x4(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wq_c, wq_s, wk, wv): (
+        &Dense8<Hidden, Wide>,
+        &Dense8Scales<Hidden, Wide>,
+        &Dense<Hidden, Narrow>,
+        &Dense<Hidden, Narrow>,
+    ),
+    windex: &Dense<Hidden, IndexPadded>,
+    inputs: (&StreamRows, &StreamRows, &StreamRows, &StreamRows),
+    gates: (&mut Rows<Gates>, &mut Rows<Gates>, &mut Rows<Gates>, &mut Rows<Gates>),
+    q: (
+        &mut Rows<Wide>,
+        &mut Rows<Wide>,
+        &mut Rows<Wide>,
+        &mut Rows<Wide>,
+    ),
+    k: (
+        &mut Rows<Narrow>,
+        &mut Rows<Narrow>,
+        &mut Rows<Narrow>,
+        &mut Rows<Narrow>,
+    ),
+    v: (
+        &mut Rows<Narrow>,
+        &mut Rows<Narrow>,
+        &mut Rows<Narrow>,
+        &mut Rows<Narrow>,
+    ),
+    index: (
+        &mut Rows<IndexPadded>,
+        &mut Rows<IndexPadded>,
+        &mut Rows<IndexPadded>,
+        &mut Rows<IndexPadded>,
+    ),
+) {
+    let (down, up, inject) = mixer;
+    let down: FWeight<Wide, Rank> = down.to_dm(&mut device.tdma);
+    let inject: FWeight<Wide, Gates> = inject.to_dm(&mut device.tdma);
+    let (n0, low0) = front_low(device, offsets, (&down, &inject), inputs.0, gates.0);
+    let (n1, low1) = front_low(device, offsets, (&down, &inject), inputs.1, gates.1);
+    let (n2, low2) = front_low(device, offsets, (&down, &inject), inputs.2, gates.2);
+    let (n3, low3) = front_low(device, offsets, (&down, &inject), inputs.3, gates.3);
+    let up: FWeight<Rank, Wide> = up.to_dm(&mut device.tdma);
+    let l0 = front_mixed_sw(device, &up, &n0, &low0);
+    let l1 = front_mixed_sw(device, &up, &n1, &low1);
+    let l2 = front_mixed_sw(device, &up, &n2, &low2);
+    let l3 = front_mixed_sw(device, &up, &n3, &low3);
+    let slab = dense8_slab(device, wq_c, wq_s);
+    contract_landed_into(device, &slab, &l0, q.0);
+    contract_landed_into(device, &slab, &l1, q.1);
+    contract_landed_into(device, &slab, &l2, q.2);
+    contract_landed_into(device, &slab, &l3, q.3);
+    let kv_slab = narrow_pair_slab(device, (wk, wv));
+    // SAFETY: the three projections tile their inputs alike, so the landed rows have one physical layout.
+    let l0: FInRows<Hidden, KeyValue> = unsafe { l0.reshape() };
+    let l1: FInRows<Hidden, KeyValue> = unsafe { l1.reshape() };
+    let l2: FInRows<Hidden, KeyValue> = unsafe { l2.reshape() };
+    let l3: FInRows<Hidden, KeyValue> = unsafe { l3.reshape() };
+    let mut kv0: Panel<KeyValue, FrontKeptOutputs<Hidden, KeyValue>> = HbmTensor::new();
+    contract_landed_into(device, &kv_slab, &l0, &mut kv0);
+    store_panel_rows(device, &panel_first(&kv0), k.0.view_mut());
+    store_panel_rows(device, &panel_second(&kv0), v.0.view_mut());
+    let mut kv1: Panel<KeyValue, FrontKeptOutputs<Hidden, KeyValue>> = HbmTensor::new();
+    contract_landed_into(device, &kv_slab, &l1, &mut kv1);
+    store_panel_rows(device, &panel_first(&kv1), k.1.view_mut());
+    store_panel_rows(device, &panel_second(&kv1), v.1.view_mut());
+    let mut kv2: Panel<KeyValue, FrontKeptOutputs<Hidden, KeyValue>> = HbmTensor::new();
+    contract_landed_into(device, &kv_slab, &l2, &mut kv2);
+    store_panel_rows(device, &panel_first(&kv2), k.2.view_mut());
+    store_panel_rows(device, &panel_second(&kv2), v.2.view_mut());
+    let mut kv3: Panel<KeyValue, FrontKeptOutputs<Hidden, KeyValue>> = HbmTensor::new();
+    contract_landed_into(device, &kv_slab, &l3, &mut kv3);
+    store_panel_rows(device, &panel_first(&kv3), k.3.view_mut());
+    store_panel_rows(device, &panel_second(&kv3), v.3.view_mut());
+    let windex: FWeight<Hidden, IndexPadded> = windex.to_dm(&mut device.tdma);
+    // SAFETY: as above.
+    let l0: FInRows<Hidden, IndexPadded> = unsafe { l0.reshape() };
+    let l1: FInRows<Hidden, IndexPadded> = unsafe { l1.reshape() };
+    let l2: FInRows<Hidden, IndexPadded> = unsafe { l2.reshape() };
+    let l3: FInRows<Hidden, IndexPadded> = unsafe { l3.reshape() };
+    contract_landed_into(device, &windex, &l0, index.0);
+    contract_landed_into(device, &windex, &l1, index.1);
+    contract_landed_into(device, &windex, &l2, index.2);
+    contract_landed_into(device, &windex, &l3, index.3);
 }
 
 /// [`attn_front_rows8`] that also saves the exact attention-input rows for `QWEN4_INDEX_CHECK`.
