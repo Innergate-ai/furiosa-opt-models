@@ -5935,6 +5935,26 @@ pub fn moe_router_rows_sw_x4(
     project_routes_landed(device, &slab, &l3, (logits.3, sgl.3));
 }
 
+/// Each row's experts and weights from a chunk's logits as the chip wrote them.
+fn route_chunk(bytes: &[u8]) -> Vec<([usize; 8], [f32; 8])> {
+    let mut row = [bf16::from_bits(0); 256];
+    bytes
+        .chunks_exact(512)
+        .map(|b| {
+            for (v, b) in row.iter_mut().zip(b.chunks_exact(2)) {
+                *v = bf16::from_bits(u16::from_le_bytes([b[0], b[1]]));
+            }
+            route_row_top8(&row)
+        })
+        .collect()
+}
+
+/// `QWEN4_ROUTE_EARLY=0`: the routing starts after the shared experts and the quantizing are queued.
+fn route_early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_ROUTE_EARLY").map_or(true, |v| v != "0"))
+}
+
 /// Four chunks a launch for the shared expert too (`QWEN4_SHARED_X4=0`: one).
 fn shared_x4() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -8487,6 +8507,7 @@ pub async fn moe_half_batch(
     let mut logits_host = None;
     // The parts of `front` after the routers: the logits' transfer, and the submissions up to the routing.
     let (mut t_read, mut t_queued) = (0.0, 0.0);
+    let mut early = None;
     if route_first {
         const SIZE: usize = Chunk::SIZE * Experts::SIZE * 2;
         for router in std::mem::take(&mut routers) {
@@ -8507,7 +8528,23 @@ pub async fn moe_half_batch(
             device.pdma.to_host(pairs).await.map_err(other)?;
         }
         t_read = ms(t0) - t_wait;
-        logits_host = Some(host);
+        if route_early() {
+            // The worker threads route while this one queues the shared experts and the quantizing (~0.7 ms).
+            let host = std::sync::Arc::new(host);
+            let (send, receive) = std::sync::mpsc::channel();
+            for c in 0..chunks {
+                let (host, send) = (host.clone(), send.clone());
+                super::qwen4_union_attn::host_pool().spawn(move || {
+                    let routes = route_chunk(&host[c * SIZE..(c + 1) * SIZE]);
+                    // The buffer goes back to the scratch once every task has let go of it.
+                    drop(host);
+                    let _ = send.send((c, routes));
+                });
+            }
+            early = Some((host, receive));
+        } else {
+            logits_host = Some(host);
+        }
         let fours = if rows_by_switch() && shared_x4() { chunks / 4 * 4 } else { 0 };
         for (x, front) in xs[..fours].chunks_exact(4).zip(fronts[..fours].chunks_exact_mut(4)) {
             let [(_, s0, _), (_, s1, _), (_, s2, _), (_, s3, _)] = front else { unreachable!() };
@@ -8541,7 +8578,17 @@ pub async fn moe_half_batch(
     if route_first {
         t_queued = ms(t0) - t_wait - t_read;
     }
-    if stream {
+    if let Some((host, receive)) = early {
+        let mut parts: Vec<(usize, Vec<_>)> = receive.iter().collect();
+        if parts.len() != chunks {
+            return Err(io::Error::other("a routing task failed"));
+        }
+        parts.sort_unstable_by_key(|(c, _)| *c);
+        streamed.extend(parts.into_iter().flat_map(|(_, routes)| routes));
+        if let Ok(host) = std::sync::Arc::try_unwrap(host) {
+            scratch.keep_host_buffer(0, host);
+        }
+    } else if stream {
         const SIZE: usize = Chunk::SIZE * Experts::SIZE * 2;
         let (send, receive) = std::sync::mpsc::channel();
         let mut routers = routers.into_iter().zip(std::mem::take(&mut logits_tensors));
@@ -8561,17 +8608,7 @@ pub async fn moe_half_batch(
             };
             let send = send.clone();
             super::qwen4_union_attn::host_pool().spawn(move || {
-                let mut row = [bf16::from_bits(0); 256];
-                let routes: Vec<_> = bytes
-                    .chunks_exact(512)
-                    .map(|b| {
-                        for (v, b) in row.iter_mut().zip(b.chunks_exact(2)) {
-                            *v = bf16::from_bits(u16::from_le_bytes([b[0], b[1]]));
-                        }
-                        route_row_top8(&row)
-                    })
-                    .collect();
-                let _ = send.send((c, routes));
+                let _ = send.send((c, route_chunk(&bytes)));
             });
         }
         drop(send);
