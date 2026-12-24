@@ -5889,6 +5889,12 @@ pub fn moe_router_rows_sw_x4(
     project_routes_landed(device, &slab, &l3, (logits.3, sgl.3));
 }
 
+/// Four chunks a launch for the shared expert too (`QWEN4_SHARED_X4=0`: one).
+fn shared_x4() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_SHARED_X4").map_or(true, |v| v != "0"))
+}
+
 fn router_x4() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("QWEN4_ROUTER_X4").map_or(true, |v| v != "0"))
@@ -6028,6 +6034,63 @@ pub async fn router_check(device: &mut Device, n: usize) -> io::Result<Vec<(Stri
         w.await?;
     }
     report.push(("router_sw_x4 us".into(), t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64));
+    // The shared expert on the four chunks' mixed rows, four in a launch against one.
+    let narrow = Narrow::SIZE;
+    let sg = up!(Dense<Hidden, Narrow>, m![Narrow, Hidden], narrow * h, 0.05);
+    let su = up!(Dense<Hidden, Narrow>, m![Narrow, Hidden], narrow * h, 0.05);
+    let sd = up!(Dense<Narrow, Hidden>, m![Hidden, Narrow], h * narrow, 0.05);
+    let (mut y0, mut y1, mut y2, mut y3, mut y): (Rows<Hidden>, Rows<Hidden>, Rows<Hidden>, Rows<Hidden>, Rows<Hidden>) = (
+        HbmTensor::alloc(device).map_err(other)?,
+        HbmTensor::alloc(device).map_err(other)?,
+        HbmTensor::alloc(device).map_err(other)?,
+        HbmTensor::alloc(device).map_err(other)?,
+        HbmTensor::alloc(device).map_err(other)?,
+    );
+    macro_rules! shared1 {
+        ($x:expr) => {
+            launch(moe_shared_rows_sw, (&mut *device, (&sg, &su, &sd), $x, &mut y))
+        };
+    }
+    macro_rules! shared4 {
+        () => {
+            launch(
+                moe_shared_rows_sw_x4,
+                (&mut *device, (&sg, &su, &sd), (&a.0, &b.0, &c.0, &d.0), (&mut y0, &mut y1, &mut y2, &mut y3)),
+            )
+        };
+    }
+    shared1!(&a.0).await.map_err(other)?;
+    shared4!().await.map_err(other)?;
+    macro_rules! spent {
+        ($name:literal, $run:expr) => {{
+            let t = Instant::now();
+            let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
+            for _ in 0..n {
+                work.push(super::qwen4_arena::pending($run.submit()));
+            }
+            for w in work {
+                w.await?;
+            }
+            report.push(($name.into(), t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64));
+        }};
+    }
+    spent!("shared_sw us", shared1!(&a.0));
+    spent!("shared_sw_x4 us", shared4!());
+    let mut fours = Vec::new();
+    for t in [&y0, &y1, &y2, &y3] {
+        // SAFETY: a second reader of rows nothing writes any more.
+        let t: Rows<Hidden> = unsafe { t.view().alias() };
+        fours.push(fetch(device, t).await?);
+    }
+    for (k, x) in [&a.0, &b.0, &c.0, &d.0].into_iter().enumerate() {
+        shared1!(x).await.map_err(other)?;
+        let one: Rows<Hidden> = unsafe { y.view().alias() };
+        let one = fetch(device, one).await?;
+        let count = one.iter().zip(&fours[k]).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+        let bad = one.iter().chain(&fours[k]).filter(|v| !v.to_f32().is_finite()).count();
+        report.push((format!("x4 shared {k} differ of {}", one.len()), count as f64));
+        report.push((format!("x4 shared {k} non-finite"), bad as f64));
+    }
     for (k, four) in [a, b, c, d].into_iter().enumerate() {
         new = four;
         launch(
@@ -8396,7 +8459,18 @@ pub async fn moe_half_batch(
             device.pdma.to_host(pairs).await.map_err(other)?;
         }
         logits_host = Some(host);
-        for c in 0..chunks {
+        let fours = if rows_by_switch() && shared_x4() { chunks / 4 * 4 } else { 0 };
+        for (x, front) in xs[..fours].chunks_exact(4).zip(fronts[..fours].chunks_exact_mut(4)) {
+            let [(_, s0, _), (_, s1, _), (_, s2, _), (_, s3, _)] = front else { unreachable!() };
+            shared_work.push(super::qwen4_arena::pending(
+                launch(
+                    moe_shared_rows_sw_x4,
+                    (&mut *device, parts.shared, (&x[0], &x[1], &x[2], &x[3]), (s0, s1, s2, s3)),
+                )
+                .submit(),
+            ));
+        }
+        for c in fours..chunks {
             let (_, shared, _) = &mut fronts[c];
             shared_work.push(super::qwen4_arena::pending(
                 if rows_by_switch() { launch(moe_shared_rows_sw, (&mut *device, parts.shared, &xs[c], shared)).submit() } else { launch(moe_shared_rows, (&mut *device, parts.shared, &xs[c], shared)).submit() },
