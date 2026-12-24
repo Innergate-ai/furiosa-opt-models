@@ -1555,39 +1555,77 @@ impl Qwen4 {
         slot_index: usize,
         slot: &mut Slot,
     ) -> io::Result<()> {
+        let t = Instant::now();
         if let Some(second) = &self.second {
             second.run(Upper::Clear(slot_index), false).await?;
         }
         pool.release(slot_index)?;
-        for sequence in &mut slot.deltas {
-            launch(
-                qwen4_gdn::copy_state,
-                (&mut *device, &self.zeros.state, &mut sequence.state),
-            )
-            .await
-            .map_err(other)?;
-            for at in 0..4 {
+        if std::env::var("QWEN4_CLEAR_ONE").as_deref() == Ok("0") {
+            // QWEN4_CLEAR_ONE=0: one launch a copy, the way it was before `copy_sequence`.
+            for sequence in &mut slot.deltas {
                 launch(
-                    qwen4_gdn::copy_key,
-                    (&mut *device, &self.zeros.key, &mut sequence.q[at]),
+                    qwen4_gdn::copy_state,
+                    (&mut *device, &self.zeros.state, &mut sequence.state),
                 )
                 .await
                 .map_err(other)?;
-                launch(
-                    qwen4_gdn::copy_key,
-                    (&mut *device, &self.zeros.key, &mut sequence.k[at]),
-                )
-                .await
-                .map_err(other)?;
-                launch(
-                    qwen4_gdn::copy_value,
-                    (&mut *device, &self.zeros.value, &mut sequence.v[at]),
-                )
-                .await
-                .map_err(other)?;
+                for at in 0..4 {
+                    launch(
+                        qwen4_gdn::copy_key,
+                        (&mut *device, &self.zeros.key, &mut sequence.q[at]),
+                    )
+                    .await
+                    .map_err(other)?;
+                    launch(
+                        qwen4_gdn::copy_key,
+                        (&mut *device, &self.zeros.key, &mut sequence.k[at]),
+                    )
+                    .await
+                    .map_err(other)?;
+                    launch(
+                        qwen4_gdn::copy_value,
+                        (&mut *device, &self.zeros.value, &mut sequence.v[at]),
+                    )
+                    .await
+                    .map_err(other)?;
+                }
+                sequence.seen = 0;
             }
-            sequence.seen = 0;
+        } else {
+            // One launch a layer copies the whole sequence from the zeros: every launch reads the
+            // same zero state, key row and value row, and each writes only its own layer's
+            // sequence, so they all run at once and `finish` waits for them together.
+            let mut work: Vec<qwen4_arena::Pending> = Vec::with_capacity(slot.deltas.len());
+            for sequence in &mut slot.deltas {
+                let [q0, q1, q2, q3] = &mut sequence.q;
+                let [k0, k1, k2, k3] = &mut sequence.k;
+                let [v0, v1, v2, v3] = &mut sequence.v;
+                work.push(qwen4_arena::pending(
+                    launch(
+                        qwen4_gdn::copy_sequence,
+                        (
+                            &mut *device,
+                            (
+                                &self.zeros.state,
+                                [&self.zeros.key; 4],
+                                [&self.zeros.key; 4],
+                                [&self.zeros.value; 4],
+                            ),
+                            (
+                                &mut sequence.state,
+                                [q0, q1, q2, q3],
+                                [k0, k1, k2, k3],
+                                [v0, v1, v2, v3],
+                            ),
+                        ),
+                    )
+                    .submit(),
+                ));
+                sequence.seen = 0;
+            }
+            qwen4_arena::finish(device, work, &[]).await?;
         }
+        profile::record("slot.clear", t);
         use qwen4_indexer::{Block, Hd};
         for index in &mut slot.index {
             index.check.clear();

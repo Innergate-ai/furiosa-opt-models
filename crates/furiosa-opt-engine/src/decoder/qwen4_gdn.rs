@@ -1120,6 +1120,40 @@ impl GdnSequence {
         Ok(())
     }
 
+    /// Submits [`copy_sequence`] from `src` into this sequence without waiting; the caller
+    /// awaits the returned [`super::qwen4_arena::Pending`]. Sets `seen` to `src`'s.
+    pub fn submit_copy_from(
+        &mut self,
+        device: &mut Device,
+        src: &GdnSequence,
+    ) -> io::Result<super::qwen4_arena::Pending> {
+        self.seen = src.seen;
+        let [q0, q1, q2, q3] = &mut self.q;
+        let [k0, k1, k2, k3] = &mut self.k;
+        let [v0, v1, v2, v3] = &mut self.v;
+        Ok(super::qwen4_arena::pending(
+            launch(
+                copy_sequence,
+                (
+                    &mut *device,
+                    (
+                        &src.state,
+                        [&src.q[0], &src.q[1], &src.q[2], &src.q[3]],
+                        [&src.k[0], &src.k[1], &src.k[2], &src.k[3]],
+                        [&src.v[0], &src.v[1], &src.v[2], &src.v[3]],
+                    ),
+                    (
+                        &mut self.state,
+                        [q0, q1, q2, q3],
+                        [k0, k1, k2, k3],
+                        [v0, v1, v2, v3],
+                    ),
+                ),
+            )
+            .submit(),
+        ))
+    }
+
     /// The token whose projected rows are in HBM.
     pub async fn launch(
         &mut self,
@@ -1355,6 +1389,30 @@ pub fn copy_key(device: &mut Device, src: &KeyRow, dst: &mut KeyRow) {
 #[device(chip = 1)]
 pub fn copy_value(device: &mut Device, src: &ValueRow, dst: &mut ValueRow) {
     src.view().to_hbm_view(&mut device.tdma, dst.view_mut());
+}
+
+/// Copies one sequence layer's state and conv ring in one launch (innergate, 2026-12-24): the
+/// thirteen copies of [`copy_state`], [`copy_key`] and [`copy_value`], to clear, save or restore
+/// it. Many launches may read one `src`; each writes only its own `dst`.
+#[device(chip = 1)]
+pub fn copy_sequence(
+    device: &mut Device,
+    src: (&State, [&KeyRow; 4], [&KeyRow; 4], [&ValueRow; 4]),
+    dst: (&mut State, [&mut KeyRow; 4], [&mut KeyRow; 4], [&mut ValueRow; 4]),
+) {
+    src.0.view().to_hbm_view(&mut device.tdma, dst.0.view_mut());
+    src.1[0].view().to_hbm_view(&mut device.tdma, dst.1[0].view_mut());
+    src.1[1].view().to_hbm_view(&mut device.tdma, dst.1[1].view_mut());
+    src.1[2].view().to_hbm_view(&mut device.tdma, dst.1[2].view_mut());
+    src.1[3].view().to_hbm_view(&mut device.tdma, dst.1[3].view_mut());
+    src.2[0].view().to_hbm_view(&mut device.tdma, dst.2[0].view_mut());
+    src.2[1].view().to_hbm_view(&mut device.tdma, dst.2[1].view_mut());
+    src.2[2].view().to_hbm_view(&mut device.tdma, dst.2[2].view_mut());
+    src.2[3].view().to_hbm_view(&mut device.tdma, dst.2[3].view_mut());
+    src.3[0].view().to_hbm_view(&mut device.tdma, dst.3[0].view_mut());
+    src.3[1].view().to_hbm_view(&mut device.tdma, dst.3[1].view_mut());
+    src.3[2].view().to_hbm_view(&mut device.tdma, dst.3[2].view_mut());
+    src.3[3].view().to_hbm_view(&mut device.tdma, dst.3[3].view_mut());
 }
 
 /// Three history rows (q, k, v each) in one launch (innergate 2026-12-16): the nine copies of
