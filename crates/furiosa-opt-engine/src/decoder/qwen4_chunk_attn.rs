@@ -1945,7 +1945,6 @@ pub async fn chunk_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(
     let identity = up!(Identity, bf16, m![Dr, D], eye);
     let zeros = up!(Zeros, f32, m![Hidden], vec![0f32; P]);
     let zeros_d = up!(ZerosD, f32, m![D], vec![0f32; W]);
-    let mut out: ChunkAttended = HbmTensor::alloc(device).map_err(other)?;
     let mut report = Vec::new();
     for start in [0usize, 128, 1920] {
         let mut mask = vec![bf16::from_f32(0.0); 128 * P];
@@ -1972,8 +1971,11 @@ pub async fn chunk_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(
                 );
             }
         }
+        let mut kept: Vec<Vec<bf16>> = Vec::new();
         macro_rules! run {
             ($name:literal, $kernel:expr) => {{
+                // Rows of its own that start as NaN, so a value a kernel does not write shows.
+                let mut out = up!(ChunkAttended, bf16, m![Chunk, Kv, G, D], vec![bf16::from_f32(f32::NAN); 128 * 16 * W]);
                 macro_rules! go {
                     () => {
                         launch(
@@ -2013,10 +2015,13 @@ pub async fn chunk_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(
                 report.push((format!("{} at {start} mean error", $name), total / exact.len() as f64));
                 report.push((format!("{} at {start} largest error", $name), largest));
                 report.push((format!("{} at {start} non-finite", $name), bad as f64));
+                kept.push(got);
             }};
         }
         run!("v1", attn_chunk);
         run!("v2", attn_chunk_v2);
+        let differ = kept[0].iter().zip(&kept[1]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        report.push((format!("v1 and v2 at {start} differ of {}", kept[0].len()), differ as f64));
     }
     Ok(report)
 }

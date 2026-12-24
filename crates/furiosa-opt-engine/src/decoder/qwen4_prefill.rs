@@ -5512,7 +5512,43 @@ pub async fn attn_half(
                 .zip(&want)
                 .filter(|(a, b)| a.to_bits() != b.to_bits())
                 .count();
-            eprintln!("qwen4 attn check: {differ} of {} differ", want.len());
+            // The on-chip kernel on the same inputs, into rows of its own that start as NaN.
+            let mut fast: ca::ChunkAttended = {
+                let poison: Rows<Half> = upload(device, vec![bf16::from_f32(f32::NAN); 128 * Half::SIZE]).await?;
+                // SAFETY: 128 rows of 16 heads x 256 values either way.
+                unsafe { poison.reshape() }
+            };
+            launch(
+                ca::attn_chunk_v2,
+                (&mut *device, &keys, &values, &queries, &bias, identity, zeros, zeros_d, &mut fast),
+            )
+            .await
+            .map_err(other)?;
+            let fast: Vec<bf16> = fetch(device, fast).await?;
+            let bits = got.iter().zip(&fast).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            let mut errors: Vec<(f64, usize)> = got
+                .chunks_exact(256)
+                .zip(fast.chunks_exact(256))
+                .enumerate()
+                .map(|(i, (a, b))| {
+                    let d: f64 = a.iter().zip(b).map(|(a, b)| f64::from(a.to_f32() - b.to_f32()).powi(2)).sum();
+                    let n: f64 = a.iter().map(|a| f64::from(a.to_f32()).powi(2)).sum();
+                    let e = (d / n.max(1e-30)).sqrt();
+                    (if e.is_nan() { f64::INFINITY } else { e }, i)
+                })
+                .collect();
+            errors.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let worst: Vec<String> = errors[..4]
+                .iter()
+                .map(|(e, i)| format!("row {} head {} {e:.2e}", i / 16, i % 16))
+                .collect();
+            eprintln!(
+                "qwen4 attn check: layer {index} start {start}: {differ} of {} differ from the reference; v2: {bits} differ, median {:.2e}, over 1%: {} of 2048, worst {}",
+                want.len(),
+                errors[1024].0,
+                errors.iter().filter(|e| e.0 > 0.01).count(),
+                worst.join(", "),
+            );
         } else {
             let args = (
                 &mut *device,
