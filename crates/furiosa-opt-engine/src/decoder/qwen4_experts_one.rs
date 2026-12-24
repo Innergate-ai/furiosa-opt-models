@@ -287,62 +287,138 @@ pub fn gu_one(
     let sums = gate_up(device, &l, &mut |_, _| {});
     sums.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
-type HDm = DmTensor<bf16, Chip, OCl, DSl, m![NBlk / 2, R % 8, G128 / 64, G128 % 64 / 8, R / 8, Grp2, G128 % 8]>;
+/// `h` quantized, before the broadcast: (half of a cluster's features, one of the 128 rows).
+type QSl = m![Narrow % 256 / 128, R % 8, Grp2, R / 8];
+/// The rows' records of both halves of `h`: 128 codes, then a flit whose first FP32 is the scale.
+type HRec = DmTensor<f8e4m3, Chip, OCl, DSl, m![Narrow / 256, R % 8, Grp2, R / 8, Rec]>;
 
-/// Input half `p`'s FP32 sums of the 128 rows: `h` quantized a block of 128 at a time, times the down codes. The
-/// VRF does not hold both halves' row scales at once.
-fn down_half(
+/// `h` turned to a row's block of 128 features a slice, quantized there once, and sent to every output group as
+/// records. (Quantized after the broadcast, all 128 output groups repeat the same work: ~17k cycles an item.)
+fn h_records(
     device: &mut Device,
-    Loads { dw, dsd, .. }: &Loads,
-    hd: &HDm,
-    p: usize,
-    between: impl FnOnce(&mut Device),
-) -> DmTensor<f32, Chip, OCl, YSl, m![Grp2, R % 32, Hidden % 8]> {
-    let half = || {
-        hd.view()
-            .tile::<m![NBlk / 2], 1, m![NBlk / 2 = 1 # 2, R % 8, G128 / 64, G128 % 64 / 8, R / 8, Grp2, G128 % 8]>(p)
-    };
-    type Row = m![R % 8, R / 8, Grp2];
-    type HT = m![R % 8, R / 8, Grp2, G128 / 64, G128 % 64 / 8];
-    let hscale: DmTensor<f32, Chip, OCl, DSl, m![R % 8, R / 8, Grp2, 1 # 8]> = device
+    h: &DmTensor<bf16, Chip, Cl, SSl, m![R % 8, Grp2, Narrow % 8]>,
+    prefetch: &mut impl FnMut(&mut Device, usize),
+) -> HRec {
+    let turned: DmTensor<bf16, Chip, Cl, QSl, m![Narrow % 128]> = device
         .main
-        .begin(half())
-        .fetch::<HT, m![G128 % 8]>()
+        .begin(h.view())
+        .fetch::<m![R % 8, Grp2], m![Narrow % 8]>()
+        .switch::<QSl, m![Narrow % 128 / 8]>(SwitchConfig::InterTranspose { slice1: 16, slice0: 8, time0: 1 })
+        .collect::<m![Narrow % 128 / 8], m![Narrow % 8 # 16]>()
+        .commit_trim::<m![Narrow % 8]>()
+        .commit();
+    prefetch(device, 2);
+    // SAFETY: 128 consecutive features are one block of inputs, in order.
+    let hd: DmTensor<bf16, Chip, Cl, QSl, m![G128]> = unsafe { turned.reshape() };
+    let scale: DmTensor<f32, Chip, Cl, QSl, m![1 # 8]> = device
+        .main
+        .begin(hd.view())
+        .fetch::<m![G128 / 8], m![G128 % 8]>()
         .fetch_cast::<f32>()
-        .collect::<HT, m![G128 % 8]>()
+        .collect::<m![G128 / 8], m![G128 % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_logic(LogicBinaryOpF32::BitAnd, MAGNITUDE)
-        .vector_narrow_split::<m![R % 8, R / 8, Grp2, G128 / 4], m![G128 % 4]>()
+        .vector_narrow_split::<m![G128 / 4], m![G128 % 4]>()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), RECIPROCAL)
-        .vector_intra_slice_reduce::<G128, Row, m![1 # 4]>(IntraSliceReduceOpF32::Max)
+        .vector_intra_slice_reduce::<G128, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Max)
         .vector_widen_pad::<m![1 # 8]>()
         .vector_clip(ClipBinaryOpF32::Max, FLOOR)
         .vector_final()
         .commit_trim::<m![1 # 8]>()
         .commit();
-    let hsv: VrfTensor<f32, Chip, OCl, DSl, m![R % 8, R / 8, Grp2, 1 # 8]> = device
+    let sv: VrfTensor<f32, Chip, Cl, QSl, m![1 # 8]> = device
         .sub
-        .begin(hscale.view())
-        .fetch::<m![R % 8, R / 8, Grp2], m![1 # 8]>()
-        .collect::<m![R % 8, R / 8, Grp2], m![1 # 8]>()
+        .begin(scale.view())
+        .fetch::<m![1], m![1 # 8]>()
+        .collect::<m![1], m![1 # 8]>()
         .to_vrf();
-    let hcodes: DmTensor<f8e4m3, Chip, OCl, DSl, m![R % 8, R / 8, Grp2, G128]> = device
+    let mut rec: DmTensor<f8e4m3, Chip, Cl, QSl, m![Rec]> = DmTensor::new();
+    device
         .main
-        .begin(half())
-        .fetch::<HT, m![G128 % 8]>()
+        .begin(hd.view())
+        .fetch::<m![G128 / 8], m![G128 % 8]>()
         .fetch_cast::<f32>()
-        .collect::<HT, m![G128 % 8]>()
+        .collect::<m![G128 / 8], m![G128 % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![R % 8, R / 8, Grp2, G128 / 4], m![G128 % 4]>()
-        .vector_fp_div(&hsv)
-        .vector_widen_concat::<HT, m![G128 % 8]>()
+        .vector_narrow_split::<m![G128 / 4], m![G128 % 4]>()
+        .vector_fp_div(&sv)
+        .vector_widen_concat::<m![G128 / 8], m![G128 % 8]>()
         .vector_final()
         .cast::<f8e4m3, m![G128 % 8 # 32]>()
         .commit_trim::<m![G128 % 8]>()
-        .commit();
-    between(device);
+        .commit_view::<QSl, m![G128 #{!} 160]>(
+            // SAFETY: a record is 128 codes and 32 bytes more.
+            unsafe { rec.view_mut().reshape::<Chip, Cl, QSl, m![G128 #{!} 160]>() },
+        );
+    // SAFETY: the scale's flit as bytes; only its first FP32 is read back.
+    let flit = unsafe { scale.view().reinterpret::<f8e4m3, m![Bytes]>() };
+    device
+        .main
+        .begin(flit)
+        .fetch::<m![1], m![Bytes]>()
+        .collect::<m![1], m![Bytes]>()
+        .commit_trim::<m![Bytes]>()
+        .commit_view::<QSl, m![Flits = 1 #{!} 5, Bytes]>(
+            // SAFETY: a record is 5 flits.
+            unsafe { rec.view_mut().reshape::<Chip, Cl, QSl, m![Flits, Bytes]>() }
+                .tile::<m![Flits], 1, m![Flits = 1 #{!} 5, Bytes]>(4),
+        );
+    // Both clusters get both halves of h.
+    let both: DmTensor<f8e4m3, Chip, OCl, QSl, m![Narrow / 256, Rec]> = rec.to_dm(&mut device.tdma);
+    // SAFETY: a record is 5 flits.
+    let flits = unsafe { both.view().reshape::<Chip, OCl, QSl, m![Narrow / 256, Flits, Bytes]>() };
+    let mut out: HRec = DmTensor::new();
+    device
+        .main
+        .begin(flits)
+        .fetch::<m![Narrow / 256, Flits], m![Bytes]>()
+        .switch::<m![Hidden % 1024 / 8, Narrow % 256 / 128], m![Narrow / 256, Flits, R % 8, Grp2, R / 8]>(
+            SwitchConfig::TransposedBroadcast1 { slice1: 2, slice0: 128 },
+        )
+        .collect::<m![Narrow / 256, Flits, R % 8, Grp2, R / 8], m![Bytes]>()
+        .commit_trim::<m![Bytes]>()
+        .commit_view::<m![Hidden % 1024 / 8, Narrow % 256 / 128], m![Narrow / 256, R % 8, Grp2, R / 8, Flits, Bytes]>(
+            // SAFETY: 512 features are 4 blocks of 128, in order; a record is 5 flits.
+            unsafe {
+                out.view_mut().reshape::<
+                    Chip,
+                    OCl,
+                    m![Hidden % 1024 / 8, Narrow % 256 / 128],
+                    m![Narrow / 256, R % 8, Grp2, R / 8, Flits, Bytes],
+                >()
+            },
+        );
+    out
+}
+
+/// Input half `p`'s FP32 sums of the 128 rows. The VRF does not hold both halves' row scales at once.
+fn down_half(
+    device: &mut Device,
+    Loads { dw, dsd, .. }: &Loads,
+    h: &HRec,
+    p: usize,
+) -> DmTensor<f32, Chip, OCl, YSl, m![Grp2, R % 32, Hidden % 8]> {
+    let half = || {
+        h.view()
+            .tile::<m![Narrow / 256], 1, m![Narrow / 256 = 1 # 2, R % 8, Grp2, R / 8, Rec]>(p)
+    };
+    // SAFETY: a record is 128 codes and 32 bytes more, the last hold FP32 values, the scale first.
+    let codes = unsafe {
+        half().reshape::<Chip, OCl, DSl, m![Narrow / 256 = 1 # 2, R % 8, Grp2, R / 8, G128 # 160]>()
+    };
+    let scales = unsafe {
+        half().reinterpret::<f32, m![Narrow / 256 = 1 # 2, R % 8, Grp2, R / 8, Flits, 1 # 8]>()
+    };
+    let scales = scales
+        .tile::<m![Flits], 1, m![Narrow / 256 = 1 # 2, R % 8, Grp2, R / 8, Flits = 1 # 5, 1 # 8]>(4);
+    let hsv: VrfTensor<f32, Chip, OCl, DSl, m![R % 8, R / 8, Grp2, 1 # 8]> = device
+        .sub
+        .begin(scales)
+        .fetch::<m![R % 8, R / 8, Grp2], m![1 # 8]>()
+        .collect::<m![R % 8, R / 8, Grp2], m![1 # 8]>()
+        .to_vrf();
     let dt: TrfTensor<f8e4m3, Chip, OCl, DSl, m![Hidden % 8], m![G128]> = device
         .sub
         .begin(dw.view().tile::<m![NBlk / 2], 1, m![NBlk / 2 = 1 # 2, Hidden % 8, G128]>(p))
@@ -357,7 +433,7 @@ fn down_half(
         .to_vrf();
     device
         .main
-        .begin(hcodes.view())
+        .begin(codes)
         .fetch::<m![R % 8, R / 8, Grp2, G128 / 32], m![G128 % 32]>()
         .collect::<m![R % 8, R / 8, Grp2, G128 / 32], m![G128 % 32]>()
         .contract_outer::<m![R % 8, R / 8, Grp2, G128 / 32], m![G128 % 32], _, _, _>(&dt)
@@ -383,40 +459,10 @@ fn down(
     h: &DmTensor<bf16, Chip, Cl, SSl, m![R % 8, Grp2, Narrow % 8]>,
     prefetch: &mut impl FnMut(&mut Device, usize),
 ) -> DmTensor<bf16, Chip, OCl, TSl, m![Grp2, Hidden % 256]> {
-    // Both clusters get both halves of h.
-    let both: DmTensor<bf16, Chip, OCl, SSl, m![Narrow / 256, R % 8, Grp2, Narrow % 8]> =
-        h.to_dm(&mut device.tdma);
-    let hd: DmTensor<
-        bf16,
-        Chip,
-        OCl,
-        m![Hidden % 1024 / 8, Narrow % 256 / 128],
-        m![Narrow / 256, R % 8, Narrow % 128 / 64, Narrow % 64 / 8, R / 8, Grp2, Narrow % 8],
-    > = device
-        .main
-        .begin(both.view())
-        .fetch::<m![Narrow / 256, R % 8], m![Grp2, Narrow % 8]>()
-        .switch::<
-            m![Hidden % 1024 / 8, Narrow % 256 / 128],
-            m![Narrow / 256, R % 8, Narrow % 128 / 64, Narrow % 64 / 8, R / 8],
-        >(SwitchConfig::TransposedBroadcast1 { slice1: 2, slice0: 128 })
-        .collect::<
-            m![Narrow / 256, R % 8, Narrow % 128 / 64, Narrow % 64 / 8, R / 8],
-            m![Grp2, Narrow % 8],
-        >()
-        .commit_trim::<m![Grp2, Narrow % 8]>()
-        .commit();
-    prefetch(device, 2);
-    // SAFETY: 512 features are 4 blocks of 128, in order.
-    let hd: DmTensor<
-        bf16,
-        Chip,
-        OCl,
-        DSl,
-        m![NBlk / 2, R % 8, G128 / 64, G128 % 64 / 8, R / 8, Grp2, G128 % 8],
-    > = unsafe { hd.reshape() };
-    let first = down_half(device, l, &hd, 0, |device: &mut Device| prefetch(device, 3));
-    let second = down_half(device, l, &hd, 1, |_: &mut Device| {});
+    let h = h_records(device, h, prefetch);
+    prefetch(device, 3);
+    let first = down_half(device, l, &h, 0);
+    let second = down_half(device, l, &h, 1);
     type YT = m![Grp2, R % 32];
     let y1: VrfTensor<f32, Chip, OCl, YSl, m![Grp2, R % 32, Hidden % 8]> = device
         .sub
