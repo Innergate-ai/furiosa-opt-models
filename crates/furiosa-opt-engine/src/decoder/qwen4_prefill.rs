@@ -7335,6 +7335,13 @@ fn moe_wide() -> bool {
     *ON.get_or_init(|| std::env::var("QWEN4_MOE_WIDE").map_or(true, |v| v != "0"))
 }
 
+/// The wide path's items of 128 rows with one copy of an expert (`qwen4_experts_one`), unless `QWEN4_MOE_ONE=0`:
+/// four copies and 256 rows. The scale tables loaded with the model follow it.
+pub fn moe_one() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_MOE_ONE").map_or(true, |v| v != "0"))
+}
+
 impl BatchScratch {
     pub fn new(device: &mut Device) -> io::Result<Self> {
         const ROW: usize = 2048 * 2;
@@ -7630,7 +7637,10 @@ pub async fn moe_half_batch(
         scratch.keep_host_buffer(0, host);
     }
     // Rows an item, and a row's bytes in the experts' input.
-    let (per, stride) = if wide.is_some() { (256, qw::RECORDS) } else { (64, ROW) };
+    let (per, stride) = match wide.is_some() {
+        true => (if moe_one() { 128 } else { 256 }, qw::RECORDS),
+        false => (64, ROW),
+    };
     if std::env::var_os("QWEN4_FRONT_CHECK").is_some() {
         for w in std::mem::take(&mut shared_work) {
             w.await?;
@@ -7845,9 +7855,25 @@ pub async fn moe_half_batch(
     let rows_ref = std::env::var_os("QWEN4_EXPERTS_ROWS_REF").is_some();
     let mut work = quantizing;
     if let Some((records, tables)) = wide {
+        use super::qwen4_experts_one as qo;
+        let records_one: qo::Records = tensor(records)?;
         let records: qw::Records = tensor(records)?;
         for l in 0..launches {
             let al = |b: &HbmBuffer, size: usize| b.alias(l * 8 * size..(l + 1) * 8 * size).map_err(other);
+            if moe_one() {
+                let experts: qo::BatchExperts = tensor(&al(table_b, 8)?)?;
+                let src: qo::BatchSrc = tensor(&al(src_b, per * 4)?)?;
+                let weights: qo::BatchW = tensor(&al(ws_b, per * 32)?)?;
+                let mut out: qo::BatchTerms = tensor(&al(terms_b, per * ROW)?)?;
+                work.push(super::qwen4_arena::pending(
+                    launch(
+                        qo::experts_one,
+                        (&mut *device, parts.bank, tables, &experts, &records_one, &src, &weights, &mut out),
+                    )
+                    .submit(),
+                ));
+                continue;
+            }
             let experts: qw::BatchExperts = tensor(&al(table_b, 8)?)?;
             let src: qw::BatchSrc = tensor(&al(src_b, per * 4)?)?;
             let weights: qw::BatchW = tensor(&al(ws_b, per * 32)?)?;

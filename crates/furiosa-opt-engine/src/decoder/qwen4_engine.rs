@@ -1034,7 +1034,11 @@ impl Qwen4 {
                 blocks.push((block("gate_proj")?, block("up_proj")?, block("down_proj")?));
             }
             let tables = super::qwen4_batch::scale_tables(&blocks);
-            let wide = super::qwen4_experts_wide::scale_tables(&blocks);
+            let wide = if super::qwen4_prefill::moe_one() {
+                super::qwen4_experts_one::scale_tables_one(&blocks)
+            } else {
+                super::qwen4_experts_wide::scale_tables(&blocks)
+            };
             block_on(projections.push_scale_tables(device, tables, wide)).map_err(fail)?;
         }
         let mut hyper = block_on(HyperConnections::new(device, EPS)).map_err(fail)?;
