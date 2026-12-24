@@ -1635,17 +1635,65 @@ impl Qwen4 {
     }
 
     /// Every user's projected n-gram key and value, in one batch: each user's embedding (which
-    /// advances the slot's context), then one `project_many_rows`.
+    /// advances the slot's context), then one `ple_users` launch of `ple_proj_rows` over all users'
+    /// rows. QWEN4_PLE_ROWS=0 falls back to `project_many_rows` (a launch per user and projection);
+    /// QWEN4_PLE_ROWS_CHECK also computes the fallback and reports how the rows differ.
     async fn ple_project_users(
         &self,
         device: &mut Device,
         users: &mut [(usize, &mut Slot, i64)],
     ) -> io::Result<Vec<Vec<Vec<bf16>>>> {
+        use super::qwen4_prefill as pf;
         let at = format!("{P}.layers.{PLE_LAYER}.ple");
         let (key_name, value_name) = (format!("{at}.key_proj"), format!("{at}.value_proj"));
         let mut inputs = Vec::with_capacity(users.len());
         for (_, slot, token) in users.iter_mut() {
             inputs.push(to_bf16(&self.ngram_embedding(slot, *token)));
+        }
+        if std::env::var("QWEN4_PLE_ROWS").as_deref() != Ok("0")
+            && users.len() > 1
+            && let (Ok(key_w), Ok(value_w)) = (
+                self.projections.wide(&key_name),
+                self.projections.square(&value_name),
+            )
+        {
+            let workspace = self.prefill.lock().await;
+            let rows = pf::ple_users(device, key_w, value_w, &inputs, &workspace.ple).await?;
+            drop(workspace);
+            if std::env::var_os("QWEN4_PLE_ROWS_CHECK").is_some() {
+                let old = self
+                    .projections
+                    .project_many_rows(device, &[&key_name, &value_name], inputs)
+                    .await?;
+                let cmp = |a: &[bf16], b: &[bf16]| {
+                    let (mut n, mut worst, mut scale) = (0usize, 0f32, 0f32);
+                    for (x, y) in a.iter().zip(b) {
+                        let (x, y) = (x.to_f32(), y.to_f32());
+                        n += usize::from(x != y);
+                        worst = worst.max((x - y).abs());
+                        scale = scale.max(y.abs());
+                    }
+                    (n, a.len(), worst, scale)
+                };
+                let (mut kn, mut kt, mut kw, mut ks) = (0usize, 0usize, 0f32, 0f32);
+                let (mut vn, mut vt, mut vw, mut vs) = (0usize, 0usize, 0f32, 0f32);
+                for (new, old) in rows.iter().zip(&old) {
+                    let (n, t, w, s) = cmp(&new[0], &old[0]);
+                    kn += n;
+                    kt += t;
+                    kw = kw.max(w);
+                    ks = ks.max(s);
+                    let (n, t, w, s) = cmp(&new[1], &old[1]);
+                    vn += n;
+                    vt += t;
+                    vw = vw.max(w);
+                    vs = vs.max(s);
+                }
+                eprintln!(
+                    "qwen4 ple rows check: key {kn} of {kt} differ, worst {kw:.3e} (max {ks:.3e}); value {vn} of {vt} differ, worst {vw:.3e} (max {vs:.3e})"
+                );
+            }
+            return Ok(rows);
         }
         self.projections
             .project_many_rows(device, &[&key_name, &value_name], inputs)

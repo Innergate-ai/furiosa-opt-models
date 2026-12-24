@@ -6073,6 +6073,78 @@ pub async fn ple_rows(
     Ok((fetch(device, key).await?, fetch(device, value).await?))
 }
 
+/// [`ple_proj_rows`] for 1 to [`Chunk::SIZE`] users' n-gram rows at once: their embeddings go up in
+/// one transfer, the projection is one launch over the scratch's whole 128 rows, and only the users'
+/// key and value rows come down, in one transfer. Returns, per user, (key row, value row).
+pub async fn ple_users(
+    device: &mut Device,
+    key_w: &Dense<Hidden, Wide>,
+    value_w: &Dense<Hidden, super::qwen4_project::Square>,
+    embeddings: &[Vec<bf16>],
+    scratch: &PleScratch,
+) -> io::Result<Vec<Vec<Vec<bf16>>>> {
+    let users = embeddings.len();
+    if users == 0 || users > Chunk::SIZE || embeddings.iter().any(|e| e.len() != Hidden::SIZE) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "PLE users expects 1 to {} embedding rows of {}",
+                Chunk::SIZE,
+                Hidden::SIZE
+            ),
+        ));
+    }
+    {
+        let bytes: Vec<u8> = embeddings
+            .iter()
+            .flat_map(|e| e.iter().flat_map(|v| v.to_bits().to_le_bytes()))
+            .collect();
+        let mut place = scratch.embeddings[0].alias(..bytes.len()).map_err(other)?;
+        let target = place.slice_mut(0, ..).map_err(other)?;
+        device.pdma.to_hbm(vec![(bytes.as_slice(), target)]).await.map_err(other)?;
+    }
+    let e: Rows<Hidden> = tensor(&scratch.embeddings[0])?;
+    let mut key: Rows<Wide> = tensor(&scratch.keys[0])?;
+    let mut value: Rows<super::qwen4_project::Square> = tensor(&scratch.values[0])?;
+    // The rows past the users hold what an earlier call left; the kernel works row by row, so
+    // they do not matter.
+    launch(
+        ple_proj_rows,
+        (&mut *device, key_w, value_w, &e, &mut key, &mut value),
+    )
+    .await
+    .map_err(other)?;
+    let k_bytes = users * Wide::SIZE * 2;
+    let v_bytes = users * super::qwen4_project::Square::SIZE * 2;
+    let mut k_host = vec![0u8; k_bytes];
+    let mut v_host = vec![0u8; v_bytes];
+    let k_b = scratch.keys[0].alias(..k_bytes).map_err(other)?;
+    let v_b = scratch.values[0].alias(..v_bytes).map_err(other)?;
+    device
+        .pdma
+        .to_host(vec![
+            (k_b.slice(0, ..).map_err(other)?, k_host.as_mut_slice()),
+            (v_b.slice(0, ..).map_err(other)?, v_host.as_mut_slice()),
+        ])
+        .await
+        .map_err(other)?;
+    let row = |bytes: &[u8]| -> Vec<bf16> {
+        bytes
+            .chunks_exact(2)
+            .map(|b| bf16::from_bits(u16::from_le_bytes([b[0], b[1]])))
+            .collect()
+    };
+    Ok((0..users)
+        .map(|u| {
+            let square = super::qwen4_project::Square::SIZE;
+            vec![
+                row(&k_host[u * Wide::SIZE * 2..(u + 1) * Wide::SIZE * 2]),
+                row(&v_host[u * square * 2..(u + 1) * square * 2]),
+            ]
+        })
+        .collect())
+}
+
 /// [`ple_rows`] for every chunk of a batch at once (innergate 2026-12-16): the embeddings go up in one transfer,
 /// the projections are all submitted, then the chunks' stream rows, keys and values come down in one transfer.
 /// Returns, per chunk, (stream rows, keys, values); `rows` are consumed (their buffers are read).
