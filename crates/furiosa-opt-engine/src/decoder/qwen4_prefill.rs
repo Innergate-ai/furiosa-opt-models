@@ -5592,7 +5592,12 @@ pub fn moe_router_rows_sw_x4(
     project_routes_landed(device, &slab, &l3, (logits.3, sgl.3));
 }
 
-/// [`moe_router_rows_sw`] against [`moe_router_rows`] on random rows and weights: values that differ in each output
+fn router_x4() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_ROUTER_X4").map_or(true, |v| v != "0"))
+}
+
+/// [`moe_router_rows_sw`] against [`moe_router_rows`], and [`moe_router_rows_sw_x4`] against four of it, on random rows and weights: values that differ in each output
 /// (twice: a launch that differs from its repeat is a race), and microseconds a launch over `n` submitted together.
 pub async fn router_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
     use std::time::Instant;
@@ -5689,6 +5694,64 @@ pub async fn router_check(device: &mut Device, n: usize) -> io::Result<Vec<(Stri
     }
     time!("router us", moe_router_rows, old);
     time!("router_sw us", moe_router_rows_sw, new);
+    // Four chunks of their own rows in one launch, each against its own launch.
+    let inputs = [
+        up!(StreamRows, m![Lines, Hidden], rows * w, 1.0),
+        up!(StreamRows, m![Lines, Hidden], rows * w, 1.0),
+        up!(StreamRows, m![Lines, Hidden], rows * w, 1.0),
+        up!(StreamRows, m![Lines, Hidden], rows * w, 1.0),
+    ];
+    let (mut a, mut b, mut c, mut d) = (outputs!(), outputs!(), outputs!(), outputs!());
+    macro_rules! run4 {
+        () => {
+            launch(
+                moe_router_rows_sw_x4,
+                (
+                    &mut *device,
+                    &offsets,
+                    (&down, &up_w, &inject),
+                    &router,
+                    &gate16,
+                    (&inputs[0], &inputs[1], &inputs[2], &inputs[3]),
+                    (&mut a.0, &mut b.0, &mut c.0, &mut d.0),
+                    (&mut a.1, &mut b.1, &mut c.1, &mut d.1),
+                    (&mut a.2, &mut b.2, &mut c.2, &mut d.2),
+                    (&mut a.3, &mut b.3, &mut c.3, &mut d.3),
+                ),
+            )
+        };
+    }
+    run4!().await.map_err(other)?;
+    let t = Instant::now();
+    let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
+    for _ in 0..n {
+        work.push(super::qwen4_arena::pending(run4!().submit()));
+    }
+    for w in work {
+        w.await?;
+    }
+    report.push(("router_sw_x4 us".into(), t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64));
+    for (k, four) in [a, b, c, d].into_iter().enumerate() {
+        new = four;
+        launch(
+            moe_router_rows_sw,
+            (
+                &mut *device,
+                &offsets,
+                (&down, &up_w, &inject),
+                &router,
+                &gate16,
+                &inputs[k],
+                (&mut old.0, &mut old.1, &mut old.2, &mut old.3),
+            ),
+        )
+        .await
+        .map_err(other)?;
+        differ!("x4 x", 0, m![Chunk, Hidden]);
+        differ!("x4 gates", 1, m![Chunk, Gates]);
+        differ!("x4 logits", 2, m![Chunk, Experts]);
+        differ!("x4 sgl", 3, m![Chunk, G16]);
+    }
     Ok(report)
 }
 
@@ -7588,7 +7651,37 @@ pub async fn moe_half_batch(
     // one front kernel).
     let mut shared_work = Vec::new();
     if std::env::var_os("QWEN4_MOE_FRONT_FUSED").is_none() {
-        for (c, h) in rows.iter().enumerate() {
+        // Four chunks a launch, the weights loaded once for them (QWEN4_ROUTER_X4=0: a chunk a launch). The reads
+        // of single chunks behind their routers (no `route_first`) need a launch a chunk.
+        let fours = if route_first && rows_by_switch() && router_x4() { chunks / 4 * 4 } else { 0 };
+        for ((h, x), (front, logits)) in rows[..fours]
+            .chunks_exact(4)
+            .zip(xs[..fours].chunks_exact_mut(4))
+            .zip(fronts[..fours].chunks_exact_mut(4).zip(logits_tensors[..fours].chunks_exact_mut(4)))
+        {
+            let [x0, x1, x2, x3] = x else { unreachable!() };
+            let [l0, l1, l2, l3] = logits else { unreachable!() };
+            let [(g0, _, s0), (g1, _, s1), (g2, _, s2), (g3, _, s3)] = front else { unreachable!() };
+            work.push(super::qwen4_arena::pending(
+                launch(
+                    moe_router_rows_sw_x4,
+                    (
+                        &mut *device,
+                        offsets,
+                        parts.mixer,
+                        parts.router,
+                        parts.gate16,
+                        (&h[0], &h[1], &h[2], &h[3]),
+                        (x0, x1, x2, x3),
+                        (g0, g1, g2, g3),
+                        (l0, l1, l2, l3),
+                        (s0, s1, s2, s3),
+                    ),
+                )
+                .submit(),
+            ));
+        }
+        for (c, h) in rows.iter().enumerate().skip(fours) {
             let (gates, _, sgl) = &mut fronts[c];
             work.push(super::qwen4_arena::pending(
                 if rows_by_switch() { launch(
