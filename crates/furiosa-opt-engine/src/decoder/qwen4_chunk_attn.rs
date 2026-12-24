@@ -1856,7 +1856,38 @@ fn merge_states(device: &mut Device, old: &FState, new: &FState) -> FState {
     (accum, top, mass)
 }
 
-/// Dense chunk attention with key-stationary contractions; opt-in because its reduction order differs.
+/// `accum / mass`, rounded once.
+fn flash_finish(device: &mut Device, accum: &FProduct, mass: &FStat) -> FAttended {
+    let inverse: FStatV = device
+        .sub
+        .begin(mass.view())
+        .fetch::<m![Chunk % 4], StatWidth>()
+        .collect::<m![Chunk % 4], StatWidth>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0f32)
+        .vector_widen_pad::<StatWidth>()
+        .vector_final()
+        .to_vrf();
+    device
+        .main
+        .begin(accum.view())
+        .fetch::<m![Chunk % 4, D / 8], m![D % 8]>()
+        .collect::<m![Chunk % 4, D / 8], m![D % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Chunk % 4, D / 4], m![D % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inverse)
+        .vector_widen_concat::<m![Chunk % 4, D / 8], m![D % 8]>()
+        .vector_final()
+        .cast::<bf16, m![D % 8 # 16]>()
+        .commit_trim::<m![D % 8]>()
+        .commit()
+}
+
+/// Dense chunk attention as one window of [`flash_window`], normalized at the end (innergate 2026-12-24); its
+/// reduction order differs from [`attn_chunk`]'s.
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
 pub fn attn_chunk_v2(
@@ -1870,71 +1901,122 @@ pub fn attn_chunk_v2(
     zeros_d: &ZerosD,
     out: &mut ChunkAttended,
 ) {
-    let qf: DmTensor<f32, Chip, m![Kv], m![G, Chunk % 32], m![Chunk / 32, D]> =
-        queries.to_dm(&mut device.tdma);
-    let qb: DmTensor<bf16, Chip, m![Kv], m![G, Chunk % 32], m![Chunk / 32, D]> = device
-        .main
-        .begin(qf.view())
-        .fetch::<m![Chunk / 32, D / 8], m![D % 8]>()
-        .collect::<m![Chunk / 32, D / 8], m![D % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Chunk / 32, D / 4], m![D % 4]>()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 1.0f32)
-        .vector_widen_concat::<m![Chunk / 32, D / 8], m![D % 8]>()
-        .vector_final()
-        .cast::<bf16, m![D % 8 # 16]>()
-        .commit_trim::<m![D % 8]>()
-        .commit();
-    let q: HbmTensor<bf16, Chip, m![Kv, G, Chunk, D]> = qb.to_hbm(&mut device.tdma);
-    let query: FQuery = q.to_dm(&mut device.tdma);
-    // SAFETY: [256, 8] positions are the dense cache's 2,048 positions in order.
-    let keys: HbmTensorView<'_, bf16, Chip, m![Kv, Hidden, D]> = unsafe { keys.view().reshape() };
-    let keys: FKey = keys.to_dm(&mut device.tdma);
-    let key_register: FKeyRegister = device
-        .sub
-        .begin(keys.view())
-        .fetch::<m![Hidden % 8, Hidden % 64 / 16, D / 16, Hidden % 16 / 8], m![D % 16]>()
-        .collect::<m![Hidden % 8, Hidden % 64 / 16, D / 16, Hidden % 16 / 8], m![D % 16]>()
-        .to_trf();
-    // SAFETY: as for the keys.
-    let values: HbmTensorView<'_, bf16, Chip, m![Kv, Hidden, D]> =
-        unsafe { values.view().reshape() };
-    let values: FKey = values.to_dm(&mut device.tdma);
-    let transposed = flash_values(device, &values);
-    let value_register: FValueRegister = device
-        .main
-        .begin(transposed.view())
-        .fetch::<m![D % 8, Hidden % 64 / 16, D / 8], m![Hidden % 16]>()
-        .collect::<m![D % 8, Hidden % 64 / 16, D / 8], m![Hidden % 16]>()
-        .to_trf();
-    let bias: FScore<bf16> = bias.to_dm(&mut device.tdma);
-    let bias = flash_upcast(device, &bias);
-
-    let scores = flash_score(device, key_register, &query);
-    let masked = flash_mask(device, &scores, &bias);
-    let peak = flash_reduce(
-        device,
-        &masked,
-        IntraSliceReduceOpF32::Max,
-        InterSliceReduceOpF32::Max,
-    );
-    let e = flash_exp(device, &masked, &peak);
-    let mass = flash_reduce(
-        device,
-        &e,
-        IntraSliceReduceOpF32::Add,
-        InterSliceReduceOpF32::Add,
-    );
-    let w = flash_normalize(device, &e, &mass);
-    let hi = flash_hi(device, &w);
-    let hi_rounded = flash_upcast(device, &hi);
-    let lo = flash_lo(device, &w, &hi_rounded);
-    let hi = flash_product(device, &hi, &value_register);
-    let lo = flash_product(device, &lo, &value_register);
-    let sum = flash_sum(device, &hi, &lo);
-    let attended = flash_round(device, &sum);
+    let (accum, _, mass) = flash_window(device, keys, values, queries, bias, |_, _| {});
+    let attended = flash_finish(device, &accum, &mass);
     attended
         .view()
         .to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
+/// [`attn_chunk`] and [`attn_chunk_v2`] on random rows against the same softmax in f64 on the host, for the chunks
+/// at positions 0, 128 and 1,920: each kernel's mean and largest relative error of a row, non-finite values, and
+/// microseconds a launch over `n` submitted together.
+pub async fn chunk_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(String, f64)>> {
+    use std::io;
+    let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+    const P: usize = 2048;
+    const W: usize = 256;
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut random = |count: usize| -> Vec<bf16> {
+        (0..count)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                bf16::from_f32(2.0 * ((seed >> 40) as f32 / (1u64 << 24) as f32) - 1.0)
+            })
+            .collect()
+    };
+    let (k, v) = (random(P * 2 * W), random(P * 2 * W));
+    let q: Vec<f32> = random(128 * 16 * W).into_iter().map(|x| x.to_f32()).collect();
+    let mut eye = vec![bf16::from_f32(0.0); W * W];
+    for i in 0..W {
+        eye[i * (W + 1)] = bf16::from_f32(1.0);
+    }
+    macro_rules! up {
+        ($t:ty, $s:ty, $e:ty, $v:expr) => {{
+            let t: $t = HostTensor::<$s, $e>::from_vec($v).to_hbm(&mut device.pdma).await.map_err(other)?;
+            t
+        }};
+    }
+    let keys = up!(Cache, bf16, m![Ps, P8, Kv, D], k.clone());
+    let values = up!(Cache, bf16, m![Ps, P8, Kv, D], v.clone());
+    let queries = up!(Queries, f32, m![Chunk, Kv, G, D], q.clone());
+    let identity = up!(Identity, bf16, m![Dr, D], eye);
+    let zeros = up!(Zeros, f32, m![Hidden], vec![0f32; P]);
+    let zeros_d = up!(ZerosD, f32, m![D], vec![0f32; W]);
+    let mut out: ChunkAttended = HbmTensor::alloc(device).map_err(other)?;
+    let mut report = Vec::new();
+    for start in [0usize, 128, 1920] {
+        let mut mask = vec![bf16::from_f32(0.0); 128 * P];
+        for r in 0..128 {
+            mask[r * P + (start + r + 1).min(P)..(r + 1) * P].fill(bf16::from_f32(-1e30));
+        }
+        let bias = up!(ChunkBias, bf16, m![Chunk, Hidden], mask);
+        // Every 16th row and the last, all 16 heads.
+        let rows: Vec<usize> = (0..128).step_by(16).chain([127]).collect();
+        let mut exact: Vec<Vec<f64>> = Vec::new();
+        for &r in &rows {
+            for h in 0..16 {
+                let qr = &q[(r * 16 + h) * W..][..W];
+                let at = |t: &[bf16], p: usize, d: usize| f64::from(t[(p * 2 + h / 8) * W + d].to_f32());
+                let s: Vec<f64> = (0..=start + r)
+                    .map(|p| (0..W).map(|d| f64::from(qr[d]) * at(&k, p, d)).sum())
+                    .collect();
+                let top = s.iter().copied().fold(f64::MIN, f64::max);
+                let mass: f64 = s.iter().map(|x| (x - top).exp()).sum();
+                exact.push(
+                    (0..W)
+                        .map(|d| s.iter().enumerate().map(|(p, x)| (x - top).exp() * at(&v, p, d)).sum::<f64>() / mass)
+                        .collect(),
+                );
+            }
+        }
+        macro_rules! run {
+            ($name:literal, $kernel:expr) => {{
+                macro_rules! go {
+                    () => {
+                        launch(
+                            $kernel,
+                            (&mut *device, &keys, &values, &queries, &bias, &identity, &zeros, &zeros_d, &mut out),
+                        )
+                    };
+                }
+                // The first launch of an image in a process may differ.
+                go!().await.map_err(other)?;
+                let t = std::time::Instant::now();
+                let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
+                for _ in 0..n {
+                    work.push(super::qwen4_arena::pending(go!().submit()));
+                }
+                for w in work {
+                    w.await?;
+                }
+                let us = t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64;
+                let got = out
+                    .to_host::<m![Chunk, Kv, G, D]>(&mut device.pdma)
+                    .await
+                    .map_err(other)?
+                    .into_vec();
+                let (mut total, mut largest) = (0f64, 0f64);
+                for (i, want) in exact.iter().enumerate() {
+                    let (r, h) = (rows[i / 16], i % 16);
+                    let row = &got[(r * 16 + h) * W..][..W];
+                    let e: f64 = row.iter().zip(want).map(|(a, b)| (f64::from(a.to_f32()) - b).powi(2)).sum();
+                    let size: f64 = want.iter().map(|b| b * b).sum();
+                    let e = (e / size).sqrt();
+                    total += e;
+                    largest = if e.is_nan() { f64::NAN } else { largest.max(e) };
+                }
+                let bad = got.iter().filter(|x| !x.to_f32().is_finite()).count();
+                report.push((format!("{} at {start} us", $name), us));
+                report.push((format!("{} at {start} mean error", $name), total / exact.len() as f64));
+                report.push((format!("{} at {start} largest error", $name), largest));
+                report.push((format!("{} at {start} non-finite", $name), bad as f64));
+            }};
+        }
+        run!("v1", attn_chunk);
+        run!("v2", attn_chunk_v2);
+    }
+    Ok(report)
 }
