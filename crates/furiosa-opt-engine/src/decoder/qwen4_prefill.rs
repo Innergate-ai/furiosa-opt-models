@@ -7323,6 +7323,8 @@ pub struct BatchScratch {
     /// Each chunk's pick offsets (`PickOffsets`, 1,024 i32 a chunk).
     picks: HbmBuffer,
     partials: Vec<HbmBuffer>,
+    /// `RING_TABLE` bytes a launch of `experts_rings`.
+    ring_table: HbmBuffer,
     /// The rows' FP8 records (`qwen4_experts_wide`), unless `QWEN4_MOE_WIDE=0`.
     records: Option<HbmBuffer>,
     /// Host staging in huge pages, taken for a transfer and put back: the logits, the experts' tables.
@@ -7335,12 +7337,15 @@ fn moe_wide() -> bool {
     *ON.get_or_init(|| std::env::var("QWEN4_MOE_WIDE").map_or(true, |v| v != "0"))
 }
 
-/// The wide path's items of 128 rows with one copy of an expert (`qwen4_experts_one`), unless `QWEN4_MOE_ONE=0`:
-/// four copies and 256 rows. The scale tables loaded with the model follow it.
-pub fn moe_one() -> bool {
+/// The wide path's items of four experts, one a ring of 64 slices with up to 64 rows (`experts_rings`), unless
+/// `QWEN4_MOE_RINGS=0`: one expert in all four rings, 256 rows.
+fn moe_rings() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("QWEN4_MOE_ONE").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("QWEN4_MOE_RINGS").map_or(true, |v| v != "0"))
 }
+
+/// Bytes of a launch's offsets for `experts_rings`: gate/up codes, down codes, their scales.
+const RING_TABLE: usize = 640;
 
 impl BatchScratch {
     pub fn new(device: &mut Device) -> io::Result<Self> {
@@ -7359,6 +7364,7 @@ impl BatchScratch {
             fronts: buffer(device, BATCH_CHUNKS * front)?,
             pass: buffer(device, BATCH_CHUNKS * 128 * ROW)?,
             terms: buffer(device, if wide { TermRowsW::SIZE } else { TermRowsB::SIZE } * ROW)?,
+            ring_table: buffer(device, items / 8 * RING_TABLE)?,
             table: buffer(device, items * 8)?,
             src: buffer(device, rows * 4)?,
             ws: buffer(device, rows * 32)?,
@@ -7638,7 +7644,7 @@ pub async fn moe_half_batch(
     }
     // Rows an item, and a row's bytes in the experts' input.
     let (per, stride) = match wide.is_some() {
-        true => (if moe_one() { 128 } else { 256 }, qw::RECORDS),
+        true => (256, qw::RECORDS),
         false => (64, ROW),
     };
     if std::env::var_os("QWEN4_FRONT_CHECK").is_some() {
@@ -7795,13 +7801,15 @@ pub async fn moe_half_batch(
             by_expert[picks[k]].push((g, k, w[k]));
         }
     }
+    let rings = wide.is_some() && moe_rings();
     let mut items: Vec<(usize, Vec<(usize, usize, f32)>)> = Vec::new();
     for (e, list) in by_expert.into_iter().enumerate() {
-        for c in list.chunks(per) {
+        for c in list.chunks(if rings { 64 } else { per }) {
             items.push((e, c.to_vec()));
         }
     }
-    let launches = items.len().div_ceil(8);
+    // With `rings` an entry of `items` is a ring's, four to an item of the kernel.
+    let launches = items.len().div_ceil(if rings { 32 } else { 8 });
     let n = launches * 8;
     if n * per > if wide.is_some() { TermRowsW::SIZE } else { TermRowsB::SIZE } {
         return Err(io::Error::other("too many expert items for one batch"));
@@ -7813,14 +7821,38 @@ pub async fn moe_half_batch(
     staging.fill(0);
     let (src, ws) = staging.split_at_mut(n * per * 4);
     let mut picks = vec![0i32; chunks * 8 * 128];
+    if wide.is_some() {
+        // Unused slots read rows of their own (weight 0): many reads of one block slow a gather down.
+        for (at, slot) in src.chunks_exact_mut(4).enumerate() {
+            slot.copy_from_slice(&((at % (chunks * 128) * stride) as i32).to_le_bytes());
+        }
+    }
+    let mut ring_table = vec![0u8; if rings { launches * RING_TABLE } else { 0 }];
+    if rings {
+        use super::qwen4_project::{EXPERT_STRIDE, PART_STRIDE};
+        for slot in 0..launches * 32 {
+            let e = items.get(slot).map_or(slot % 256, |(e, _)| *e);
+            let table = &mut ring_table[slot / 32 * RING_TABLE..][..RING_TABLE];
+            let mut put = |word: usize, v: usize| table[word * 4..word * 4 + 4].copy_from_slice(&(v as i32).to_le_bytes());
+            let j = slot % 32;
+            put(j * 2, e * EXPERT_STRIDE);
+            put(j * 2 + 1, e * EXPERT_STRIDE + PART_STRIDE);
+            put(64 + j, e * EXPERT_STRIDE + 2 * PART_STRIDE);
+            put(96 + j, e * qw::GU_SCALES);
+            put(128 + j, e * qw::DOWN_SCALES);
+        }
+    }
     for (i, (e, list)) in items.iter().enumerate() {
-        table[2 * i] = *e as i32;
+        if !rings {
+            table[2 * i] = *e as i32;
+        }
         for (j, &(g, k, w)) in list.iter().enumerate() {
-            let at = i * per + j;
+            // Ring `i % 4` of an item holds slices of 16 rows of each 64.
+            let at = if rings { i / 4 * per + j / 16 * 64 + i % 4 * 16 + j % 16 } else { i * per + j };
             src[at * 4..at * 4 + 4].copy_from_slice(&((g * stride) as i32).to_le_bytes());
             ws[at * 32..at * 32 + 4].copy_from_slice(&w.to_le_bytes());
             let (c, r) = (g / 128, g % 128);
-            picks[c * 1024 + k * 128 + r] = ((i * per + j) * ROW) as i32;
+            picks[c * 1024 + k * 128 + r] = (at * ROW) as i32;
         }
     }
     let bytes = |v: Vec<u8>| v;
@@ -7842,6 +7874,10 @@ pub async fn moe_half_batch(
             (&*src, sp.slice_mut(0, ..).map_err(other)?),
             (&*ws, wp.slice_mut(0, ..).map_err(other)?),
         ];
+        let mut rp = scratch.ring_table.alias(..ring_table.len().max(4)).map_err(other)?;
+        if rings {
+            pairs.push((ring_table.as_slice(), rp.slice_mut(0, ..).map_err(other)?));
+        }
         if picks_early {
             pairs.push((pb.as_slice(), pp.slice_mut(0, ..).map_err(other)?));
         }
@@ -7855,20 +7891,25 @@ pub async fn moe_half_batch(
     let rows_ref = std::env::var_os("QWEN4_EXPERTS_ROWS_REF").is_some();
     let mut work = quantizing;
     if let Some((records, tables)) = wide {
-        use super::qwen4_experts_one as qo;
-        let records_one: qo::Records = tensor(records)?;
         let records: qw::Records = tensor(records)?;
         for l in 0..launches {
             let al = |b: &HbmBuffer, size: usize| b.alias(l * 8 * size..(l + 1) * 8 * size).map_err(other);
-            if moe_one() {
-                let experts: qo::BatchExperts = tensor(&al(table_b, 8)?)?;
-                let src: qo::BatchSrc = tensor(&al(src_b, per * 4)?)?;
-                let weights: qo::BatchW = tensor(&al(ws_b, per * 32)?)?;
-                let mut out: qo::BatchTerms = tensor(&al(terms_b, per * ROW)?)?;
+            if rings {
+                let part = |from: usize, bytes: usize| {
+                    scratch.ring_table.alias(l * RING_TABLE + from..l * RING_TABLE + from + bytes).map_err(other)
+                };
+                let gu: qw::RingGu = tensor(&part(0, 256)?)?;
+                let down: qw::RingOne = tensor(&part(256, 128)?)?;
+                let gu_scales: qw::RingOne = tensor(&part(384, 128)?)?;
+                let down_scales: qw::RingOne = tensor(&part(512, 128)?)?;
+                let src: qw::BatchSrc = tensor(&al(src_b, per * 4)?)?;
+                let weights: qw::BatchW = tensor(&al(ws_b, per * 32)?)?;
+                let mut out: qw::BatchTerms = tensor(&al(terms_b, per * ROW)?)?;
+                let at = (&gu, &down, &gu_scales, &down_scales);
                 work.push(super::qwen4_arena::pending(
                     launch(
-                        qo::experts_one,
-                        (&mut *device, parts.bank, tables, &experts, &records_one, &src, &weights, &mut out),
+                        qw::experts_rings,
+                        (&mut *device, parts.bank, tables, at, &records, &src, &weights, &mut out),
                     )
                     .submit(),
                 ));
