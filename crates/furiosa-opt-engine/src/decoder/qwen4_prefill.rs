@@ -482,6 +482,52 @@ fn project_pair<I: AxisName, A: AxisName, B: AxisName, H: AxisName>(
     output
 }
 
+/// The router's joint outputs: the experts' logits, then the shared gate's.
+type Routes = FrontPair<Experts, G16>;
+
+/// A chunk's rows landed for the router's joint projection: the DMA writes each value once, two rows'
+/// 256 inputs a slice, and the switch copies them to the 32 slices that share the inputs.
+fn land_routes(device: &mut Device, rows: &Rows<Hidden>) -> FInRows<Hidden, Routes> {
+    let once: DmTensor<bf16, Chip, FCl, m![Chunk % 64 / 2, Hidden / 256], m![Chunk % 2, Hidden % 256]> =
+        rows.to_dm(&mut device.tdma);
+    device
+        .main
+        .begin(once.view())
+        .fetch::<m![Chunk % 2, Hidden % 256 / 16], m![Hidden % 16]>()
+        .switch::<FS<Hidden, Routes>, m![Chunk % 2, Hidden % 256 / 16, Chunk % 64 / 2]>(
+            SwitchConfig::Broadcast1 { slice1: 32, slice0: 8 },
+        )
+        .collect::<m![Chunk % 2, Hidden % 256 / 16, Chunk % 64 / 2], m![Hidden % 16]>()
+        .commit_trim::<m![Hidden % 16]>()
+        .commit()
+}
+
+/// [`project_pair`] of the router's two weights over [`land_routes`], each weight loaded straight
+/// into its half of the slab.
+fn project_routes(
+    device: &mut Device,
+    weights: (&Dense<Hidden, Experts>, &Dense<Hidden, G16>),
+    input: &Rows<Hidden>,
+) -> Panel<Routes, FrontKeptOutputs<Hidden, Routes>> {
+    let landed = land_routes(device, input);
+    let mut slab: FWeight<Hidden, Routes> = DmTensor::new();
+    {
+        // SAFETY: a weight's 256 outputs are one half of the joint outputs, in order.
+        let half: HbmTensorView<'_, bf16, Chip, m![Routes % 256, Hidden]> =
+            unsafe { weights.0.view().reshape() };
+        half.to_dm_view(&mut device.tdma, slab.view_mut().slice_tile::<m![Routes / 256], 1, m![Routes / 256 = 1 #{!} 2, Routes % 256 / 16, Hidden / 256]>(0));
+    }
+    {
+        // SAFETY: as above.
+        let half: HbmTensorView<'_, bf16, Chip, m![Routes % 256, Hidden]> =
+            unsafe { weights.1.view().reshape() };
+        half.to_dm_view(&mut device.tdma, slab.view_mut().slice_tile::<m![Routes / 256], 1, m![Routes / 256 = 1 #{!} 2, Routes % 256 / 16, Hidden / 256]>(1));
+    }
+    let mut output = HbmTensor::new();
+    contract_landed_into(device, &slab, &landed, &mut output);
+    output
+}
+
 fn project_two_rows<I: AxisName, A: AxisName, B: AxisName>(
     device: &mut Device,
     weights: (&Dense<I, A>, &Dense<I, B>),
@@ -5129,6 +5175,142 @@ pub fn moe_router_rows(
         unsafe { sgl.view_mut().reshape() };
     store_panel_rows(device, &l, sgl_experts);
     mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
+}
+
+/// [`moe_router_rows`] with the router projection's rows written once and copied by the switch
+/// instead of the DMA, and its weights loaded without a joint copy in HBM. The arithmetic is unchanged. (innergate 2026-12-24)
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_router_rows_sw(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    router: &Dense<Hidden, Experts>,
+    gate16: &GateRows16,
+    input: &StreamRows,
+    (x, gates, logits, sgl): (
+        &mut Rows<Hidden>,
+        &mut Rows<Gates>,
+        &mut Rows<Experts>,
+        &mut Rows<G16>,
+    ),
+) {
+    let (down, up, inject) = mixer;
+    let normed = hc_norm_rows(device, offsets, input);
+    let (low, injected) = project_two_rows(device, (down, inject), &normed);
+    let low = Silu.forward(device, &low);
+    let weights = project_panel_rows(device, up, &low);
+    let mixed = mix_tail_rows(device, &weights, &normed);
+    let g = Sigmoid.forward(device, &injected);
+    store_panel_rows(device, &g, gates.view_mut());
+    let routes = project_routes(device, (router, gate16), &mixed);
+    let l = panel_first(&routes);
+    store_panel_rows(device, &l, logits.view_mut());
+    let l = panel_second(&routes);
+    let sgl_experts: HbmTensorViewMut<'_, bf16, Chip, m![Chunk, Experts]> =
+        unsafe { sgl.view_mut().reshape() };
+    store_panel_rows(device, &l, sgl_experts);
+    mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
+}
+
+/// [`moe_router_rows_sw`] against [`moe_router_rows`] on random rows and weights: values that differ in each output
+/// (twice: a launch that differs from its repeat is a race), and microseconds a launch over `n` submitted together.
+pub async fn router_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
+    use std::time::Instant;
+    let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut random = |count: usize, scale: f32| -> Vec<bf16> {
+        (0..count)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let v = 2.0 * ((seed >> 40) as f32 / (1u64 << 24) as f32) - 1.0;
+                bf16::from_f32(scale * v)
+            })
+            .collect()
+    };
+    macro_rules! up {
+        ($t:ty, $e:ty, $count:expr, $scale:expr) => {{
+            let t: $t = HostTensor::<bf16, $e>::from_vec(random($count, $scale))
+                .to_hbm(&mut device.pdma)
+                .await
+                .map_err(other)?;
+            t
+        }};
+    }
+    let (rows, h, w, r) = (Chunk::SIZE, Hidden::SIZE, Wide::SIZE, Rank::SIZE);
+    let input = up!(StreamRows, m![Lines, Hidden], rows * w, 1.0);
+    let offsets = up!(Rows<Wide>, m![Chunk, Wide], rows * w, 0.1);
+    let down = up!(Dense<Wide, Rank>, m![Rank, Wide], r * w, 0.03);
+    let up_w = up!(Dense<Rank, Wide>, m![Wide, Rank], w * r, 0.1);
+    let inject = up!(Dense<Wide, Gates>, m![Gates, Wide], r * w, 0.03);
+    let router = up!(Dense<Hidden, Experts>, m![Experts, Hidden], r * h, 0.05);
+    let gate16 = up!(GateRows16, m![G16, Hidden], r * h, 0.05);
+    let mut report = Vec::new();
+    macro_rules! outputs {
+        () => {{
+            let x: Rows<Hidden> = HbmTensor::alloc(device).map_err(other)?;
+            let gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
+            let logits: Rows<Experts> = HbmTensor::alloc(device).map_err(other)?;
+            let sgl: Rows<G16> = HbmTensor::alloc(device).map_err(other)?;
+            (x, gates, logits, sgl)
+        }};
+    }
+    let mut old = outputs!();
+    let mut new = outputs!();
+    macro_rules! run {
+        ($kernel:expr, $o:expr) => {
+            launch(
+                $kernel,
+                (
+                    &mut *device,
+                    &offsets,
+                    (&down, &up_w, &inject),
+                    &router,
+                    &gate16,
+                    &input,
+                    (&mut $o.0, &mut $o.1, &mut $o.2, &mut $o.3),
+                ),
+            )
+        };
+    }
+    macro_rules! differ {
+        ($name:literal, $field:tt, $e:ty) => {{
+            let a = old.$field.to_host::<$e>(&mut device.pdma).await.map_err(other)?.into_vec();
+            let b = new.$field.to_host::<$e>(&mut device.pdma).await.map_err(other)?.into_vec();
+            let count = a.iter().zip(&b).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            let bad = a.iter().chain(&b).filter(|v| !v.to_f32().is_finite()).count();
+            let largest = a.iter().fold(0f32, |m, v| m.max(v.to_f32().abs()));
+            report.push((format!("{} differ of {}", $name, a.len()), count as f64));
+            report.push((format!("{} non-finite", $name), bad as f64));
+            report.push((format!("{} largest", $name), f64::from(largest)));
+        }};
+    }
+    for _ in 0..2 {
+        run!(moe_router_rows, old).await.map_err(other)?;
+        run!(moe_router_rows_sw, new).await.map_err(other)?;
+        differ!("x", 0, m![Chunk, Hidden]);
+        differ!("gates", 1, m![Chunk, Gates]);
+        differ!("logits", 2, m![Chunk, Experts]);
+        differ!("sgl", 3, m![Chunk, G16]);
+    }
+    macro_rules! time {
+        ($name:literal, $kernel:expr, $o:expr) => {{
+            let t = Instant::now();
+            let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
+            for _ in 0..n {
+                work.push(super::qwen4_arena::pending(run!($kernel, $o).submit()));
+            }
+            for w in work {
+                w.await?;
+            }
+            report.push(($name.into(), t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64));
+        }};
+    }
+    time!("router us", moe_router_rows, old);
+    time!("router_sw us", moe_router_rows_sw, new);
+    Ok(report)
 }
 
 /// The shared expert of [`moe_front_rows2`] from the rows `x` [`moe_router_rows`] stored.

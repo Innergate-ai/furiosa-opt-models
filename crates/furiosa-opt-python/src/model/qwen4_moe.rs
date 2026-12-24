@@ -33,6 +33,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(dense8_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(rows16_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(wide_loads_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(router_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(attend_g8_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(mix_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(route_check, module)?)?;
@@ -997,6 +998,17 @@ fn wide_loads_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(St
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_experts_wide::loads_check(device, n))
+    })?)
+}
+
+/// The router front with its rows written once against the old one (innergate).
+#[pyo3::pyfunction]
+fn router_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_prefill::router_check(device, n))
     })?)
 }
 
