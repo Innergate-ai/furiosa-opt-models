@@ -8485,6 +8485,8 @@ pub async fn moe_half_batch(
         _ => return Err(io::Error::other("no wide scale tables")),
     };
     let mut logits_host = None;
+    // The parts of `front` after the routers: the logits' transfer, and the submissions up to the routing.
+    let (mut t_read, mut t_queued) = (0.0, 0.0);
     if route_first {
         const SIZE: usize = Chunk::SIZE * Experts::SIZE * 2;
         for router in std::mem::take(&mut routers) {
@@ -8504,6 +8506,7 @@ pub async fn moe_half_batch(
                 .collect::<io::Result<Vec<_>>>()?;
             device.pdma.to_host(pairs).await.map_err(other)?;
         }
+        t_read = ms(t0) - t_wait;
         logits_host = Some(host);
         let fours = if rows_by_switch() && shared_x4() { chunks / 4 * 4 } else { 0 };
         for (x, front) in xs[..fours].chunks_exact(4).zip(fronts[..fours].chunks_exact_mut(4)) {
@@ -8535,6 +8538,9 @@ pub async fn moe_half_batch(
         }
     }
     let mut streamed: Vec<([usize; 8], [f32; 8])> = Vec::new();
+    if route_first {
+        t_queued = ms(t0) - t_wait - t_read;
+    }
     if stream {
         const SIZE: usize = Chunk::SIZE * Experts::SIZE * 2;
         let (send, receive) = std::sync::mpsc::channel();
@@ -8950,7 +8956,7 @@ pub async fn moe_half_batch(
     super::qwen4_profile::note(
         "prefill.moe",
         format!(
-            "batch {chunks} front {front:.1} (wait {t_wait:.2} read {:.2}) route {route:.1} (top-k {t_topk:.2} tables {:.2} upload {:.2}) items {} \
+            "batch {chunks} front {front:.1} (wait {t_wait:.2} read {:.2}: transfer {t_read:.2} queue {t_queued:.2}) route {route:.1} (top-k {t_topk:.2} tables {:.2} upload {:.2}) items {} \
              launches {launches} experts {experts:.1} combine {:.1} ms",
             front - t_wait,
             t_tables - t_topk,
