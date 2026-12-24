@@ -1452,6 +1452,33 @@ pub const QKV_ROW: usize = 16384;
 pub type GateRows = HbmTensor<bf16, Chip, m![GRows, Kh, Vg, Gab]>;
 /// A launch's outputs.
 pub type OutputRows = HbmTensor<bf16, Chip, m![GRows, Kh, Vg, Vc, Vr]>;
+/// The rows between a chunk's preparation and its recurrence. One set serves every chunk and layer: the chip runs
+/// the launches in order, and a chunk's recurrence has read its set before the next preparation writes it.
+pub struct PrepScratch {
+    q: furiosa_opt_std::runtime::HbmBuffer,
+    k: furiosa_opt_std::runtime::HbmBuffer,
+    v: furiosa_opt_std::runtime::HbmBuffer,
+    kq: furiosa_opt_std::runtime::HbmBuffer,
+    gates: furiosa_opt_std::runtime::HbmBuffer,
+    coefs: furiosa_opt_std::runtime::HbmBuffer,
+}
+
+impl PrepScratch {
+    pub fn new(device: &mut Device) -> io::Result<Self> {
+        let mut buffer = |bytes: usize| {
+            furiosa_opt_std::runtime::HbmBuffer::alloc(device, bytes).map_err(|e| io::Error::other(e.to_string()))
+        };
+        Ok(Self {
+            q: buffer(PreparedKeyChunk::size())?,
+            k: buffer(PreparedKeyChunk::size())?,
+            v: buffer(PreparedValueChunk::size())?,
+            kq: buffer(PreparedDotChunk::size())?,
+            gates: buffer(PreparedGateChunk::size())?,
+            coefs: buffer(super::qwen4_gdn_block::BlockCoefs::size())?,
+        })
+    }
+}
+
 /// A chunk's outputs, with each slice's rows contiguous.
 pub type OutputChunkT = HbmTensor<bf16, Chip, m![Kh, Vg, Vc, Chunk, Vr]>;
 
@@ -3500,7 +3527,7 @@ impl GdnSequence {
         out: &furiosa_opt_std::runtime::HbmBuffer,
         work: &mut Vec<super::qwen4_arena::Pending>,
     ) -> io::Result<()> {
-        self.submit_rows_split_impl(device, weights, ext, ab, out, work, false, None)
+        self.submit_rows_split_impl(device, weights, ext, ab, out, work, false, None, None)
     }
 
     /// [`Self::submit_rows_split`] with the chunk's output in slice-major order.
@@ -3513,7 +3540,7 @@ impl GdnSequence {
         out: &furiosa_opt_std::runtime::HbmBuffer,
         work: &mut Vec<super::qwen4_arena::Pending>,
     ) -> io::Result<()> {
-        self.submit_rows_split_impl(device, weights, ext, ab, out, work, true, None)
+        self.submit_rows_split_impl(device, weights, ext, ab, out, work, true, None, None)
     }
 
     /// [`Self::submit_rows_split_t`] over a padded chunk: the first `valid` rows are real, the rest
@@ -3528,8 +3555,9 @@ impl GdnSequence {
         out: &furiosa_opt_std::runtime::HbmBuffer,
         work: &mut Vec<super::qwen4_arena::Pending>,
         tail: Option<(usize, &furiosa_opt_std::runtime::HbmBuffer)>,
+        prep: Option<&PrepScratch>,
     ) -> io::Result<()> {
-        self.submit_rows_split_impl(device, weights, ext, ab, out, work, true, tail)
+        self.submit_rows_split_impl(device, weights, ext, ab, out, work, true, tail, prep)
     }
 
     fn submit_rows_split_impl(
@@ -3542,6 +3570,7 @@ impl GdnSequence {
         work: &mut Vec<super::qwen4_arena::Pending>,
         transposed: bool,
         tail: Option<(usize, &furiosa_opt_std::runtime::HbmBuffer)>,
+        prep: Option<&PrepScratch>,
     ) -> io::Result<()> {
         use super::qwen4_arena::{pending, tensor};
         use furiosa_opt_std::runtime::HbmBuffer;
@@ -3615,11 +3644,18 @@ impl GdnSequence {
             ));
         }
 
-        let q_b = HbmBuffer::alloc(device, PreparedKeyChunk::size()).map_err(other)?;
-        let k_b = HbmBuffer::alloc(device, PreparedKeyChunk::size()).map_err(other)?;
-        let v_b = HbmBuffer::alloc(device, PreparedValueChunk::size()).map_err(other)?;
-        let kq_b = HbmBuffer::alloc(device, PreparedDotChunk::size()).map_err(other)?;
-        let gates_b = HbmBuffer::alloc(device, PreparedGateChunk::size()).map_err(other)?;
+        // Allocating here held the queue ~90 us a chunk while the chip waited: the prefill passes buffers of its own.
+        let own;
+        let prep = match prep {
+            Some(prep) => prep,
+            None => {
+                own = PrepScratch::new(device)?;
+                &own
+            }
+        };
+        let whole = |b: &HbmBuffer| b.alias(..).map_err(other);
+        let (q_b, k_b, v_b) = (whole(&prep.q)?, whole(&prep.k)?, whole(&prep.v)?);
+        let (kq_b, gates_b) = (whole(&prep.kq)?, whole(&prep.gates)?);
         let mut ab_rows: GateInputChunk = tensor(ab)?;
         if let Some((_, caps)) = tail {
             // Cap the padding rows' gate inputs before the prep reads them; the real rows' cap
@@ -3669,7 +3705,7 @@ impl GdnSequence {
             let k: PreparedKeyChunk = tensor(&k_b)?;
             let v: PreparedValueChunk = tensor(&v_b)?;
             let gates: PreparedGateChunk = tensor(&gates_b)?;
-            let coefs_b = HbmBuffer::alloc(device, BlockCoefs::size()).map_err(other)?;
+            let coefs_b = whole(&prep.coefs)?;
             let mut coefs: BlockCoefs = tensor(&coefs_b)?;
             let mut o: OutputChunkT = tensor(out)?;
             work.push(pending(

@@ -2326,6 +2326,7 @@ pub struct GdnScratch {
     gates: HbmBuffer,
     /// The mixed rows, between `gdn_front_rows_x` and `wide16`.
     x: HbmBuffer,
+    prep: super::qwen4_gdn::PrepScratch,
 }
 
 impl GdnScratch {
@@ -2338,6 +2339,7 @@ impl GdnScratch {
             abt: buffer(device, 128 * 256 * 2)?,
             gates: buffer(device, 128 * Gates::SIZE * 2)?,
             x: buffer(device, 128 * 2048 * 2)?,
+            prep: super::qwen4_gdn::PrepScratch::new(device)?,
         })
     }
 }
@@ -2573,6 +2575,12 @@ pub fn gdn_fronts4(
         )
         .submit() },
     ))
+}
+
+/// `QWEN4_GDN_PREP_ALLOC=1`: every chunk allocates its prepared rows, as before.
+fn prep_shared() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("QWEN4_GDN_PREP_ALLOC").is_none())
 }
 
 /// Whether the backs of four chunks whose fronts ran together run together too (`QWEN4_GDN_BACK4=0` = off).
@@ -2869,7 +2877,7 @@ pub async fn gdn_half(
         );
     } else if split {
         if transposed {
-            seq.submit_rows_split_tail_t(device, parts.conv, &ext, &abt_b, &o_b, &mut work, tail)?;
+            seq.submit_rows_split_tail_t(device, parts.conv, &ext, &abt_b, &o_b, &mut work, tail, prep_shared().then_some(&scratch.prep))?;
         } else {
             seq.submit_rows_split(device, parts.conv, &ext, &abt_b, &o_b, &mut work)?;
         }
