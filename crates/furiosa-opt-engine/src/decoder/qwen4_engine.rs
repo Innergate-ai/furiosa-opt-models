@@ -3205,6 +3205,7 @@ impl Qwen4 {
                     Some(&workspace.attn),
                     None,
                     None,
+                    None,
                 )
                 .await?;
                 profile::record("prefill.attn", t);
@@ -3936,9 +3937,6 @@ impl Qwen4 {
                     .then(Vec::new);
             for c in 0..chunks {
                 let chunk = batch_chunks[c];
-                let (current, later) = all_rows.split_at_mut(c + 1);
-                let rows = &mut current[c];
-                let next_rows = later.first_mut();
                 // One control buffer per chunk of a multi-run batch: the page offsets in it are one
                 // slot's, and two runs at the same start must not overwrite each other's.
                 let place = if multi { c } else { (chunk.start / 128) % pf::BATCH_CHUNKS };
@@ -3970,6 +3968,18 @@ impl Qwen4 {
                     } else {
                         (&self.scratch.qsa, &self.scratch.qsa)
                     };
+                    // Whole groups of four chunks take their stateless fronts in one launch, ahead of the
+                    // group's first.
+                    let in_four = c / 4 * 4 + 4 <= chunks
+                        && attn_defer.is_some()
+                        && pf::attn_fronts4_on(&parts);
+                    if let (true, 0, Some(queue)) = (in_four, c % 4, attn_defer.as_mut()) {
+                        let inputs = &all_rows[c..c + 4];
+                        queue.push(pf::attn_fronts4(device, &parts, &offsets, inputs, &workspace.attn)?);
+                    }
+                    let (current, later) = all_rows.split_at_mut(c + 1);
+                    let rows = &mut current[c];
+                    let next_rows = later.first_mut();
                     pf::attn_half(
                         device,
                         &parts,
@@ -3989,6 +3999,7 @@ impl Qwen4 {
                             qsa_next,
                             &mut qsa_pipeline_state,
                         )),
+                        in_four.then_some(c % 4),
                     )
                     .await?;
                     profile::record("prefill.attn", t);

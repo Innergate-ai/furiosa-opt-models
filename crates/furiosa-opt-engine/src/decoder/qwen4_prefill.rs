@@ -3579,6 +3579,82 @@ pub fn out_inject_rows(
     inject_rows(device, h, &rows, gates);
 }
 
+/// One chunk's outputs of [`attn_fronts4`].
+struct AttnFront {
+    q: HbmBuffer,
+    k: HbmBuffer,
+    v: HbmBuffer,
+    index: HbmBuffer,
+    gates: HbmBuffer,
+}
+
+impl AttnFront {
+    fn new(device: &mut Device) -> io::Result<Self> {
+        Ok(Self {
+            q: buffer(device, 128 * 8192 * 2)?,
+            k: buffer(device, 128 * 512 * 2)?,
+            v: buffer(device, 128 * 512 * 2)?,
+            index: buffer(device, 128 * IndexPadded::SIZE * 2)?,
+            gates: buffer(device, 128 * Gates::SIZE * 2)?,
+        })
+    }
+}
+
+/// Whether [`attn_fronts4`] can run a layer's fronts (`QWEN4_ATTN_FRONT4=0` = off).
+pub fn attn_fronts4_on(parts: &AttnParts<'_>) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        std::env::var("QWEN4_ATTN_FRONT4").map_or(true, |v| v != "0")
+            && ["QWEN4_INDEX_CHECK", "QWEN4_FRONTS_CHECK"]
+                .iter()
+                .all(|name| std::env::var_os(name).is_none())
+    });
+    on && rows_by_switch() && matches!(parts.inputs.0, WideWeight::Fp8(..))
+}
+
+/// Queues the fronts of four chunks in one launch; chunk `c` of them then runs [`attn_half`] with `front`
+/// `Some(c)`.
+pub fn attn_fronts4(
+    device: &mut Device,
+    parts: &AttnParts<'_>,
+    offsets: &Rows<Wide>,
+    inputs: &[StreamRows],
+    consts: &AttnConsts,
+) -> io::Result<super::qwen4_arena::Pending> {
+    let (WideWeight::Fp8(codes, scales), wk, wv) = parts.inputs else {
+        return Err(io::Error::other("four fronts take the FP8 q projection"));
+    };
+    let [s0, s1, s2, s3] = &consts.fronts4;
+    let mut g: [Rows<Gates>; 4] = [tensor(&s0.gates)?, tensor(&s1.gates)?, tensor(&s2.gates)?, tensor(&s3.gates)?];
+    let mut q: [Rows<Wide>; 4] = [tensor(&s0.q)?, tensor(&s1.q)?, tensor(&s2.q)?, tensor(&s3.q)?];
+    let mut k: [Rows<Narrow>; 4] = [tensor(&s0.k)?, tensor(&s1.k)?, tensor(&s2.k)?, tensor(&s3.k)?];
+    let mut v: [Rows<Narrow>; 4] = [tensor(&s0.v)?, tensor(&s1.v)?, tensor(&s2.v)?, tensor(&s3.v)?];
+    let mut x: [Rows<IndexPadded>; 4] =
+        [tensor(&s0.index)?, tensor(&s1.index)?, tensor(&s2.index)?, tensor(&s3.index)?];
+    let ([g0, g1, g2, g3], [q0, q1, q2, q3]) = (&mut g, &mut q);
+    let ([k0, k1, k2, k3], [v0, v1, v2, v3]) = (&mut k, &mut v);
+    let [x0, x1, x2, x3] = &mut x;
+    Ok(super::qwen4_arena::pending(
+        launch(
+            attn_front_rows8_sw_x4,
+            (
+                &mut *device,
+                offsets,
+                parts.mixer,
+                (codes, scales, wk, wv),
+                parts.index,
+                (&inputs[0], &inputs[1], &inputs[2], &inputs[3]),
+                (g0, g1, g2, g3),
+                (q0, q1, q2, q3),
+                (k0, k1, k2, k3),
+                (v0, v1, v2, v3),
+                (x0, x1, x2, x3),
+            ),
+        )
+        .submit(),
+    ))
+}
+
 /// Attention's row buffers, shared by every chunk and layer.
 pub struct AttnScratch {
     q: HbmBuffer,
@@ -3630,6 +3706,8 @@ impl AttnScratch {
 /// The chunk attention's constant operands, uploaded once and shared by every chunk and layer.
 pub struct AttnConsts {
     scratch: [AttnScratch; 2],
+    /// The front outputs of four chunks, for [`attn_fronts4`].
+    fronts4: [AttnFront; 4],
     starts: Vec<usize>,
     angles_valid: bool,
     identity: super::qwen4_chunk_attn::Identity,
@@ -3704,6 +3782,12 @@ impl AttnConsts {
         };
         let mut c = Self {
             scratch: [AttnScratch::new(device)?, AttnScratch::new(device)?],
+            fronts4: [
+                AttnFront::new(device)?,
+                AttnFront::new(device)?,
+                AttnFront::new(device)?,
+                AttnFront::new(device)?,
+            ],
             starts: Vec::new(),
             angles_valid: false,
             identity: upload(device, eye).await?,
@@ -4403,6 +4487,7 @@ pub async fn attn_half_rows(
         None,
         None,
         None,
+        None,
     )
     .await?;
     fetch(device, input).await
@@ -4429,6 +4514,7 @@ pub async fn attn_half(
         &super::qwen4_index_score::ScoreScratch,
         &mut AttnPipeline,
     )>,
+    front: Option<usize>,
 ) -> io::Result<()> {
     let (next_rows, next_qsa, mut pipeline) = match next {
         Some((rows, qsa, pipeline)) => (rows, Some(qsa), Some(pipeline)),
@@ -4483,16 +4569,18 @@ pub async fn attn_half(
     };
     let scratch = &consts.scratch[if pipelined { (start / 128) % 2 } else { 0 }];
     let whole = |buffer: &HbmBuffer| buffer.alias(..).map_err(other);
+    // This chunk's front outputs when `attn_fronts4` has queued them.
+    let four = front.map(|c| &consts.fronts4[c]);
     let (q_b, k_b, v_b, keys_b, values_b, att_b, core_b) = (
-        whole(&scratch.q)?,
-        whole(&scratch.k)?,
-        whole(&scratch.v)?,
+        whole(four.map_or(&scratch.q, |f| &f.q))?,
+        whole(four.map_or(&scratch.k, |f| &f.k))?,
+        whole(four.map_or(&scratch.v, |f| &f.v))?,
         whole(&scratch.keys)?,
         whole(&scratch.values)?,
         whole(&scratch.attended)?,
         whole(&scratch.core)?,
     );
-    let index_b = whole(&scratch.index)?;
+    let index_b = whole(four.map_or(&scratch.index, |f| &f.index))?;
     let mut index_projected: Rows<IndexPadded> = tensor(&index_b)?;
     // Four contiguous rotary tables per row.
     const Q_ANGLES: usize = 16 * 32 * 4;
@@ -4563,12 +4651,12 @@ pub async fn attn_half(
         ];
         device.pdma.to_hbm(pairs).await.map_err(other)?;
     }
-    let mut gates: Rows<Gates> = tensor(&scratch.gates)?;
+    let mut gates: Rows<Gates> = tensor(four.map_or(&scratch.gates, |f| &f.gates))?;
     let (mut q, mut k, mut v): (Rows<Wide>, Rows<Narrow>, Rows<Narrow>) =
         (tensor(&q_b)?, tensor(&k_b)?, tensor(&v_b)?);
     let (wq, wk, wv) = parts.inputs;
     let t = std::time::Instant::now();
-    if prepared.is_none() {
+    if prepared.is_none() && front.is_none() {
     let front_launch = match wq {
         WideWeight::Bf16(wq) => {
             if let Some(index_input) = index_input.as_mut() {
@@ -5867,6 +5955,150 @@ pub async fn router_check(device: &mut Device, n: usize) -> io::Result<Vec<(Stri
         differ!("x4 gates", 1, m![Chunk, Gates]);
         differ!("x4 logits", 2, m![Chunk, Experts]);
         differ!("x4 sgl", 3, m![Chunk, G16]);
+    }
+    Ok(report)
+}
+
+/// [`attn_front_rows8_sw_x4`] on four chunks of random rows against a launch of [`attn_front_rows8_sw`] for each:
+/// values that differ in each output, and microseconds a launch over `n` submitted together.
+pub async fn attn_fronts_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
+    use std::time::Instant;
+    let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut random = |count: usize, scale: f32| -> Vec<bf16> {
+        (0..count)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let v = 2.0 * ((seed >> 40) as f32 / (1u64 << 24) as f32) - 1.0;
+                bf16::from_f32(scale * v)
+            })
+            .collect()
+    };
+    macro_rules! up {
+        ($t:ty, $e:ty, $count:expr, $scale:expr) => {{
+            let t: $t = HostTensor::<bf16, $e>::from_vec(random($count, $scale))
+                .to_hbm(&mut device.pdma)
+                .await
+                .map_err(other)?;
+            t
+        }};
+    }
+    let (rows, h, w, r) = (Chunk::SIZE, Hidden::SIZE, Wide::SIZE, Rank::SIZE);
+    let inputs = [
+        up!(StreamRows, m![Lines, Hidden], rows * w, 1.0),
+        up!(StreamRows, m![Lines, Hidden], rows * w, 1.0),
+        up!(StreamRows, m![Lines, Hidden], rows * w, 1.0),
+        up!(StreamRows, m![Lines, Hidden], rows * w, 1.0),
+    ];
+    let offsets = up!(Rows<Wide>, m![Chunk, Wide], rows * w, 0.1);
+    let down = up!(Dense<Wide, Rank>, m![Rank, Wide], r * w, 0.03);
+    let up_w = up!(Dense<Rank, Wide>, m![Wide, Rank], w * r, 0.1);
+    let inject = up!(Dense<Wide, Gates>, m![Gates, Wide], Gates::SIZE * w, 0.03);
+    let wk = up!(Dense<Hidden, Narrow>, m![Narrow, Hidden], Narrow::SIZE * h, 0.05);
+    let wv = up!(Dense<Hidden, Narrow>, m![Narrow, Hidden], Narrow::SIZE * h, 0.05);
+    let windex = up!(Dense<Hidden, IndexPadded>, m![IndexPadded, Hidden], IndexPadded::SIZE * h, 0.05);
+    let bytes: Vec<u8> = random(w * h, 0.05).iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
+    let (codes, scales) = super::qwen4_dense8::quantize_host(&bytes, w, h);
+    let codes: Dense8<Hidden, Wide> = HostTensor::<f8e4m3, m![Wide, Hidden]>::from_vec(codes)
+        .to_hbm(&mut device.pdma)
+        .await
+        .map_err(other)?;
+    let scales: Dense8Scales<Hidden, Wide> = HostTensor::<f32, ScalesLayout<Hidden, Wide>>::from_vec(
+        super::qwen4_dense8::front_tile_scales(&scales, w, h),
+    )
+    .to_hbm(&mut device.pdma)
+    .await
+    .map_err(other)?;
+    macro_rules! outputs {
+        () => {{
+            let gates: Rows<Gates> = HbmTensor::alloc(device).map_err(other)?;
+            let q: Rows<Wide> = HbmTensor::alloc(device).map_err(other)?;
+            let k: Rows<Narrow> = HbmTensor::alloc(device).map_err(other)?;
+            let v: Rows<Narrow> = HbmTensor::alloc(device).map_err(other)?;
+            let index: Rows<IndexPadded> = HbmTensor::alloc(device).map_err(other)?;
+            (gates, q, k, v, index)
+        }};
+    }
+    let mut old = outputs!();
+    let (mut a, mut b, mut c, mut d) = (outputs!(), outputs!(), outputs!(), outputs!());
+    macro_rules! one {
+        ($input:expr) => {
+            launch(
+                attn_front_rows8_sw,
+                (
+                    &mut *device,
+                    &offsets,
+                    (&down, &up_w, &inject),
+                    (&codes, &scales, &wk, &wv),
+                    &windex,
+                    $input,
+                    &mut old.0,
+                    (&mut old.1, &mut old.2, &mut old.3),
+                    &mut old.4,
+                ),
+            )
+        };
+    }
+    macro_rules! four {
+        () => {
+            launch(
+                attn_front_rows8_sw_x4,
+                (
+                    &mut *device,
+                    &offsets,
+                    (&down, &up_w, &inject),
+                    (&codes, &scales, &wk, &wv),
+                    &windex,
+                    (&inputs[0], &inputs[1], &inputs[2], &inputs[3]),
+                    (&mut a.0, &mut b.0, &mut c.0, &mut d.0),
+                    (&mut a.1, &mut b.1, &mut c.1, &mut d.1),
+                    (&mut a.2, &mut b.2, &mut c.2, &mut d.2),
+                    (&mut a.3, &mut b.3, &mut c.3, &mut d.3),
+                    (&mut a.4, &mut b.4, &mut c.4, &mut d.4),
+                ),
+            )
+        };
+    }
+    let mut report = Vec::new();
+    // The first launch of an image in a process may differ: warm both.
+    one!(&inputs[0]).await.map_err(other)?;
+    four!().await.map_err(other)?;
+    macro_rules! time {
+        ($name:literal, $run:expr) => {{
+            let t = Instant::now();
+            let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
+            for _ in 0..n {
+                work.push(super::qwen4_arena::pending($run.submit()));
+            }
+            for w in work {
+                w.await?;
+            }
+            report.push(($name.into(), t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64));
+        }};
+    }
+    time!("attn_front us", one!(&inputs[0]));
+    time!("attn_front_x4 us", four!());
+    for (k, new) in [a, b, c, d].into_iter().enumerate() {
+        one!(&inputs[k]).await.map_err(other)?;
+        macro_rules! differ {
+            ($name:literal, $field:tt, $e:ty) => {{
+                let x = old.$field.to_host::<$e>(&mut device.pdma).await.map_err(other)?.into_vec();
+                let y = new.$field.to_host::<$e>(&mut device.pdma).await.map_err(other)?.into_vec();
+                let count = x.iter().zip(&y).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                let bad = x.iter().chain(&y).filter(|v| !v.to_f32().is_finite()).count();
+                let zero = x.iter().filter(|v| v.to_f32() == 0.0).count();
+                report.push((format!("chunk {k} {} differ of {}", $name, x.len()), count as f64));
+                report.push((format!("chunk {k} {} non-finite", $name), bad as f64));
+                report.push((format!("chunk {k} {} zero", $name), zero as f64));
+            }};
+        }
+        differ!("gates", 0, m![Chunk, Gates]);
+        differ!("q", 1, m![Chunk, Wide]);
+        differ!("k", 2, m![Chunk, Narrow]);
+        differ!("v", 3, m![Chunk, Narrow]);
+        differ!("index", 4, m![Chunk, IndexPadded]);
     }
     Ok(report)
 }

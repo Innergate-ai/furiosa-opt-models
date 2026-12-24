@@ -34,6 +34,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(rows16_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(wide_loads_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(router_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(attn_fronts_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(one_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(rings_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(attend_g8_check, module)?)?;
@@ -1011,6 +1012,17 @@ fn router_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_prefill::router_check(device, n))
+    })?)
+}
+
+/// The attention front of four chunks a launch against four of one (innergate).
+#[pyo3::pyfunction]
+fn attn_fronts_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_prefill::attn_fronts_check(device, n))
     })?)
 }
 
