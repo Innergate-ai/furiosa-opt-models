@@ -487,6 +487,11 @@ struct Run<'a> {
     slot: &'a mut Slot,
     tokens: Vec<i64>,
     valid: usize,
+    /// The state after the run's first `.0` tokens of this batch goes into `.1`; the count is a
+    /// multiple of 128, above 0 and at most `valid`.
+    /// Launches run on the device in submission order, so a copy submitted after one chunk's
+    /// launches and before the next chunk's sees exactly the state between them.
+    save: Option<(usize, super::qwen4_kvcommit::SavedState)>,
 }
 
 /// A prefill batch's chunk: its run's index, its start, and its count of real rows when it is the
@@ -3245,6 +3250,42 @@ impl Qwen4 {
                 "a layer range is non-empty and within the model's layers",
             ));
         }
+        // A save's count is the run's first tokens' count: a multiple of 128, above 0 and at most
+        // its valid rows. The host tail and the checks hold no copies: a save runs the device tail.
+        for run in runs.iter() {
+            if let Some((count, _)) = &run.save {
+                if *count == 0 || *count % 128 != 0 || *count > run.valid {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "a save's count is a multiple of 128, above 0 and at most the run's valid rows",
+                    ));
+                }
+            }
+        }
+        if runs.iter().any(|r| r.save.is_some())
+            && [
+                "QWEN4_PLE_HOST",
+                "QWEN4_PLE_PER_CHUNK",
+                "QWEN4_PLE_DEVICE_CHECK",
+                "QWEN4_PLE_BATCH_CHECK",
+            ]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a save runs the PLE device tail only",
+            ));
+        }
+        // A save is allocated whole at load: the pool holds the rest of the HBM while serving.
+        if runs.iter().any(|r| {
+            (r.save.as_ref()).is_some_and(|(_, saved)| saved.deltas.len() != r.slot.deltas.len())
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a save holds one state per delta-net layer",
+            ));
+        }
         let entered = Instant::now();
         for run in runs.iter() {
             pool.reserve(run.at, run.slot.position + run.tokens.len())?;
@@ -3265,6 +3306,15 @@ impl Qwen4 {
                         0
                     },
                 })
+            })
+            .collect();
+        // Each run's first chunk's index in `batch_chunks`, for a chunk's index within its run.
+        let run_first: Vec<usize> = runs
+            .iter()
+            .scan(0, |at, r| {
+                let first = *at;
+                *at += r.tokens.len() / 128;
+                Some(first)
             })
             .collect();
         // The n-gram rows depend only on the tokens: built on the host while layer 0 runs
@@ -3409,18 +3459,29 @@ impl Qwen4 {
                         let run = &mut runs[ri];
                         let n = run.tokens.len() / 128;
                         let run_rows = &mut all_rows[rows_at..rows_at + n];
-                        run.slot.conv = pf::ple_device(
+                        // A save's conv ends at its count's last token: the nine rows before it.
+                        let mid = run.save.as_ref().map(|(count, _)| *count);
+                        let (conv, mid_conv) = pf::ple_device(
                             device,
                             &self.ple.device,
                             key_w,
                             value_w,
                             embeddings,
                             run.valid,
+                            mid,
                             run_rows,
                             &run.slot.conv,
                             &workspace.ple,
                         )
                         .await?;
+                        run.slot.conv = conv;
+                        if let Some((count, saved)) = run.save.as_mut() {
+                            let count = *count;
+                            saved.context = [run.tokens[count - 2], run.tokens[count - 1]];
+                            if let Some(conv) = mid_conv {
+                                saved.conv = conv;
+                            }
+                        }
                         rows_at += n;
                     }
                     profile::note(
@@ -3499,13 +3560,14 @@ impl Qwen4 {
                     }
                     if device_check {
                         let mut device_rows = device_rows.take().expect("device rows");
-                        let device_conv = pf::ple_device(
+                        let (device_conv, _) = pf::ple_device(
                             device,
                             &self.ple.device,
                             p.wide(&format!("{at}.key_proj"))?,
                             p.square(&format!("{at}.value_proj"))?,
                             embeddings,
                             valid,
+                            None,
                             &mut device_rows,
                             &conv_before,
                             &workspace.ple,
@@ -3894,6 +3956,26 @@ impl Qwen4 {
                         )
                         .await?;
                     }
+                    // The save's copy of this layer's state, after the chunk ending at its count:
+                    // the chunk's launches ran in submission order, so this copy sees exactly the
+                    // state between this chunk and the next. `gdn_half` and `gdn_half_tail`
+                    // advanced `seq.seen` by now, which `submit_copy_from` copies over.
+                    let save_count = run.save.as_ref().map(|(count, _)| *count);
+                    if save_count.is_some_and(|count| c - run_first[chunk.run] + 1 == count / 128) {
+                        let target = &mut run
+                            .save
+                            .as_mut()
+                            .expect("the save checked above")
+                            .1
+                            .deltas[layer - layer / 4];
+                        match defer.as_mut() {
+                            Some(queue) => queue.push(target.submit_copy_from(device, seq)?),
+                            None => {
+                                let pending = target.submit_copy_from(device, seq)?;
+                                qwen4_arena::finish(device, vec![pending], &[]).await?;
+                            }
+                        }
+                    }
                     profile::record("prefill.gdn", t);
                 }
             }
@@ -4019,6 +4101,7 @@ impl Qwen4 {
                     slot: &mut *slot,
                     tokens: tokens.to_vec(),
                     valid,
+                    save: None,
                 };
                 self.prefill_layers(device, pool, &mut [run], None, 0..second.split)
                     .await?
@@ -4052,6 +4135,7 @@ impl Qwen4 {
                         slot: &mut *slot,
                         tokens: tokens.to_vec(),
                         valid,
+                        save: None,
                     };
                     self.prefill_layers(device, pool, &mut [run], None, 0..at)
                         .await?
@@ -4064,6 +4148,7 @@ impl Qwen4 {
                     slot: &mut *slot,
                     tokens: tokens.to_vec(),
                     valid,
+                    save: None,
                 };
                 self.prefill_layers(device, pool, &mut [run], Some(host), at..LAYERS)
                     .await?
@@ -4074,6 +4159,7 @@ impl Qwen4 {
                     slot: &mut *slot,
                     tokens: tokens.to_vec(),
                     valid,
+                    save: None,
                 };
                 self.prefill_layers(device, pool, &mut [run], None, 0..LAYERS)
                     .await?
@@ -5504,6 +5590,7 @@ largest difference {largest:e}, relative rms {rms:e}"
                         slot: &mut *slot,
                         tokens,
                         valid: len,
+                        save: None,
                     };
                     self.prefill_layers(device, pool, &mut [run], Some(streams), split..LAYERS)
                         .await?
@@ -6585,6 +6672,7 @@ impl Decoder for Qwen4 {
                                 slot,
                                 tokens: std::mem::take(&mut run_tokens[i]),
                                 valid: picks[i].2,
+                                save: None,
                             });
                         }
                     }
