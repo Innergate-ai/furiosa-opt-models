@@ -5564,7 +5564,9 @@ pub async fn attn_half(
             work.push(super::qwen4_arena::pending(
                 if std::env::var_os("QWEN4_ATTN_REF").is_some() {
                     launch(ca::attn_chunk_ref, args).submit()
-                } else if std::env::var_os("QWEN4_ATTN_CHUNK_V2").is_some() {
+                } else if std::env::var("QWEN4_ATTN_CHUNK_V2").map_or(true, |v| v != "0") {
+                    // The default since 2026-12-24 (=0: attn_chunk): 111 against 847 us; 0.1% of the values round
+                    // the other way on real rows, no row off by over 0.3%, the score on 12,600 tokens unchanged.
                     launch(ca::attn_chunk_v2, args).submit()
                 } else {
                     launch(ca::attn_chunk, args).submit()

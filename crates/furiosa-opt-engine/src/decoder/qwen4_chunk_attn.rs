@@ -9,7 +9,7 @@
 //! the FP32 sum of both parts' products, rounded once. `V^T` comes from a product with the
 //! identity (exact).
 //!
-//! `attn_window_v2` and opt-in `attn_chunk_v2` instead keep both KV heads' scores, probabilities,
+//! `attn_window_v2` and `attn_chunk_v2` (the default) instead keep both KV heads' scores, probabilities,
 //! transposed values, and products on chip. Eight 128-row query groups fill the 256 slices, values
 //! transpose directly on the vector engine, and inter-slice reductions join each row's key slices.
 use super::qwen4_attn::{Cache, D, G, Kv, P8, Ps};
