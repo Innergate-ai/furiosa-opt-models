@@ -372,6 +372,48 @@ impl KvPool {
         self.spare = saves;
     }
 
+    /// Whether the prefix index holds saves: its limit is above 0.
+    pub fn has_saves(&self) -> bool {
+        self.prefixes.limit() > 0
+    }
+
+    /// Whether a stored entry starts with `tokens` (or is them).
+    pub fn covers(&self, tokens: &[i64]) -> bool {
+        self.prefixes.covers(tokens)
+    }
+
+    /// Whether a stored entry has exactly `tokens`.
+    pub fn holds(&self, tokens: &[i64]) -> bool {
+        self.prefixes.holds(tokens)
+    }
+
+    /// Restores the longest stored prefix of `tokens` into `slot`'s empty table: the entry's pages
+    /// become the table's first logical pages, every delta copies the entry's state in one finish,
+    /// and the token count, context and conv come back. `None` when no entry is a strict prefix of
+    /// `tokens`, which changes nothing.
+    pub async fn restore_prefix(
+        &mut self,
+        device: &mut Device,
+        slot: usize,
+        tokens: &[i64],
+        deltas: &mut [GdnSequence],
+    ) -> io::Result<Option<(usize, [i64; 2], Vec<Vec<f32>>)>> {
+        let Some((count, pages, state)) = self.prefixes.find(tokens) else {
+            return Ok(None);
+        };
+        let table = self
+            .tables
+            .get_mut(slot)
+            .ok_or_else(|| invalid("slot out of range"))?;
+        table.adopt(&mut self.pages, pages)?;
+        let mut work: Vec<super::qwen4_arena::Pending> = Vec::with_capacity(deltas.len());
+        for (target, source) in deltas.iter_mut().zip(&state.deltas) {
+            work.push(target.submit_copy_from(device, source)?);
+        }
+        super::qwen4_arena::finish(device, work, &[]).await?;
+        Ok(Some((count, state.context, state.conv.clone())))
+    }
+
     /// A state for a prefix to be saved into: a spare, else the least recently used entry's, else
     /// `None` when there is no prefix and no spare.
     pub fn take_save(&mut self) -> Option<SavedState> {

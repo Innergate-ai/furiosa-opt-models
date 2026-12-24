@@ -66,6 +66,11 @@ impl<S> PrefixIndex<S> {
         self.entries.len()
     }
 
+    /// The most prefixes the index holds.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
     /// Whether no entry is stored.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -190,13 +195,13 @@ impl<S> PrefixIndex<S> {
         Some(self.drop_entry(pool, at))
     }
 
-    /// Whether a stored entry is longer than `tokens` and starts with them, so the tokens alone
-    /// leave something to run. The tokens themselves are compared; empty `tokens`: some entry is
+    /// Whether a stored entry starts with `tokens` (or is them): a caller that knows more tokens
+    /// follow can wait for them and restore the entry then. The tokens themselves are compared; empty `tokens`: some entry is
     /// stored.
     pub fn covers(&self, tokens: &[i64]) -> bool {
         self.entries
             .iter()
-            .any(|entry| entry.tokens.len() > tokens.len() && entry.tokens.starts_with(tokens))
+            .any(|entry| entry.tokens.starts_with(tokens))
     }
 
     /// Whether a stored entry has exactly `tokens`.
@@ -399,9 +404,10 @@ mod tests {
         index.insert(&mut pool, &first, &a.pages()[..8], 1).unwrap();
         // The empty text: some entry is stored.
         assert!(index.covers(&[]));
-        // A shorter stored prefix is covered; the entry itself is not.
+        // The start of an entry and the entry itself are covered.
         assert!(index.covers(&first[..127]));
-        assert!(!index.covers(&first));
+        assert!(index.covers(&first));
+        assert!(!index.covers(&[first.clone(), vec![7]].concat()));
         assert!(!index.covers(&[7]));
         assert!(index.holds(&first));
         assert!(!index.holds(&first[..127]));
@@ -411,7 +417,7 @@ mod tests {
         let longer = [first.clone(), second.clone()].concat();
         index.insert(&mut pool, &longer, &a.pages()[..16], 3).unwrap();
         assert!(index.covers(&first));
-        assert!(!index.covers(&second), "a disjoint text is not covered");
+        assert!(!index.covers(&[9; 128]), "a text no entry starts with is not covered");
         assert!(index.holds(&longer));
     }
 
