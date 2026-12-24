@@ -135,6 +135,13 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// `values` as little-endian bytes into `bytes`, two a value.
+fn write_bf16(values: &[bf16], bytes: &mut [u8]) {
+    for (value, to) in values.iter().zip(bytes.chunks_exact_mut(2)) {
+        to.copy_from_slice(&value.to_bits().to_le_bytes());
+    }
+}
+
 fn to_bf16(values: &[f32]) -> Vec<bf16> {
     values.iter().map(|&v| bf16::from_f32(v)).collect()
 }
@@ -514,6 +521,9 @@ pub struct Qwen4 {
     scratch: Scratch,
     /// The residual streams of a batched decode step, made on first use (`step_batch`).
     batch_streams: tokio::sync::Mutex<Option<HbmBuffer>>,
+    /// Host staging of `batch_streams` in huge pages, taken for a step's transfers and put back. The
+    /// rows past [`SLOTS`] are always zero.
+    batch_staging: std::sync::Mutex<Option<super::qwen4_hugebuf::HugeBuf>>,
     /// The users' row buffers of a batched step's attention layers.
     batch_attn: tokio::sync::Mutex<Option<super::qwen4_prefill::UserRows>>,
     /// The batched step's per-user sparse score regions, made by the warm-up.
@@ -1289,6 +1299,7 @@ impl Qwen4 {
             }),
             scratch,
             batch_streams: tokio::sync::Mutex::new(None),
+            batch_staging: std::sync::Mutex::new(None),
             batch_attn: Default::default(),
             batch_scores: tokio::sync::Mutex::new(None),
             batch_gdn: Default::default(),
@@ -5468,7 +5479,28 @@ largest difference {largest:e}, relative rms {rms:e}"
         }
         let rows_b: &HbmBuffer = batch_streams.as_ref().unwrap();
         let mut rows: super::qwen4_prefill::StreamRows = qwen4_arena::tensor(rows_b)?;
+        // The streams go through one huge-page buffer, of which a step writes its users' rows only
+        // (QWEN4_STEP_STAGING=0: a new vector of every row a transfer).
+        let staged = layers.contains(&PLE_LAYER)
+            && std::env::var("QWEN4_STEP_STAGING").as_deref() != Ok("0");
+        let mut staging = staged.then(|| {
+            let kept = self.batch_staging.lock().unwrap().take();
+            kept.unwrap_or_else(|| super::qwen4_hugebuf::HugeBuf::new(PfLines::SIZE * HIDDEN * 2))
+        });
+        let staged_start = streams.is_none() && staging.is_some();
         let h: Vec<bf16> = match streams {
+            None if staged_start => {
+                let bytes = staging.as_mut().expect("the staging buffer");
+                bytes[..SLOTS * WIDE * 2].fill(0);
+                for (u, (_, _, token)) in users.iter().enumerate() {
+                    let embedding = to_bf16(&bf16_row(&self.embed, *token as usize, HIDDEN));
+                    let row = &mut bytes[u * WIDE * 2..(u + 1) * WIDE * 2];
+                    for stream in row.chunks_exact_mut(HIDDEN * 2) {
+                        write_bf16(&embedding, stream);
+                    }
+                }
+                Vec::new()
+            }
             Some(streams) => {
                 if streams.len() != PfLines::SIZE * HIDDEN {
                     return Err(io::Error::new(
@@ -5494,8 +5526,12 @@ largest difference {largest:e}, relative rms {rms:e}"
         // The streams and every user's position in one transfer: the device idles through each.
         profile::record("step.embed", t0);
         {
-            let bytes: Vec<u8> = h.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
-            let mut parts = vec![(bytes, rows_b.alias(..).map_err(other)?)];
+            let mut parts = Vec::new();
+            if !staged_start {
+                let bytes: Vec<u8> = h.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
+                parts.push((bytes, rows_b.alias(..).map_err(other)?));
+            }
+            let mut rows_place = rows_b.alias(..).map_err(other)?;
             for (u, (at, slot, _)) in users.iter().enumerate() {
                 parts.extend(self.position_parts(
                     pool,
@@ -5515,7 +5551,10 @@ largest difference {largest:e}, relative rms {rms:e}"
                 }
             }
             profile::record("step.parts", t0);
-            let mut pairs = Vec::with_capacity(parts.len());
+            let mut pairs = Vec::with_capacity(parts.len() + 1);
+            if let (true, Some(bytes)) = (staged_start, staging.as_ref()) {
+                pairs.push((&bytes[..], rows_place.slice_mut(0, ..).map_err(other)?));
+            }
             for (bytes, buffer) in parts.iter_mut() {
                 pairs.push((bytes.as_slice(), buffer.slice_mut(0, ..).map_err(other)?));
             }
@@ -5535,6 +5574,26 @@ largest difference {largest:e}, relative rms {rms:e}"
                 // The projections need the tokens only: the host looks the n-grams up while the
                 // device still runs the layers before.
                 let projected = self.ple_project_users(device, users).await?;
+                profile::record("ple.project", t);
+                if let Some(bytes) = staging.as_mut() {
+                    // The users' rows only: the others stay on the chip as they are.
+                    let bytes = &mut bytes[..users.len() * WIDE * 2];
+                    qwen4_arena::finish(device, std::mem::take(&mut work), &[]).await?;
+                    let mut place = rows_b.alias(..bytes.len()).map_err(other)?;
+                    let source = place.slice(0, ..).map_err(other)?;
+                    device.pdma.to_host(vec![(source, &mut *bytes)]).await.map_err(other)?;
+                    profile::record("ple.read", t);
+                    let mut all: Vec<bf16> = bytes
+                        .chunks_exact(2)
+                        .map(|b| bf16::from_bits(u16::from_le_bytes([b[0], b[1]])))
+                        .collect();
+                    self.ple_inject_users(users, &projected, &mut all);
+                    write_bf16(&all, bytes);
+                    profile::record("ple.inject", t);
+                    let target = place.slice_mut(0, ..).map_err(other)?;
+                    device.pdma.to_hbm(vec![(&*bytes, target)]).await.map_err(other)?;
+                    profile::record("layer.ple", t);
+                } else {
                 let read =
                     qwen4_arena::finish(device, std::mem::take(&mut work), &[rows_b]).await?;
                 let mut all = read.into_iter().next().expect("the streams");
@@ -5545,6 +5604,11 @@ largest difference {largest:e}, relative rms {rms:e}"
                     .await
                     .map_err(other)?;
                 profile::record("layer.ple", t);
+                }
+                // The step's last use of the staging buffer.
+                if let Some(bytes) = staging.take() {
+                    *self.batch_staging.lock().unwrap() = Some(bytes);
+                }
             }
             let at = format!("{P}.layers.{layer}");
             let mixer = format!("{at}.attn_hyper_connection");
