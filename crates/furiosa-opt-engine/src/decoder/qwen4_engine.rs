@@ -1511,6 +1511,16 @@ impl Qwen4 {
                     self.step_batch(device, pool, &mut users).await,
                 )?;
             }
+            // At most 8 users take `bank_rows8`: its first launch in a process can miscompute too.
+            for _ in 0..2 {
+                let mut users: Vec<(usize, &mut Slot, i64)> = (slots.iter_mut().take(8).enumerate())
+                    .map(|(at, slot)| (at, slot, at as i64))
+                    .collect();
+                sparse_context(
+                    "warm batched decode 8 users",
+                    self.step_batch(device, pool, &mut users).await,
+                )?;
+            }
             for (at, slot) in slots.iter_mut().enumerate() {
                 self.clear(device, pool, at, slot).await?;
             }
@@ -1637,6 +1647,7 @@ impl Qwen4 {
     /// Every user's projected n-gram key and value, in one batch: each user's embedding (which
     /// advances the slot's context), then one `ple_users` launch of `ple_proj_rows` over all users'
     /// rows. QWEN4_PLE_ROWS=0 falls back to `project_many_rows` (a launch per user and projection);
+    /// the batch runs from `QWEN4_PLE_ROWS_MIN` users on (default 2; accuracy runs set 1);
     /// QWEN4_PLE_ROWS_CHECK also computes the fallback and reports how the rows differ.
     async fn ple_project_users(
         &self,
@@ -1650,8 +1661,12 @@ impl Qwen4 {
         for (_, slot, token) in users.iter_mut() {
             inputs.push(to_bf16(&self.ngram_embedding(slot, *token)));
         }
+        let ple_min = std::env::var("QWEN4_PLE_ROWS_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
         if std::env::var("QWEN4_PLE_ROWS").as_deref() != Ok("0")
-            && users.len() > 1
+            && users.len() >= ple_min
             && let (Ok(key_w), Ok(value_w)) = (
                 self.projections.wide(&key_name),
                 self.projections.square(&value_name),
@@ -5516,7 +5531,12 @@ largest difference {largest:e}, relative rms {rms:e}"
         let moe_min = std::env::var("QWEN4_MOE_ROWS_MIN")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(8);
+            // Default 5: `bank_rows8` covers at most 8 users; 8 when it is switched off.
+            .unwrap_or(if std::env::var("QWEN4_BANK_ROWS8").as_deref() == Ok("0") {
+                8
+            } else {
+                5
+            });
         // The streams of every user's row, in one persistent buffer; rows of absent users stay zero.
         let mut batch_streams = self.batch_streams.lock().await;
         if batch_streams.is_none() {
@@ -5976,6 +5996,7 @@ largest difference {largest:e}, relative rms {rms:e}"
                     &offsets,
                     &mut rows,
                     moe_users,
+                    users.len(),
                     &mut work,
                 )?;
             } else {

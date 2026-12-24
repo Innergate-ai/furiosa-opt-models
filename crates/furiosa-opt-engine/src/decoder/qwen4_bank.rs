@@ -2097,6 +2097,60 @@ pub fn bank_rows16(
     store_row(device, &run, out, U16::SIZE - 1);
 }
 
+/// `bank_rows16` over the first 8 rows only, for decode steps with at most 8 users: rows 8..16 of
+/// `out` are not written, and each written row keeps `bank_rows16`'s bits.
+#[device(chip = 1)]
+pub fn bank_rows8(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    picked: &RowsPicked,
+    weights: &RowsWeights,
+    x: &RowsX,
+    out: &mut RowsX,
+) {
+    const R8: usize = 8;
+    let mut a = QuadLoads::new();
+    let word = rows_word(device, picked, 0, 0);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 0);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 1);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 2);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 3);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 4);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 5);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 6);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 7);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 8);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 9);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 10);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 11);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 12);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 13);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 14);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 15);
+    load_quad(device, bank, word, weights, x, 0, &mut a, 16);
+    for u in 0..R8 - 1 {
+        let mut b = QuadLoads::new();
+        let word = rows_word(device, picked, u, 1);
+        let first = quad(device, &a, 0, None, |device: &mut Device, stage| {
+            load_quad(device, bank, word, weights, x, u, &mut b, stage)
+        });
+        let mut c = QuadLoads::new();
+        let word = rows_word(device, picked, u + 1, 0);
+        let run = quad(device, &b, 1, Some(first), |device: &mut Device, stage| {
+            load_quad(device, bank, word, weights, x, u + 1, &mut c, stage)
+        });
+        store_row(device, &run, out, u);
+        a = c;
+    }
+    let mut b = QuadLoads::new();
+    let word = rows_word(device, picked, R8 - 1, 1);
+    let first = quad(device, &a, 0, None, |device: &mut Device, stage| {
+        load_quad(device, bank, word, weights, x, R8 - 1, &mut b, stage)
+    });
+    let run = quad(device, &b, 1, Some(first), |_: &mut Device, _| {});
+    store_row(device, &run, out, R8 - 1);
+}
+
 /// `bank_rows16` against today's two launches a row on a random bank of 256 experts: values that
 /// differ (of 16 x 2048), non-finite values, the largest magnitude, and microseconds per step of
 /// each over `n` steps (innergate check).

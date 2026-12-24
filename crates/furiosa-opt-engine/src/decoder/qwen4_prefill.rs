@@ -5490,8 +5490,10 @@ impl MoeScratch {
 }
 
 /// The MoE half's buffers for one step's users (innergate, `QWEN4_STEP_BATCH`): the chunk front's
-/// outputs, the 16 rows' routing and their routed sums. `routed` starts zero: `qwen4_bank::bank_rows16`
-/// writes only the 16 users' rows and the combine reads all 128.
+/// outputs, the 16 rows' routing and their routed sums. `routed` starts zero, but a step's kernel
+/// (`qwen4_bank::bank_rows16`, or `bank_rows8` for at most 8 users) writes only its users' rows:
+/// rows of absent users may hold an earlier step's sums; the combine works row by row, so they only
+/// reach absent users' rows.
 pub struct MoeUsersScratch {
     x: HbmBuffer,
     gates: HbmBuffer,
@@ -5750,7 +5752,8 @@ pub async fn moe_half_rows2(
 
 /// The MoE half for one step's users (innergate, `QWEN4_STEP_BATCH`): the chunk front, the first
 /// 16 rows' routing in one launch, their routed experts in one launch and the combine, all
-/// submitted into `work` without waiting.
+/// submitted into `work` without waiting. `users` is the step's user count: at most 8 users take
+/// `qwen4_bank::bank_rows8` (rows 0..8 only) unless `QWEN4_BANK_ROWS8` is "0"; else `bank_rows16`.
 pub fn moe_half_users(
     device: &mut Device,
     parts: &MoeParts2<'_>,
@@ -5758,6 +5761,7 @@ pub fn moe_half_users(
     offsets: &Rows<Wide>,
     h: &mut StreamRows,
     scratch: &MoeUsersScratch,
+    users: usize,
     work: &mut Vec<super::qwen4_arena::Pending>,
 ) -> io::Result<()> {
     use super::qwen4_bank::{RowsPicked, RowsWeights, RowsX};
@@ -5797,13 +5801,24 @@ pub fn moe_half_users(
     let routed16_b = scratch.routed.alias(..X16).map_err(other)?;
     let x16: RowsX = tensor(&x16_b)?;
     let mut routed16: RowsX = tensor(&routed16_b)?;
-    work.push(super::qwen4_arena::pending(
-        launch(
-            super::qwen4_bank::bank_rows16,
-            (&mut *device, parts.bank, &picked, &weights, &x16, &mut routed16),
-        )
-        .submit(),
-    ));
+    // Each `#[device]` kernel is its own type, so the choice branches the launch, not the fn.
+    if users <= 8 && std::env::var("QWEN4_BANK_ROWS8").as_deref() != Ok("0") {
+        work.push(super::qwen4_arena::pending(
+            launch(
+                super::qwen4_bank::bank_rows8,
+                (&mut *device, parts.bank, &picked, &weights, &x16, &mut routed16),
+            )
+            .submit(),
+        ));
+    } else {
+        work.push(super::qwen4_arena::pending(
+            launch(
+                super::qwen4_bank::bank_rows16,
+                (&mut *device, parts.bank, &picked, &weights, &x16, &mut routed16),
+            )
+            .submit(),
+        ));
+    }
     let routed: Rows<Hidden> = tensor(&scratch.routed)?;
     work.push(super::qwen4_arena::pending(
         launch(
