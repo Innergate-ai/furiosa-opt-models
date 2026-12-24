@@ -6340,6 +6340,78 @@ pub fn moe_shared_rows_sw(
     store_panel_rows(device, &y, shared.view_mut());
 }
 
+/// [`moe_shared_rows_sw`] over four chunks (innergate, the `gdn_front_rows_t8x4_sw` pattern): the
+/// gate/up joint slab and the down weight load once for the 512 rows, and each chunk lands, contracts,
+/// silus, multiplies, contracts down and stores. Same arithmetic a chunk.
+#[device(chip = 1)]
+pub fn moe_shared_rows_sw_x4(
+    device: &mut Device,
+    (shared_gate, shared_up, shared_down): (
+        &Dense<Hidden, Narrow>,
+        &Dense<Hidden, Narrow>,
+        &Dense<Narrow, Hidden>,
+    ),
+    x: (
+        &Rows<Hidden>,
+        &Rows<Hidden>,
+        &Rows<Hidden>,
+        &Rows<Hidden>,
+    ),
+    shared: (
+        &mut Rows<Hidden>,
+        &mut Rows<Hidden>,
+        &mut Rows<Hidden>,
+        &mut Rows<Hidden>,
+    ),
+) {
+    let slab = narrow_pair_slab(device, (shared_gate, shared_up));
+    let l0 = land_hidden::<KeyValue>(device, x.0);
+    let mut p0: Panel<KeyValue, FrontKeptOutputs<Hidden, KeyValue>> = HbmTensor::new();
+    contract_landed_into(device, &slab, &l0, &mut p0);
+    let l1 = land_hidden::<KeyValue>(device, x.1);
+    let mut p1: Panel<KeyValue, FrontKeptOutputs<Hidden, KeyValue>> = HbmTensor::new();
+    contract_landed_into(device, &slab, &l1, &mut p1);
+    let l2 = land_hidden::<KeyValue>(device, x.2);
+    let mut p2: Panel<KeyValue, FrontKeptOutputs<Hidden, KeyValue>> = HbmTensor::new();
+    contract_landed_into(device, &slab, &l2, &mut p2);
+    let l3 = land_hidden::<KeyValue>(device, x.3);
+    let mut p3: Panel<KeyValue, FrontKeptOutputs<Hidden, KeyValue>> = HbmTensor::new();
+    contract_landed_into(device, &slab, &l3, &mut p3);
+    let a0 = panel_first(&p0);
+    let b0 = panel_second(&p0);
+    let a0 = Silu.forward(device, &a0);
+    let h0 = Multiply.forward(device, (&a0, &b0));
+    let a1 = panel_first(&p1);
+    let b1 = panel_second(&p1);
+    let a1 = Silu.forward(device, &a1);
+    let h1 = Multiply.forward(device, (&a1, &b1));
+    let a2 = panel_first(&p2);
+    let b2 = panel_second(&p2);
+    let a2 = Silu.forward(device, &a2);
+    let h2 = Multiply.forward(device, (&a2, &b2));
+    let a3 = panel_first(&p3);
+    let b3 = panel_second(&p3);
+    let a3 = Silu.forward(device, &a3);
+    let h3 = Multiply.forward(device, (&a3, &b3));
+    let down: FWeight<Narrow, Hidden> = shared_down.to_dm(&mut device.tdma);
+    let dl0 = land_panel::<Narrow, Hidden, _>(device, &h0);
+    let mut y0: Panel<Hidden, FrontKeptOutputs<Narrow, Hidden>> = HbmTensor::new();
+    contract_landed_into(device, &down, &dl0, &mut y0);
+    store_panel_rows(device, &y0, shared.0.view_mut());
+    let dl1 = land_panel::<Narrow, Hidden, _>(device, &h1);
+    let mut y1: Panel<Hidden, FrontKeptOutputs<Narrow, Hidden>> = HbmTensor::new();
+    contract_landed_into(device, &down, &dl1, &mut y1);
+    store_panel_rows(device, &y1, shared.1.view_mut());
+    let dl2 = land_panel::<Narrow, Hidden, _>(device, &h2);
+    let mut y2: Panel<Hidden, FrontKeptOutputs<Narrow, Hidden>> = HbmTensor::new();
+    contract_landed_into(device, &down, &dl2, &mut y2);
+    store_panel_rows(device, &y2, shared.2.view_mut());
+    let dl3 = land_panel::<Narrow, Hidden, _>(device, &h3);
+    let mut y3: Panel<Hidden, FrontKeptOutputs<Narrow, Hidden>> = HbmTensor::new();
+    contract_landed_into(device, &down, &dl3, &mut y3);
+    store_panel_rows(device, &y3, shared.3.view_mut());
+}
+
 /// The original HBM-round-tripping front, retained for `QWEN4_FRONT_CHECK`.
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
