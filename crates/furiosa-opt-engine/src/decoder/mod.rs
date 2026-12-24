@@ -44,6 +44,7 @@ pub mod qwen4_kvattn;
 pub mod qwen4_kvattn_decode;
 pub mod qwen4_kvcommit;
 pub mod qwen4_kvpool;
+pub mod qwen4_prefix;
 pub mod qwen4_mix;
 pub mod qwen4_moe;
 pub mod qwen4_ple;

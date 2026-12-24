@@ -49,10 +49,12 @@ pub const PICKED: usize = 512;
 /// then the tail block.
 pub const ENTRIES: usize = PICKED + 1;
 
-/// The physical pages of the pool, shared by every slot.
+/// The physical pages of the pool, shared by every slot. Each page carries a reference count:
+/// 0 while free, else how many tables and prefix entries hold it.
 #[derive(Debug)]
 pub struct PagePool {
     free: Vec<u32>,
+    refs: Vec<u32>,
     pages: usize,
 }
 
@@ -68,6 +70,7 @@ impl PagePool {
         // Popped from the back: low page ids first.
         Ok(Self {
             free: (0..pages as u32).rev().collect(),
+            refs: vec![0; pages],
             pages,
         })
     }
@@ -81,9 +84,30 @@ impl PagePool {
     pub fn free(&self) -> usize {
         self.free.len()
     }
+
+    /// Raises each page's count by one. Panics on a free page.
+    pub fn retain(&mut self, pages: &[u32]) {
+        for &page in pages {
+            assert!(self.refs[page as usize] != 0, "page {page} is free");
+            self.refs[page as usize] += 1;
+        }
+    }
+
+    /// Lowers each page's count by one, freeing those that reach 0, last logical page first, the
+    /// order `release` gives them back. Panics on a free page.
+    pub fn drop_pages(&mut self, pages: &[u32]) {
+        for &page in pages.iter().rev() {
+            assert!(self.refs[page as usize] != 0, "page {page} is free");
+            self.refs[page as usize] -= 1;
+            if self.refs[page as usize] == 0 {
+                self.free.push(page);
+            }
+        }
+    }
 }
 
-/// One slot's page table.
+/// One slot's page table. A cloned non-empty table shares its pages with the original, so
+/// releasing both drops each page twice: do not clone a non-empty table.
 #[derive(Debug, Default, Clone)]
 pub struct PageTable {
     pages: Vec<u32>,
@@ -112,14 +136,31 @@ impl PageTable {
             ));
         }
         for _ in 0..need {
-            self.pages.push(pool.free.pop().expect("counted"));
+            let page = pool.free.pop().expect("counted");
+            pool.refs[page as usize] = 1;
+            self.pages.push(page);
         }
         Ok(())
     }
 
     /// Gives every page back to `pool`.
     pub fn release(&mut self, pool: &mut PagePool) {
-        pool.free.extend(self.pages.drain(..).rev());
+        let pages = std::mem::take(&mut self.pages);
+        pool.drop_pages(&pages);
+    }
+
+    /// Makes `pages` the table's first logical pages, retaining each from `pool`. Refused, with
+    /// nothing changed, while the table is not empty.
+    pub fn adopt(&mut self, pool: &mut PagePool, pages: &[u32]) -> io::Result<()> {
+        if !self.pages.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a table that already holds pages cannot adopt more",
+            ));
+        }
+        pool.retain(pages);
+        self.pages.extend_from_slice(pages);
+        Ok(())
     }
 
     /// Byte offset, in a key or value pool, of the token at `position`.
@@ -286,6 +327,55 @@ mod tests {
         assert_eq!(pool.free(), 7);
         b.reserve(&mut pool, 40).unwrap();
         assert_eq!(b.pages(), &[3, 0, 1]);
+    }
+
+    #[test]
+    fn a_shared_page_is_freed_only_by_the_last_release() {
+        let mut pool = PagePool::new(8).unwrap();
+        let mut a = PageTable::default();
+        a.reserve(&mut pool, 32).unwrap();
+        assert_eq!(a.pages(), &[0, 1]);
+        let mut b = PageTable::default();
+        b.adopt(&mut pool, a.pages()).unwrap();
+        assert_eq!(pool.free(), 6);
+        a.release(&mut pool);
+        assert_eq!(pool.free(), 6, "b still holds the pages");
+        b.release(&mut pool);
+        assert_eq!(pool.free(), 8);
+    }
+
+    #[test]
+    fn adopt_then_reserve_appends_fresh_pages() {
+        let mut pool = PagePool::new(8).unwrap();
+        let mut src = PageTable::default();
+        src.reserve(&mut pool, 32).unwrap();
+        let mut t = PageTable::default();
+        t.adopt(&mut pool, src.pages()).unwrap();
+        t.reserve(&mut pool, 64).unwrap();
+        assert_eq!(t.pages(), &[0, 1, 2, 3]);
+        assert_eq!(pool.free(), 4);
+    }
+
+    #[test]
+    fn adopt_into_a_non_empty_table_is_refused_and_changes_nothing() {
+        let mut pool = PagePool::new(8).unwrap();
+        let mut t = PageTable::default();
+        t.reserve(&mut pool, 16).unwrap();
+        let err = t.adopt(&mut pool, &[3, 4]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(t.pages(), &[0]);
+        assert_eq!(pool.free(), 7);
+        assert_eq!((pool.refs[3], pool.refs[4]), (0, 0));
+    }
+
+    #[test]
+    #[should_panic(expected = "page 0 is free")]
+    fn a_double_drop_panics() {
+        let mut pool = PagePool::new(4).unwrap();
+        let mut t = PageTable::default();
+        t.reserve(&mut pool, 16).unwrap();
+        pool.drop_pages(&[0]);
+        pool.drop_pages(&[0]);
     }
 
     #[test]
