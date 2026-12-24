@@ -2937,6 +2937,7 @@ impl Qwen4 {
                         &workspace.gdn,
                         None,
                         false,
+                        None,
                     )
                     .await?;
                 } else {
@@ -3185,6 +3186,21 @@ impl Qwen4 {
             } else {
                 all_rows.extend(pf::upload_rows(device, first_rows, &workspace.rows).await?);
             }
+        }
+        // QWEN4_GDN_TAIL_BLOCKS=0 keeps today's per-token GDN tail; the default runs a padded
+        // chunk's recurrence through the full chunk's fast path, its padding capped so it changes
+        // nothing.
+        let tail_blocks = std::env::var_os("QWEN4_GDN_TAIL_BLOCKS").as_deref()
+            != Some(std::ffi::OsStr::new("0"));
+        if tail_blocks && batch_chunks.iter().any(|m| m.tail != 0) {
+            // The padded chunks' gate caps, one host->device write into the workspace's cap buffers.
+            let tails: Vec<(usize, usize)> = batch_chunks
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.tail != 0)
+                .map(|(c, m)| (c, m.tail))
+                .collect();
+            pf::write_gdn_caps(device, &tails, &workspace.gdn_caps).await?;
         }
         let p = &self.projections;
         for layer in layers.clone() {
@@ -3629,22 +3645,45 @@ impl Qwen4 {
                         wide16: None,
                     };
                     // Whole groups of four chunks take their fronts in one launch, ahead of the group's
-                    // first. The padded last chunk's GDN tail reads its front's outputs in another
-                    // layout, so no group holding it runs the four-front launch; neither does a group
-                    // holding chunks of more than one run.
-                    let in_four = c / 4 * 4 + 4 <= chunks
-                        && batch_chunks[c / 4 * 4..c / 4 * 4 + 4]
-                            .iter()
-                            .all(|m| m.tail == 0 && m.run == chunk.run)
-                        && defer.is_some()
-                        && pf::gdn_fronts4_on(&parts);
+                    // first. The fronts are stateless, so a group may hold padded chunks or chunks of
+                    // more than one run; QWEN4_GDN_TAIL_BLOCKS=0 keeps the per-token tail, whose front
+                    // outputs use another layout, excluding both.
+                    let in_four = if tail_blocks {
+                        c / 4 * 4 + 4 <= chunks && defer.is_some() && pf::gdn_fronts4_on(&parts)
+                    } else {
+                        c / 4 * 4 + 4 <= chunks
+                            && batch_chunks[c / 4 * 4..c / 4 * 4 + 4]
+                                .iter()
+                                .all(|m| m.tail == 0 && m.run == chunk.run)
+                            && defer.is_some()
+                            && pf::gdn_fronts4_on(&parts)
+                    };
                     if let (true, 0, Some(queue)) = (in_four, c % 4, defer.as_mut()) {
                         let inputs = &all_rows[c..c + 4];
                         queue.push(pf::gdn_fronts4(device, &parts, &offsets, inputs, &workspace.gdn4)?);
                     }
                     let run = &mut runs[chunk.run];
                     let seq = &mut run.slot.deltas[layer - layer / 4];
-                    if chunk.tail != 0 {
+                    if tail_blocks {
+                        // The padded chunk's gate inputs are capped and its recurrence runs the full
+                        // chunk's fast path; a full chunk's tail is None.
+                        pf::gdn_half(
+                            device,
+                            &parts,
+                            seq,
+                            &offsets,
+                            &mut all_rows[c],
+                            if in_four { &workspace.gdn4[c % 4] } else { &workspace.gdn },
+                            defer.as_mut(),
+                            in_four,
+                            if chunk.tail != 0 {
+                                Some((chunk.tail, &workspace.gdn_caps[c]))
+                            } else {
+                                None
+                            },
+                        )
+                        .await?;
+                    } else if chunk.tail != 0 {
                         // The padded chunk's recurrence stops at its `last` real rows; its front and
                         // back still cover all 128, the padding's outputs never read.
                         let last = chunk.tail;
@@ -3684,6 +3723,7 @@ impl Qwen4 {
                             if in_four { &workspace.gdn4[c % 4] } else { &workspace.gdn },
                             defer.as_mut(),
                             in_four,
+                            None,
                         )
                         .await?;
                     }

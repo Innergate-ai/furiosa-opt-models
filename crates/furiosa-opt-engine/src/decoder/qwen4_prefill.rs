@@ -2228,7 +2228,7 @@ pub async fn gdn_half_rows(
     let offsets = row_offsets(device, parts.offset).await?;
     let mut input: StreamRows = upload::<m![Lines, Hidden]>(device, h).await?;
     let scratch = GdnScratch::new(device)?;
-    gdn_half(device, parts, seq, &offsets, &mut input, &scratch, None, false).await?;
+    gdn_half(device, parts, seq, &offsets, &mut input, &scratch, None, false, None).await?;
     fetch(device, input).await
 }
 
@@ -2303,6 +2303,7 @@ pub async fn gdn_half(
     scratch: &GdnScratch,
     defer: Option<&mut Vec<super::qwen4_arena::Pending>>,
     front_queued: bool,
+    tail: Option<(usize, &HbmBuffer)>,
 ) -> io::Result<()> {
     let t0 = std::time::Instant::now();
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
@@ -2332,6 +2333,12 @@ pub async fn gdn_half(
     // The default path submits front, recurrence and back in order and waits once (the device runs one
     // queue in order); QWEN4_GDN_AWAIT_EACH=1 waits after each stage, as before.
     let chained = split_only && transposed && std::env::var_os("QWEN4_GDN_AWAIT_EACH").is_none();
+    if tail.is_some() && !chained {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a GDN tail runs the default chained split path",
+        ));
+    }
     let mut chain: Vec<super::qwen4_arena::Pending> = Vec::new();
     let t = std::time::Instant::now();
     let (wqkv, wz, wab) = parts.inputs;
@@ -2541,7 +2548,7 @@ pub async fn gdn_half(
         );
     } else if split {
         if transposed {
-            seq.submit_rows_split_t(device, parts.conv, &ext, &abt_b, &o_b, &mut work)?;
+            seq.submit_rows_split_tail_t(device, parts.conv, &ext, &abt_b, &o_b, &mut work, tail)?;
         } else {
             seq.submit_rows_split(device, parts.conv, &ext, &abt_b, &o_b, &mut work)?;
         }
@@ -6343,6 +6350,38 @@ pub async fn upload_rows(
     bufs.iter().map(tensor).collect()
 }
 
+/// Writes each padded chunk's gate caps into the workspace's cap buffer of that chunk's index, in
+/// one host->device transfer.
+pub async fn write_gdn_caps(
+    device: &mut Device,
+    tails: &[(usize, usize)],
+    caps: &[HbmBuffer],
+) -> io::Result<()> {
+    if tails.is_empty() {
+        return Ok(());
+    }
+    let bytes: Vec<Vec<u8>> = tails
+        .iter()
+        .map(|&(_, tail)| {
+            super::qwen4_gdn::gate_caps(tail)
+                .iter()
+                .flat_map(|v| v.to_bits().to_le_bytes())
+                .collect()
+        })
+        .collect();
+    let mut slices = tails
+        .iter()
+        .map(|&(c, _)| caps[c].alias(..).map_err(other))
+        .collect::<io::Result<Vec<_>>>()?;
+    let pairs = bytes
+        .iter()
+        .zip(slices.iter_mut())
+        .map(|(b, s)| Ok((b.as_slice(), s.slice_mut(0, ..).map_err(other)?)))
+        .collect::<io::Result<Vec<_>>>()?;
+    device.pdma.to_hbm(pairs).await.map_err(other)?;
+    Ok(())
+}
+
 /// Device storage shared by warm-up and every prefill request.
 pub struct PrefillWorkspace {
     pub attn: AttnConsts,
@@ -6353,6 +6392,8 @@ pub struct PrefillWorkspace {
     pub batch: BatchScratch,
     pub ple: PleScratch,
     pub rows: Vec<HbmBuffer>,
+    /// Sixteen chunks' gate caps, for a padded chunk's GDN tail (`write_gdn_caps`).
+    pub gdn_caps: Vec<HbmBuffer>,
 }
 
 impl PrefillWorkspace {
@@ -6371,6 +6412,9 @@ impl PrefillWorkspace {
             ple: PleScratch::new(device)?,
             rows: (0..16)
                 .map(|_| buffer(device, StreamRows::size()))
+                .collect::<io::Result<_>>()?,
+            gdn_caps: (0..16)
+                .map(|_| buffer(device, super::qwen4_gdn::GateCaps::size()))
                 .collect::<io::Result<_>>()?,
         })
     }

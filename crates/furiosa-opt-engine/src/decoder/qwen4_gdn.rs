@@ -3209,7 +3209,7 @@ impl GdnSequence {
         out: &furiosa_opt_std::runtime::HbmBuffer,
         work: &mut Vec<super::qwen4_arena::Pending>,
     ) -> io::Result<()> {
-        self.submit_rows_split_impl(device, weights, ext, ab, out, work, false)
+        self.submit_rows_split_impl(device, weights, ext, ab, out, work, false, None)
     }
 
     /// [`Self::submit_rows_split`] with the chunk's output in slice-major order.
@@ -3222,7 +3222,23 @@ impl GdnSequence {
         out: &furiosa_opt_std::runtime::HbmBuffer,
         work: &mut Vec<super::qwen4_arena::Pending>,
     ) -> io::Result<()> {
-        self.submit_rows_split_impl(device, weights, ext, ab, out, work, true)
+        self.submit_rows_split_impl(device, weights, ext, ab, out, work, true, None)
+    }
+
+    /// [`Self::submit_rows_split_t`] over a padded chunk: the first `valid` rows are real, the rest
+    /// padding. The gate inputs are capped so the padding rows leave the state as it is, and the
+    /// recurrence and the conv ring run over the real rows only.
+    pub fn submit_rows_split_tail_t(
+        &mut self,
+        device: &mut Device,
+        weights: &GdnWeights,
+        ext: &furiosa_opt_std::runtime::HbmBuffer,
+        ab: &furiosa_opt_std::runtime::HbmBuffer,
+        out: &furiosa_opt_std::runtime::HbmBuffer,
+        work: &mut Vec<super::qwen4_arena::Pending>,
+        tail: Option<(usize, &furiosa_opt_std::runtime::HbmBuffer)>,
+    ) -> io::Result<()> {
+        self.submit_rows_split_impl(device, weights, ext, ab, out, work, true, tail)
     }
 
     fn submit_rows_split_impl(
@@ -3234,6 +3250,7 @@ impl GdnSequence {
         out: &furiosa_opt_std::runtime::HbmBuffer,
         work: &mut Vec<super::qwen4_arena::Pending>,
         transposed: bool,
+        tail: Option<(usize, &furiosa_opt_std::runtime::HbmBuffer)>,
     ) -> io::Result<()> {
         use super::qwen4_arena::{pending, tensor};
         use furiosa_opt_std::runtime::HbmBuffer;
@@ -3244,6 +3261,20 @@ impl GdnSequence {
         };
         let at = self.seen % 4;
         let order = [(at + 1) % 4, (at + 2) % 4, (at + 3) % 4];
+        // A padded chunk's conv ring takes its last real rows (`ring`..) instead of the full
+        // chunk's last three; `valid` a multiple of 4 keeps `order` right.
+        let ring = match tail {
+            Some((valid, _)) => {
+                if valid % 4 != 0 || valid < 4 || valid >= 128 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "a padded chunk's valid count is a multiple of 4 from 4 to 124",
+                    ));
+                }
+                valid
+            }
+            None => 128,
+        };
         if std::env::var_os("QWEN4_GDN_RING_EACH").is_some() {
             for (j, &slot) in order.iter().enumerate() {
                 let mut q: KeyRow = tensor(&part(j, 0, 4096)?)?;
@@ -3298,7 +3329,15 @@ impl GdnSequence {
         let v_b = HbmBuffer::alloc(device, PreparedValueChunk::size()).map_err(other)?;
         let kq_b = HbmBuffer::alloc(device, PreparedDotChunk::size()).map_err(other)?;
         let gates_b = HbmBuffer::alloc(device, PreparedGateChunk::size()).map_err(other)?;
-        let ab_rows: GateInputChunk = tensor(ab)?;
+        let mut ab_rows: GateInputChunk = tensor(ab)?;
+        if let Some((_, caps)) = tail {
+            // Cap the padding rows' gate inputs before the prep reads them; the real rows' cap
+            // leaves them bit for bit unchanged.
+            let caps_rows: GateCaps = tensor(caps)?;
+            work.push(pending(
+                launch(gdn_cap_rows, (&mut *device, &mut ab_rows, &caps_rows)).submit(),
+            ));
+        }
         let mut q_rows: PreparedKeyChunk = tensor(&q_b)?;
         let mut k_rows: PreparedKeyChunk = tensor(&k_b)?;
         let mut v_rows: PreparedValueChunk = tensor(&v_b)?;
@@ -3422,9 +3461,9 @@ impl GdnSequence {
         }
         if std::env::var_os("QWEN4_GDN_RING_EACH").is_some() {
             for (j, &slot) in order.iter().enumerate() {
-                let q: KeyRow = tensor(&part(128 + j, 0, 4096)?)?;
-                let k: KeyRow = tensor(&part(128 + j, 4096, 4096)?)?;
-                let v: ValueRow = tensor(&part(128 + j, 8192, 8192)?)?;
+                let q: KeyRow = tensor(&part(ring + j, 0, 4096)?)?;
+                let k: KeyRow = tensor(&part(ring + j, 4096, 4096)?)?;
+                let v: ValueRow = tensor(&part(ring + j, 8192, 8192)?)?;
                 work.push(pending(
                     launch(copy_key, (&mut *device, &q, &mut self.q[slot])).submit(),
                 ));
@@ -3437,19 +3476,19 @@ impl GdnSequence {
             }
         } else {
             let (q0, q1, q2): (KeyRow, KeyRow, KeyRow) = (
-                tensor(&part(128, 0, 4096)?)?,
-                tensor(&part(129, 0, 4096)?)?,
-                tensor(&part(130, 0, 4096)?)?,
+                tensor(&part(ring, 0, 4096)?)?,
+                tensor(&part(ring + 1, 0, 4096)?)?,
+                tensor(&part(ring + 2, 0, 4096)?)?,
             );
             let (k0, k1, k2): (KeyRow, KeyRow, KeyRow) = (
-                tensor(&part(128, 4096, 4096)?)?,
-                tensor(&part(129, 4096, 4096)?)?,
-                tensor(&part(130, 4096, 4096)?)?,
+                tensor(&part(ring, 4096, 4096)?)?,
+                tensor(&part(ring + 1, 4096, 4096)?)?,
+                tensor(&part(ring + 2, 4096, 4096)?)?,
             );
             let (v0, v1, v2): (ValueRow, ValueRow, ValueRow) = (
-                tensor(&part(128, 8192, 8192)?)?,
-                tensor(&part(129, 8192, 8192)?)?,
-                tensor(&part(130, 8192, 8192)?)?,
+                tensor(&part(ring, 8192, 8192)?)?,
+                tensor(&part(ring + 1, 8192, 8192)?)?,
+                tensor(&part(ring + 2, 8192, 8192)?)?,
             );
             let [dq0, dq1, dq2] = self.q.get_disjoint_mut(order).map_err(io::Error::other)?;
             let [dk0, dk1, dk2] = self.k.get_disjoint_mut(order).map_err(io::Error::other)?;
@@ -3470,7 +3509,7 @@ impl GdnSequence {
                 .submit(),
             ));
         }
-        self.seen += 128;
+        self.seen += ring;
         Ok(())
     }
 }
