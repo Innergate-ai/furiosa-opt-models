@@ -505,6 +505,157 @@ pub fn experts_wide(
     );
 }
 
+/// The probe store's destination: one slice's element of the last expert's down codes — 2 KiB,
+/// the small piece every `loads_*` kernel stores so that its loads have a use.
+pub type ProbeOut = HbmTensor<f8e4m3, Chip, m![NBlk / 2, Hidden % 8, G128]>;
+
+/// The same for gate and up: rows 0..16, block 0, of the last expert. Without it nothing reads
+/// their tensor and the compiler drops the loads.
+pub type ProbeGate = HbmTensor<f8e4m3, Chip, m![Proj, Narrow % 16, G128]>;
+
+/// The 8 expert numbers, read before anything else, as `experts_wide` reads them.
+fn probe_experts(device: &mut Device, experts: &BatchExperts) -> [usize; 8] {
+    let expert = |device: &mut Device, i: usize| -> usize {
+        let e: i32 = experts
+            .view()
+            .tile::<m![Items8], 1, m![Items8 = 1 # 8, 1 # 2]>(i)
+            .to_spm(&mut device.tdma);
+        e as usize
+    };
+    let e0 = expert(device, 0);
+    let e1 = expert(device, 1);
+    let e2 = expert(device, 2);
+    let e3 = expert(device, 3);
+    let e4 = expert(device, 4);
+    let e5 = expert(device, 5);
+    let e6 = expert(device, 6);
+    let e7 = expert(device, 7);
+    [e0, e1, e2, e3, e4, e5, e6, e7]
+}
+
+/// The `loads_wide4` and `loads_wide4_whole` store: cluster 0, slice (0, 0, 0)'s element, its
+/// first 8 rows of 32. The down load maps it to the down codes' rows 0..8, blocks 0 and 2, every
+/// column; `loads_check` expects those bytes.
+fn probe_store(
+    device: &mut Device,
+    w: &DmTensor<f8e4m3, Chip, Cl, GSl, m![Proj, Narrow % 64, G128]>,
+    dw: &DmTensor<f8e4m3, Chip, OCl, DSl, m![NBlk / 2, Hidden % 32, G128]>,
+    out: &mut ProbeOut,
+    gate: &mut ProbeGate,
+) {
+    w.view()
+        .cluster_tile::<m![Narrow / 256], 1, m![Narrow / 256 = 1 # 2]>(0)
+        .slice_tile::<m![R / 16], 1, m![R / 16 = 1 # 4, Narrow % 256 / 64, Blk]>(0)
+        .slice_tile::<m![Narrow % 256 / 64], 1, m![R / 16 = 1 # 4, Narrow % 256 / 64 = 1 # 4, Blk]>(0)
+        .slice_tile::<m![Blk], 1, m![R / 16 = 1 # 4, Narrow % 256 / 64 = 1 # 4, Blk = 1 # 16]>(0)
+        .tile::<m![Narrow % 64], 16, m![Proj, Narrow % 64 = 16 # 64, G128]>(0)
+        .to_hbm_view(&mut device.tdma, gate.view_mut());
+    // The VISA translator tiles one axis at a time, so the three slice axes go in turn.
+    dw.view()
+        .cluster_tile::<m![Hidden / 1024], 1, m![Hidden / 1024 = 1 # 2]>(0)
+        .slice_tile::<m![R / 16], 1, m![R / 16 = 1 # 4, Hidden % 1024 / 32, NBlk % 2]>(0)
+        .slice_tile::<m![Hidden % 1024 / 32], 1, m![R / 16 = 1 # 4, Hidden % 1024 / 32 = 1 # 32, NBlk % 2]>(0)
+        .slice_tile::<m![NBlk % 2], 1, m![R / 16 = 1 # 4, Hidden % 1024 / 32 = 1 # 32, NBlk % 2 = 1 # 2]>(0)
+        .tile::<m![Hidden % 32], 8, m![NBlk / 2, Hidden % 32 = 8 # 32, G128]>(0)
+        .to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
+/// `experts_wide`'s load types for the 8 experts one after the other and nothing else: gate and
+/// up each their own transfer into `m![Proj, Narrow % 64, G128]` on `GSl`, down into `DSl` —
+/// four copies a tensor, one a ring. Stores the last expert's down piece to `out`.
+#[device(chip = 1)]
+pub fn loads_wide4(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    experts: &BatchExperts,
+    out: &mut ProbeOut,
+    gate: &mut ProbeGate,
+) {
+    let e = probe_experts(device, experts);
+    let mut w: DmTensor<f8e4m3, Chip, Cl, GSl, m![Proj, Narrow % 64, G128]> = DmTensor::new();
+    let mut dw: DmTensor<f8e4m3, Chip, OCl, DSl, m![NBlk / 2, Hidden % 32, G128]> = DmTensor::new();
+    #[unroll]
+    for i in 0..8 {
+        let base = e[i] * EXPERT_STRIDE;
+        HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, base)
+            .tile::<m![Proj], 1, m![Proj = 1 # 2, Narrow # 516, Blk, G128]>(0)
+            .to_dm_view(
+                &mut device.tdma,
+                w.view_mut().tile::<m![Proj], 1, m![Proj = 1 #{!} 2, Narrow % 64, G128]>(0),
+            );
+        HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, base)
+            .tile::<m![Proj], 1, m![Proj = 1 # 2, Narrow # 516, Blk, G128]>(1)
+            .to_dm_view(
+                &mut device.tdma,
+                w.view_mut().tile::<m![Proj], 1, m![Proj = 1 #{!} 2, Narrow % 64, G128]>(1),
+            );
+        HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, base + 2 * PART_STRIDE)
+            .to_dm_view(&mut device.tdma, dw.view_mut());
+    }
+    probe_store(device, &w, &dw, out, gate);
+}
+
+/// The same layout, but gate and up in one transfer.
+#[device(chip = 1)]
+pub fn loads_wide4_whole(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    experts: &BatchExperts,
+    out: &mut ProbeOut,
+    gate: &mut ProbeGate,
+) {
+    let e = probe_experts(device, experts);
+    let mut w: DmTensor<f8e4m3, Chip, Cl, GSl, m![Proj, Narrow % 64, G128]> = DmTensor::new();
+    let mut dw: DmTensor<f8e4m3, Chip, OCl, DSl, m![NBlk / 2, Hidden % 32, G128]> = DmTensor::new();
+    #[unroll]
+    for i in 0..8 {
+        let base = e[i] * EXPERT_STRIDE;
+        HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, base)
+            .to_dm_view(&mut device.tdma, w.view_mut());
+        HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, base + 2 * PART_STRIDE)
+            .to_dm_view(&mut device.tdma, dw.view_mut());
+    }
+    probe_store(device, &w, &dw, out, gate);
+}
+
+/// One copy: the 256 slices of a cluster share the features — gate/up slices
+/// `m![Narrow % 256 / 16, Blk]` with element `m![Proj, Narrow % 16, G128]`, down slices
+/// `m![Hidden % 1024 / 8, NBlk % 2]` with element `m![NBlk / 2, Hidden % 8, G128]` — and gate
+/// and up in one transfer. Stores the last expert's down piece to `out`.
+#[device(chip = 1)]
+pub fn loads_wide1(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    experts: &BatchExperts,
+    out: &mut ProbeOut,
+    gate: &mut ProbeGate,
+) {
+    let e = probe_experts(device, experts);
+    let mut w: DmTensor<f8e4m3, Chip, Cl, m![Narrow % 256 / 16, Blk], m![Proj, Narrow % 16, G128]> =
+        DmTensor::new();
+    let mut dw: DmTensor<f8e4m3, Chip, OCl, m![Hidden % 1024 / 8, NBlk % 2], m![NBlk / 2, Hidden % 8, G128]> =
+        DmTensor::new();
+    #[unroll]
+    for i in 0..8 {
+        let base = e[i] * EXPERT_STRIDE;
+        HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, base)
+            .to_dm_view(&mut device.tdma, w.view_mut());
+        HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, base + 2 * PART_STRIDE)
+            .to_dm_view(&mut device.tdma, dw.view_mut());
+    }
+    // Cluster 0, slice (0, 0), the whole element — the pieces `ProbeGate` and `ProbeOut` name.
+    w.view()
+        .cluster_tile::<m![Narrow / 256], 1, m![Narrow / 256 = 1 # 2]>(0)
+        .slice_tile::<m![Narrow % 256 / 16], 1, m![Narrow % 256 / 16 = 1 # 16, Blk]>(0)
+        .slice_tile::<m![Blk], 1, m![Narrow % 256 / 16 = 1 # 16, Blk = 1 # 16]>(0)
+        .to_hbm_view(&mut device.tdma, gate.view_mut());
+    dw.view()
+        .cluster_tile::<m![Hidden / 1024], 1, m![Hidden / 1024 = 1 # 2]>(0)
+        .slice_tile::<m![Hidden % 1024 / 8], 1, m![Hidden % 1024 / 8 = 1 # 128, NBlk % 2]>(0)
+        .slice_tile::<m![NBlk % 2], 1, m![Hidden % 1024 / 8 = 1 # 128, NBlk % 2 = 1 # 2]>(0)
+        .to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
 /// 128 rows of `x`, a block a time.
 pub type QuantIn = HbmTensor<bf16, Chip, m![Q128, Blk, G128]>;
 pub type QuantOut = HbmTensor<f8e4m3, Chip, m![Q128, Blk, Rec]>;
@@ -573,4 +724,128 @@ pub fn quantize_rows(device: &mut Device, x: &QuantIn, out: &mut QuantOut) {
                 .tile::<m![Flits], 1, m![Blk % 4, Flits = 1 #{!} 5, Bytes]>(4),
         );
     rec.view().to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
+/// The three `loads_*` layouts against a random bank of 256 experts and 8 of them: microseconds
+/// a launch for `n` launches awaited after the other, microseconds a launch for `n` submitted
+/// together and awaited at the end, GB/s of the 8 x 3 MiB unique weight bytes from the submitted
+/// way, and the count of `out` values that differ from the image's bytes (innergate).
+pub async fn loads_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(String, f64)>> {
+    use super::qwen4_arena::tensor;
+    use std::{io, time::Instant};
+    const EXPERTS: usize = 256;
+    /// The piece every kernel stores: 2 x 8 x 128 cells of the last expert's down codes.
+    const PROBE: usize = 2 * 8 * 128;
+    let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    // 8 experts spread over the bank, and a random image; the probes load codes only.
+    let ids: Vec<usize> = (0..8).map(|k| k * (EXPERTS / 8)).collect();
+    let mut image = vec![0u8; EXPERTS * EXPERT_STRIDE];
+    for chunk in image.chunks_exact_mut(8) {
+        chunk.copy_from_slice(&next().to_le_bytes());
+    }
+    // The bytes `out` must hold: the down load maps the piece (nbh, h8, g) to the down codes'
+    // row h8, block nbh * 2, column g.
+    let down: Vec<u8> = image[ids[7] * EXPERT_STRIDE + 2 * PART_STRIDE..]
+        [..Hidden::SIZE * NBlk::SIZE * G128::SIZE]
+        .to_vec();
+    // Gate's and up's piece: projection p, row n, block 0, column g.
+    let expected_gate: Vec<f8e4m3> = (0..2 * 16 * G128::SIZE)
+        .map(|i| {
+            let (p, n, g) = (i / (16 * G128::SIZE), i / G128::SIZE % 16, i % G128::SIZE);
+            let at = ids[7] * EXPERT_STRIDE + p * PART_STRIDE + n * Blk::SIZE * G128::SIZE + g;
+            f8e4m3::from_le_bytes(&[image[at]])
+        })
+        .collect();
+    let bank = HostBuffer::from_vec(image)
+        .slice(..)
+        .map_err(other)?
+        .to_hbm(&mut device.pdma)
+        .await
+        .map_err(other)?;
+
+    async fn upload(device: &mut Device, bytes: Vec<u8>) -> io::Result<HbmBuffer> {
+        let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+        let host = HostBuffer::from_vec(bytes);
+        host.slice(..)
+            .map_err(other)?
+            .to_hbm(&mut device.pdma)
+            .await
+            .map_err(other)
+    }
+    // Each item's expert number first, then a second word the probes never read.
+    let mut ids_bytes = Vec::new();
+    for &e in &ids {
+        ids_bytes.extend_from_slice(&(e as i32).to_le_bytes());
+        ids_bytes.extend_from_slice(&0i32.to_le_bytes());
+    }
+    let experts: BatchExperts = tensor(&upload(device, ids_bytes).await?)?;
+    let mut out: ProbeOut = HbmTensor::alloc(device).map_err(other)?;
+    let mut gate: ProbeGate = HbmTensor::alloc(device).map_err(other)?;
+    let expected: Vec<f8e4m3> = (0..PROBE)
+        .map(|i| {
+            let (nbh, h8, g) = (i / (8 * G128::SIZE), i / G128::SIZE % 8, i % G128::SIZE);
+            f8e4m3::from_le_bytes(&[down[h8 * NBlk::SIZE * G128::SIZE + nbh * 2 * G128::SIZE + g]])
+        })
+        .collect();
+
+    let mut report = Vec::new();
+    /// Warms one kernel, checks its store, then times it both ways.
+    macro_rules! time_kernel {
+        ($name:literal, $kernel:expr) => {{
+            for _ in 0..3 {
+                launch($kernel, (&mut *device, &bank, &experts, &mut out, &mut gate))
+                    .await
+                    .map_err(other)?;
+            }
+            let got = out
+                .to_host::<m![NBlk / 2, Hidden % 8, G128]>(&mut device.pdma)
+                .await
+                .map_err(other)?
+                .into_vec();
+            let differ = got.iter().zip(expected.iter()).filter(|(a, b)| *a != *b).count();
+            let got_gate = gate
+                .to_host::<m![Proj, Narrow % 16, G128]>(&mut device.pdma)
+                .await
+                .map_err(other)?
+                .into_vec();
+            let differ_gate =
+                got_gate.iter().zip(expected_gate.iter()).filter(|(a, b)| *a != *b).count();
+            report.push((format!("{} values that differ", $name), (differ + differ_gate) as f64));
+            let t = Instant::now();
+            for _ in 0..n {
+                launch($kernel, (&mut *device, &bank, &experts, &mut out, &mut gate))
+                    .await
+                    .map_err(other)?;
+            }
+            report.push((format!("{} us", $name), t.elapsed().as_secs_f64() * 1e6 / n as f64));
+            let t = Instant::now();
+            let mut submitted: Vec<super::qwen4_arena::Pending> = Vec::new();
+            for _ in 0..n {
+                submitted.push(super::qwen4_arena::pending(
+                    launch($kernel, (&mut *device, &bank, &experts, &mut out, &mut gate)).submit(),
+                ));
+            }
+            for work in submitted {
+                work.await?;
+            }
+            let together = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+            report.push((format!("{} submitted us", $name), together));
+            report.push((
+                format!("{} GB/s", $name),
+                8.0 * 3.0 * 1024.0 * 1024.0 / (together * 1e-6) / 1e9,
+            ));
+        }};
+    }
+    time_kernel!("loads_wide4", loads_wide4);
+    time_kernel!("loads_wide4_whole", loads_wide4_whole);
+    time_kernel!("loads_wide1", loads_wide1);
+    Ok(report)
 }
