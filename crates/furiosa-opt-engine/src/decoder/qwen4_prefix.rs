@@ -35,9 +35,14 @@ struct Entry<S> {
     pages: Vec<u32>,
     state: S,
     used: u64,
+    /// Stored when a longer entry already continued it: a beginning saved because another sequence
+    /// shares it, never an outdated turn.
+    branch: bool,
 }
 
-/// At most `limit` known prefixes, the least recently used evicted first when one is over.
+/// At most `limit` known prefixes. When one is over, an outdated entry — one another entry
+/// strictly extends and every entry extending it continues with the same 128 tokens — is evicted
+/// first; else the least recently used.
 pub struct PrefixIndex<S> {
     limit: usize,
     clock: u64,
@@ -82,11 +87,52 @@ impl<S> PrefixIndex<S> {
         self.clock
     }
 
+    /// The entry to drop: the least recently used outdated one, else the least recently used;
+    /// `None` when no entry is stored. An entry is outdated when another entry strictly extends it
+    /// and all entries extending it continue it with the same 128 tokens: a beginning two entries
+    /// continue differently is shared by several conversations and not outdated, nor is one stored
+    /// after its continuation (`branch`): the second sequence sharing it is still running. Token counts are
+    /// multiples of 128, so the chunk after an entry always exists in what extends it.
+    fn victim(&self) -> Option<usize> {
+        let outdated = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| !entry.branch)
+            .filter(|(_, entry)| {
+                let len = entry.tokens.len();
+                let mut next: Option<&[i64]> = None;
+                for other in &self.entries {
+                    if other.tokens.len() <= len || !other.tokens.starts_with(&entry.tokens) {
+                        continue;
+                    }
+                    let chunk = &other.tokens[len..len + CHUNK];
+                    match next {
+                        None => next = Some(chunk),
+                        Some(first) if first == chunk => {}
+                        Some(_) => return false,
+                    }
+                }
+                next.is_some()
+            })
+            .min_by_key(|(_, entry)| entry.used)
+            .map(|(at, _)| at);
+        outdated.or_else(|| {
+            self.entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(at, _)| at)
+        })
+    }
+
     /// Stores `tokens` and `state`, retaining `pages` (exactly `tokens.len() / 16` of them, each
     /// already held by a table). The same tokens stored: replaces the state, keeps the pages,
-    /// refreshes the use and retains nothing. At the limit, evicts the least recently used entry
-    /// first; with a limit of 0 nothing is stored. Refused, with nothing changed, unless the
-    /// token count is a nonzero multiple of 128 and the pages match it.
+    /// refreshes the use and retains nothing. At the limit, evicts the victim — an outdated entry
+    /// least recently used, else the least recently used — counting `tokens` as stored, so the
+    /// earlier turn of this conversation can be the one evicted; with a limit of 0 nothing is
+    /// stored. Refused, with nothing changed, unless the token count is a nonzero multiple of 128
+    /// and the pages match it.
     ///
     /// The state that was displaced comes back for reuse: the old state of the same tokens, or the
     /// state of the entry evicted at the limit; with a limit of 0 the given `state` itself; else
@@ -122,15 +168,11 @@ impl<S> PrefixIndex<S> {
             return Ok(Some(state));
         }
         if self.entries.len() >= self.limit {
-            let at = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, entry)| entry.used)
-                .map(|(at, _)| at)
-                .expect("non-empty");
-            let displaced = self.drop_entry(pool, at);
+            // The new tokens count as stored while the victim is chosen: an earlier turn of this
+            // conversation can be the entry dropped.
             self.push_entry(pool, tokens, pages, state);
+            let at = self.victim().expect("non-empty");
+            let displaced = self.drop_entry(pool, at);
             return Ok(Some(displaced));
         }
         self.push_entry(pool, tokens, pages, state);
@@ -142,11 +184,16 @@ impl<S> PrefixIndex<S> {
     fn push_entry(&mut self, pool: &mut PagePool, tokens: &[i64], pages: &[u32], state: S) {
         pool.retain(pages);
         let used = self.tick();
+        let branch = self
+            .entries
+            .iter()
+            .any(|entry| entry.tokens.len() > tokens.len() && entry.tokens.starts_with(tokens));
         self.entries.push(Entry {
             tokens: tokens.to_vec(),
             pages: pages.to_vec(),
             state,
             used,
+            branch,
         });
         let at = self.entries.len() - 1;
         self.by_hash.insert((hash(tokens), tokens.len()), at);
@@ -179,17 +226,12 @@ impl<S> PrefixIndex<S> {
         Some((entry.tokens.len(), &entry.pages, &entry.state))
     }
 
-    /// Drops the least recently used entry and its hold on the pages, which stay in use where a
-    /// slot or another entry still holds them. The evicted entry's state comes back for reuse,
-    /// `None` when the index is empty; the caller repeats it until enough pages are free.
+    /// Drops the victim — an outdated entry least recently used, else the least recently used —
+    /// and its hold on the pages, which stay in use where a slot or another entry still holds
+    /// them. The evicted entry's state comes back for reuse, `None` when the index is empty; the
+    /// caller repeats it until enough pages are free.
     pub fn evict(&mut self, pool: &mut PagePool) -> Option<S> {
-        let Some(at) = self
-            .entries
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, entry)| entry.used)
-            .map(|(at, _)| at)
-        else {
+        let Some(at) = self.victim() else {
             return None;
         };
         Some(self.drop_entry(pool, at))
@@ -478,6 +520,122 @@ mod tests {
         // One matching only the shorter entry's whole length: 128.
         let query = [first.clone(), vec![9; 128]].concat();
         assert_eq!(index.shared(&query), 128);
+    }
+
+    #[test]
+    fn an_outdated_turn_goes_before_an_older_entry_of_another_conversation() {
+        let (mut pool, a, b, first, second) = setup();
+        let mut index = PrefixIndex::<u64>::new(3);
+        // Another conversation's entry, older: nothing extends it, so it is not outdated.
+        index.insert(&mut pool, &second, &b.pages()[..8], 1).unwrap();
+        index.insert(&mut pool, &first, &a.pages()[..8], 2).unwrap();
+        let longer = [first.clone(), second.clone()].concat();
+        index.insert(&mut pool, &longer, &a.pages()[..16], 3).unwrap();
+        // `first` is outdated and goes, though `second` is older.
+        assert_eq!(index.evict(&mut pool), Some(2));
+        assert!(!index.holds(&first));
+        assert!(index.holds(&second));
+        assert!(index.holds(&longer));
+    }
+
+    #[test]
+    fn a_beginning_shared_by_two_continuations_is_kept() {
+        let (mut pool, a, b, first, second) = setup();
+        let mut index = PrefixIndex::<u64>::new(5);
+        index.insert(&mut pool, &first, &a.pages()[..8], 1).unwrap();
+        let first_and_second = [first.clone(), second.clone()].concat();
+        index
+            .insert(&mut pool, &first_and_second, &a.pages()[..16], 2)
+            .unwrap();
+        // A second conversation continues the same beginning with different tokens.
+        let third = vec![7; 128];
+        let first_and_third = [first.clone(), third].concat();
+        index
+            .insert(&mut pool, &first_and_third, &b.pages()[..16], 3)
+            .unwrap();
+        // An outdated pair of another conversation, younger than the shared beginning.
+        index.insert(&mut pool, &[9; 128], &b.pages()[..8], 4).unwrap();
+        let extended = [[9; 128], [8; 128]].concat();
+        index
+            .insert(&mut pool, &extended, &b.pages()[..16], 5)
+            .unwrap();
+        // The outdated turn goes even though the shared beginning is older.
+        assert_eq!(index.evict(&mut pool), Some(4));
+        assert!(index.holds(&first), "the beginning shared by two continuations is kept");
+        assert!(!index.holds(&[9; 128]));
+    }
+
+    #[test]
+    fn storing_a_longer_turn_at_the_limit_drops_the_earlier_turn() {
+        let (mut pool, a, b, first, second) = setup();
+        let mut index = PrefixIndex::<u64>::new(2);
+        // Another conversation's entry, older than this conversation's earlier turn.
+        index.insert(&mut pool, &[9; 128], &b.pages()[..8], 1).unwrap();
+        index.insert(&mut pool, &first, &a.pages()[..8], 2).unwrap();
+        let longer = [first.clone(), second.clone()].concat();
+        // At the limit: the earlier turn of the stored conversation is the victim.
+        assert_eq!(
+            index.insert(&mut pool, &longer, &a.pages()[..16], 3).unwrap(),
+            Some(2)
+        );
+        assert!(!index.holds(&first));
+        assert!(index.holds(&longer));
+        assert!(index.holds(&[9; 128]), "the older entry of another conversation stays");
+    }
+
+    #[test]
+    fn a_beginning_saved_after_its_continuation_is_not_outdated() {
+        let (mut pool, a, b, first, second) = setup();
+        let mut index = PrefixIndex::<u64>::new(2);
+        index.insert(&mut pool, &[9; 128], &b.pages()[..8], 1).unwrap();
+        let longer = [first.clone(), second.clone()].concat();
+        index.insert(&mut pool, &longer, &a.pages()[..16], 2).unwrap();
+        // A second user shares `first` with `longer`: it is saved at the limit and stays.
+        assert_eq!(
+            index.insert(&mut pool, &first, &a.pages()[..8], 3).unwrap(),
+            Some(1)
+        );
+        assert!(index.holds(&first));
+        assert!(index.holds(&longer));
+        // Nothing is outdated, so the least recently used goes next.
+        assert_eq!(index.evict(&mut pool), Some(2));
+        assert!(index.holds(&first));
+    }
+
+    #[test]
+    fn with_no_outdated_entry_the_least_recently_used_goes() {
+        let (mut pool, a, b, first, second) = setup();
+        let mut index = PrefixIndex::<u64>::new(2);
+        index.insert(&mut pool, &first, &a.pages()[..8], 1).unwrap();
+        index.insert(&mut pool, &second, &b.pages()[..8], 2).unwrap();
+        // Nothing extends anything: the least recently used goes.
+        assert_eq!(
+            index.insert(&mut pool, &[3; 128], &a.pages()[8..16], 3).unwrap(),
+            Some(1)
+        );
+        assert!(!index.holds(&first));
+        assert!(index.holds(&second));
+        assert_eq!(index.evict(&mut pool), Some(2));
+        assert_eq!(index.evict(&mut pool), Some(3));
+        assert!(index.is_empty());
+    }
+
+    #[test]
+    fn evictions_leave_the_page_counts_right() {
+        let (mut pool, mut a, mut b, first, second) = setup();
+        let mut index = PrefixIndex::<u64>::new(4);
+        index.insert(&mut pool, &first, &a.pages()[..8], 1).unwrap();
+        let longer = [first.clone(), second.clone()].concat();
+        index.insert(&mut pool, &longer, &a.pages()[..16], 2).unwrap();
+        // The outdated `first` goes: its pages stay held by the longer entry and by table a.
+        assert_eq!(index.evict(&mut pool), Some(1));
+        assert_eq!(pool.free(), 0);
+        a.release(&mut pool);
+        assert_eq!(pool.free(), 0, "the longer entry still holds every page of a");
+        assert_eq!(index.evict(&mut pool), Some(2));
+        assert_eq!(pool.free(), 16, "the evicted entry gave its 16 pages back");
+        b.release(&mut pool);
+        assert_eq!(pool.free(), pool.pages());
     }
 
     /// A small LCG: the test's own source of randomness, no new crates.
