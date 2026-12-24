@@ -667,7 +667,7 @@ pub async fn one_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(St
     let mut ids = Vec::new();
     let (mut src1, mut src4, mut w1, mut w4) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for i in 0..8usize {
-        ids.extend(((i * 37 + 5) as i32).to_le_bytes());
+        ids.extend(((i * 35 + 5) as i32).to_le_bytes());
         ids.extend(0i32.to_le_bytes());
         let rows: Vec<(i32, f32)> = (0..128)
             .map(|_| ((next() as usize % TOKENS * RECORDS) as i32, (1 + next() % 1000) as f32 / 1000.0))
