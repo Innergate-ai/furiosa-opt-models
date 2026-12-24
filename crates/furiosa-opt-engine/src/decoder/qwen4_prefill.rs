@@ -2575,6 +2575,43 @@ pub fn gdn_fronts4(
     ))
 }
 
+/// Whether the backs of four chunks whose fronts ran together run together too (`QWEN4_GDN_BACK4=0` = off).
+pub fn gdn_backs4_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_GDN_BACK4").map_or(true, |v| v != "0"))
+}
+
+/// Queues the backs of the four chunks of a [`gdn_fronts4`] group, after the recurrence of the last.
+pub fn gdn_backs4(
+    device: &mut Device,
+    parts: &GdnParts<'_>,
+    rows: &mut [StreamRows],
+    scratch: &[GdnScratch; 4],
+) -> io::Result<super::qwen4_arena::Pending> {
+    let [h0, h1, h2, h3] = rows else {
+        return Err(io::Error::other("four backs take four chunks"));
+    };
+    let [s0, s1, s2, s3] = scratch;
+    let o: [OutputChunkT; 4] = [tensor(&s0.o)?, tensor(&s1.o)?, tensor(&s2.o)?, tensor(&s3.o)?];
+    let z: [Rows<Half>; 4] = [tensor(&s0.z)?, tensor(&s1.z)?, tensor(&s2.z)?, tensor(&s3.z)?];
+    let g: [Rows<Gates>; 4] = [tensor(&s0.gates)?, tensor(&s1.gates)?, tensor(&s2.gates)?, tensor(&s3.gates)?];
+    Ok(super::qwen4_arena::pending(
+        launch(
+            gdn_back_rows_t_x4,
+            (
+                &mut *device,
+                parts.tiled,
+                (&o[0], &o[1], &o[2], &o[3]),
+                (&z[0], &z[1], &z[2], &z[3]),
+                parts.out,
+                (&g[0], &g[1], &g[2], &g[3]),
+                (h0, h1, h2, h3),
+            ),
+        )
+        .submit(),
+    ))
+}
+
 /// `gdn_half_rows` with the streams in place on the device.
 /// With `defer`, the default path's submitted work goes there instead of being awaited (the caller awaits it
 /// before reading anything on the host; buffers live as long as the pending work).
@@ -2850,7 +2887,13 @@ pub async fn gdn_half(
     }
     let recur = ms(t);
     let t = std::time::Instant::now();
-    if transposed {
+    if front_queued && chained && transposed && gdn_backs4_on() {
+        // The caller queues the group's four backs together ([`gdn_backs4`]).
+        match defer {
+            Some(defer) => defer.append(&mut chain),
+            None => return Err(io::Error::other("the backs of four chunks need the deferred path")),
+        }
+    } else if transposed {
         let o: OutputChunkT = tensor(&o_b)?;
         let back = launch(
             gdn_back_rows_t,
@@ -6006,6 +6049,106 @@ pub async fn router_check(device: &mut Device, n: usize) -> io::Result<Vec<(Stri
         differ!("x4 logits", 2, m![Chunk, Experts]);
         differ!("x4 sgl", 3, m![Chunk, G16]);
     }
+    Ok(report)
+}
+
+/// [`gdn_back_rows_t_x4`] on four chunks of random rows against a launch of [`gdn_back_rows_t`] for each: stream
+/// values that differ, and microseconds a launch over `n` submitted together.
+pub async fn gdn_backs_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
+    use super::qwen4_gdn::{Kh, Vc, Vg, Vr};
+    use std::time::Instant;
+    let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut random = |count: usize, scale: f32| -> Vec<bf16> {
+        (0..count)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let v = 2.0 * ((seed >> 40) as f32 / (1u64 << 24) as f32) - 1.0;
+                bf16::from_f32(scale * v)
+            })
+            .collect()
+    };
+    macro_rules! up {
+        ($t:ty, $e:ty, $v:expr) => {{
+            let t: $t = HostTensor::<bf16, $e>::from_vec($v).to_hbm(&mut device.pdma).await.map_err(other)?;
+            t
+        }};
+    }
+    let half = Half::SIZE;
+    let weight = up!(Row<Half>, m![Half], random(half, 1.0));
+    let out = up!(Dense<Half, Hidden>, m![Hidden, Half], random(Hidden::SIZE * half, 0.03));
+    let (mut o, mut z, mut gates, mut before, mut old, mut new) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..4 {
+        o.push(up!(OutputChunkT, m![Kh, Vg, Vc, Chunk, Vr], random(128 * half, 1.0)));
+        z.push(up!(Rows<Half>, m![Chunk, Half], random(128 * half, 2.0)));
+        gates.push(up!(Rows<Gates>, m![Chunk, Gates], random(128 * Gates::SIZE, 1.0)));
+        let h = random(512 * Hidden::SIZE, 1.0);
+        old.push(up!(StreamRows, m![Lines, Hidden], h.clone()));
+        new.push(up!(StreamRows, m![Lines, Hidden], h.clone()));
+        before.push(h);
+    }
+    let mut warm = up!(StreamRows, m![Lines, Hidden], before[0].clone());
+    let mut spare = Vec::new();
+    for h in &before {
+        spare.push(up!(StreamRows, m![Lines, Hidden], h.clone()));
+    }
+    macro_rules! one {
+        ($k:expr, $h:expr) => {
+            launch(gdn_back_rows_t, (&mut *device, &weight, (&o[$k], &z[$k]), &out, &gates[$k], $h))
+        };
+    }
+    macro_rules! four {
+        ($h:expr) => {{
+            let [h0, h1, h2, h3] = &mut $h[..] else { unreachable!() };
+            launch(
+                gdn_back_rows_t_x4,
+                (
+                    &mut *device,
+                    &weight,
+                    (&o[0], &o[1], &o[2], &o[3]),
+                    (&z[0], &z[1], &z[2], &z[3]),
+                    &out,
+                    (&gates[0], &gates[1], &gates[2], &gates[3]),
+                    (h0, h1, h2, h3),
+                ),
+            )
+        }};
+    }
+    let mut report = Vec::new();
+    // The first launch of an image in a process may differ: both run on spare rows first.
+    one!(0, &mut warm).await.map_err(other)?;
+    four!(spare).await.map_err(other)?;
+    for k in 0..4 {
+        one!(k, &mut old[k]).await.map_err(other)?;
+    }
+    four!(new).await.map_err(other)?;
+    for (k, (a, b)) in old.into_iter().zip(new).enumerate() {
+        let a = a.to_host::<m![Lines, Hidden]>(&mut device.pdma).await.map_err(other)?.into_vec();
+        let b = b.to_host::<m![Lines, Hidden]>(&mut device.pdma).await.map_err(other)?.into_vec();
+        let count = |x: &[bf16], y: &[bf16]| x.iter().zip(y).filter(|(x, y)| x.to_bits() != y.to_bits()).count() as f64;
+        report.push((format!("back chunk {k} differ of {}", a.len()), count(&a, &b)));
+        report.push((format!("back chunk {k} changed by the kernel"), count(&a, &before[k])));
+        let bad = a.iter().chain(&b).filter(|v| !v.to_f32().is_finite()).count();
+        report.push((format!("back chunk {k} non-finite"), bad as f64));
+    }
+    macro_rules! time {
+        ($name:literal, $run:expr) => {{
+            let t = Instant::now();
+            let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
+            for _ in 0..n {
+                work.push(super::qwen4_arena::pending($run.submit()));
+            }
+            for w in work {
+                w.await?;
+            }
+            report.push(($name.into(), t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64));
+        }};
+    }
+    time!("gdn_back us", one!(0, &mut warm));
+    time!("gdn_back_x4 us", four!(spare));
     Ok(report)
 }
 

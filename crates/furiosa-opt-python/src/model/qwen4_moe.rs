@@ -34,6 +34,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(rows16_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(wide_loads_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(router_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(gdn_backs_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(chunk_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(attn_fronts_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(one_check, module)?)?;
@@ -1024,6 +1025,17 @@ fn chunk_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String,
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_chunk_attn::chunk_check(device, n))
+    })?)
+}
+
+/// The recurrent layers' back of four chunks a launch against four of one (innergate).
+#[pyo3::pyfunction]
+fn gdn_backs_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_prefill::gdn_backs_check(device, n))
     })?)
 }
 

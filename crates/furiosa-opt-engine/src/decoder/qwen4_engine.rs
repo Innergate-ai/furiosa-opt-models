@@ -4102,6 +4102,10 @@ impl Qwen4 {
                         )
                         .await?;
                     }
+                    // The group's four backs together, after its last recurrence.
+                    if let (true, 3, Some(queue)) = (in_four && pf::gdn_backs4_on(), c % 4, defer.as_mut()) {
+                        queue.push(pf::gdn_backs4(device, &parts, &mut all_rows[c - 3..=c], &workspace.gdn4)?);
+                    }
                     // The copy of this layer's state for each save whose count ends at this chunk:
                     // the chunk's launches ran in submission order, so this copy sees exactly the
                     // state between this chunk and the next. `gdn_half` and `gdn_half_tail`
