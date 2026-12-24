@@ -6942,7 +6942,7 @@ impl Decoder for Qwen4 {
                             let token = sequences[si]
                                 .tokens
                                 .buffer()
-                                .slice(begun[si] * 4, ..((begun[si] + valid) * 4))
+                                .slice(0, begun[si] * 4..(begun[si] + valid) * 4)
                                 .map_err(other)?;
                             pairs.push((token, bytes.as_mut_slice()));
                         }
