@@ -518,6 +518,14 @@ struct RunChunk {
     tail: usize,
 }
 
+/// Whether several users' prompt chunks past the dense window (`qwen4_attn::POSITIONS`) share a
+/// batch. Their attention runs a chunk at a time, on the chunk's own slot, without the pipeline that
+/// overlaps one sequence's selections; the other kernels take them all together.
+/// `QWEN4_PREFILL_SPARSE_USERS=0`: only chunks inside the window, a batch a user past it.
+fn sparse_users() -> bool {
+    std::env::var("QWEN4_PREFILL_SPARSE_USERS").map_or(true, |v| v != "0")
+}
+
 /// The most chunks a prefill batch may hold: QWEN4_PREFILL_BATCH's, the room left in the served
 /// context's and BATCH_CHUNKS' — and, a batch of more than 16, the dense window's end, so it never
 /// mixes dense and sparse chunks.
@@ -3327,7 +3335,7 @@ impl Qwen4 {
         if multi
             && (runs.iter().any(|r| {
                 r.slot.position % 128 != 0
-                    || r.slot.position + r.tokens.len() > qwen4_attn::POSITIONS
+                    || (!sparse_users() && r.slot.position + r.tokens.len() > qwen4_attn::POSITIONS)
             }) || self.second.is_some()
                 || split_layer().is_some()
                 || std::env::vars_os().any(|(k, _)| {
@@ -3337,7 +3345,7 @@ impl Qwen4 {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "more than one run holds dense sequences, without the second chip, a split layer or a check",
+                "more than one run starts on a chunk boundary, without the second chip, a split layer or a check",
             ));
         }
         // Only the PLE device tail and the GDN tail run a padded last chunk; the host tail, the
@@ -6971,7 +6979,7 @@ impl Decoder for Qwen4 {
                     let valid = full * 128 + if tail { rest } else { 0 };
                     if chunks < 1
                         || sequence.cached % 128 != 0
-                        || start + chunks * 128 > qwen4_attn::POSITIONS
+                        || (!sparse_users() && start + chunks * 128 > qwen4_attn::POSITIONS)
                         || start + chunks * 128 > self.positions
                         || (0..valid - 1)
                             .any(|j| kept.contains(&(sequence.rows.start + begun[si] + j)))
