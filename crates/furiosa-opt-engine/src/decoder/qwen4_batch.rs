@@ -19,7 +19,8 @@ use super::qwen4_project::{EXPERT_STRIDE, Hidden, Narrow, PART_STRIDE};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
 
-axes![R = 64, Tok = 2048, Part = 2, Items8 = 8];
+// Tok: a prefill batch's rows, qwen4_prefill::BATCH_CHUNKS * 128.
+axes![R = 64, Tok = 4096, Part = 2, Items8 = 8];
 type Chip = m![1];
 const RECIPROCAL: f32 = 1.0 / 448.0;
 const FLOOR: f32 = 1e-10 / 448.0;

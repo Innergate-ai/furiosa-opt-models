@@ -8,6 +8,7 @@ use super::qwen4_kvpool::{
     ATTN_LAYERS, PAGE_BLOCKS, PAGE_BYTES, PAGE_KEY_BYTES, PAGE_TOKENS, PagePool, PageTable,
     QSA_BLOCK, TOKEN_BYTES, fp8_e4m3_bits,
 };
+use super::qwen4_prefill::BATCH_CHUNKS;
 use furiosa_opt_models::Op;
 use furiosa_opt_models::ops::pointwise::cast::Convert;
 use furiosa_opt_std::prelude::*;
@@ -260,11 +261,14 @@ impl KvPool {
             values.push(HbmBuffer::alloc(device, pages * PAGE_BYTES).map_err(io::Error::other)?);
             block_keys
                 .push(HbmBuffer::alloc(device, pages * PAGE_KEY_BYTES).map_err(io::Error::other)?);
-            for _ in 0..16 {
+            for _ in 0..BATCH_CHUNKS {
                 chunk_offsets.push(HbmBuffer::alloc(device, 8 * 4).map_err(io::Error::other)?);
                 window_offsets.push(
                     HbmBuffer::alloc(device, WindowOffsets::size()).map_err(io::Error::other)?,
                 );
+            }
+            // row_offsets keeps its own index: 16 * 128 a layer, allocated in the same order.
+            for _ in 0..16 {
                 for _ in 0..128 {
                     row_offsets.push(HbmBuffer::alloc(device, 4).map_err(io::Error::other)?);
                 }
@@ -425,8 +429,8 @@ impl KvPool {
 
     /// Submits a commit of the staged 128-row chunk at 16-row-aligned `start` of `slot` in `layer`.
     /// Only the eight page offsets cross from the host; the launch reads `keys` and `values`.
-    /// `place` (0 to 15) picks the control buffer: one per run of a multi-run batch, so two runs at
-    /// the same start do not overwrite each other's offsets before the queued launches read them.
+    /// `place` (0 to `BATCH_CHUNKS - 1`) picks the control buffer: one per chunk of a batch, so two
+    /// runs at the same start do not overwrite each other's offsets before the queued launches read them.
     pub async fn submit_commit_chunk(
         &self,
         device: &mut Device,
@@ -448,7 +452,7 @@ impl KvPool {
         let offsets = (0..8)
             .map(|page| table.page_offset(start / PAGE_TOKENS + page))
             .collect::<Vec<_>>();
-        let control = layer * 16 + place;
+        let control = layer * BATCH_CHUNKS + place;
         write_i32(device, &self.chunk_offsets[control], &offsets).await?;
         let offsets: PageOffsets = super::qwen4_arena::tensor(&self.chunk_offsets[control])?;
         let (mut key_pool, mut value_pool) = self.cache_writers(layer)?;
@@ -469,8 +473,8 @@ impl KvPool {
     }
 
     /// Submits a gather of `slot`'s first 2,048 positions in `layer` into the reused BF16 windows.
-    /// Logical pages the slot does not hold read the zeroed sink. `place` (0 to 15) picks the
-    /// control buffer as in [`Self::submit_commit_chunk`].
+    /// Logical pages the slot does not hold read the zeroed sink. `place` (0 to `BATCH_CHUNKS - 1`)
+    /// picks the control buffer as in [`Self::submit_commit_chunk`].
     pub async fn submit_gather_window(
         &self,
         device: &mut Device,
@@ -491,7 +495,7 @@ impl KvPool {
                     .map_or(self.sink_offset, |_| table.page_offset(page))
             })
             .collect::<Vec<_>>();
-        let control = layer * 16 + place;
+        let control = layer * BATCH_CHUNKS + place;
         write_i32(device, &self.window_offsets[control], &offsets).await?;
         let offsets: WindowOffsets = super::qwen4_arena::tensor(&self.window_offsets[control])?;
         Ok(super::qwen4_arena::pending(

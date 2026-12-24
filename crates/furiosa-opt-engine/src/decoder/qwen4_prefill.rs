@@ -28,6 +28,9 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
 use std::io;
 
+/// One prefill batch's chunk limit: a batch holds up to this many 128-row chunks.
+pub const BATCH_CHUNKS: usize = 32;
+
 /// The rows of a prefill chunk, and its rows' streams as rows of one norm.
 axes![
     Chunk = 128,
@@ -3194,8 +3197,8 @@ pub struct AttnScratch {
 
 impl AttnScratch {
     fn new(device: &mut Device) -> io::Result<Self> {
-        let mut index_controls = Vec::with_capacity(16);
-        for _ in 0..16 {
+        let mut index_controls = Vec::with_capacity(BATCH_CHUNKS);
+        for _ in 0..BATCH_CHUNKS {
             index_controls.push((
                 buffer(device, super::qwen4_indexer::PageOffsets::size())?,
                 buffer(device, 128 * 4)?,
@@ -3304,14 +3307,14 @@ impl AttnConsts {
             identity: upload(device, eye).await?,
             zeros: upload_f32(device, vec![0f32; super::qwen4_attn::POSITIONS]).await?,
             zeros_d: upload_f32(device, vec![0f32; 256]).await?,
-            biases: Vec::with_capacity(16),
-            angles: Vec::with_capacity(16),
-            index: Vec::with_capacity(16),
+            biases: Vec::with_capacity(BATCH_CHUNKS),
+            angles: Vec::with_capacity(BATCH_CHUNKS),
+            index: Vec::with_capacity(BATCH_CHUNKS),
             window,
-            decode: Vec::with_capacity(16),
+            decode: Vec::with_capacity(BATCH_CHUNKS),
         };
         let index_sizes = [65_536, 65_536, 4_096, 4_096, 16_384, 16_384];
-        for _ in 0..16 {
+        for _ in 0..BATCH_CHUNKS {
             c.biases.push((
                 0,
                 upload(device, vec![bf16::from_bits(0); 128 * 2048]).await?,
@@ -3414,10 +3417,10 @@ impl AttnConsts {
         rotary: &[f32],
     ) -> io::Result<()> {
         let chunks: usize = runs.iter().map(|&(_, _, n)| n).sum();
-        if chunks == 0 || chunks > 16 {
+        if chunks == 0 || chunks > BATCH_CHUNKS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "attention constants hold 1 to 16 chunks",
+                format!("attention constants hold 1 to {BATCH_CHUNKS} chunks"),
             ));
         }
         self.starts = runs
@@ -3872,8 +3875,8 @@ async fn prepare_next(
         .ok_or_else(|| io::Error::other("pipelined indexer chunk has no angle tables"))?
         .1;
     submit_index_chunk(
-        device, parts, pool, slot, layer, start, (start / 128) % 16, state, scratch, &packed, angles,
-        &mut work,
+        device, parts, pool, slot, layer, start, (start / 128) % BATCH_CHUNKS, state, scratch,
+        &packed, angles, &mut work,
     )
     .await?;
     let index_prep = index_start.elapsed().as_secs_f64() * 1e3;
@@ -3976,7 +3979,7 @@ pub async fn attn_half_rows(
         slot,
         index,
         start,
-        (start / 128) % 16,
+        (start / 128) % BATCH_CHUNKS,
         &mut index_state,
         qsa,
         &offsets,
@@ -4095,7 +4098,7 @@ pub async fn attn_half(
             d.alias(..).map_err(other)?,
         ),
         None => {
-            let (_, angles) = &consts.angles[(start / 128) % 16];
+            let (_, angles) = &consts.angles[(start / 128) % BATCH_CHUNKS];
             (
                 angles[0].alias(..).map_err(other)?,
                 angles[1].alias(..).map_err(other)?,
@@ -5027,7 +5030,7 @@ pub async fn attn_half(
 // ---- MoE half v1: routing tables from the host, everything else on the device ----
 
 /// The shared expert's gate row, padded to 16 output rows for the row projection.
-axes![G16 = 256, G8 = 8, TermRows = 4096, TermRowsB = 32768, TermRowsW = 81920];
+axes![G16 = 256, G8 = 8, TermRows = 4096, TermRowsB = 32768, TermRowsW = 98304];
 pub type GateRows16 = Dense<Hidden, G16>;
 /// Each item's 8 source rows, byte offsets into the chunk's x rows.
 pub type ItemOffsets = HbmTensor<i32, Chip, m![Items, Row8]>;
@@ -5035,8 +5038,8 @@ pub type ItemOffsets = HbmTensor<i32, Chip, m![Items, Row8]>;
 pub type Terms = HbmTensor<bf16, Chip, m![TermRows, Hidden]>;
 /// A batch's expert terms (`qwen4_batch`), 64 rows an item.
 pub type BTerms = HbmTensor<bf16, Chip, m![TermRowsB, Hidden]>;
-/// A batch's expert terms from `qwen4_experts_wide`, 256 rows an item: 2,048 rows' 16,384 picks fill at most
-/// 64 items, and each of the 256 experts leaves at most one more part full.
+/// A batch's expert terms from `qwen4_experts_wide`, 256 rows an item: 4,096 rows' 32,768 picks fill at most
+/// 128 items, and each of the 256 experts leaves at most one more part full (384 items a batch).
 pub type WTerms = HbmTensor<bf16, Chip, m![TermRowsW, Hidden]>;
 /// Each row's 8 terms in choice order: byte offsets into `Terms`, pick-major.
 pub type PickOffsets = HbmTensor<i32, Chip, m![Picks, Chunk]>;
@@ -6003,7 +6006,7 @@ pub fn experts_rows3(
 
 // ---- PLE: the n-gram key and value projections of a chunk's rows at once ----
 
-/// PLE and upload buffers for a 16-chunk batch.
+/// PLE and upload buffers for one prefill batch's chunks (`BATCH_CHUNKS`).
 pub struct PleScratch {
     embeddings: Vec<HbmBuffer>,
     keys: Vec<HbmBuffer>,
@@ -6016,19 +6019,19 @@ impl PleScratch {
     fn new(device: &mut Device) -> io::Result<Self> {
         let mut make = |bytes| buffer(device, bytes);
         Ok(Self {
-            embeddings: (0..16)
+            embeddings: (0..BATCH_CHUNKS)
                 .map(|_| make(Chunk::SIZE * Hidden::SIZE * 2))
                 .collect::<io::Result<_>>()?,
-            keys: (0..16)
+            keys: (0..BATCH_CHUNKS)
                 .map(|_| make(Chunk::SIZE * Wide::SIZE * 2))
                 .collect::<io::Result<_>>()?,
-            values: (0..16)
+            values: (0..BATCH_CHUNKS)
                 .map(|_| make(Chunk::SIZE * super::qwen4_project::Square::SIZE * 2))
                 .collect::<io::Result<_>>()?,
-            gated: (0..16)
+            gated: (0..BATCH_CHUNKS)
                 .map(|_| make(Chunk::SIZE * Wide::SIZE * 2))
                 .collect::<io::Result<_>>()?,
-            history: make((9 + 16 * Chunk::SIZE) * Wide::SIZE * 2)?,
+            history: make((9 + BATCH_CHUNKS * Chunk::SIZE) * Wide::SIZE * 2)?,
         })
     }
 }
@@ -6152,7 +6155,7 @@ pub async fn ple_device(
     let n = embeddings.len();
     let row_bytes = Wide::SIZE * 2;
     if n == 0
-        || n > 16
+        || n > BATCH_CHUNKS
         || rows.len() != n
         || history_init.len() != 9
         || valid == 0
@@ -6164,7 +6167,9 @@ pub async fn ple_device(
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "PLE device expects 1 to 16 chunks, a valid count within them, and nine history rows",
+            format!(
+                "PLE device expects 1 to {BATCH_CHUNKS} chunks, a valid count within them, and nine history rows"
+            ),
         ));
     }
     let ebufs = &scratch.embeddings[..n];
@@ -6392,7 +6397,7 @@ pub struct PrefillWorkspace {
     pub batch: BatchScratch,
     pub ple: PleScratch,
     pub rows: Vec<HbmBuffer>,
-    /// Sixteen chunks' gate caps, for a padded chunk's GDN tail (`write_gdn_caps`).
+    /// Every batch chunk's gate caps, for a padded chunk's GDN tail (`write_gdn_caps`).
     pub gdn_caps: Vec<HbmBuffer>,
 }
 
@@ -6410,10 +6415,10 @@ impl PrefillWorkspace {
             moe: MoeScratch::new(device)?,
             batch: BatchScratch::new(device)?,
             ple: PleScratch::new(device)?,
-            rows: (0..16)
+            rows: (0..BATCH_CHUNKS)
                 .map(|_| buffer(device, StreamRows::size()))
                 .collect::<io::Result<_>>()?,
-            gdn_caps: (0..16)
+            gdn_caps: (0..BATCH_CHUNKS)
                 .map(|_| buffer(device, super::qwen4_gdn::GateCaps::size()))
                 .collect::<io::Result<_>>()?,
         })
@@ -6708,7 +6713,6 @@ fn moe_wide() -> bool {
 
 impl BatchScratch {
     pub fn new(device: &mut Device) -> io::Result<Self> {
-        use super::qwen4_batch as qb;
         const ROW: usize = 2048 * 2;
         use super::qwen4_experts_wide as qw;
         let wide = moe_wide();
@@ -6721,8 +6725,8 @@ impl BatchScratch {
         }
         let front = 128 * (Gates::SIZE + Experts::SIZE + Hidden::SIZE + G16::SIZE) * 2;
         Ok(Self {
-            fronts: buffer(device, 16 * front)?,
-            pass: buffer(device, qb::Tok::SIZE * ROW)?,
+            fronts: buffer(device, BATCH_CHUNKS * front)?,
+            pass: buffer(device, BATCH_CHUNKS * 128 * ROW)?,
             terms: buffer(device, if wide { TermRowsW::SIZE } else { TermRowsB::SIZE } * ROW)?,
             table: buffer(device, items * 8)?,
             src: buffer(device, rows * 4)?,
@@ -6732,7 +6736,7 @@ impl BatchScratch {
             } else {
                 None
             },
-            picks: buffer(device, qb::Tok::SIZE.div_ceil(128) * 1024 * 4)?,
+            picks: buffer(device, BATCH_CHUNKS * 1024 * 4)?,
             partials,
         })
     }
@@ -6758,7 +6762,7 @@ pub async fn moe_half_batch(
     let t0 = std::time::Instant::now();
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
     let chunks = rows.len();
-    if chunks * 128 > qb::Tok::SIZE {
+    if chunks > BATCH_CHUNKS {
         return Err(io::Error::other("too many chunks for one batch"));
     }
     let Some(tables) = parts.tables else {

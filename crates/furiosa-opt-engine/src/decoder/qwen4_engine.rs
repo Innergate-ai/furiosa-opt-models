@@ -2899,7 +2899,7 @@ impl Qwen4 {
                     slot_index,
                     layer / 4,
                     start,
-                    (start / 128) % 16,
+                    (start / 128) % pf::BATCH_CHUNKS,
                     &mut slot.index[layer / 4],
                     &self.scratch.qsa,
                     &offsets,
@@ -2997,16 +2997,19 @@ impl Qwen4 {
     ) -> io::Result<Vec<super::qwen4_prefill::StreamRows>> {
         use super::qwen4_prefill as pf;
         let chunks: usize = runs.iter().map(|r| r.tokens.len() / 128).sum();
-        if runs.is_empty() || chunks == 0 || chunks * 128 > 2048 {
+        if runs.is_empty() || chunks == 0 || chunks > pf::BATCH_CHUNKS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "a batch is 1 to 16 chunks of 128 tokens, its valid count a multiple of 4 past all but the last chunk",
+                format!(
+                    "a batch is 1 to {} chunks of 128 tokens, its valid count a multiple of 4 past all but the last chunk",
+                    pf::BATCH_CHUNKS
+                ),
             ));
         }
         for run in runs.iter() {
             let (tokens, valid) = (&run.tokens, run.valid);
             if tokens.len() % 128 != 0
-                || tokens.len() / 128 > 16
+                || tokens.len() / 128 > pf::BATCH_CHUNKS
                 || valid % 4 != 0
                 || valid > tokens.len()
                 || valid <= tokens.len().saturating_sub(128)
@@ -3014,7 +3017,10 @@ impl Qwen4 {
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "a batch is 1 to 16 chunks of 128 tokens, its valid count a multiple of 4 past all but the last chunk",
+                    format!(
+                        "a batch is 1 to {} chunks of 128 tokens, its valid count a multiple of 4 past all but the last chunk",
+                        pf::BATCH_CHUNKS
+                    ),
                 ));
             }
         }
@@ -3577,7 +3583,7 @@ impl Qwen4 {
                 let next_rows = later.first_mut();
                 // One control buffer per chunk of a multi-run batch: the page offsets in it are one
                 // slot's, and two runs at the same start must not overwrite each other's.
-                let place = if multi { c } else { (chunk.start / 128) % 16 };
+                let place = if multi { c } else { (chunk.start / 128) % pf::BATCH_CHUNKS };
                 if is_attention(layer) {
                     let run = &mut runs[chunk.run];
                     let a = format!("{at}.self_attn");
@@ -6199,7 +6205,7 @@ impl Decoder for Qwen4 {
                 }
             }
             // QWEN4_PREFILL_USERS=0 off: the call's users' prompt chunks run, several sequences at
-            // a time, in groups of at most min(QWEN4_PREFILL_BATCH, 16) chunks through one
+            // a time, in groups of at most min(QWEN4_PREFILL_BATCH, 32) chunks through one
             // prefill_runs batch each; the pass's sequences continue below from begun[si].
             let mut begun = vec![0usize; sequences.len()];
             let batched = std::env::var("QWEN4_PREFILL_BATCH")
@@ -6245,9 +6251,9 @@ impl Decoder for Qwen4 {
                     }
                     candidates.push((si, valid, chunks));
                 }
-                // Greedy groups of at most min(QWEN4_PREFILL_BATCH, 16) chunks; a group of one
-                // candidate is left to the loop below.
-                let cap = batched.min(SLOTS);
+                // Greedy groups of at most min(QWEN4_PREFILL_BATCH, BATCH_CHUNKS) chunks; a group
+                // of one candidate is left to the loop below.
+                let cap = batched.min(super::qwen4_prefill::BATCH_CHUNKS);
                 let mut groups: Vec<Vec<(usize, usize, usize)>> = Vec::new();
                 let mut group: Vec<(usize, usize, usize)> = Vec::new();
                 let mut chunks = 0;
@@ -6421,7 +6427,11 @@ impl Decoder for Qwen4 {
                     let left = tokens.len() - i;
                     let full = left / 128;
                     let room = self.positions.saturating_sub(slot.position) / 128;
-                    let cap = batch.min(room);
+                    let mut cap = batch.min(room).min(super::qwen4_prefill::BATCH_CHUNKS);
+                    if batch > 16 && slot.position < qwen4_attn::POSITIONS {
+                        // A batch of more than 16 chunks stops at the dense window's end, so it never mixes dense and sparse chunks.
+                        cap = cap.min((qwen4_attn::POSITIONS - slot.position) / 128);
+                    }
                     let n = full.min(cap);
                     let rest = (left % 128) / 4 * 4;
                     // The padded last chunk joins the batch only where its rows run the device PLE
