@@ -2093,6 +2093,56 @@ pub fn gdn_back_rows_t(
     inject_rows(device, h, &rows, gates);
 }
 
+/// [`gdn_back_rows_t`] over four chunks (innergate, 2026-12-24): the `out_proj` weight loads once for
+/// the 512 rows, and each chunk's gated-norm rows land once for the contraction. Same arithmetic a
+/// chunk: [`gated_norm_rows_t`], [`contract_landed_into`], [`store_panel_rows`], [`inject_rows`].
+///
+/// shortcut: the landing keeps the DMA broadcast (`land_rows`), not the `land_hidden` switch: a
+/// `land_hidden`-shaped switch for Half input (four rows a source slice, `Broadcast1 { 16, 16 }`)
+/// compiles and measured 17.2k + 1.4k cycles a chunk against the DMA's 14.9k. The projection keeps
+/// the panel detour: storing the kept result straight into `Rows<Hidden>` writes 128 B runs and
+/// measured 37.6k cycles a chunk against the panel's 5.2k.
+#[device(chip = 1)]
+pub fn gdn_back_rows_t_x4(
+    device: &mut Device,
+    weight: &Row<Half>,
+    o: (&OutputChunkT, &OutputChunkT, &OutputChunkT, &OutputChunkT),
+    z: (&Rows<Half>, &Rows<Half>, &Rows<Half>, &Rows<Half>),
+    out: &Dense<Half, Hidden>,
+    gates: (&Rows<Gates>, &Rows<Gates>, &Rows<Gates>, &Rows<Gates>),
+    h: (&mut StreamRows, &mut StreamRows, &mut StreamRows, &mut StreamRows),
+) {
+    let w: FWeight<Half, Hidden> = out.to_dm(&mut device.tdma);
+    let core0 = gated_norm_rows_t(device, weight, o.0, z.0);
+    let core1 = gated_norm_rows_t(device, weight, o.1, z.1);
+    let core2 = gated_norm_rows_t(device, weight, o.2, z.2);
+    let core3 = gated_norm_rows_t(device, weight, o.3, z.3);
+    let l0 = land_rows::<Half, Hidden>(device, &core0);
+    let l1 = land_rows::<Half, Hidden>(device, &core1);
+    let l2 = land_rows::<Half, Hidden>(device, &core2);
+    let l3 = land_rows::<Half, Hidden>(device, &core3);
+    let mut y0: Panel<Hidden, FrontKeptOutputs<Half, Hidden>> = HbmTensor::new();
+    let mut y1: Panel<Hidden, FrontKeptOutputs<Half, Hidden>> = HbmTensor::new();
+    let mut y2: Panel<Hidden, FrontKeptOutputs<Half, Hidden>> = HbmTensor::new();
+    let mut y3: Panel<Hidden, FrontKeptOutputs<Half, Hidden>> = HbmTensor::new();
+    contract_landed_into(device, &w, &l0, &mut y0);
+    contract_landed_into(device, &w, &l1, &mut y1);
+    contract_landed_into(device, &w, &l2, &mut y2);
+    contract_landed_into(device, &w, &l3, &mut y3);
+    let mut rows0: Rows<Hidden> = HbmTensor::new();
+    let mut rows1: Rows<Hidden> = HbmTensor::new();
+    let mut rows2: Rows<Hidden> = HbmTensor::new();
+    let mut rows3: Rows<Hidden> = HbmTensor::new();
+    store_panel_rows(device, &y0, rows0.view_mut());
+    store_panel_rows(device, &y1, rows1.view_mut());
+    store_panel_rows(device, &y2, rows2.view_mut());
+    store_panel_rows(device, &y3, rows3.view_mut());
+    inject_rows(device, h.0, &rows0, gates.0);
+    inject_rows(device, h.1, &rows1, gates.1);
+    inject_rows(device, h.2, &rows2, gates.2);
+    inject_rows(device, h.3, &rows3, gates.3);
+}
+
 /// The row buffers of a batched decode step's attention layers (row `u` is user `u`'s): a prefill chunk's, whose
 /// calls never overlap a step's, and the users' rotary tables.
 pub struct UserRows {
