@@ -24,6 +24,7 @@ pub mod qwen4_arena;
 pub mod qwen4_attn;
 pub mod qwen4_bank;
 pub mod qwen4_batch;
+pub mod qwen4_experts_one;
 pub mod qwen4_experts_wide;
 pub mod qwen4_bench;
 pub mod qwen4_chunk_attn;
