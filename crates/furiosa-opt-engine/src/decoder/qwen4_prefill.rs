@@ -485,12 +485,19 @@ fn project_pair<I: AxisName, A: AxisName, B: AxisName, H: AxisName>(
 /// The router's joint outputs: the experts' logits, then the shared gate's.
 type Routes = FrontPair<Experts, G16>;
 
-/// A chunk's rows landed for the router's joint projection: the DMA writes each value once, two rows'
-/// 256 inputs a slice, and the switch copies them to the 32 slices that share the inputs.
-fn land_routes(device: &mut Device, rows: &Rows<Hidden>) -> FInRows<Hidden, Routes> {
+/// Whether the prefill fronts copy rows between slices by the switch, not the DMA (`QWEN4_ROWS_SWITCH=0`: the DMA).
+fn rows_by_switch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_ROWS_SWITCH").map_or(true, |v| v != "0"))
+}
+
+/// A chunk's rows landed for a projection to `O`: the DMA writes each value once, two rows' 256 inputs a
+/// slice, and the switch copies them to the 32 slices that share the inputs. Every `O` tiles its slices alike.
+fn land_hidden<O: AxisName>(device: &mut Device, rows: &Rows<Hidden>) -> FInRows<Hidden, O> {
+    const { assert!(front_tile(Hidden::SIZE, O::SIZE).0 == 8) };
     let once: DmTensor<bf16, Chip, FCl, m![Chunk % 64 / 2, Hidden / 256], m![Chunk % 2, Hidden % 256]> =
         rows.to_dm(&mut device.tdma);
-    device
+    let landed: FInRows<Hidden, Routes> = device
         .main
         .begin(once.view())
         .fetch::<m![Chunk % 2, Hidden % 256 / 16], m![Hidden % 16]>()
@@ -499,17 +506,70 @@ fn land_routes(device: &mut Device, rows: &Rows<Hidden>) -> FInRows<Hidden, Rout
         )
         .collect::<m![Chunk % 2, Hidden % 256 / 16, Chunk % 64 / 2], m![Hidden % 16]>()
         .commit_trim::<m![Hidden % 16]>()
+        .commit();
+    // SAFETY: 8 input blocks give every projection 32 output groups of slices, each holding all rows.
+    unsafe { landed.reshape() }
+}
+
+/// The mixer's low-rank rows landed for `up`, as [`land_hidden`]: 32 of the 256 inputs a slice.
+fn land_low<H: AxisName>(device: &mut Device, low: &Panel<Rank, H>) -> FInRows<Rank, Wide> {
+    let once: DmTensor<bf16, Chip, FCl, m![Chunk % 64 / 2, Rank / 32], m![Chunk % 2, Rank % 32]> =
+        low.to_dm(&mut device.tdma);
+    device
+        .main
+        .begin(once.view())
+        .fetch::<m![Chunk % 2, Rank % 32 / 16], m![Rank % 16]>()
+        .switch::<FS<Rank, Wide>, m![Chunk % 2, Rank % 32 / 16, Chunk % 64 / 2]>(
+            SwitchConfig::Broadcast1 { slice1: 32, slice0: 8 },
+        )
+        .collect::<m![Chunk % 2, Rank % 32 / 16, Chunk % 64 / 2], m![Rank % 16]>()
+        .commit_trim::<m![Rank % 16]>()
         .commit()
 }
 
-/// [`project_pair`] of the router's two weights over [`land_routes`], each weight loaded straight
+/// `up(low)` over [`land_low`].
+fn project_up<H: AxisName>(device: &mut Device, up: &Dense<Rank, Wide>, low: &Panel<Rank, H>) -> Rows<Wide> {
+    let landed = land_low(device, low);
+    let mut output = HbmTensor::new();
+    project_landed_into(device, up, &landed, &mut output);
+    output
+}
+
+type KeyValue = FrontPair<Narrow, Narrow>;
+
+/// [`project_pair`] of the two `Narrow` weights (key and value, or the shared expert's gate and up) over landed
+/// rows, each weight loaded straight into its half of the slab.
+fn project_narrow_pair(
+    device: &mut Device,
+    weights: (&Dense<Hidden, Narrow>, &Dense<Hidden, Narrow>),
+    landed: &FInRows<Hidden, KeyValue>,
+) -> Panel<KeyValue, FrontKeptOutputs<Hidden, KeyValue>> {
+    let mut slab: FWeight<Hidden, KeyValue> = DmTensor::new();
+    {
+        // SAFETY: a weight's 512 outputs are one half of the joint outputs, in order.
+        let half: HbmTensorView<'_, bf16, Chip, m![KeyValue % 512, Hidden]> =
+            unsafe { weights.0.view().reshape() };
+        half.to_dm_view(&mut device.tdma, slab.view_mut().slice_tile::<m![KeyValue / 512], 1, m![KeyValue / 512 = 1 #{!} 2, KeyValue % 512 / 32, Hidden / 256]>(0));
+    }
+    {
+        // SAFETY: a weight's 512 outputs are one half of the joint outputs, in order.
+        let half: HbmTensorView<'_, bf16, Chip, m![KeyValue % 512, Hidden]> =
+            unsafe { weights.1.view().reshape() };
+        half.to_dm_view(&mut device.tdma, slab.view_mut().slice_tile::<m![KeyValue / 512], 1, m![KeyValue / 512 = 1 #{!} 2, KeyValue % 512 / 32, Hidden / 256]>(1));
+    }
+    let mut output = HbmTensor::new();
+    contract_landed_into(device, &slab, landed, &mut output);
+    output
+}
+
+/// [`project_pair`] of the router's two weights over [`land_hidden`], each weight loaded straight
 /// into its half of the slab.
 fn project_routes(
     device: &mut Device,
     weights: (&Dense<Hidden, Experts>, &Dense<Hidden, G16>),
     input: &Rows<Hidden>,
 ) -> Panel<Routes, FrontKeptOutputs<Hidden, Routes>> {
-    let landed = land_routes(device, input);
+    let landed = land_hidden(device, input);
     let mut slab: FWeight<Hidden, Routes> = DmTensor::new();
     {
         // SAFETY: a weight's 256 outputs are one half of the joint outputs, in order.
@@ -1749,6 +1809,81 @@ pub fn gdn_front_rows_t8x4(
     contract_landed_into(device, &wab, &l3, ab.3);
 }
 
+/// [`front_mixed`] with the switch's landings.
+fn front_mixed_sw(
+    device: &mut Device,
+    up: &FWeight<Rank, Wide>,
+    normed: &Rows<Wide>,
+    low: &LowPanel,
+) -> FInRows<Hidden, Wide> {
+    let low = Silu.forward(device, low);
+    let landed = land_low(device, &low);
+    let mut weights: Rows<Wide> = HbmTensor::new();
+    contract_landed_into(device, up, &landed, &mut weights);
+    let rows = mix_tail_rows(device, &weights, normed);
+    land_hidden(device, &rows)
+}
+
+/// [`gdn_front_rows_t8x4`] with the low-rank and the mixed rows copied by the switch ([`land_hidden`]).
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_front_rows_t8x4_sw(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wqkv_c, wqkv_s, wz, wab): (
+        &Dense8<Hidden, Wide>,
+        &Dense8Scales<Hidden, Wide>,
+        &Dense<Hidden, Half>,
+        &Dense<Hidden, Experts>,
+    ),
+    inputs: (&StreamRows, &StreamRows, &StreamRows, &StreamRows),
+    gates: (&mut Rows<Gates>, &mut Rows<Gates>, &mut Rows<Gates>, &mut Rows<Gates>),
+    qkv: (&mut Rows<Wide>, &mut Rows<Wide>, &mut Rows<Wide>, &mut Rows<Wide>),
+    z: (&mut Rows<Half>, &mut Rows<Half>, &mut Rows<Half>, &mut Rows<Half>),
+    ab: (&mut AbPanel, &mut AbPanel, &mut AbPanel, &mut AbPanel),
+) {
+    let (down, up, inject) = mixer;
+    let down: FWeight<Wide, Rank> = down.to_dm(&mut device.tdma);
+    let inject: FWeight<Wide, Gates> = inject.to_dm(&mut device.tdma);
+    let (n0, low0) = front_low(device, offsets, (&down, &inject), inputs.0, gates.0);
+    let (n1, low1) = front_low(device, offsets, (&down, &inject), inputs.1, gates.1);
+    let (n2, low2) = front_low(device, offsets, (&down, &inject), inputs.2, gates.2);
+    let (n3, low3) = front_low(device, offsets, (&down, &inject), inputs.3, gates.3);
+    let up: FWeight<Rank, Wide> = up.to_dm(&mut device.tdma);
+    let l0 = front_mixed_sw(device, &up, &n0, &low0);
+    let l1 = front_mixed_sw(device, &up, &n1, &low1);
+    let l2 = front_mixed_sw(device, &up, &n2, &low2);
+    let l3 = front_mixed_sw(device, &up, &n3, &low3);
+    let slab = dense8_slab(device, wqkv_c, wqkv_s);
+    let mut wz_dm: FWeight<Hidden, Half> = DmTensor::new();
+    contract_landed_kept(device, &slab, &l0, qkv.0, |device| {
+        wz.view().to_dm_view(&mut device.tdma, wz_dm.view_mut());
+    });
+    contract_landed_into(device, &slab, &l1, qkv.1);
+    contract_landed_into(device, &slab, &l2, qkv.2);
+    contract_landed_into(device, &slab, &l3, qkv.3);
+    // SAFETY: the three projections tile their inputs alike, so the landed rows have one physical layout.
+    let l0: FInRows<Hidden, Half> = unsafe { l0.reshape() };
+    let l1: FInRows<Hidden, Half> = unsafe { l1.reshape() };
+    let l2: FInRows<Hidden, Half> = unsafe { l2.reshape() };
+    let l3: FInRows<Hidden, Half> = unsafe { l3.reshape() };
+    let wab: FWeight<Hidden, Experts> = wab.to_dm(&mut device.tdma);
+    contract_landed_into(device, &wz_dm, &l0, z.0);
+    contract_landed_into(device, &wz_dm, &l1, z.1);
+    contract_landed_into(device, &wz_dm, &l2, z.2);
+    contract_landed_into(device, &wz_dm, &l3, z.3);
+    // SAFETY: as above.
+    let l0: FInRows<Hidden, Experts> = unsafe { l0.reshape() };
+    let l1: FInRows<Hidden, Experts> = unsafe { l1.reshape() };
+    let l2: FInRows<Hidden, Experts> = unsafe { l2.reshape() };
+    let l3: FInRows<Hidden, Experts> = unsafe { l3.reshape() };
+    contract_landed_into(device, &wab, &l0, ab.0);
+    contract_landed_into(device, &wab, &l1, ab.1);
+    contract_landed_into(device, &wab, &l2, ab.2);
+    contract_landed_into(device, &wab, &l3, ab.3);
+}
+
 /// A chunk's GDN gate inputs as the front stores them.
 pub type AbPanel = Panel<Experts, FrontKeptOutputs<Hidden, Experts>>;
 
@@ -2024,7 +2159,21 @@ pub fn attn_users_front(
             (tensor(&b.q)?, tensor(&b.k)?, tensor(&b.v)?);
         let mut index: Rows<IndexPadded> = tensor(&b.index)?;
         work.push(super::qwen4_arena::pending(
-            launch(
+            if rows_by_switch() { launch(
+                attn_front_rows8_sw,
+                (
+                    &mut *device,
+                    offsets,
+                    parts.mixer,
+                    (codes, scales, wk, wv),
+                    parts.index,
+                    input,
+                    &mut gates,
+                    (&mut q, &mut k, &mut v),
+                    &mut index,
+                ),
+            )
+            .submit() } else { launch(
                 attn_front_rows8,
                 (
                     &mut *device,
@@ -2038,7 +2187,7 @@ pub fn attn_users_front(
                     &mut index,
                 ),
             )
-            .submit(),
+            .submit() },
         ));
     }
     use super::qwen4_rope::{AngleRows, Kh, Qh};
@@ -2322,7 +2471,21 @@ pub fn gdn_fronts4(
     let ([g0, g1, g2, g3], [q0, q1, q2, q3]) = (&mut g, &mut q);
     let ([z0, z1, z2, z3], [a0, a1, a2, a3]) = (&mut z, &mut a);
     Ok(super::qwen4_arena::pending(
-        launch(
+        if rows_by_switch() { launch(
+            gdn_front_rows_t8x4_sw,
+            (
+                &mut *device,
+                offsets,
+                parts.mixer,
+                (codes, scales, wz, wab),
+                (&inputs[0], &inputs[1], &inputs[2], &inputs[3]),
+                (g0, g1, g2, g3),
+                (q0, q1, q2, q3),
+                (z0, z1, z2, z3),
+                (a0, a1, a2, a3),
+            ),
+        )
+        .submit() } else { launch(
             gdn_front_rows_t8x4,
             (
                 &mut *device,
@@ -2336,7 +2499,7 @@ pub fn gdn_fronts4(
                 (a0, a1, a2, a3),
             ),
         )
-        .submit(),
+        .submit() },
     ))
 }
 
@@ -3144,6 +3307,83 @@ pub fn attn_front_rows8(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn attn_front_rows_body8_sw(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wq_c, wq_s, wk, wv): (
+        &Dense8<Hidden, Wide>,
+        &Dense8Scales<Hidden, Wide>,
+        &Dense<Hidden, Narrow>,
+        &Dense<Hidden, Narrow>,
+    ),
+    windex: &Dense<Hidden, IndexPadded>,
+    input: &StreamRows,
+    gates: &mut Rows<Gates>,
+    (q, k, v): (&mut Rows<Wide>, &mut Rows<Narrow>, &mut Rows<Narrow>),
+    index: &mut Rows<IndexPadded>,
+    mut index_input: Option<&mut Rows<Hidden>>,
+) {
+    let (down, up, inject) = mixer;
+    let normed = hc_norm_rows(device, offsets, input);
+    let (low, injected) = project_two_rows(device, (down, inject), &normed);
+    let low = Silu.forward(device, &low);
+    let weights = project_up(device, up, &low);
+    let mixed = mix_tail_rows(device, &weights, &normed);
+    if let Some(output) = index_input.as_deref_mut() {
+        mixed
+            .view()
+            .to_hbm_view(&mut device.tdma, output.view_mut());
+    }
+    let landed: FInRows<Hidden, Wide> = land_hidden(device, &mixed);
+    let g = Sigmoid.forward(device, &injected);
+    store_panel_rows(device, &g, gates.view_mut());
+    project_landed8_into(device, wq_c, wq_s, &landed, q);
+    // SAFETY: both projections tile their inputs alike.
+    let landed: FInRows<Hidden, KeyValue> = unsafe { landed.reshape() };
+    let kv = project_narrow_pair(device, (wk, wv), &landed);
+    store_panel_rows(device, &panel_first(&kv), k.view_mut());
+    store_panel_rows(device, &panel_second(&kv), v.view_mut());
+    let projected = project(device, windex, &mixed);
+    projected
+        .view()
+        .to_hbm_view(&mut device.tdma, index.view_mut());
+}
+
+/// [`attn_front_rows8`] with the low-rank and the mixed rows copied by the switch.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_front_rows8_sw(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wq_c, wq_s, wk, wv): (
+        &Dense8<Hidden, Wide>,
+        &Dense8Scales<Hidden, Wide>,
+        &Dense<Hidden, Narrow>,
+        &Dense<Hidden, Narrow>,
+    ),
+    windex: &Dense<Hidden, IndexPadded>,
+    input: &StreamRows,
+    gates: &mut Rows<Gates>,
+    (q, k, v): (&mut Rows<Wide>, &mut Rows<Narrow>, &mut Rows<Narrow>),
+    index: &mut Rows<IndexPadded>,
+) {
+    attn_front_rows_body8_sw(
+        device,
+        offsets,
+        mixer,
+        (wq_c, wq_s, wk, wv),
+        windex,
+        input,
+        gates,
+        (q, k, v),
+        index,
+        None,
+    );
+}
+
 /// [`attn_front_rows8`] that also saves the exact attention-input rows for `QWEN4_INDEX_CHECK`.
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
@@ -3896,7 +4136,21 @@ async fn prepare_next(
             ),
         )
         .submit(),
-        WideWeight::Fp8(codes, scales) => launch(
+        WideWeight::Fp8(codes, scales) => if rows_by_switch() { launch(
+            attn_front_rows8_sw,
+            (
+                &mut *device,
+                offsets,
+                parts.mixer,
+                (codes, scales, wk, wv),
+                parts.index,
+                &*input,
+                &mut gates,
+                (&mut q, &mut k, &mut v),
+                &mut projected,
+            ),
+        )
+        .submit() } else { launch(
             attn_front_rows8,
             (
                 &mut *device,
@@ -3910,7 +4164,7 @@ async fn prepare_next(
                 &mut projected,
             ),
         )
-        .submit(),
+        .submit() },
     }));
     // SAFETY: 640 BF16 outputs a row are five adjacent 128-value heads in the same allocation.
     let packed: super::qwen4_indexer::ProjectedRows = unsafe { projected.view().alias() };
@@ -4262,7 +4516,21 @@ pub async fn attn_half(
                 )
             } else {
                 super::qwen4_arena::pending(
-                    launch(
+                    if rows_by_switch() { launch(
+                        attn_front_rows8_sw,
+                        (
+                            &mut *device,
+                            offsets,
+                            parts.mixer,
+                            (codes, scales, wk, wv),
+                            parts.index,
+                            &*input,
+                            &mut gates,
+                            (&mut q, &mut k, &mut v),
+                            &mut index_projected,
+                        ),
+                    )
+                    .submit() } else { launch(
                         attn_front_rows8,
                         (
                             &mut *device,
@@ -4276,7 +4544,7 @@ pub async fn attn_half(
                             &mut index_projected,
                         ),
                     )
-                    .submit(),
+                    .submit() },
                 )
             }
         }
@@ -5199,7 +5467,7 @@ pub fn moe_router_rows_sw(
     let normed = hc_norm_rows(device, offsets, input);
     let (low, injected) = project_two_rows(device, (down, inject), &normed);
     let low = Silu.forward(device, &low);
-    let weights = project_panel_rows(device, up, &low);
+    let weights = project_up(device, up, &low);
     let mixed = mix_tail_rows(device, &weights, &normed);
     let g = Sigmoid.forward(device, &injected);
     store_panel_rows(device, &g, gates.view_mut());
@@ -5327,6 +5595,28 @@ pub fn moe_shared_rows(
 ) {
     let mixed_panel: Panel<Hidden, Rank> = rows_panel(device, x);
     let gate_up = project_pair(device, (shared_gate, shared_up), &mixed_panel);
+    let a = panel_first(&gate_up);
+    let b = panel_second(&gate_up);
+    let a = Silu.forward(device, &a);
+    let hh = Multiply.forward(device, (&a, &b));
+    let y = project_panel(device, shared_down, &hh);
+    store_panel_rows(device, &y, shared.view_mut());
+}
+
+/// [`moe_shared_rows`] over [`land_hidden`].
+#[device(chip = 1)]
+pub fn moe_shared_rows_sw(
+    device: &mut Device,
+    (shared_gate, shared_up, shared_down): (
+        &Dense<Hidden, Narrow>,
+        &Dense<Hidden, Narrow>,
+        &Dense<Narrow, Hidden>,
+    ),
+    x: &Rows<Hidden>,
+    shared: &mut Rows<Hidden>,
+) {
+    let landed = land_hidden(device, x);
+    let gate_up = project_narrow_pair(device, (shared_gate, shared_up), &landed);
     let a = panel_first(&gate_up);
     let b = panel_second(&gate_up);
     let a = Silu.forward(device, &a);
@@ -7177,7 +7467,19 @@ pub async fn moe_half_batch(
         for (c, h) in rows.iter().enumerate() {
             let (gates, _, sgl) = &mut fronts[c];
             work.push(super::qwen4_arena::pending(
-                launch(
+                if rows_by_switch() { launch(
+                    moe_router_rows_sw,
+                    (
+                        &mut *device,
+                        offsets,
+                        parts.mixer,
+                        parts.router,
+                        parts.gate16,
+                        h,
+                        (&mut xs[c], gates, &mut logits_tensors[c], sgl),
+                    ),
+                )
+                .submit() } else { launch(
                     moe_router_rows,
                     (
                         &mut *device,
@@ -7189,17 +7491,21 @@ pub async fn moe_half_batch(
                         (&mut xs[c], gates, &mut logits_tensors[c], sgl),
                     ),
                 )
-                .submit(),
+                .submit() },
             ));
         }
         for c in 0..if route_first { 0 } else { chunks } {
             let (_, shared, _) = &mut fronts[c];
             shared_work.push(super::qwen4_arena::pending(
-                launch(
+                if rows_by_switch() { launch(
+                    moe_shared_rows_sw,
+                    (&mut *device, parts.shared, &xs[c], shared),
+                )
+                .submit() } else { launch(
                     moe_shared_rows,
                     (&mut *device, parts.shared, &xs[c], shared),
                 )
-                .submit(),
+                .submit() },
             ));
         }
     } else {
@@ -7263,7 +7569,7 @@ pub async fn moe_half_batch(
         for c in 0..chunks {
             let (_, shared, _) = &mut fronts[c];
             shared_work.push(super::qwen4_arena::pending(
-                launch(moe_shared_rows, (&mut *device, parts.shared, &xs[c], shared)).submit(),
+                if rows_by_switch() { launch(moe_shared_rows_sw, (&mut *device, parts.shared, &xs[c], shared)).submit() } else { launch(moe_shared_rows, (&mut *device, parts.shared, &xs[c], shared)).submit() },
             ));
         }
     }
