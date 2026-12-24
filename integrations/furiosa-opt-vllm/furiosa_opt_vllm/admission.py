@@ -560,6 +560,16 @@ def options(config: VllmConfig) -> engine.LoadOptions:
             "enable_prefix_caching",
             "requires --no-enable-prefix-caching for Llama 3.1 FP8 dynamic",
         )
+    # The engine keys a sequence's recurrent state by its first state block and reuses prompts itself
+    # (QWEN4_PREFIX_SAVES): a hit found by vLLM names state the engine does not hold there.
+    if (
+        model.hf_text_config.model_type == "qwen4_moe_text"
+        and config.cache_config.enable_prefix_caching
+    ):
+        raise Refused(
+            "enable_prefix_caching",
+            "requires --no-enable-prefix-caching for Qwen4, whose engine reuses prompts itself",
+        )
     loads = engine.LoadOptions()
     if config.is_mm_encoder_only:
         # An encoder cache producer runs no language model, so no cache, chip split or tiling.
