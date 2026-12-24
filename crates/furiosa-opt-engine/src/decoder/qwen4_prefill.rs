@@ -6703,6 +6703,8 @@ pub struct BatchScratch {
     partials: Vec<HbmBuffer>,
     /// The rows' FP8 records (`qwen4_experts_wide`), unless `QWEN4_MOE_WIDE=0`.
     records: Option<HbmBuffer>,
+    /// Host staging in huge pages, taken for a transfer and put back: the logits, the experts' tables.
+    host: [std::sync::Mutex<Option<super::qwen4_hugebuf::HugeBuf>>; 2],
 }
 
 /// The routed experts of a batch through `qwen4_experts_wide`, 256 rows a weight load, unless `QWEN4_MOE_WIDE=0`.
@@ -6738,7 +6740,17 @@ impl BatchScratch {
             },
             picks: buffer(device, BATCH_CHUNKS * 1024 * 4)?,
             partials,
+            host: Default::default(),
         })
+    }
+
+    fn host_buffer(&self, which: usize, bytes: usize) -> super::qwen4_hugebuf::HugeBuf {
+        let kept = self.host[which].lock().unwrap().take();
+        kept.unwrap_or_else(|| super::qwen4_hugebuf::HugeBuf::new(bytes))
+    }
+
+    fn keep_host_buffer(&self, which: usize, buffer: super::qwen4_hugebuf::HugeBuf) {
+        *self.host[which].lock().unwrap() = Some(buffer);
     }
 }
 
@@ -6762,6 +6774,7 @@ pub async fn moe_half_batch(
     let t0 = std::time::Instant::now();
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
     let chunks = rows.len();
+    let wide_ready = scratch.records.is_some() && parts.wide.is_some();
     if chunks > BATCH_CHUNKS {
         return Err(io::Error::other("too many chunks for one batch"));
     }
@@ -6808,6 +6821,23 @@ pub async fn moe_half_batch(
         logits_tensors.push(logits);
     }
     let mut work = Vec::new();
+    // Each chunk's logits read and routed while the next chunks' routers run (QWEN4_ROUTE_STREAM=0: after the
+    // last one).
+    let stream = std::env::var("QWEN4_ROUTE_STREAM").map_or(true, |v| v != "0")
+        && [
+            "QWEN4_FRONT_CHECK",
+            "QWEN4_LOGITS_PER_CHUNK",
+            "QWEN4_ROUTE_CHECK",
+            "QWEN4_ROUTE_SORT",
+            "QWEN4_MOE_FRONT_FUSED",
+        ]
+        .iter()
+        .all(|v| std::env::var_os(v).is_none());
+    // A host transfer waits for every launch queued before it. So the logits are read right behind the routers,
+    // all at once, and the shared experts and the quantizing are queued after that: they run while the host
+    // routes (QWEN4_ROUTE_FIRST=0: queued before the reads, which then wait for them).
+    let route_first =
+        stream && wide_ready && std::env::var("QWEN4_ROUTE_FIRST").map_or(true, |v| v != "0");
     // The shared experts, queued behind the router fronts and awaited with the combines (QWEN4_MOE_FRONT_FUSED=1:
     // one front kernel).
     let mut shared_work = Vec::new();
@@ -6830,7 +6860,7 @@ pub async fn moe_half_batch(
                 .submit(),
             ));
         }
-        for c in 0..chunks {
+        for c in 0..if route_first { 0 } else { chunks } {
             let (_, shared, _) = &mut fronts[c];
             shared_work.push(super::qwen4_arena::pending(
                 launch(
@@ -6864,19 +6894,6 @@ pub async fn moe_half_batch(
     for w in before {
         w.await?;
     }
-    // Each chunk's logits read and routed while the next chunks' routers run (QWEN4_ROUTE_STREAM=0: after the
-    // last one).
-    let stream = work.len() == chunks
-        && std::env::var("QWEN4_ROUTE_STREAM").map_or(true, |v| v != "0")
-        && [
-            "QWEN4_FRONT_CHECK",
-            "QWEN4_LOGITS_PER_CHUNK",
-            "QWEN4_ROUTE_CHECK",
-            "QWEN4_ROUTE_SORT",
-            "QWEN4_MOE_FRONT_FUSED",
-        ]
-        .iter()
-        .all(|v| std::env::var_os(v).is_none());
     let mut routers = work;
     if !stream {
         for w in std::mem::take(&mut routers) {
@@ -6890,6 +6907,34 @@ pub async fn moe_half_batch(
         (None, _) => None,
         _ => return Err(io::Error::other("no wide scale tables")),
     };
+    let mut logits_host = None;
+    if route_first {
+        const SIZE: usize = Chunk::SIZE * Experts::SIZE * 2;
+        for router in std::mem::take(&mut routers) {
+            router.await?;
+        }
+        t_wait = ms(t0);
+        let buffers: Vec<HbmBuffer> = std::mem::take(&mut logits_tensors)
+            .into_iter()
+            .map(|l| l.into_buffer())
+            .collect();
+        let mut host = scratch.host_buffer(0, BATCH_CHUNKS * SIZE);
+        {
+            let pairs = buffers
+                .iter()
+                .zip(host.chunks_mut(SIZE))
+                .map(|(buffer, bytes)| Ok((buffer.slice(0, ..SIZE).map_err(other)?, bytes)))
+                .collect::<io::Result<Vec<_>>>()?;
+            device.pdma.to_host(pairs).await.map_err(other)?;
+        }
+        logits_host = Some(host);
+        for c in 0..chunks {
+            let (_, shared, _) = &mut fronts[c];
+            shared_work.push(super::qwen4_arena::pending(
+                launch(moe_shared_rows, (&mut *device, parts.shared, &xs[c], shared)).submit(),
+            ));
+        }
+    }
     let mut quantizing = Vec::new();
     if let Some((records, _)) = wide {
         const SIZE: usize = 128 * qw::RECORDS;
@@ -6905,13 +6950,21 @@ pub async fn moe_half_batch(
     if stream {
         const SIZE: usize = Chunk::SIZE * Experts::SIZE * 2;
         let (send, receive) = std::sync::mpsc::channel();
-        for (c, (router, logits)) in routers.into_iter().zip(std::mem::take(&mut logits_tensors)).enumerate() {
-            router.await?;
-            t_wait = ms(t0);
-            let buffer = logits.into_buffer();
-            let mut bytes = vec![0u8; SIZE];
-            let source = buffer.slice(0, ..SIZE).map_err(other)?;
-            device.pdma.to_host(vec![(source, bytes.as_mut_slice())]).await.map_err(other)?;
+        let mut routers = routers.into_iter().zip(std::mem::take(&mut logits_tensors));
+        for c in 0..chunks {
+            let bytes = match &logits_host {
+                Some(host) => host[c * SIZE..(c + 1) * SIZE].to_vec(),
+                None => {
+                    let (router, logits) = routers.next().expect("a router a chunk");
+                    router.await?;
+                    t_wait = ms(t0);
+                    let buffer = logits.into_buffer();
+                    let mut bytes = vec![0u8; SIZE];
+                    let source = buffer.slice(0, ..SIZE).map_err(other)?;
+                    device.pdma.to_host(vec![(source, bytes.as_mut_slice())]).await.map_err(other)?;
+                    bytes
+                }
+            };
             let send = send.clone();
             super::qwen4_union_attn::host_pool().spawn(move || {
                 let mut row = [bf16::from_bits(0); 256];
@@ -6934,6 +6987,9 @@ pub async fn moe_half_batch(
         }
         parts.sort_unstable_by_key(|(c, _)| *c);
         streamed.extend(parts.into_iter().flat_map(|(_, routes)| routes));
+    }
+    if let Some(host) = logits_host {
+        scratch.keep_host_buffer(0, host);
     }
     // Rows an item, and a row's bytes in the experts' input.
     let (per, stride) = if wide.is_some() { (256, qw::RECORDS) } else { (64, ROW) };
@@ -7103,8 +7159,11 @@ pub async fn moe_half_batch(
         return Err(io::Error::other("too many expert items for one batch"));
     }
     let mut table = vec![0i32; n * 2];
-    let mut src = vec![0u8; n * per * 4];
-    let mut ws = vec![0u8; n * per * 32];
+    // One staging buffer for the rows' offsets and weights: its upload is what the chip waits for.
+    let mut staged = scratch.host_buffer(1, TermRowsW::SIZE * 36);
+    let staging = &mut staged[..n * per * 36];
+    staging.fill(0);
+    let (src, ws) = staging.split_at_mut(n * per * 4);
     let mut picks = vec![0i32; chunks * 8 * 128];
     for (i, (e, list)) in items.iter().enumerate() {
         table[2 * i] = *e as i32;
@@ -7123,7 +7182,6 @@ pub async fn moe_half_batch(
     let picks_early = std::env::var_os("QWEN4_MOE_PICKS_LATE").is_none();
     {
         let tb = bytes(table.iter().flat_map(|x| x.to_le_bytes()).collect());
-        let (sb, wb) = (src, ws);
         let pb = bytes(picks.iter().flat_map(|x| x.to_le_bytes()).collect());
         let (mut tp, mut sp, mut wp, mut pp) = (
             table_b.alias(..n * 8).map_err(other)?,
@@ -7133,14 +7191,15 @@ pub async fn moe_half_batch(
         );
         let mut pairs = vec![
             (tb.as_slice(), tp.slice_mut(0, ..).map_err(other)?),
-            (sb.as_slice(), sp.slice_mut(0, ..).map_err(other)?),
-            (wb.as_slice(), wp.slice_mut(0, ..).map_err(other)?),
+            (&*src, sp.slice_mut(0, ..).map_err(other)?),
+            (&*ws, wp.slice_mut(0, ..).map_err(other)?),
         ];
         if picks_early {
             pairs.push((pb.as_slice(), pp.slice_mut(0, ..).map_err(other)?));
         }
         device.pdma.to_hbm(pairs).await.map_err(other)?;
     }
+    scratch.keep_host_buffer(1, staged);
     let terms_b = &scratch.terms;
     let route = ms(t1);
     let t2 = std::time::Instant::now();
