@@ -5999,6 +5999,9 @@ largest difference {largest:e}, relative rms {rms:e}"
                     users.len(),
                     &mut work,
                 )?;
+                if let Some(path) = std::env::var_os("QWEN4_PICK_LOG") {
+                    moe_users.log_picks(device, &path, layer, users.len()).await?;
+                }
             } else {
                 for u in 0..users.len() {
                     let mut h: qwen4_tail::Streamed = qwen4_arena::tensor(&row_of(u)?)?;

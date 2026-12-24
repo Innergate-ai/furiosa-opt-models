@@ -5522,6 +5522,43 @@ impl MoeUsersScratch {
             weights: buffer(device, 16 * 8 * 32)?,
         })
     }
+
+    /// QWEN4_PICK_LOG=path (measurements only: waits for the layer): appends the experts the step's
+    /// `users` rows just picked at `layer`, one line `layer e,e,.. e,e,..` with a group a user.
+    pub async fn log_picks(
+        &self,
+        device: &mut Device,
+        path: &std::ffi::OsStr,
+        layer: usize,
+        users: usize,
+    ) -> io::Result<()> {
+        use std::io::Write;
+        let mut bytes = vec![0u8; self.picked.size()];
+        self.picked
+            .slice(0, ..)
+            .map_err(other)?
+            .to_host(&mut device.pdma)
+            .output(&mut bytes)
+            .await
+            .map_err(other)?;
+        let mut line = layer.to_string();
+        for row in bytes.chunks(16).take(users) {
+            // Two words of four experts, each in the low half of its 8 bytes.
+            let picks: Vec<String> = row[..4]
+                .iter()
+                .chain(&row[8..12])
+                .map(u8::to_string)
+                .collect();
+            line.push(' ');
+            line.push_str(&picks.join(","));
+        }
+        line.push('\n');
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?
+            .write_all(line.as_bytes())
+    }
 }
 
 /// A MoE layer's weights for a chunk (v1).
