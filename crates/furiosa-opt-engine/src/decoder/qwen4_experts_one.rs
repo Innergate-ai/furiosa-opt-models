@@ -756,3 +756,142 @@ pub async fn one_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(St
     report.push(("relative error".into(), (err / norm).sqrt()));
     Ok(report)
 }
+
+/// `experts_rings` against four launches of `experts_wide`, one for each ring's experts, over the same random rows: the
+/// terms that differ, then microseconds a launch (8 experts of `experts_wide`, 32 of `experts_rings`).
+pub async fn rings_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(String, f64)>> {
+    use super::qwen4_arena::{Pending, pending, tensor};
+    use super::qwen4_experts_wide::{self as wide, Grp as WGrp, Items8 as WItems, R as WR};
+    use std::{io, time::Instant};
+    const EXPERTS: usize = 256;
+    const TOKENS: usize = 8192;
+    let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    // Random FP8 codes, the NaN ones replaced.
+    let codes = |bytes: &mut [u8], next: &mut dyn FnMut() -> u64| {
+        for chunk in bytes.chunks_mut(8) {
+            chunk.copy_from_slice(&next().to_le_bytes()[..chunk.len()]);
+            for b in chunk {
+                if *b & 0x7f == 0x7f {
+                    *b ^= 0x40;
+                }
+            }
+        }
+    };
+    async fn upload(device: &mut Device, bytes: Vec<u8>) -> io::Result<HbmBuffer> {
+        let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+        let host = HostBuffer::from_vec(bytes);
+        host.slice(..).map_err(other)?.to_hbm(&mut device.pdma).await.map_err(other)
+    }
+    fn words(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    let mut image = vec![0u8; EXPERTS * EXPERT_STRIDE];
+    codes(&mut image, &mut next);
+    let bank = upload(device, image).await?;
+    let mut records = vec![0u8; TOKENS * RECORDS];
+    codes(&mut records, &mut next);
+    for record in records.chunks_exact_mut(160) {
+        let scale = 1e-3 * (1.0 + (next() % 1000) as f32 / 500.0);
+        record[128..132].copy_from_slice(&scale.to_le_bytes());
+    }
+    let records_b = upload(device, records).await?;
+    let mut scales = || std::array::from_fn::<f32, 64, _>(|_| 1e-5 * (1.0 + (next() % 1000) as f32 / 250.0));
+    let blocks: Vec<_> = (0..EXPERTS).map(|_| (scales(), scales(), scales())).collect();
+    let (gu, dn) = wide::scale_tables(&blocks);
+    let wide_tables = (upload(device, words(&gu)).await?, upload(device, words(&dn)).await?);
+
+    // Item `i`'s ring `q` holds expert `(i * 4 + q) * 7 + 3`; launch `q` of the old kernel runs ring `q`'s experts.
+    let expert = |i: usize, q: usize| (i * 4 + q) * 7 + 3;
+    let mut old = Vec::new();
+    for q in 0..4 {
+        let ids = (0..8).flat_map(|i| [(expert(i, q) as i32).to_le_bytes(), 0i32.to_le_bytes()]).flatten().collect();
+        let t: wide::BatchExperts = tensor(&upload(device, ids).await?)?;
+        old.push(t);
+    }
+    let at = |f: &dyn Fn(usize) -> Vec<usize>| -> Vec<u8> {
+        (0..32).flat_map(|j| f(expert(j / 4, j % 4))).flat_map(|x| (x as i32).to_le_bytes()).collect()
+    };
+    let gu_at = at(&|e| vec![e * EXPERT_STRIDE, e * EXPERT_STRIDE + PART_STRIDE]);
+    let down_at = at(&|e| vec![e * EXPERT_STRIDE + 2 * PART_STRIDE]);
+    let gu_scale_at = at(&|e| vec![e * wide::GU_SCALES]);
+    let down_scale_at = at(&|e| vec![e * wide::DOWN_SCALES]);
+    let gu_at: wide::RingGu = tensor(&upload(device, gu_at).await?)?;
+    let down_at: wide::RingOne = tensor(&upload(device, down_at).await?)?;
+    let gu_scale_at: wide::RingOne = tensor(&upload(device, gu_scale_at).await?)?;
+    let down_scale_at: wide::RingOne = tensor(&upload(device, down_scale_at).await?)?;
+    let (mut src, mut ws) = (Vec::new(), Vec::new());
+    for _ in 0..8 * 256 {
+        src.extend(((next() as usize % TOKENS * RECORDS) as i32).to_le_bytes());
+        ws.extend(words(&[(1 + next() % 1000) as f32 / 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
+    }
+    let records: wide::Records = tensor(&records_b)?;
+    let src: wide::BatchSrc = tensor(&upload(device, src).await?)?;
+    let ws: wide::BatchW = tensor(&upload(device, ws).await?)?;
+    let mut out: wide::BatchTerms = HbmTensor::alloc(device).map_err(other)?;
+
+    let mut report = Vec::new();
+    let tables = (&wide_tables.0, &wide_tables.1);
+    macro_rules! time_kernel {
+        ($name:literal, $kernel:expr, $which:expr) => {{
+            for _ in 0..3 {
+                launch($kernel, (&mut *device, &bank, tables, $which, &records, &src, &ws, &mut out))
+                    .await
+                    .map_err(other)?;
+            }
+            let t = Instant::now();
+            for _ in 0..n {
+                launch($kernel, (&mut *device, &bank, tables, $which, &records, &src, &ws, &mut out))
+                    .await
+                    .map_err(other)?;
+            }
+            report.push((format!("{} us", $name), t.elapsed().as_secs_f64() * 1e6 / n as f64));
+            let t = Instant::now();
+            let mut submitted: Vec<Pending> = Vec::new();
+            for _ in 0..n {
+                submitted.push(pending(
+                    launch($kernel, (&mut *device, &bank, tables, $which, &records, &src, &ws, &mut out)).submit(),
+                ));
+            }
+            for work in submitted {
+                work.await?;
+            }
+            report.push((format!("{} submitted us", $name), t.elapsed().as_secs_f64() * 1e6 / n as f64));
+        }};
+    }
+    let mut want = Vec::new();
+    time_kernel!("experts_wide", wide::experts_wide, &old[0]);
+    for q in 0..4 {
+        launch(wide::experts_wide, (&mut *device, &bank, tables, &old[q], &records, &src, &ws, &mut out))
+            .await
+            .map_err(other)?;
+        want.push(out.to_host::<m![WItems, WGrp, WR, Hidden]>(&mut device.pdma).await.map_err(other)?.into_vec());
+    }
+    time_kernel!("experts_rings", wide::experts_rings, (&gu_at, &down_at, &gu_scale_at, &down_scale_at));
+    let got = out.to_host::<m![WItems, WGrp, WR, Hidden]>(&mut device.pdma).await.map_err(other)?.into_vec();
+    let (mut differ, mut zero, mut bad, mut err, mut norm) = (0usize, 0usize, 0usize, 0f64, 0f64);
+    for slot in 0..8 * 256 {
+        let part = slot * Hidden::SIZE..(slot + 1) * Hidden::SIZE;
+        for (a, b) in got[part.clone()].iter().zip(&want[slot % 64 / 16][part]) {
+            let (a, b) = (f32::from(*a) as f64, f32::from(*b) as f64);
+            differ += (a != b) as usize;
+            zero += (b == 0.0) as usize;
+            bad += (!a.is_finite() || !b.is_finite()) as usize;
+            err += (a - b) * (a - b);
+            norm += b * b;
+        }
+    }
+    report.push(("terms".into(), (8 * 256 * Hidden::SIZE) as f64));
+    report.push(("terms that differ".into(), differ as f64));
+    report.push(("terms not finite".into(), bad as f64));
+    report.push(("old terms that are zero".into(), zero as f64));
+    report.push(("relative error".into(), (err / norm).sqrt()));
+    Ok(report)
+}

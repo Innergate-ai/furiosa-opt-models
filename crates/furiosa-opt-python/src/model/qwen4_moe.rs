@@ -35,6 +35,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(wide_loads_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(router_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(one_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(rings_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(attend_g8_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(mix_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(route_check, module)?)?;
@@ -1021,6 +1022,17 @@ fn one_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_experts_one::one_check(device, n))
+    })?)
+}
+
+/// The prefill experts, four different ones an item, against `experts_wide` (innergate).
+#[pyo3::pyfunction]
+fn rings_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_experts_one::rings_check(device, n))
     })?)
 }
 
