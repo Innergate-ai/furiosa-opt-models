@@ -4,10 +4,12 @@
 //! one staged row. Every token store is one contiguous 512-byte payload in each pool.
 
 use super::qwen4_attn::{Cache, CacheChunk, ChunkRows, D, Kv, Row};
+use super::qwen4_gdn::GdnSequence;
 use super::qwen4_kvpool::{
     ATTN_LAYERS, PAGE_BLOCKS, PAGE_BYTES, PAGE_KEY_BYTES, PAGE_TOKENS, PagePool, PageTable,
     QSA_BLOCK, TOKEN_BYTES, fp8_e4m3_bits,
 };
+use super::qwen4_prefix::{CHUNK, PrefixIndex};
 use super::qwen4_prefill::BATCH_CHUNKS;
 use furiosa_opt_models::Op;
 use furiosa_opt_models::ops::pointwise::cast::Convert;
@@ -206,6 +208,14 @@ async fn write_i32(device: &mut Device, buffer: &HbmBuffer, values: &[i32]) -> i
         .map_err(io::Error::other)
 }
 
+/// The state of one sequence after a prefix: `deltas` one per delta-net layer as in `Slot`, the
+/// last two tokens oldest first, and the PLE convolution's rows.
+pub struct SavedState {
+    pub deltas: Vec<GdnSequence>,
+    pub context: [i64; 2],
+    pub conv: Vec<Vec<f32>>,
+}
+
 /// The shared physical pages and each sequence slot's logical-to-physical table.
 pub struct KvPool {
     keys: Vec<HbmBuffer>,
@@ -222,6 +232,10 @@ pub struct KvPool {
     tables: Vec<PageTable>,
     sink_offset: i32,
     block_key_sink_offset: i32,
+    /// The known prefixes and the recurrent states saved at their ends.
+    prefixes: PrefixIndex<SavedState>,
+    /// Allocated states not in use, waiting for a prefix to be saved into.
+    spare: Vec<SavedState>,
 }
 
 impl KvPool {
@@ -239,6 +253,8 @@ impl KvPool {
             tables: vec![PageTable::default(); slots],
             sink_offset: 0,
             block_key_sink_offset: 0,
+            prefixes: PrefixIndex::new(0),
+            spare: Vec::new(),
         }
     }
 
@@ -314,24 +330,96 @@ impl KvPool {
             tables: vec![PageTable::default(); slots],
             sink_offset,
             block_key_sink_offset: ((pages - 1) * PAGE_KEY_BYTES) as i32,
+            prefixes: PrefixIndex::new(0),
+            spare: Vec::new(),
         })
     }
 
-    /// Takes pages until `slot` holds positions `0..positions`.
+    /// Takes pages until `slot` holds positions `0..positions`. Before giving up for lack of free
+    /// pages it evicts prefix entries, least recently used first, each state to the spares, until
+    /// the slot's request fits or the index is empty.
     pub fn reserve(&mut self, slot: usize, positions: usize) -> io::Result<()> {
-        let Self { pages, tables, .. } = self;
-        tables
-            .get_mut(slot)
-            .ok_or_else(|| invalid("slot out of range"))?
-            .reserve(pages, positions)
-            .map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    format!(
-                        "Qwen4 KV pool full: slot {slot} cannot reserve through position {positions}: {error}"
-                    ),
-                )
-            })
+        let Self {
+            pages,
+            tables,
+            prefixes,
+            spare,
+            ..
+        } = self;
+        let table = tables.get_mut(slot).ok_or_else(|| invalid("slot out of range"))?;
+        let need = positions
+            .div_ceil(PAGE_TOKENS)
+            .saturating_sub(table.pages().len());
+        while need > pages.free() {
+            let Some(state) = prefixes.evict(pages) else {
+                break;
+            };
+            spare.push(state);
+        }
+        table.reserve(pages, positions).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!(
+                    "Qwen4 KV pool full: slot {slot} cannot reserve through position {positions}: {error}"
+                ),
+            )
+        })
+    }
+
+    /// The prefix index takes `saves` states: its limit is their count and they are all spare.
+    pub fn set_saves(&mut self, saves: Vec<SavedState>) {
+        self.prefixes = PrefixIndex::new(saves.len());
+        self.spare = saves;
+    }
+
+    /// A state for a prefix to be saved into: a spare, else the least recently used entry's, else
+    /// `None` when there is no prefix and no spare.
+    pub fn take_save(&mut self) -> Option<SavedState> {
+        if let Some(state) = self.spare.pop() {
+            return Some(state);
+        }
+        self.prefixes.evict(&mut self.pages)
+    }
+
+    /// A state back for reuse.
+    pub fn give_save(&mut self, state: SavedState) {
+        self.spare.push(state);
+    }
+
+    /// Stores `state` under `tokens`, retaining the slot's first `tokens.len() / 16` pages. The
+    /// state a displaced entry held goes back to the spares; so does `state` on an error.
+    pub fn store_prefix(
+        &mut self,
+        slot: usize,
+        tokens: &[i64],
+        state: SavedState,
+    ) -> io::Result<()> {
+        let Self {
+            pages,
+            prefixes,
+            spare,
+            tables,
+            ..
+        } = self;
+        let Some(table) = tables.get(slot) else {
+            spare.push(state);
+            return Err(invalid("slot out of range"));
+        };
+        let need = tokens.len() / PAGE_TOKENS;
+        if tokens.is_empty() || tokens.len() % CHUNK != 0 || table.pages().len() < need {
+            spare.push(state);
+            return Err(invalid(
+                "prefix tokens are not a nonzero multiple of 128 within the slot's pages",
+            ));
+        }
+        // Validated above, so `insert` cannot refuse.
+        let displaced = prefixes
+            .insert(pages, tokens, &table.pages()[..need], state)
+            .expect("store_prefix validated the tokens");
+        if let Some(state) = displaced {
+            spare.push(state);
+        }
+        Ok(())
     }
 
     /// Returns every page `slot` holds to the shared free list.

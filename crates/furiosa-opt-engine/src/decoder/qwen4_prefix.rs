@@ -82,13 +82,17 @@ impl<S> PrefixIndex<S> {
     /// refreshes the use and retains nothing. At the limit, evicts the least recently used entry
     /// first; with a limit of 0 nothing is stored. Refused, with nothing changed, unless the
     /// token count is a nonzero multiple of 128 and the pages match it.
+    ///
+    /// The state that was displaced comes back for reuse: the old state of the same tokens, or the
+    /// state of the entry evicted at the limit; with a limit of 0 the given `state` itself; else
+    /// `None`.
     pub fn insert(
         &mut self,
         pool: &mut PagePool,
         tokens: &[i64],
         pages: &[u32],
         state: S,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<S>> {
         if tokens.is_empty()
             || tokens.len() % CHUNK != 0
             || pages.len() * PAGE_TOKENS != tokens.len()
@@ -105,12 +109,12 @@ impl<S> PrefixIndex<S> {
         }
         if let Some(at) = self.entries.iter().position(|entry| entry.tokens == tokens) {
             let used = self.tick();
-            self.entries[at].state = state;
+            let old = std::mem::replace(&mut self.entries[at].state, state);
             self.entries[at].used = used;
-            return Ok(());
+            return Ok(Some(old));
         }
         if self.limit == 0 {
-            return Ok(());
+            return Ok(Some(state));
         }
         if self.entries.len() >= self.limit {
             let at = self
@@ -120,8 +124,17 @@ impl<S> PrefixIndex<S> {
                 .min_by_key(|(_, entry)| entry.used)
                 .map(|(at, _)| at)
                 .expect("non-empty");
-            self.drop_entry(pool, at);
+            let displaced = self.drop_entry(pool, at);
+            self.push_entry(pool, tokens, pages, state);
+            return Ok(Some(displaced));
         }
+        self.push_entry(pool, tokens, pages, state);
+        Ok(None)
+    }
+
+    /// Stores a new entry for `tokens`, `pages` and `state`, retaining the pages and refreshing
+    /// the use.
+    fn push_entry(&mut self, pool: &mut PagePool, tokens: &[i64], pages: &[u32], state: S) {
         pool.retain(pages);
         let used = self.tick();
         self.entries.push(Entry {
@@ -132,7 +145,6 @@ impl<S> PrefixIndex<S> {
         });
         let at = self.entries.len() - 1;
         self.by_hash.insert((hash(tokens), tokens.len()), at);
-        Ok(())
     }
 
     /// The entry with the longest `tokens` that is a strict prefix of the given tokens, so at
@@ -163,9 +175,9 @@ impl<S> PrefixIndex<S> {
     }
 
     /// Drops the least recently used entry and its hold on the pages, which stay in use where a
-    /// slot or another entry still holds them. False when the index is empty; the caller repeats
-    /// it until enough pages are free.
-    pub fn evict(&mut self, pool: &mut PagePool) -> bool {
+    /// slot or another entry still holds them. The evicted entry's state comes back for reuse,
+    /// `None` when the index is empty; the caller repeats it until enough pages are free.
+    pub fn evict(&mut self, pool: &mut PagePool) -> Option<S> {
         let Some(at) = self
             .entries
             .iter()
@@ -173,15 +185,28 @@ impl<S> PrefixIndex<S> {
             .min_by_key(|(_, entry)| entry.used)
             .map(|(at, _)| at)
         else {
-            return false;
+            return None;
         };
-        self.drop_entry(pool, at);
-        true
+        Some(self.drop_entry(pool, at))
+    }
+
+    /// Whether a stored entry is longer than `tokens` and starts with them, so the tokens alone
+    /// leave something to run. The tokens themselves are compared; empty `tokens`: some entry is
+    /// stored.
+    pub fn covers(&self, tokens: &[i64]) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.tokens.len() > tokens.len() && entry.tokens.starts_with(tokens))
+    }
+
+    /// Whether a stored entry has exactly `tokens`.
+    pub fn holds(&self, tokens: &[i64]) -> bool {
+        self.entries.iter().any(|entry| entry.tokens == tokens)
     }
 
     /// Removes entry `at`, fixing up the hash index of whichever entry the swap moved into its
-    /// place, and gives its pages back.
-    fn drop_entry(&mut self, pool: &mut PagePool, at: usize) {
+    /// place, gives its pages back and returns its state.
+    fn drop_entry(&mut self, pool: &mut PagePool, at: usize) -> S {
         let entry = self.entries.swap_remove(at);
         if at < self.entries.len() {
             let moved = key(&self.entries[at]);
@@ -189,6 +214,7 @@ impl<S> PrefixIndex<S> {
         }
         self.by_hash.remove(&key(&entry));
         pool.drop_pages(&entry.pages);
+        entry.state
     }
 }
 
@@ -272,9 +298,9 @@ mod tests {
         assert_eq!(index.find(&query), None);
         let query = [first.clone(), vec![7; 128]].concat();
         assert_eq!(index.find(&query).unwrap().2, &1);
-        assert!(index.evict(&mut pool));
-        assert!(index.evict(&mut pool));
-        assert!(!index.evict(&mut pool));
+        assert!(index.evict(&mut pool).is_some());
+        assert!(index.evict(&mut pool).is_some());
+        assert!(index.evict(&mut pool).is_none());
         assert!(index.is_empty());
     }
 
@@ -284,7 +310,7 @@ mod tests {
         let pages = a.pages()[..8].to_vec();
         let mut index = PrefixIndex::<u64>::new(4);
         index.insert(&mut pool, &first, &pages, 1).unwrap();
-        assert!(index.evict(&mut pool));
+        assert!(index.evict(&mut pool).is_some());
         assert_eq!(pool.free(), 0, "table a still holds the pages");
         a.release(&mut pool);
         assert_eq!(pool.free(), 16, "table b still holds its pages");
@@ -301,7 +327,7 @@ mod tests {
         // The same tokens again: replaces the state, retains nothing.
         index.insert(&mut pool, &first, &a.pages()[..8], 9).unwrap();
         index.insert(&mut pool, &second, &a.pages()[8..16], 9).unwrap();
-        while index.evict(&mut pool) {}
+        while index.evict(&mut pool).is_some() {}
         a.release(&mut pool);
         b.release(&mut pool);
         assert_eq!(pool.free(), pool.pages());
@@ -329,9 +355,64 @@ mod tests {
     fn a_limit_of_zero_stores_nothing() {
         let (mut pool, a, _b, first, _second) = setup();
         let mut index = PrefixIndex::<u64>::new(0);
-        index.insert(&mut pool, &first, &a.pages()[..8], 1).unwrap();
+        assert_eq!(index.insert(&mut pool, &first, &a.pages()[..8], 1).unwrap(), Some(1));
         assert!(index.is_empty());
         assert_eq!(pool.free(), 0, "nothing was retained");
+    }
+
+    #[test]
+    fn evict_returns_the_state_of_the_evicted_entry() {
+        let (mut pool, a, b, first, second) = setup();
+        let mut index = PrefixIndex::<u64>::new(4);
+        assert_eq!(index.evict(&mut pool), None, "an empty index evicts nothing");
+        index.insert(&mut pool, &first, &a.pages()[..8], 1).unwrap();
+        index.insert(&mut pool, &second, &b.pages()[..8], 2).unwrap();
+        assert_eq!(index.evict(&mut pool), Some(1), "the least recently used first");
+        assert_eq!(index.evict(&mut pool), Some(2));
+        assert_eq!(index.evict(&mut pool), None);
+    }
+
+    #[test]
+    fn insert_returns_the_state_it_displaces() {
+        let (mut pool, a, b, first, second) = setup();
+        let mut index = PrefixIndex::<u64>::new(4);
+        // A new entry displaces nothing.
+        assert_eq!(index.insert(&mut pool, &first, &a.pages()[..8], 1).unwrap(), None);
+        assert_eq!(index.insert(&mut pool, &second, &b.pages()[..8], 2).unwrap(), None);
+        // The same tokens: the old state comes back.
+        assert_eq!(index.insert(&mut pool, &first, &a.pages()[..8], 9).unwrap(), Some(1));
+        // At the limit: the evicted least recently used entry's state comes back.
+        let mut small = PrefixIndex::<u64>::new(1);
+        assert_eq!(small.insert(&mut pool, &first, &a.pages()[..8], 1).unwrap(), None);
+        assert_eq!(small.insert(&mut pool, &second, &b.pages()[..8], 2).unwrap(), Some(1));
+        // A limit of 0: the given state itself comes back.
+        let mut none = PrefixIndex::<u64>::new(0);
+        assert_eq!(none.insert(&mut pool, &first, &a.pages()[..8], 1).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn covers_and_holds_compare_the_tokens() {
+        let (mut pool, a, b, first, second) = setup();
+        let mut index = PrefixIndex::<u64>::new(4);
+        assert!(!index.covers(&first));
+        assert!(!index.holds(&first));
+        index.insert(&mut pool, &first, &a.pages()[..8], 1).unwrap();
+        // The empty text: some entry is stored.
+        assert!(index.covers(&[]));
+        // A shorter stored prefix is covered; the entry itself is not.
+        assert!(index.covers(&first[..127]));
+        assert!(!index.covers(&first));
+        assert!(!index.covers(&[7]));
+        assert!(index.holds(&first));
+        assert!(!index.holds(&first[..127]));
+        assert!(!index.holds(&second));
+        // A longer entry covers the shorter stored ones.
+        index.insert(&mut pool, &second, &b.pages()[..8], 2).unwrap();
+        let longer = [first.clone(), second.clone()].concat();
+        index.insert(&mut pool, &longer, &a.pages()[..16], 3).unwrap();
+        assert!(index.covers(&first));
+        assert!(!index.covers(&second), "a disjoint text is not covered");
+        assert!(index.holds(&longer));
     }
 
     /// A small LCG: the test's own source of randomness, no new crates.
@@ -406,9 +487,23 @@ mod tests {
                 let pages = pages_for(&mut rng, tokens.len());
                 let state = next_state;
                 next_state += 1;
-                index
-                    .insert(&mut pool, &tokens, &pages, state)
-                    .unwrap();
+                // The state the insert displaces: the old one of the same tokens, or the least
+                // recently used entry's at the limit; else none.
+                let expected = match model.iter().position(|entry| entry.tokens == tokens) {
+                    Some(at) => Some(model[at].state),
+                    None if model.len() >= limit => Some(
+                        model
+                            .iter()
+                            .min_by_key(|entry| entry.used)
+                            .map(|entry| entry.state)
+                            .expect("non-empty"),
+                    ),
+                    None => None,
+                };
+                assert_eq!(
+                    index.insert(&mut pool, &tokens, &pages, state).unwrap(),
+                    expected
+                );
                 match model.iter_mut().find(|entry| entry.tokens == tokens) {
                     Some(entry) => {
                         entry.state = state;
@@ -469,13 +564,14 @@ mod tests {
             } else {
                 // An explicit evict.
                 let evicted = index.evict(&mut pool);
-                assert_eq!(evicted, !model.is_empty());
+                assert_eq!(evicted.is_some(), !model.is_empty());
                 if let Some(at) = model
                     .iter()
                     .enumerate()
                     .min_by_key(|(_, entry)| entry.used)
                     .map(|(at, _)| at)
                 {
+                    assert_eq!(evicted, Some(model[at].state));
                     model.remove(at);
                 }
             }
@@ -483,7 +579,7 @@ mod tests {
         }
 
         // Nothing leaked: evict every entry, give every table's pages back.
-        while index.evict(&mut pool) {}
+        while index.evict(&mut pool).is_some() {}
         for table in &mut tables {
             table.release(&mut pool);
         }

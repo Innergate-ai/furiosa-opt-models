@@ -208,6 +208,45 @@ fn invalid(name: &str, reason: impl Into<String>) -> LoadError {
     }
 }
 
+/// The `QWEN4_PREFIX_SAVES` count of fresh recurrent states for the prefix index, each in its own
+/// arena as a slot's in the constructor, allocated before the pool measures the free HBM. Empty
+/// when the setting is absent or 0.
+async fn prefix_saves(
+    device: &mut Device,
+    layers: usize,
+) -> io::Result<Vec<super::qwen4_kvcommit::SavedState>> {
+    let count = match std::env::var("QWEN4_PREFIX_SAVES") {
+        Ok(value) => value
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "QWEN4_PREFIX_SAVES is not a count"))?,
+        Err(_) => 0,
+    };
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let bytes = layers * GdnSequence::BYTES.next_multiple_of(512);
+    let mut saves = Vec::with_capacity(count);
+    for _ in 0..count {
+        // One allocation a state, as a slot's: thousands of small ones would slow every later
+        // allocation.
+        let mut arena = qwen4_arena::Arena::new(device, bytes)?;
+        let mut deltas = Vec::with_capacity(layers);
+        for _ in 0..layers {
+            deltas.push(GdnSequence::new_in(device, &mut arena).await?);
+        }
+        saves.push(super::qwen4_kvcommit::SavedState {
+            deltas,
+            context: [EOS; 2],
+            conv: vec![vec![0.0; WIDE]; (CONV_TAPS - 1) * NGRAM],
+        });
+    }
+    eprintln!(
+        "qwen4: prefix saves {count}, {} MiB (QWEN4_PREFIX_SAVES)",
+        count * bytes / (1 << 20),
+    );
+    Ok(saves)
+}
+
 /// E4M3 bits as a float.
 fn e4m3(bits: u8) -> f32 {
     let sign = if bits & 0x80 != 0 { -1.0 } else { 1.0 };
@@ -1539,11 +1578,19 @@ impl Qwen4 {
             std::mem::replace(&mut slots.pool, KvPool::empty(SLOTS))
         };
         drop(temporary);
+        // The prefix saves take HBM before the pool measures it; the second chip runs its own load,
+        // so the setting belongs to this chip's engine only.
+        let saves = if std::env::var("QWEN4_SECOND_CHIP").is_err() {
+            prefix_saves(device, self.deltas.len()).await?
+        } else {
+            Vec::new()
+        };
         let pages = kv_pages(device)?;
         let tokens = (pages - 1) * qwen4_kvpool::PAGE_TOKENS;
         self.cache_blocks
             .store(tokens / CACHE_BLOCK, std::sync::atomic::Ordering::Relaxed);
-        let pool = KvPool::new(device, pages, SLOTS).await?;
+        let mut pool = KvPool::new(device, pages, SLOTS).await?;
+        pool.set_saves(saves);
         self.slots.lock().await.pool = pool;
         Ok(())
     }
