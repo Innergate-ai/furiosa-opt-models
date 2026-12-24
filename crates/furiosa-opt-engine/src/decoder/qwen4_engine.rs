@@ -209,16 +209,22 @@ fn invalid(name: &str, reason: impl Into<String>) -> LoadError {
 }
 
 /// The `QWEN4_PREFIX_SAVES` count of fresh recurrent states for the prefix index, each in its own
-/// arena as a slot's in the constructor, allocated before the pool measures the free HBM. Empty
-/// when the setting is absent or 0.
+/// arena as a slot's in the constructor, allocated before the pool measures the free HBM. The
+/// default, 32, applies only on one chip (no second chip, no split layer) and with
+/// `QWEN4_PREFILL_BATCH` above 0; absent and off those conditions, or 0, none are allocated.
 async fn prefix_saves(
     device: &mut Device,
     layers: usize,
 ) -> io::Result<Vec<super::qwen4_kvcommit::SavedState>> {
+    let default = split_layer().is_none()
+        && std::env::var("QWEN4_SECOND_CHIP").is_err()
+        && std::env::var("QWEN4_PREFILL_BATCH")
+            .is_ok_and(|v| v.parse::<usize>().is_ok_and(|v| v > 0));
     let count = match std::env::var("QWEN4_PREFIX_SAVES") {
         Ok(value) => value
             .parse()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "QWEN4_PREFIX_SAVES is not a count"))?,
+        Err(_) if default => 32,
         Err(_) => 0,
     };
     if count == 0 {
@@ -475,6 +481,9 @@ struct Slot {
     behind: usize,
     /// How many of its tokens a stored prefix gave (QWEN4_PREFIX_LOG).
     reused: usize,
+    /// The branch point: the last multiple of 128 before the prompt departs from a stored entry;
+    /// 0 for none. A batch covering it saves the state there; once stored, 0 again.
+    branch: usize,
     deltas: Vec<GdnSequence>,
     /// QSA state in attention-layer order (checkpoint layers 3, 7, .., 39).
     index: Vec<IndexSlot>,
@@ -493,11 +502,11 @@ struct Run<'a> {
     slot: &'a mut Slot,
     tokens: Vec<i64>,
     valid: usize,
-    /// The state after the run's first `.0` tokens of this batch goes into `.1`; the count is a
-    /// multiple of 128, above 0 and at most `valid`.
+    /// Each state after the run's first `.0` tokens goes into `.1`; the counts ascend, are
+    /// distinct, and each is a multiple of 128, above 0 and at most `valid`.
     /// Launches run on the device in submission order, so a copy submitted after one chunk's
     /// launches and before the next chunk's sees exactly the state between them.
-    save: Option<(usize, super::qwen4_kvcommit::SavedState)>,
+    saves: Vec<(usize, super::qwen4_kvcommit::SavedState)>,
 }
 
 /// A prefill batch's chunk: its run's index, its start, and its count of real rows when it is the
@@ -521,22 +530,93 @@ fn prefill_cap(batch: usize, position: usize, positions: usize) -> usize {
     cap
 }
 
-/// Takes a save for a batch of `valid` rows starting at `start` when the text's prefix of
-/// `all.len() / 128 * 128` tokens ends inside it and the index does not already hold it:
-/// `Some((p - start, state))`, else `None` — no save is due or none is left.
+/// Takes the saves a batch of `valid` rows starting at `start` wants, in ascending count: the
+/// slot's `branch` when the batch covers it and nothing holds it — in any call, not just the
+/// prompt's last — and the text's prefix's end `p` in the call holding the text's end. Points
+/// already held, or equal to each other, count once. Each comes back as `(point - start, state)`,
+/// from a spare or an evicted entry's state; empty when no save is due.
 fn take_batch_save(
     pool: &mut KvPool,
     text: Option<&[i64]>,
+    prompt: Option<&[i64]>,
+    branch: usize,
     start: usize,
     valid: usize,
     prefix_min: usize,
-) -> Option<(usize, super::qwen4_kvcommit::SavedState)> {
-    let all = text?;
-    let p = all.len() / 128 * 128;
-    if p < prefix_min || p <= start || p > start + valid || pool.holds(&all[..p]) {
-        return None;
+) -> Vec<(usize, super::qwen4_kvcommit::SavedState)> {
+    let mut saves = Vec::new();
+    // The branch: its tokens in the call's end text, else the slot's prompt, whichever holds them.
+    if branch > 0 && branch >= prefix_min {
+        let due = text
+            .or(prompt)
+            .is_some_and(|all| {
+                all.len() >= branch
+                    && branch > start
+                    && branch <= start + valid
+                    && !pool.holds(&all[..branch])
+            });
+        if due {
+            if let Some(state) = pool.take_save() {
+                saves.push((branch - start, state));
+            }
+        }
     }
-    pool.take_save().map(|state| (p - start, state))
+    // The text's prefix's end, in the call holding the text's end; a point equal to the branch's
+    // counts once.
+    if let Some(all) = text {
+        let p = all.len() / 128 * 128;
+        if p >= prefix_min
+            && p != branch
+            && p > start
+            && p <= start + valid
+            && !pool.holds(&all[..p])
+        {
+            if let Some(state) = pool.take_save() {
+                saves.push((p - start, state));
+            }
+        }
+    }
+    saves
+}
+
+/// Stores one state taken for a batch at its point (`point`, a whole token count): the call's end
+/// text, else the slot's prompt, whichever holds the point's tokens. A stored branch clears the
+/// slot's `branch` and logs it under QWEN4_PREFIX_LOG; a stored text's prefix's end sets the log's
+/// flag. A state no text holds, and one an error store refuses, go back to the pool.
+fn store_save(
+    pool: &mut KvPool,
+    at: usize,
+    branch: &mut usize,
+    ended: Option<&mut (Vec<i64>, bool)>,
+    prompt: Option<&[i64]>,
+    point: usize,
+    state: super::qwen4_kvcommit::SavedState,
+    log: bool,
+) {
+    let tokens = if ended.as_ref().is_some_and(|(text, _)| text.len() >= point) {
+        ended.as_ref().map(|(text, _)| text.as_slice())
+    } else {
+        prompt.filter(|prompt| prompt.len() >= point)
+    };
+    let Some(tokens) = tokens else {
+        pool.give_save(state);
+        return;
+    };
+    if !pool.store_prefix(at, &tokens[..point], state).is_ok() {
+        // An error store_prefix gives the state back itself.
+        return;
+    }
+    if point == *branch {
+        *branch = 0;
+        if log {
+            eprintln!("prefix: slot {at}, shared start saved at {point}");
+        }
+    }
+    if let Some((text, flag)) = ended {
+        if text.len() / 128 * 128 == point {
+            *flag = true;
+        }
+    }
 }
 
 /// Zeros to clear a slot's delta-net state with.
@@ -1193,6 +1273,7 @@ impl Qwen4 {
                 prompt: Some(Vec::new()),
                 behind: 0,
                 reused: 0,
+                branch: 0,
                 deltas: sequences,
                 index,
                 index_decode: 0,
@@ -1535,12 +1616,12 @@ impl Qwen4 {
             )?;
             sparse_context(
                 "warm 3-chunk prefill batch",
-                self.prefill_batch(device, pool, 0, slot, &[0; 384], 384, false, None)
+                self.prefill_batch(device, pool, 0, slot, &[0; 384], 384, false, Vec::new())
                     .await,
             )?;
             sparse_context(
                 "warm padded 3-chunk prefill batch",
-                self.prefill_batch(device, pool, 0, slot, &[0; 384], 272, true, None)
+                self.prefill_batch(device, pool, 0, slot, &[0; 384], 272, true, Vec::new())
                     .await,
             )?;
             sparse_context(
@@ -1556,7 +1637,7 @@ impl Qwen4 {
         )?;
         sparse_context(
             "warm 16-chunk prefill batch",
-            self.prefill_batch(device, pool, 0, slot, &[0; 2048], 2048, false, None)
+            self.prefill_batch(device, pool, 0, slot, &[0; 2048], 2048, false, Vec::new())
                 .await,
         )?;
         sparse_context(
@@ -1731,6 +1812,7 @@ impl Qwen4 {
         slot.prompt = Some(Vec::new());
         slot.behind = 0;
         slot.reused = 0;
+        slot.branch = 0;
         slot.index_decode = 0;
         slot.context = [EOS; 2];
         slot.conv = vec![vec![0.0; WIDE]; (CONV_TAPS - 1) * NGRAM];
@@ -3293,18 +3375,21 @@ impl Qwen4 {
             ));
         }
         // A save's count is the run's first tokens' count: a multiple of 128, above 0 and at most
-        // its valid rows. The host tail and the checks hold no copies: a save runs the device tail.
+        // its valid rows, ascending and distinct. The host tail and the checks hold no copies: a
+        // save runs the device tail.
         for run in runs.iter() {
-            if let Some((count, _)) = &run.save {
-                if *count == 0 || *count % 128 != 0 || *count > run.valid {
+            let mut last = 0;
+            for (count, _) in &run.saves {
+                if *count <= last || *count % 128 != 0 || *count > run.valid {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "a save's count is a multiple of 128, above 0 and at most the run's valid rows",
+                        "a save's count is a multiple of 128, above 0 and at most the run's valid rows, ascending and distinct",
                     ));
                 }
+                last = *count;
             }
         }
-        if runs.iter().any(|r| r.save.is_some())
+        if runs.iter().any(|r| !r.saves.is_empty())
             && [
                 "QWEN4_PLE_HOST",
                 "QWEN4_PLE_PER_CHUNK",
@@ -3321,7 +3406,9 @@ impl Qwen4 {
         }
         // A save is allocated whole at load: the pool holds the rest of the HBM while serving.
         if runs.iter().any(|r| {
-            (r.save.as_ref()).is_some_and(|(_, saved)| saved.deltas.len() != r.slot.deltas.len())
+            r.saves
+                .iter()
+                .any(|(_, saved)| saved.deltas.len() != r.slot.deltas.len())
         }) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -3502,27 +3589,25 @@ impl Qwen4 {
                         let n = run.tokens.len() / 128;
                         let run_rows = &mut all_rows[rows_at..rows_at + n];
                         // A save's conv ends at its count's last token: the nine rows before it.
-                        let mid = run.save.as_ref().map(|(count, _)| *count);
-                        let (conv, mid_conv) = pf::ple_device(
+                        let mids: Vec<usize> =
+                            run.saves.iter().map(|(count, _)| *count).collect();
+                        let (conv, mid_convs) = pf::ple_device(
                             device,
                             &self.ple.device,
                             key_w,
                             value_w,
                             embeddings,
                             run.valid,
-                            mid,
+                            &mids,
                             run_rows,
                             &run.slot.conv,
                             &workspace.ple,
                         )
                         .await?;
                         run.slot.conv = conv;
-                        if let Some((count, saved)) = run.save.as_mut() {
-                            let count = *count;
-                            saved.context = [run.tokens[count - 2], run.tokens[count - 1]];
-                            if let Some(conv) = mid_conv {
-                                saved.conv = conv;
-                            }
+                        for ((count, saved), conv) in run.saves.iter_mut().zip(mid_convs) {
+                            saved.context = [run.tokens[*count - 2], run.tokens[*count - 1]];
+                            saved.conv = conv;
                         }
                         rows_at += n;
                     }
@@ -3609,7 +3694,7 @@ impl Qwen4 {
                             p.square(&format!("{at}.value_proj"))?,
                             embeddings,
                             valid,
-                            None,
+                            &[],
                             &mut device_rows,
                             &conv_before,
                             &workspace.ple,
@@ -3998,23 +4083,19 @@ impl Qwen4 {
                         )
                         .await?;
                     }
-                    // The save's copy of this layer's state, after the chunk ending at its count:
+                    // The copy of this layer's state for each save whose count ends at this chunk:
                     // the chunk's launches ran in submission order, so this copy sees exactly the
                     // state between this chunk and the next. `gdn_half` and `gdn_half_tail`
                     // advanced `seq.seen` by now, which `submit_copy_from` copies over.
-                    let save_count = run.save.as_ref().map(|(count, _)| *count);
-                    if save_count.is_some_and(|count| c - run_first[chunk.run] + 1 == count / 128) {
-                        let target = &mut run
-                            .save
-                            .as_mut()
-                            .expect("the save checked above")
-                            .1
-                            .deltas[layer - layer / 4];
-                        match defer.as_mut() {
-                            Some(queue) => queue.push(target.submit_copy_from(device, seq)?),
-                            None => {
-                                let pending = target.submit_copy_from(device, seq)?;
-                                qwen4_arena::finish(device, vec![pending], &[]).await?;
+                    for (count, saved) in run.saves.iter_mut() {
+                        if c - run_first[chunk.run] + 1 == *count / 128 {
+                            let target = &mut saved.deltas[layer - layer / 4];
+                            match defer.as_mut() {
+                                Some(queue) => queue.push(target.submit_copy_from(device, seq)?),
+                                None => {
+                                    let pending = target.submit_copy_from(device, seq)?;
+                                    qwen4_arena::finish(device, vec![pending], &[]).await?;
+                                }
                             }
                         }
                     }
@@ -4118,8 +4199,8 @@ impl Qwen4 {
         tokens: &[i64],
         valid: usize,
         keep: bool,
-        save: Option<(usize, super::qwen4_kvcommit::SavedState)>,
-    ) -> io::Result<(Option<i32>, Option<super::qwen4_kvcommit::SavedState>)> {
+        saves: Vec<(usize, super::qwen4_kvcommit::SavedState)>,
+    ) -> io::Result<(Option<i32>, Vec<(usize, super::qwen4_kvcommit::SavedState)>)> {
         use super::qwen4_prefill as pf;
         let t0 = Instant::now();
         if valid % 4 != 0
@@ -4144,7 +4225,7 @@ impl Qwen4 {
                     slot: &mut *slot,
                     tokens: tokens.to_vec(),
                     valid,
-                    save: None,
+                    saves: Vec::new(),
                 };
                 self.prefill_layers(device, pool, &mut [run], None, 0..second.split)
                     .await?
@@ -4161,11 +4242,8 @@ impl Qwen4 {
             };
             slot.position += tokens.len();
             pf::note_rows(t0, tokens.len());
-            // The second chip's batch holds no save: it goes back unused.
-            return Ok((
-                second.run(job, keep).await?.first().copied(),
-                save.map(|(_, state)| state),
-            ));
+            // The second chip's batch holds no save: the taken ones go back unused.
+            return Ok((second.run(job, keep).await?.first().copied(), saves));
         }
         let split_at = split_layer();
         if split_at.is_some() && valid < tokens.len() {
@@ -4182,7 +4260,7 @@ impl Qwen4 {
                         slot: &mut *slot,
                         tokens: tokens.to_vec(),
                         valid,
-                        save: None,
+                        saves: Vec::new(),
                     };
                     self.prefill_layers(device, pool, &mut [run], None, 0..at)
                         .await?
@@ -4195,11 +4273,11 @@ impl Qwen4 {
                     slot: &mut *slot,
                     tokens: tokens.to_vec(),
                     valid,
-                    save: None,
+                    saves: Vec::new(),
                 };
                 self.prefill_layers(device, pool, &mut [run], Some(host), at..LAYERS)
                     .await
-                    .map(|rows| (rows, save.map(|(_, state)| state)))?
+                    .map(|rows| (rows, saves))?
             }
             None => {
                 let mut runs = [Run {
@@ -4207,17 +4285,17 @@ impl Qwen4 {
                     slot: &mut *slot,
                     tokens: tokens.to_vec(),
                     valid,
-                    save,
+                    saves,
                 }];
                 let result = self
                     .prefill_layers(device, pool, &mut runs, None, 0..LAYERS)
                     .await;
-                let saved = runs[0].save.take().map(|(_, state)| state);
+                let saved = std::mem::take(&mut runs[0].saves);
                 match result {
                     Ok(rows) => (rows, saved),
                     Err(error) => {
                         // A state taken but not stored always goes back.
-                        if let Some(state) = saved {
+                        for (_, state) in saved {
                             pool.give_save(state);
                         }
                         return Err(error);
@@ -5650,7 +5728,7 @@ largest difference {largest:e}, relative rms {rms:e}"
                         slot: &mut *slot,
                         tokens,
                         valid: len,
-                        save: None,
+                        saves: Vec::new(),
                     };
                     self.prefill_layers(device, pool, &mut [run], Some(streams), split..LAYERS)
                         .await?
@@ -6733,6 +6811,10 @@ impl Decoder for Qwen4 {
                             done[si] = true;
                             continue;
                         }
+                        // The branch: the last multiple of 128 before the text departs from a
+                        // stored entry; taken before the restore, kept once the text is known to
+                        // depart or to end in this call.
+                        let b = pool.shared(&all);
                         // Otherwise restore the longest stored prefix and run what the request
                         // already sent past it.
                         if slot.position == 0 {
@@ -6745,6 +6827,13 @@ impl Decoder for Qwen4 {
                                 slot.conv = conv;
                             }
                         }
+                        if b >= prefix_min
+                            && b > slot.position
+                            && !pool.holds(&all[..b])
+                            && (b < total / 128 * 128 || ends)
+                        {
+                            slot.branch = b;
+                        }
                         if slot.position < sequence.cached {
                             let cached = sequence.cached;
                             let batch: usize = std::env::var("QWEN4_PREFILL_BATCH")
@@ -6756,17 +6845,45 @@ impl Decoder for Qwen4 {
                                 let full = (cached - i) / 128;
                                 let cap = prefill_cap(batch, slot.position, self.positions);
                                 let valid = full.min(cap) * 128;
-                                self.prefill_batch(
-                                    device,
-                                    pool,
-                                    at,
-                                    slot,
-                                    &all[i..i + valid],
-                                    valid,
-                                    false,
-                                    None,
-                                )
-                                .await?;
+                                // The catch-up saves the branch when a batch covers it.
+                                let saves = if saveable {
+                                    take_batch_save(
+                                        pool,
+                                        None,
+                                        Some(&all),
+                                        slot.branch,
+                                        i,
+                                        valid,
+                                        prefix_min,
+                                    )
+                                } else {
+                                    Vec::new()
+                                };
+                                let (_, saved) = self
+                                    .prefill_batch(
+                                        device,
+                                        pool,
+                                        at,
+                                        slot,
+                                        &all[i..i + valid],
+                                        valid,
+                                        false,
+                                        saves,
+                                    )
+                                    .await?;
+                                for (count, state) in saved {
+                                    let point = i + count;
+                                    store_save(
+                                        pool,
+                                        at,
+                                        &mut slot.branch,
+                                        None,
+                                        Some(&all),
+                                        point,
+                                        state,
+                                        log_prefix,
+                                    );
+                                }
                                 i += valid;
                             }
                         } else if slot.position > sequence.cached {
@@ -6973,24 +7090,27 @@ impl Decoder for Qwen4 {
                     for (at, slot) in all.iter_mut().enumerate() {
                         if let Some(i) = picks.iter().position(|&(_, a, _, _)| a == at) {
                             let (si, _, valid, _) = picks[i];
-                            // The batch that ends the text's prefix saves its state.
-                            let save = if saveable {
+                            // The batch that ends the text's prefix saves its state, and any batch
+                            // covering the slot's branch saves it too.
+                            let saves = if saveable {
                                 take_batch_save(
                                     pool,
                                     texts[si].as_ref().map(|(text, _)| text.as_slice()),
+                                    slot.prompt.as_deref(),
+                                    slot.branch,
                                     slot.position,
                                     valid,
                                     prefix_min,
                                 )
                             } else {
-                                None
+                                Vec::new()
                             };
                             runs.push(Run {
                                 at,
                                 slot,
                                 tokens: std::mem::take(&mut run_tokens[i]),
                                 valid,
-                                save,
+                                saves,
                             });
                         }
                     }
@@ -6999,31 +7119,36 @@ impl Decoder for Qwen4 {
                         Err(error) => {
                             // A state taken but not stored always goes back.
                             for run in runs.iter_mut() {
-                                if let Some((_, state)) = run.save.take() {
+                                for (_, state) in run.saves.drain(..) {
                                     pool.give_save(state);
                                 }
                             }
                             return Err(error);
                         }
                     };
-                    // The runs' saves out: each is stored at its sequence's prefix's end.
+                    // The runs' saves out: the branch first, its count at or below the text's
+                    // prefix's end, each stored at its own point's tokens.
                     for run in runs.iter_mut() {
-                        if let Some((_, state)) = run.save.take() {
-                            let at = run.at;
-                            let i = picks
-                                .iter()
-                                .position(|&(_, a, _, _)| a == at)
-                                .expect("the group's pick");
-                            let (si, ..) = picks[i];
-                            if let Some((text, flag)) = &mut texts[si] {
-                                let p = text.len() / 128 * 128;
-                                if pool.store_prefix(at, &text[..p], state).is_ok() {
-                                    *flag = true;
-                                }
-                                // An error store_prefix gives the state back itself.
-                            } else {
-                                pool.give_save(state);
-                            }
+                        let at = run.at;
+                        let i = picks
+                            .iter()
+                            .position(|&(_, a, _, _)| a == at)
+                            .expect("the group's pick");
+                        let (si, ..) = picks[i];
+                        let start = run.slot.position - run.valid;
+                        for (count, state) in run.saves.drain(..) {
+                            let point = start + count;
+                            let prompt = run.slot.prompt.as_deref();
+                            store_save(
+                                pool,
+                                at,
+                                &mut run.slot.branch,
+                                texts[si].as_mut(),
+                                prompt,
+                                point,
+                                state,
+                                log_prefix,
+                            );
                         }
                     }
                     for &(si, at, valid, _) in &picks {
@@ -7118,18 +7243,22 @@ impl Decoder for Qwen4 {
                         let mut padded = tokens[i..i + valid].to_vec();
                         padded.resize(chunks * 128, 0);
                         let place = kept.iter().position(|&k| k == row + valid - 1);
-                        // The batch that ends the text's prefix saves its state.
-                        let save = if saveable {
+                        // The batch that ends the text's prefix saves its state, and any batch
+                        // covering the slot's branch saves it too.
+                        let saves = if saveable {
                             take_batch_save(
                                 pool,
                                 texts[si].as_ref().map(|(text, _)| text.as_slice()),
+                                slot.prompt.as_deref(),
+                                slot.branch,
                                 slot.position,
                                 valid,
                                 prefix_min,
                             )
                         } else {
-                            None
+                            Vec::new()
                         };
+                        let start = slot.position;
                         let (next, saved) = self
                             .prefill_batch(
                                 device,
@@ -7139,19 +7268,22 @@ impl Decoder for Qwen4 {
                                 &padded,
                                 valid,
                                 place.is_some(),
-                                save,
+                                saves,
                             )
                             .await?;
-                        if let Some(state) = saved {
-                            if let Some((text, flag)) = &mut texts[si] {
-                                let p = text.len() / 128 * 128;
-                                if pool.store_prefix(at, &text[..p], state).is_ok() {
-                                    *flag = true;
-                                }
-                                // An error store_prefix gives the state back itself.
-                            } else {
-                                pool.give_save(state);
-                            }
+                        for (count, state) in saved {
+                            let point = start + count;
+                            let prompt = slot.prompt.as_deref();
+                            store_save(
+                                pool,
+                                at,
+                                &mut slot.branch,
+                                texts[si].as_mut(),
+                                prompt,
+                                point,
+                                state,
+                                log_prefix,
+                            );
                         }
                         if let Some(next) = next {
                             tokens_out[place.expect("kept")] = next;

@@ -6263,8 +6263,9 @@ pub async fn ple_batch(
 
 /// Runs PLE without downloading the stream rows or projections; returns the nine normalized rows
 /// ending at the last real row: the batch's rows `valid - 9..valid`, reaching into `history_init`
-/// when `valid < 9`. With `mid` (in 1..=valid), the second is the nine ending at batch row
-/// `mid - 1`: view rows `mid..mid + 9`. The last chunk's rows past `valid` are padding.
+/// when `valid < 9`. Each `mid` (in 1..=valid) adds one more: the nine ending at batch row
+/// `mid - 1`: view rows `mid..mid + 9`, read in the same transfer, one conv per mid in order.
+/// The last chunk's rows past `valid` are padding.
 #[allow(clippy::too_many_arguments)]
 pub async fn ple_device(
     device: &mut Device,
@@ -6273,11 +6274,11 @@ pub async fn ple_device(
     value_w: &Dense<Hidden, super::qwen4_project::Square>,
     embeddings: &[Vec<bf16>],
     valid: usize,
-    mid: Option<usize>,
+    mids: &[usize],
     rows: &mut [StreamRows],
     history_init: &[Vec<f32>],
     scratch: &PleScratch,
-) -> io::Result<(Vec<Vec<f32>>, Option<Vec<Vec<f32>>>)> {
+) -> io::Result<(Vec<Vec<f32>>, Vec<Vec<Vec<f32>>>)> {
     let n = embeddings.len();
     let row_bytes = Wide::SIZE * 2;
     if n == 0
@@ -6286,7 +6287,7 @@ pub async fn ple_device(
         || history_init.len() != 9
         || valid == 0
         || valid > n * Chunk::SIZE
-        || mid.is_some_and(|m| m < 1 || m > valid)
+        || mids.iter().any(|&m| m < 1 || m > valid)
         || history_init.iter().any(|row| row.len() != Wide::SIZE)
         || embeddings
             .iter()
@@ -6389,19 +6390,26 @@ pub async fn ple_device(
     }
     // The nine normalized rows ending at batch row `valid - 1`: view rows `valid..valid + 9` of
     // the history view (its rows 0..9 hold the old history, batch row j view row 9 + j), which are
-    // the old history's tail when valid < 9. With `mid`, the same nine ending at batch row
+    // the old history's tail when valid < 9. Each mid reads the same nine ending at batch row
     // `mid - 1`: view rows `mid..mid + 9`, read in the same transfer.
     let tail = history
         .alias(valid * row_bytes..(valid + 9) * row_bytes)
         .map_err(other)?;
-    let got = match mid {
-        Some(mid) => {
-            let mid_view = history
-                .alias(mid * row_bytes..(mid + 9) * row_bytes)
-                .map_err(other)?;
-            super::qwen4_arena::finish(device, work, &[&tail, &mid_view]).await?
-        }
-        None => super::qwen4_arena::finish(device, work, &[&tail]).await?,
+    let got = if mids.is_empty() {
+        super::qwen4_arena::finish(device, work, &[&tail]).await?
+    } else {
+        let views: Vec<HbmBuffer> = mids
+            .iter()
+            .map(|&mid| {
+                history
+                    .alias(mid * row_bytes..(mid + 9) * row_bytes)
+                    .map_err(other)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut reads: Vec<&HbmBuffer> = Vec::with_capacity(views.len() + 1);
+        reads.push(&tail);
+        reads.extend(views.iter());
+        super::qwen4_arena::finish(device, work, &reads).await?
     };
     for (row, buffer) in rows.iter_mut().zip(owned.iter()) {
         *row = tensor(buffer)?;
@@ -6412,7 +6420,10 @@ pub async fn ple_device(
             .map(|row| row.iter().map(|v| v.to_f32()).collect())
             .collect()
     };
-    Ok((convert(&got[0]), got.get(1).map(|values| convert(values))))
+    Ok((
+        convert(&got[0]),
+        got[1..].iter().map(|values| convert(values)).collect(),
+    ))
 }
 
 /// A chunk's embedding rows copied into all four residual streams (innergate 2026-12-17).

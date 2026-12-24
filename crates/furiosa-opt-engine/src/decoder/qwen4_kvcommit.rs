@@ -387,6 +387,12 @@ impl KvPool {
         self.prefixes.holds(tokens)
     }
 
+    /// The longest common beginning of `tokens` and any stored entry, rounded down to a multiple
+    /// of 128; 0 when none.
+    pub fn shared(&self, tokens: &[i64]) -> usize {
+        self.prefixes.shared(tokens)
+    }
+
     /// Restores the longest stored prefix of `tokens` into `slot`'s empty table: the entry's pages
     /// become the table's first logical pages, every delta copies the entry's state in one finish,
     /// and the token count, context and conv come back. `None` when no entry is a strict prefix of

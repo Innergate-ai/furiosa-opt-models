@@ -209,6 +209,24 @@ impl<S> PrefixIndex<S> {
         self.entries.iter().any(|entry| entry.tokens == tokens)
     }
 
+    /// The longest common beginning of `tokens` and any stored entry, rounded down to a multiple
+    /// of 128; 0 when none. The tokens themselves are compared, stopping at the first difference.
+    pub fn shared(&self, tokens: &[i64]) -> usize {
+        self.entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .tokens
+                    .iter()
+                    .zip(tokens)
+                    .take_while(|&(a, b)| a == b)
+                    .count()
+            })
+            .map(|common| common / CHUNK * CHUNK)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Removes entry `at`, fixing up the hash index of whichever entry the swap moved into its
     /// place, gives its pages back and returns its state.
     fn drop_entry(&mut self, pool: &mut PagePool, at: usize) -> S {
@@ -419,6 +437,47 @@ mod tests {
         assert!(index.covers(&first));
         assert!(!index.covers(&[9; 128]), "a text no entry starts with is not covered");
         assert!(index.holds(&longer));
+    }
+
+    #[test]
+    fn shared_rounds_the_common_beginning_down() {
+        let (mut pool, a, _b, first, second) = setup();
+        let mut index = PrefixIndex::<u64>::new(4);
+        // No entries: 0.
+        assert_eq!(index.shared(&first), 0);
+        let longer = [first.clone(), second.clone()].concat();
+        index.insert(&mut pool, &longer, &a.pages()[..16], 1).unwrap();
+        // Disjoint: 0.
+        assert_eq!(index.shared(&[9; 256]), 0);
+        // A departure inside a chunk: 100 of the entry's 256 shared rounds to 0.
+        let query = [longer[..100].to_vec(), vec![9; 28]].concat();
+        assert_eq!(index.shared(&query), 0);
+        // A departure on a chunk boundary: exactly the 128 shared.
+        let query = [longer[..128].to_vec(), vec![9; 64]].concat();
+        assert_eq!(index.shared(&query), 128);
+        // Tokens shorter than the entry: their common beginning, rounded down.
+        assert_eq!(index.shared(&longer[..200]), 128);
+        assert_eq!(index.shared(&longer[..127]), 0);
+        // The whole entry: 256.
+        assert_eq!(index.shared(&longer), 256);
+    }
+
+    #[test]
+    fn shared_takes_the_best_of_several_entries() {
+        let (mut pool, a, _b, first, second) = setup();
+        let mut index = PrefixIndex::<u64>::new(4);
+        let longer = [first.clone(), second.clone()].concat();
+        index.insert(&mut pool, &longer, &a.pages()[..16], 2).unwrap();
+        index.insert(&mut pool, &first, &a.pages()[..8], 1).unwrap();
+        // The query matches the longer entry's 256 and the shorter's 128: the best wins.
+        let query = [longer.clone(), vec![7; 128]].concat();
+        assert_eq!(index.shared(&query), 256);
+        // A query differing inside the longer entry's second chunk keeps the first chunk.
+        let query = [longer[..200].to_vec(), vec![9; 56]].concat();
+        assert_eq!(index.shared(&query), 128);
+        // One matching only the shorter entry's whole length: 128.
+        let query = [first.clone(), vec![9; 128]].concat();
+        assert_eq!(index.shared(&query), 128);
     }
 
     /// A small LCG: the test's own source of randomness, no new crates.
