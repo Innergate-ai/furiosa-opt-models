@@ -2693,11 +2693,12 @@ fn values_by_switch() -> bool {
 /// A group's value windows in FP32: 16 rows of a phase, 4 taps each.
 type ValueWindow = DmTensor<f32, Chip, Cl, Sl, m![BRows, Tap, Vr]>;
 
-/// `value_rows4` / `value_rows3`: all, or the first three, of every 4 of the 64 value rows from ext row `first` on, tap slot by tap slot. The DMA writes long pieces
+/// `value_rows4` / `value_rows3`: all, or the last three (a view from 4 rows on would end one row past `ext`), of
+/// every 4 of the 64 value rows from ext row `first` on, tap slot by tap slot. The DMA writes long pieces
 /// of a row, 16 rows over the slices of a key head, and one switch pass turns rows into channels
 /// (`prep_value_window` writes 16 bytes a piece). By qwen4, 2026-12-24.
 macro_rules! value_rows {
-    ($name:ident, $n:tt) => {
+    ($name:ident, $n:tt, $at:tt) => {
         fn $name(
             device: &mut Device,
             ext: &furiosa_opt_std::runtime::HbmBuffer,
@@ -2706,7 +2707,7 @@ macro_rules! value_rows {
         ) {
             let rows = HbmTensorView::<bf16, Chip, m![BRows, Tap, QkvHalf, Kh, Vg, Vc, Vr]>::new(ext, first * QKV_ROW);
             let whole: DmTensor<bf16, Chip, Cl, m![Kh, BRows], m![Tap = $n # 4, Vc, Vr]> = rows
-                .tile::<m![Tap], $n, m![BRows, Tap = $n # 4, QkvHalf, Kh, Vg, Vc, Vr]>(0)
+                .tile::<m![Tap], $n, m![BRows, Tap = $n # 4, QkvHalf, Kh, Vg, Vc, Vr]>($at)
                 .tile::<m![QkvHalf], 1, m![BRows, Tap = $n # 4, QkvHalf = 1 # QkvHalf, Kh, Vg, Vc, Vr]>(1)
                 .to_dm(&mut device.tdma);
             device
@@ -2721,8 +2722,8 @@ macro_rules! value_rows {
         }
     };
 }
-value_rows!(value_rows4, 4);
-value_rows!(value_rows3, 3);
+value_rows!(value_rows4, 4, 0);
+value_rows!(value_rows3, 3, 1);
 
 /// Slot `slot` of `from` into `window`, in the slice (a DMA of 32-byte pieces costs ~2.5k cycles).
 fn value_slot(device: &mut Device, from: &ValueWindow, window: &mut ValueWindow, slot: usize) {
@@ -2879,7 +2880,7 @@ fn gdn_prep_body_vt(
         let mut vw: ValueWindow = DmTensor::new();
         value_rows4(device, ext, group * 64, &mut vw);
         let mut ahead: ValueWindow = DmTensor::new();
-        value_rows3(device, ext, group * 64 + 4, &mut ahead);
+        value_rows3(device, ext, group * 64 + 3, &mut ahead);
         prep_phase!(0, group, [0, 1, 2, 3], (qw, kw, vw), q0, k0, v0);
         value_slot(device, &ahead, &mut vw, 0);
         prep_phase!(1, group, [0], (qw, kw, vw), q1, k1, v1);
