@@ -3824,6 +3824,27 @@ pub struct AttnConsts {
     window: (HbmBuffer, HbmBuffer),
     /// Per-row pooled decode tables and biases by chunk start, for `QWEN4_ATTN_PER_ROW`.
     decode: Vec<(usize, HbmBuffer, HbmBuffer)>,
+    /// The chunk start each place's bias, rotary tables and indexer tables hold: they depend on nothing else, so a
+    /// batch writes only those that differ from the batch before ([`batch_reuse`]).
+    held: [[Option<usize>; BATCH_CHUNKS]; 3],
+}
+
+/// `QWEN4_BATCH_REUSE=0`: every batch rebuilds all its tables, and its embeddings pass through FP32.
+pub fn batch_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_BATCH_REUSE").map_or(true, |v| v != "0"))
+}
+
+/// The places of `starts` that `held` does not hold yet, which it then forgets until they are written.
+fn stale(starts: &[usize], held: &mut [Option<usize>; BATCH_CHUNKS]) -> Vec<(usize, usize)> {
+    let reuse = batch_reuse();
+    let places: Vec<(usize, usize)> = (starts.iter().copied().enumerate())
+        .filter(|&(place, at)| !reuse || held[place] != Some(at))
+        .collect();
+    for &(place, _) in &places {
+        held[place] = None;
+    }
+    places
 }
 
 /// The rotary tables of the 128 rows from `start`, as `attn_half` lays them out: per row, every
@@ -3899,6 +3920,7 @@ impl AttnConsts {
             index: Vec::with_capacity(BATCH_CHUNKS),
             window,
             decode: Vec::with_capacity(BATCH_CHUNKS),
+            held: [[None; BATCH_CHUNKS]; 3],
         };
         let index_sizes = [65_536, 65_536, 4_096, 4_096, 16_384, 16_384];
         for _ in 0..BATCH_CHUNKS {
@@ -3932,14 +3954,17 @@ impl AttnConsts {
 
     /// Also the rotary tables of every chunk with a bias, in one transfer.
     pub async fn add_angles(&mut self, device: &mut Device, rotary: &[f32]) -> io::Result<()> {
-        let tables: Vec<[Vec<u8>; 4]> = self
-            .starts
-            .iter()
-            .map(|&at| chunk_angles(at, rotary))
-            .collect();
+        use rayon::prelude::*;
+        let places = stale(&self.starts, &mut self.held[1]);
+        if places.is_empty() {
+            self.angles_valid = true;
+            return Ok(());
+        }
+        let tables: Vec<[Vec<u8>; 4]> = super::qwen4_union_attn::host_pool()
+            .install(|| places.par_iter().map(|&(_, at)| chunk_angles(at, rotary)).collect());
         let mut slices = Vec::new();
-        for (_, buffers) in self.angles.iter().take(self.starts.len()) {
-            for buffer in buffers {
+        for &(place, _) in &places {
+            for buffer in &self.angles[place].1 {
                 slices.push(buffer.alias(..).map_err(other)?);
             }
         }
@@ -3950,25 +3975,32 @@ impl AttnConsts {
             .map(|(b, s)| Ok((b.as_slice(), s.slice_mut(0, ..).map_err(other)?)))
             .collect::<io::Result<Vec<_>>>()?;
         device.pdma.to_hbm(pairs).await.map_err(other)?;
+        for (place, at) in places {
+            self.held[1][place] = Some(at);
+        }
         self.angles_valid = true;
         Ok(())
     }
 
     /// Uploads every chunk's indexer angle tables once, for all attention layers to share.
     async fn add_index_angles(&mut self, device: &mut Device, rotary: &[f32]) -> io::Result<()> {
-        let tables: Vec<[Vec<f32>; 6]> = self
-            .starts
-            .iter()
-            .map(|&at| index_angles(at, rotary))
-            .collect();
-        let bytes: Vec<Vec<u8>> = tables
-            .iter()
-            .flat_map(|table| table.iter())
-            .map(|values| values.iter().flat_map(|v| v.to_le_bytes()).collect())
-            .collect();
+        use rayon::prelude::*;
+        let places = stale(&self.starts, &mut self.held[2]);
+        if places.is_empty() {
+            return Ok(());
+        }
+        let tables: Vec<[Vec<u8>; 6]> = super::qwen4_union_attn::host_pool().install(|| {
+            (places.par_iter())
+                .map(|&(_, at)| {
+                    index_angles(at, rotary)
+                        .map(|values| values.iter().flat_map(|v| v.to_le_bytes()).collect())
+                })
+                .collect()
+        });
+        let bytes: Vec<&Vec<u8>> = tables.iter().flatten().collect();
         let mut slices = Vec::new();
-        for (_, buffers) in self.index.iter().take(self.starts.len()) {
-            for buffer in buffers {
+        for &(place, _) in &places {
+            for buffer in &self.index[place].1 {
                 slices.push(buffer.alias(..).map_err(other)?);
             }
         }
@@ -3977,7 +4009,11 @@ impl AttnConsts {
             .zip(slices.iter_mut())
             .map(|(bytes, slice)| Ok((bytes.as_slice(), slice.slice_mut(0, ..).map_err(other)?)))
             .collect::<io::Result<Vec<_>>>()?;
-        device.pdma.to_hbm(pairs).await.map_err(other)
+        device.pdma.to_hbm(pairs).await.map_err(other)?;
+        for (place, at) in places {
+            self.held[2][place] = Some(at);
+        }
+        Ok(())
     }
 
     /// Also the biases and per-row decode operands of the chunks of `runs`, one `(slot, start,
@@ -4020,9 +4056,12 @@ impl AttnConsts {
             self.angles[chunk].0 = at;
             self.index[chunk].0 = at;
             self.decode[chunk].0 = at;
-            // Only chunks within the dense window read their bias (`full_chunk` in `attn_half`).
+        }
+        // Only chunks within the dense window read their bias (`full_chunk` in `attn_half`).
+        for (place, at) in stale(&self.starts, &mut self.held[0]) {
             if at <= super::qwen4_attn::POSITIONS - 128 {
-                write_into(device, chunk_bias(at), &mut self.biases[chunk].1).await?;
+                write_into(device, chunk_bias(at), &mut self.biases[place].1).await?;
+                self.held[0][place] = Some(at);
             }
         }
         if std::env::var_os("QWEN4_ATTN_PER_ROW").is_some() {
@@ -7867,6 +7906,37 @@ pub async fn upload_embeddings(
     Ok(rows)
 }
 
+/// [`upload_embeddings`] from the rows' BF16 bytes in `bytes`, chunk after chunk.
+pub async fn upload_embedding_bytes(
+    device: &mut Device,
+    bytes: &[u8],
+    work: &mut Vec<super::qwen4_arena::Pending>,
+    scratch: &PleScratch,
+    outputs: &[HbmBuffer],
+) -> io::Result<Vec<StreamRows>> {
+    const SIZE: usize = Chunk::SIZE * Hidden::SIZE * 2;
+    let ebufs = &scratch.embeddings[..bytes.len() / SIZE];
+    {
+        let mut slices = (ebufs.iter())
+            .map(|b| b.alias(..).map_err(other))
+            .collect::<io::Result<Vec<_>>>()?;
+        let pairs = (bytes.chunks_exact(SIZE).zip(slices.iter_mut()))
+            .map(|(b, s)| Ok((b, s.slice_mut(0, ..).map_err(other)?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        device.pdma.to_hbm(pairs).await.map_err(other)?;
+    }
+    let mut rows = Vec::with_capacity(ebufs.len());
+    for (e_b, output) in ebufs.iter().zip(outputs) {
+        let e: Rows<Hidden> = tensor(e_b)?;
+        let mut out: StreamRows = tensor(output)?;
+        work.push(super::qwen4_arena::pending(
+            launch(expand_streams, (&mut *device, &e, &mut out)).submit(),
+        ));
+        rows.push(out);
+    }
+    Ok(rows)
+}
+
 /// Uploads each chunk's stream rows in one transfer.
 pub async fn upload_rows(
     device: &mut Device,
@@ -8244,7 +8314,7 @@ pub struct BatchScratch {
     /// The rows' FP8 records (`qwen4_experts_wide`), unless `QWEN4_MOE_WIDE=0`.
     records: Option<HbmBuffer>,
     /// Host staging in huge pages, taken for a transfer and put back: the logits, the experts' tables.
-    host: [std::sync::Mutex<Option<super::qwen4_hugebuf::HugeBuf>>; 2],
+    host: [std::sync::Mutex<Option<super::qwen4_hugebuf::HugeBuf>>; 3],
 }
 
 /// The routed experts of a batch through `qwen4_experts_wide`, 256 rows a weight load, unless `QWEN4_MOE_WIDE=0`.
@@ -8295,12 +8365,12 @@ impl BatchScratch {
         })
     }
 
-    fn host_buffer(&self, which: usize, bytes: usize) -> super::qwen4_hugebuf::HugeBuf {
+    pub fn host_buffer(&self, which: usize, bytes: usize) -> super::qwen4_hugebuf::HugeBuf {
         let kept = self.host[which].lock().unwrap().take();
         kept.unwrap_or_else(|| super::qwen4_hugebuf::HugeBuf::new(bytes))
     }
 
-    fn keep_host_buffer(&self, which: usize, buffer: super::qwen4_hugebuf::HugeBuf) {
+    pub fn keep_host_buffer(&self, which: usize, buffer: super::qwen4_hugebuf::HugeBuf) {
         *self.host[which].lock().unwrap() = Some(buffer);
     }
 }

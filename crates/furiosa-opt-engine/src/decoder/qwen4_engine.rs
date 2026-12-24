@@ -136,6 +136,10 @@ fn sigmoid(x: f32) -> f32 {
 }
 
 /// `values` as little-endian bytes into `bytes`, two a value.
+/// When the last prefill batch left its last layer: from there to the next batch's start are the head and the
+/// scheduler (`between` in the prefill log).
+static BATCH_ENDED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
 fn write_bf16(values: &[bf16], bytes: &mut [u8]) {
     for (value, to) in values.iter().zip(bytes.chunks_exact_mut(2)) {
         to.copy_from_slice(&value.to_bits().to_le_bytes());
@@ -3487,6 +3491,7 @@ impl Qwen4 {
             workspace.attn.add_angles(device, &self.rotary).await?;
         }
         profile::record("prefill.batch_tables", entered);
+        let tables_ms = entered.elapsed().as_secs_f64() * 1e3;
         let scratch = &workspace.batch;
         let mut all_rows: Vec<pf::StreamRows> = Vec::with_capacity(chunks);
         // The last MoE half's combines, pending until the next host read (QWEN4_MOE_WAIT=1: awaited in the half).
@@ -3502,6 +3507,34 @@ impl Qwen4 {
                 ));
             }
             all_rows.extend(rows.upload(device, &workspace.rows).await?);
+        } else if expand && pf::batch_reuse() {
+            use rayon::prelude::*;
+            // The embeddings' own bytes, into one kept huge-page buffer.
+            const ROW: usize = HIDDEN * 2;
+            let tokens: Vec<i64> = runs.iter().flat_map(|r| r.tokens.iter().copied()).collect();
+            let mut host = scratch.host_buffer(2, pf::BATCH_CHUNKS * 128 * ROW);
+            let bytes = &mut host[..tokens.len() * ROW];
+            super::qwen4_union_attn::host_pool().install(|| {
+                (bytes.par_chunks_mut(128 * ROW).zip(tokens.par_chunks(128))).for_each(
+                    |(rows, tokens)| {
+                        for (row, &token) in rows.chunks_exact_mut(ROW).zip(tokens) {
+                            let at = token as usize * ROW;
+                            row.copy_from_slice(&self.embed.bytes()[at..at + ROW]);
+                        }
+                    },
+                )
+            });
+            all_rows.extend(
+                pf::upload_embedding_bytes(
+                    device,
+                    bytes,
+                    &mut carry,
+                    &workspace.ple,
+                    &workspace.rows,
+                )
+                .await?,
+            );
+            scratch.keep_host_buffer(2, host);
         } else {
             let mut first_rows = Vec::with_capacity(chunks);
             for run in runs.iter() {
@@ -3530,18 +3563,26 @@ impl Qwen4 {
                     )
                     .await?,
                 );
-                // The checks read rows back on the host before layer 0's MoE half awaits the copies.
-                if std::env::vars_os().any(|(k, _)| {
-                    k.to_string_lossy().starts_with("QWEN4_") && k.to_string_lossy().ends_with("_CHECK")
-                }) {
-                    for w in std::mem::take(&mut carry) {
-                        w.await?;
-                    }
-                }
             } else {
                 all_rows.extend(pf::upload_rows(device, first_rows, &workspace.rows).await?);
             }
         }
+        // The checks read rows back on the host before layer 0's MoE half awaits the copies.
+        if std::env::vars_os().any(|(k, _)| {
+            k.to_string_lossy().starts_with("QWEN4_") && k.to_string_lossy().ends_with("_CHECK")
+        }) {
+            for w in std::mem::take(&mut carry) {
+                w.await?;
+            }
+        }
+        let between = BATCH_ENDED.lock().unwrap().map_or(0.0, |t| (entered - t).as_secs_f64() * 1e3);
+        profile::note(
+            "prefill.start",
+            format!(
+                "batch {chunks} between {between:.2} tables {tables_ms:.2} embed {:.2} ms",
+                entered.elapsed().as_secs_f64() * 1e3 - tables_ms
+            ),
+        );
         // QWEN4_GDN_TAIL_BLOCKS=0 keeps today's per-token GDN tail; the default runs a padded
         // chunk's recurrence through the full chunk's fast path, its padding capped so it changes
         // nothing.
@@ -4205,6 +4246,7 @@ impl Qwen4 {
         for w in carry {
             w.await?;
         }
+        *BATCH_ENDED.lock().unwrap() = Some(Instant::now());
         Ok(all_rows)
     }
 
