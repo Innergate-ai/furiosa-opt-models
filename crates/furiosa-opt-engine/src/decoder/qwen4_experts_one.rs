@@ -610,3 +610,149 @@ pub fn experts_one(
         out.view_mut().tile::<m![Items8], 1, m![Items8 = 1 #{!} 8, Grp2, R, Hidden]>(7),
     );
 }
+
+/// [`experts_one`] against `experts_wide` on the same random experts, rows, scales and routing weights: the terms
+/// that differ and by how much, then microseconds a launch of 8 items, awaited one by one and submitted together.
+pub async fn one_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(String, f64)>> {
+    use super::qwen4_arena::{Pending, pending, tensor};
+    use super::qwen4_experts_wide::{self as wide, Grp as WGrp, Items8 as WItems, R as WR};
+    use std::{io, time::Instant};
+    const EXPERTS: usize = 256;
+    const TOKENS: usize = 8192;
+    let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    // Random FP8 codes, the NaN ones replaced.
+    let codes = |bytes: &mut [u8], next: &mut dyn FnMut() -> u64| {
+        for chunk in bytes.chunks_mut(8) {
+            chunk.copy_from_slice(&next().to_le_bytes()[..chunk.len()]);
+            for b in chunk {
+                if *b & 0x7f == 0x7f {
+                    *b ^= 0x40;
+                }
+            }
+        }
+    };
+    async fn upload(device: &mut Device, bytes: Vec<u8>) -> io::Result<HbmBuffer> {
+        let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+        let host = HostBuffer::from_vec(bytes);
+        host.slice(..).map_err(other)?.to_hbm(&mut device.pdma).await.map_err(other)
+    }
+    fn words(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    let mut image = vec![0u8; EXPERTS * EXPERT_STRIDE];
+    codes(&mut image, &mut next);
+    let bank = upload(device, image).await?;
+    let mut records = vec![0u8; TOKENS * RECORDS];
+    codes(&mut records, &mut next);
+    for record in records.chunks_exact_mut(160) {
+        let scale = 1e-3 * (1.0 + (next() % 1000) as f32 / 500.0);
+        record[128..132].copy_from_slice(&scale.to_le_bytes());
+    }
+    let records_b = upload(device, records).await?;
+    let mut scales = || std::array::from_fn::<f32, 64, _>(|_| 1e-5 * (1.0 + (next() % 1000) as f32 / 250.0));
+    let blocks: Vec<_> = (0..EXPERTS).map(|_| (scales(), scales(), scales())).collect();
+    let (gu, dn) = scale_tables_one(&blocks);
+    let one_tables = (upload(device, words(&gu)).await?, upload(device, words(&dn)).await?);
+    let (gu, dn) = wide::scale_tables(&blocks);
+    let wide_tables = (upload(device, words(&gu)).await?, upload(device, words(&dn)).await?);
+
+    let mut ids = Vec::new();
+    let (mut src1, mut src4, mut w1, mut w4) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for i in 0..8usize {
+        ids.extend(((i * 37 + 5) as i32).to_le_bytes());
+        ids.extend(0i32.to_le_bytes());
+        let rows: Vec<(i32, f32)> = (0..128)
+            .map(|_| ((next() as usize % TOKENS * RECORDS) as i32, (1 + next() % 1000) as f32 / 1000.0))
+            .collect();
+        // The old kernel's items are 256 rows: the same 128 twice.
+        for (at, w) in rows.iter().chain(&rows) {
+            src4.extend(at.to_le_bytes());
+            w4.extend(words(&[*w, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
+        }
+        for (at, w) in &rows {
+            src1.extend(at.to_le_bytes());
+            w1.extend(words(&[*w, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
+        }
+    }
+    let ids = upload(device, ids).await?;
+    let (experts1, experts4): (BatchExperts, wide::BatchExperts) = (tensor(&ids)?, tensor(&ids)?);
+    let (records1, records4): (Records, wide::Records) = (tensor(&records_b)?, tensor(&records_b)?);
+    let src1: BatchSrc = tensor(&upload(device, src1).await?)?;
+    let src4: wide::BatchSrc = tensor(&upload(device, src4).await?)?;
+    let w1: BatchW = tensor(&upload(device, w1).await?)?;
+    let w4: wide::BatchW = tensor(&upload(device, w4).await?)?;
+    let mut out1: BatchTerms = HbmTensor::alloc(device).map_err(other)?;
+    let mut out4: wide::BatchTerms = HbmTensor::alloc(device).map_err(other)?;
+
+    let mut report = Vec::new();
+    macro_rules! time_kernel {
+        ($name:literal, $kernel:expr, $tables:expr, $experts:expr, $records:expr, $src:expr, $w:expr, $out:expr) => {{
+            let tables = (&$tables.0, &$tables.1);
+            for _ in 0..3 {
+                launch($kernel, (&mut *device, &bank, tables, &$experts, &$records, &$src, &$w, &mut $out))
+                    .await
+                    .map_err(other)?;
+            }
+            let t = Instant::now();
+            for _ in 0..n {
+                launch($kernel, (&mut *device, &bank, tables, &$experts, &$records, &$src, &$w, &mut $out))
+                    .await
+                    .map_err(other)?;
+            }
+            report.push((format!("{} us", $name), t.elapsed().as_secs_f64() * 1e6 / n as f64));
+            let t = Instant::now();
+            let mut submitted: Vec<Pending> = Vec::new();
+            for _ in 0..n {
+                submitted.push(pending(
+                    launch($kernel, (&mut *device, &bank, tables, &$experts, &$records, &$src, &$w, &mut $out))
+                        .submit(),
+                ));
+            }
+            for work in submitted {
+                work.await?;
+            }
+            report.push((format!("{} submitted us", $name), t.elapsed().as_secs_f64() * 1e6 / n as f64));
+        }};
+    }
+    time_kernel!("experts_wide", wide::experts_wide, wide_tables, experts4, records4, src4, w4, out4);
+    time_kernel!("experts_one", experts_one, one_tables, experts1, records1, src1, w1, out1);
+    let got = out1
+        .to_host::<m![Items8, Grp2, R, Hidden]>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec();
+    let want = out4
+        .to_host::<m![WItems, WGrp, WR, Hidden]>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec();
+    let (mut differ, mut zero, mut bad, mut err, mut norm) = (0usize, 0usize, 0usize, 0f64, 0f64);
+    for i in 0..8 {
+        for r in 0..128 {
+            let a = &got[(i * 128 + r) * Hidden::SIZE..][..Hidden::SIZE];
+            let b = &want[(i * 256 + r) * Hidden::SIZE..][..Hidden::SIZE];
+            for (a, b) in a.iter().zip(b) {
+                let (a, b) = (f32::from(*a) as f64, f32::from(*b) as f64);
+                differ += (a != b) as usize;
+                zero += (b == 0.0) as usize;
+                bad += (!a.is_finite() || !b.is_finite()) as usize;
+                err += (a - b) * (a - b);
+                norm += b * b;
+            }
+        }
+    }
+    report.push(("terms".into(), (8 * 128 * Hidden::SIZE) as f64));
+    report.push(("terms that differ".into(), differ as f64));
+    report.push(("terms not finite".into(), bad as f64));
+    report.push(("old terms that are zero".into(), zero as f64));
+    report.push(("relative error".into(), (err / norm).sqrt()));
+    Ok(report)
+}
