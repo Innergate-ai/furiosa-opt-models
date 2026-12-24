@@ -5988,6 +5988,12 @@ fn route_chunk(bytes: &[u8]) -> Vec<([usize; 8], [f32; 8])> {
         .collect()
 }
 
+/// `QWEN4_BANK_EARLY=0`: the writing step's experts copy between the clusters behind the queued weight loads.
+fn bank_early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_BANK_EARLY").map_or(true, |v| v != "0"))
+}
+
 /// `QWEN4_ROUTE_EARLY=0`: the routing starts after the shared experts and the quantizing are queued.
 fn route_early() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -7268,19 +7274,35 @@ pub fn moe_half_users(
     // Each `#[device]` kernel is its own type, so the choice branches the launch, not the fn.
     if users <= 8 && std::env::var("QWEN4_BANK_ROWS8").as_deref() != Ok("0") {
         work.push(super::qwen4_arena::pending(
-            launch(
-                super::qwen4_bank::bank_rows8,
-                (&mut *device, parts.bank, &picked, &weights, &x16, &mut routed16),
-            )
-            .submit(),
+            if bank_early() {
+                launch(
+                    super::qwen4_bank::bank_rows8_early,
+                    (&mut *device, parts.bank, &picked, &weights, &x16, &mut routed16),
+                )
+                .submit()
+            } else {
+                launch(
+                    super::qwen4_bank::bank_rows8,
+                    (&mut *device, parts.bank, &picked, &weights, &x16, &mut routed16),
+                )
+                .submit()
+            },
         ));
     } else {
         work.push(super::qwen4_arena::pending(
-            launch(
-                super::qwen4_bank::bank_rows16,
-                (&mut *device, parts.bank, &picked, &weights, &x16, &mut routed16),
-            )
-            .submit(),
+            if bank_early() {
+                launch(
+                    super::qwen4_bank::bank_rows16_early,
+                    (&mut *device, parts.bank, &picked, &weights, &x16, &mut routed16),
+                )
+                .submit()
+            } else {
+                launch(
+                    super::qwen4_bank::bank_rows16,
+                    (&mut *device, parts.bank, &picked, &weights, &x16, &mut routed16),
+                )
+                .submit()
+            },
         ));
     }
     let routed: Rows<Hidden> = tensor(&scratch.routed)?;
