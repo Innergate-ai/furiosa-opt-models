@@ -115,7 +115,9 @@ const NGRAM_ROW: usize = 128;
 const CONV_TAPS: usize = 4;
 
 // Rows one call runs at most: up to 16 prompt chunks of 128 batch-prefill together.
-axes![Calls = 2048];
+// Rows of a call: a whole prefill batch (qwen4_prefill::BATCH_CHUNKS * 128). A longer step is cut there, inside a chunk.
+axes![Calls = 4096];
+const _: () = assert!(Calls::SIZE == super::qwen4_prefill::BATCH_CHUNKS * 128);
 
 fn is_attention(layer: usize) -> bool {
     layer % 4 == 3
