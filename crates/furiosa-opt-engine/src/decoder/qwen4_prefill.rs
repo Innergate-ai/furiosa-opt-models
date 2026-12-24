@@ -5481,6 +5481,117 @@ pub fn moe_router_rows_sw(
     mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
 }
 
+/// [`front_mixed_sw`] that also stores the chunk's mixed rows in HBM as `x` (`moe_router_rows_sw`'s
+/// `mixed`), for [`moe_router_rows_sw_x4`].
+fn front_mixed_sw_x(
+    device: &mut Device,
+    up: &FWeight<Rank, Wide>,
+    normed: &Rows<Wide>,
+    low: &LowPanel,
+    x: &mut Rows<Hidden>,
+) -> FInRows<Hidden, Routes> {
+    let low = Silu.forward(device, low);
+    let landed = land_low(device, &low);
+    let mut weights: Rows<Wide> = HbmTensor::new();
+    contract_landed_into(device, up, &landed, &mut weights);
+    let rows = mix_tail_rows(device, &weights, normed);
+    let landed: FInRows<Hidden, Routes> = land_hidden(device, &rows);
+    rows.view().to_hbm_view(&mut device.tdma, x.view_mut());
+    landed
+}
+
+/// [`project_routes`]'s joint slab: the router's and the shared gate's weights, each loaded into its
+/// half of the slab once, for [`moe_router_rows_sw_x4`].
+fn routes_slab(
+    device: &mut Device,
+    weights: (&Dense<Hidden, Experts>, &Dense<Hidden, G16>),
+) -> FWeight<Hidden, Routes> {
+    let mut slab: FWeight<Hidden, Routes> = DmTensor::new();
+    {
+        // SAFETY: a weight's 256 outputs are one half of the joint outputs, in order.
+        let half: HbmTensorView<'_, bf16, Chip, m![Routes % 256, Hidden]> =
+            unsafe { weights.0.view().reshape() };
+        half.to_dm_view(&mut device.tdma, slab.view_mut().slice_tile::<m![Routes / 256], 1, m![Routes / 256 = 1 #{!} 2, Routes % 256 / 16, Hidden / 256]>(0));
+    }
+    {
+        // SAFETY: as above.
+        let half: HbmTensorView<'_, bf16, Chip, m![Routes % 256, Hidden]> =
+            unsafe { weights.1.view().reshape() };
+        half.to_dm_view(&mut device.tdma, slab.view_mut().slice_tile::<m![Routes / 256], 1, m![Routes / 256 = 1 #{!} 2, Routes % 256 / 16, Hidden / 256]>(1));
+    }
+    slab
+}
+
+/// [`project_routes`]'s contraction and its two stores on an already-landed input, for
+/// [`moe_router_rows_sw_x4`].
+fn project_routes_landed(
+    device: &mut Device,
+    slab: &FWeight<Hidden, Routes>,
+    landed: &FInRows<Hidden, Routes>,
+    (logits, sgl): (&mut Rows<Experts>, &mut Rows<G16>),
+) {
+    let mut output: Panel<Routes, FrontKeptOutputs<Hidden, Routes>> = HbmTensor::new();
+    contract_landed_into(device, slab, landed, &mut output);
+    let l = panel_first(&output);
+    store_panel_rows(device, &l, logits.view_mut());
+    let l = panel_second(&output);
+    let sgl_experts: HbmTensorViewMut<'_, bf16, Chip, m![Chunk, Experts]> =
+        unsafe { sgl.view_mut().reshape() };
+    store_panel_rows(device, &l, sgl_experts);
+}
+
+/// [`moe_router_rows_sw`] over four chunks (innergate, 2026-12-24): the mixer's and the router's weights
+/// load once for the 512 rows instead of a launch's worth of loads a chunk, and each chunk's mixed rows
+/// land once for the router and are stored as `x`. Same arithmetic as four launches of
+/// [`moe_router_rows_sw`].
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_router_rows_sw_x4(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    router: &Dense<Hidden, Experts>,
+    gate16: &GateRows16,
+    inputs: (&StreamRows, &StreamRows, &StreamRows, &StreamRows),
+    x: (
+        &mut Rows<Hidden>,
+        &mut Rows<Hidden>,
+        &mut Rows<Hidden>,
+        &mut Rows<Hidden>,
+    ),
+    gates: (
+        &mut Rows<Gates>,
+        &mut Rows<Gates>,
+        &mut Rows<Gates>,
+        &mut Rows<Gates>,
+    ),
+    logits: (
+        &mut Rows<Experts>,
+        &mut Rows<Experts>,
+        &mut Rows<Experts>,
+        &mut Rows<Experts>,
+    ),
+    sgl: (&mut Rows<G16>, &mut Rows<G16>, &mut Rows<G16>, &mut Rows<G16>),
+) {
+    let (down, up, inject) = mixer;
+    let down: FWeight<Wide, Rank> = down.to_dm(&mut device.tdma);
+    let inject: FWeight<Wide, Gates> = inject.to_dm(&mut device.tdma);
+    let (n0, low0) = front_low(device, offsets, (&down, &inject), inputs.0, gates.0);
+    let (n1, low1) = front_low(device, offsets, (&down, &inject), inputs.1, gates.1);
+    let (n2, low2) = front_low(device, offsets, (&down, &inject), inputs.2, gates.2);
+    let (n3, low3) = front_low(device, offsets, (&down, &inject), inputs.3, gates.3);
+    let up: FWeight<Rank, Wide> = up.to_dm(&mut device.tdma);
+    let l0 = front_mixed_sw_x(device, &up, &n0, &low0, x.0);
+    let l1 = front_mixed_sw_x(device, &up, &n1, &low1, x.1);
+    let l2 = front_mixed_sw_x(device, &up, &n2, &low2, x.2);
+    let l3 = front_mixed_sw_x(device, &up, &n3, &low3, x.3);
+    let slab = routes_slab(device, (router, gate16));
+    project_routes_landed(device, &slab, &l0, (logits.0, sgl.0));
+    project_routes_landed(device, &slab, &l1, (logits.1, sgl.1));
+    project_routes_landed(device, &slab, &l2, (logits.2, sgl.2));
+    project_routes_landed(device, &slab, &l3, (logits.3, sgl.3));
+}
+
 /// [`moe_router_rows_sw`] against [`moe_router_rows`] on random rows and weights: values that differ in each output
 /// (twice: a launch that differs from its repeat is a race), and microseconds a launch over `n` submitted together.
 pub async fn router_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
