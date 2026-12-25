@@ -40,7 +40,7 @@ type PageOffsets = HbmTensor<i32, Chip, m![ChunkPages]>;
 pub type WindowOffsets = HbmTensor<i32, Chip, m![WindowPages]>;
 type DecodeChunk = HbmTensor<bf16, Chip, m![DecodeRows, Kv, D]>;
 type RowOffsets = HbmTensor<i32, Chip, m![DecodeRows]>;
-type RowOffset = HbmTensor<i32, Chip, m![1]>;
+pub(crate) type RowOffset = HbmTensor<i32, Chip, m![1]>;
 
 /// Rows one [`commit_rows`] launch holds.
 pub const ROW_BATCH: usize = 64;
@@ -52,7 +52,7 @@ pub fn fp8_e4m3(x: bf16) -> u8 {
     fp8_e4m3_bits(x.to_bits())
 }
 
-fn convert<C: M, S: M, E: M + 'static>(
+pub(crate) fn convert<C: M, S: M, E: M + 'static>(
     device: &mut Device,
     input: DmTensor<bf16, Chip, C, S, E>,
 ) -> DmTensor<f8e4m3, Chip, C, S, E> {
@@ -690,6 +690,22 @@ impl KvPool {
             )
             .submit(),
         ))
+    }
+
+    /// [`super::qwen4_index4::index_commit4`] on `layer`'s pools.
+    pub fn submit_index_commit4(
+        &self,
+        device: &mut Device,
+        layer: usize,
+        norms: (
+            &super::qwen4_indexer::NormRows<super::qwen4_indexer::Ih>,
+            &super::qwen4_indexer::NormRows<super::qwen4_indexer::Kh>,
+        ),
+        users: Vec<super::qwen4_index4::User>,
+    ) -> io::Result<super::qwen4_arena::Pending> {
+        let (mut key_pool, mut value_pool) = self.cache_writers(layer)?;
+        let mut block_key_pool = self.block_key_writer(layer)?;
+        super::qwen4_index4::submit(device, norms, (&mut *block_key_pool, &mut *key_pool, &mut *value_pool), users)
     }
 
     /// Commits a 128-row chunk starting at 16-row-aligned `start` of `slot` in `layer`.

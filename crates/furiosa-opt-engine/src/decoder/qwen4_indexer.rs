@@ -28,16 +28,16 @@ axes![
     One = 1
 ];
 
-type Chip = m![1];
-type Cl = m![1 # 2];
-type Slices<H> = m![H # 256];
-type Heads<D, H> = DmTensor<D, Chip, Cl, Slices<H>, m![Hd]>;
-type HeadsS<D, S> = DmTensor<D, Chip, Cl, S, m![Hd]>;
+pub(crate) type Chip = m![1];
+pub(crate) type Cl = m![1 # 2];
+pub(crate) type Slices<H> = m![H # 256];
+pub(crate) type Heads<D, H> = DmTensor<D, Chip, Cl, Slices<H>, m![Hd]>;
+pub(crate) type HeadsS<D, S> = DmTensor<D, Chip, Cl, S, m![Hd]>;
 type ChunkS<D, S> = DmTensor<D, Chip, Cl, S, m![Rot]>;
 type PerHeadS<S> = DmTensor<f32, Chip, Cl, S, m![1 # 8]>;
-type Full<S> = Padding<S, Broadcast<256>>;
+pub(crate) type Full<S> = Padding<S, Broadcast<256>>;
 type QuerySlices = Full<m![RowPass, Ih]>;
-type RawBlocks<B> = DmTensor<bf16, Chip, Cl, Full<m![B]>, m![Block, Hd]>;
+pub(crate) type RawBlocks<B> = DmTensor<bf16, Chip, Cl, Full<m![B]>, m![Block, Hd]>;
 type PagePayload = m![PageBlocks, Hd];
 
 /// A chunk's four projected index-query heads a row.
@@ -274,7 +274,7 @@ fn rotate<S: M>(
     h
 }
 
-fn norm_rotate_views<S: M, E: M, A: M>(
+pub(crate) fn norm_rotate_views<S: M, E: M, A: M>(
     device: &mut Device,
     x: DmTensorView<'_, bf16, Chip, Cl, S, E>,
     w1: &HeadsS<f32, S>,
@@ -286,7 +286,7 @@ fn norm_rotate_views<S: M, E: M, A: M>(
     rotate(device, h, cos, sin)
 }
 
-fn to_f32<S: M>(device: &mut Device, h: &HeadsS<bf16, S>) -> HeadsS<f32, S> {
+pub(crate) fn to_f32<S: M>(device: &mut Device, h: &HeadsS<bf16, S>) -> HeadsS<f32, S> {
     device
         .main
         .begin(h.view())
@@ -329,7 +329,7 @@ fn raw_vrf<B: AxisName>(
 }
 
 /// The FP32 mean of four raw keys, rounded once to BF16, for every block in `B`.
-fn pool4<B: AxisName>(device: &mut Device, raw: &RawBlocks<B>) -> HeadsS<bf16, Full<m![B]>> {
+pub(crate) fn pool4<B: AxisName>(device: &mut Device, raw: &RawBlocks<B>) -> HeadsS<bf16, Full<m![B]>> {
     let second = raw_vrf(device, raw, 1);
     let third = raw_vrf(device, raw, 2);
     let fourth = raw_vrf(device, raw, 3);

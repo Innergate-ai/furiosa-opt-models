@@ -6276,7 +6276,23 @@ largest difference {largest:e}, relative rms {rms:e}"
                 if std::env::var("QWEN4_SPARSE_USERS").as_deref() != Ok("0")
                     && std::env::var_os("QWEN4_QSA_CHECK").is_none()
                 {
-                    for (u, (_, slot, _)) in users.iter_mut().enumerate() {
+                    // Four users a launch (QWEN4_INDEX4=0: two launches a user).
+                    let fours = if super::qwen4_index4::index4() { users.len() / 4 * 4 } else { 0 };
+                    for first in (0..fours).step_by(4) {
+                        let group = users[first..first + 4].iter().enumerate().map(|(i, (_, slot, _))| {
+                            let (u, place) = (first + i, &self.scratch.places[first + i]);
+                            super::qwen4_index4::User::new(
+                                &UserRows::row(&b.index, u, 2048)?,
+                                (&place.index_angles, &place.index_control),
+                                &slot.index[layer / 4],
+                                (&UserRows::row(&b.keys, u, 1024)?, &UserRows::row(&b.values, u, 1024)?),
+                            )
+                        });
+                        let group = group.collect::<io::Result<Vec<_>>>()?;
+                        let norms = &self.attentions[&layer].index;
+                        work.push(pool.submit_index_commit4(device, layer / 4, (norms.q_norm(), norms.k_norm()), group)?);
+                    }
+                    for (u, (_, slot, _)) in users.iter_mut().enumerate().skip(fours) {
                         let place = &self.scratch.places[u];
                         let projected = UserRows::row(&b.index, u, 2048)?;
                         self.index_prep(device, pool, slot, layer, place, &projected, &mut work)?;
