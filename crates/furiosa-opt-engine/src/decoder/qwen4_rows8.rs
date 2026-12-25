@@ -138,7 +138,7 @@ fn half_sums8(
         .begin(
             w.codes
                 .view()
-                .tile::<m![Blk / 8], 1, m![Narrow % 2, Blk % 8 # 16, G128]>(h),
+                .tile::<m![Blk / 8], 1, m![Blk % 8 # 16, Narrow % 2, G128]>(h),
         )
         .fetch::<m![Narrow % 2, Blk % 8, G128 / 32], m![G128 % 32]>()
         .collect::<m![Narrow % 2, Blk % 8, G128 / 32], m![G128 % 32]>()
@@ -434,7 +434,7 @@ fn down8(device: &mut Device, w: &Down, q: &HQuant8) -> Quad8 {
             .begin(
                 w.codes
                     .view()
-                    .tile::<m![NBlk / 2], 1, m![Hidden % 4, NBlk % 2 # 4, G128]>(h),
+                    .tile::<m![NBlk / 2], 1, m![Hidden % 4 / 2, NBlk % 2 # 4, Hidden % 2, G128]>(h),
             )
             .fetch::<m![Hidden % 4, NBlk % 2, G128 / 32], m![G128 % 32]>()
             .collect::<m![Hidden % 4, NBlk % 2, G128 / 32], m![G128 % 32]>()

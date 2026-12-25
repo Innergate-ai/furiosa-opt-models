@@ -26,6 +26,11 @@ axes![
     PickHalf = 2
 ];
 
+/// The routed experts' codes in the pair order the bank holds them (`qwen4_pair`): gate and up,
+/// then down; the scales after the codes (at `SCALES_AT`) stay as they are.
+pub type GuCodes = m![Proj, Narrow / 2 # 258, Blk, Narrow % 2, G128];
+pub type DownCodes = m![Hidden / 2, NBlk, Hidden % 2, G128];
+
 pub(crate) type Chip = m![1];
 /// fom's scale constants (`block.rs`): the reciprocal of E4M3's largest, the floor, a sign mask.
 pub(crate) const RECIPROCAL: f32 = 1.0 / 448.0;
@@ -136,14 +141,14 @@ pub(crate) fn quantize(device: &mut Device, xs: &XGroups) -> Quantized {
 
 /// An expert's gate and up codes (each slice's 2 rows, per half) and weight scales.
 pub(crate) struct GateUp {
-    pub(crate) codes: DmTensor<f8e4m3, Chip, GCl, GSl, m![Narrow % 2, Blk, G128]>,
+    pub(crate) codes: DmTensor<f8e4m3, Chip, GCl, GSl, m![Blk, Narrow % 2, G128]>,
     pub(crate) scales: DmTensor<f32, Chip, GCl, GSl, m![Blk]>,
 }
 
 /// Loads expert `base / EXPERT_STRIDE`'s gate and up from `bank` (gate at `base`, up one part on).
 pub(crate) fn load_gate_up(device: &mut Device, bank: &HbmBuffer, base: usize) -> GateUp {
-    // Gate's rows, its 8 KB of scales (4 rows of 2048), then up's rows: [Proj, Narrow # 516, ..].
-    let codes = HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, base);
+    // Gate's rows, its 8 KB of scales (4 rows of 2048), then up's rows: [Proj, Narrow / 2 # 258, ..].
+    let codes = HbmTensorView::<f8e4m3, Chip, GuCodes>::new(bank, base);
     let codes = codes.to_dm(&mut device.tdma);
     // Scales: [Narrow / 4, 2 halves, 8 blocks] FP32 a projection, a part apart.
     let scales =
@@ -172,7 +177,7 @@ fn half_sums(
         .begin(
             w.codes
                 .view()
-                .tile::<m![Blk / 8], 1, m![Narrow % 2, Blk % 8 # 16, G128]>(h),
+                .tile::<m![Blk / 8], 1, m![Blk % 8 # 16, Narrow % 2, G128]>(h),
         )
         .fetch::<m![Narrow % 2, Blk % 8, G128 / 32], m![G128 % 32]>()
         .collect::<m![Narrow % 2, Blk % 8, G128 / 32], m![G128 % 32]>()
@@ -238,7 +243,7 @@ type Groups =
 
 /// An expert's down codes (each slice's 4 rows) and weight scales.
 pub(crate) struct Down {
-    pub(crate) codes: DmTensor<f8e4m3, Chip, DCl, DSl, m![Hidden % 4, NBlk, G128]>,
+    pub(crate) codes: DmTensor<f8e4m3, Chip, DCl, DSl, m![Hidden % 4 / 2, NBlk, Hidden % 2, G128]>,
     pub(crate) scales: DmTensor<f32, Chip, DCl, DSl, m![NBlk]>,
 }
 
@@ -256,7 +261,7 @@ fn base(device: &mut Device, picked: &Picked, k: usize) -> usize {
 /// The down codes and scales of the expert at `base`.
 pub(crate) fn load_down(device: &mut Device, bank: &HbmBuffer, base: usize) -> Down {
     let at = base + 2 * PART_STRIDE;
-    let codes = HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, at);
+    let codes = HbmTensorView::<f8e4m3, Chip, DownCodes>::new(bank, at);
     let scales = HbmTensorView::<f32, Chip, m![Hidden / 4, NBlk]>::new(bank, at + SCALES_AT);
     Down {
         codes: codes.to_dm(&mut device.tdma),
@@ -498,7 +503,7 @@ pub(crate) fn down_rows(device: &mut Device, w: &Down, q: &HQuant) -> Quad {
             .begin(
                 w.codes
                     .view()
-                    .tile::<m![NBlk / 2], 1, m![Hidden % 4, NBlk % 2 # 4, G128]>(h),
+                    .tile::<m![NBlk / 2], 1, m![Hidden % 4 / 2, NBlk % 2 # 4, Hidden % 2, G128]>(h),
             )
             .fetch::<m![Hidden % 4, NBlk % 2, G128 / 32], m![G128 % 32]>()
             .collect::<m![Hidden % 4, NBlk % 2, G128 / 32], m![G128 % 32]>()
@@ -1297,7 +1302,7 @@ fn down_rows_into(device: &mut Device, w: &Down, q: &HQuant, out: &mut Quad4, k:
             .begin(
                 w.codes
                     .view()
-                    .tile::<m![NBlk / 2], 1, m![Hidden % 4, NBlk % 2 # 4, G128]>(h),
+                    .tile::<m![NBlk / 2], 1, m![Hidden % 4 / 2, NBlk % 2 # 4, Hidden % 2, G128]>(h),
             )
             .fetch::<m![Hidden % 4, NBlk % 2, G128 / 32], m![G128 % 32]>()
             .collect::<m![Hidden % 4, NBlk % 2, G128 / 32], m![G128 % 32]>()
@@ -1672,9 +1677,9 @@ pub type RowsWeights = HbmTensor<f32, Chip, m![U16, Picks, 1 # 8]>;
 struct QuadLoads {
     xd: XGroups,
     weights: Weights,
-    gu: DmTensor<f8e4m3, Chip, GCl, GSl, m![E4, Narrow % 2, Blk, G128]>,
+    gu: DmTensor<f8e4m3, Chip, GCl, GSl, m![E4, Blk, Narrow % 2, G128]>,
     gu_scales: DmTensor<f32, Chip, GCl, GSl, m![E4, Blk]>,
-    down: DmTensor<f8e4m3, Chip, DCl, DSl, m![E4, Hidden % 4, NBlk, G128]>,
+    down: DmTensor<f8e4m3, Chip, DCl, DSl, m![E4, Hidden % 4 / 2, NBlk, Hidden % 2, G128]>,
     down_scales: DmTensor<f32, Chip, DCl, DSl, m![E4, NBlk]>,
 }
 
@@ -1705,7 +1710,7 @@ fn half_sums4(device: &mut Device, q: &QuadLoads, x: &Quantized, h: usize) -> Ha
         .main
         .begin(
             q.gu.view()
-                .tile::<m![Blk / 8], 1, m![E4, Narrow % 2, Blk % 8 # 16, G128]>(h),
+                .tile::<m![Blk / 8], 1, m![E4, Blk % 8 # 16, Narrow % 2, G128]>(h),
         )
         .fetch::<m![E4, Narrow % 2, Blk % 8, G128 / 32], m![G128 % 32]>()
         .collect::<m![E4, Narrow % 2, Blk % 8, G128 / 32], m![G128 % 32]>()
@@ -1862,7 +1867,7 @@ fn down_half4(device: &mut Device, q: &QuadLoads, x: &HQuant4, h: usize) -> Down
         .begin(
             q.down
                 .view()
-                .tile::<m![NBlk / 2], 1, m![E4, Hidden % 4, NBlk % 2 # 4, G128]>(h),
+                .tile::<m![NBlk / 2], 1, m![E4, Hidden % 4 / 2, NBlk % 2 # 4, Hidden % 2, G128]>(h),
         )
         .fetch::<m![E4, Hidden % 4, NBlk % 2, G128 / 32], m![G128 % 32]>()
         .collect::<m![E4, Hidden % 4, NBlk % 2, G128 / 32], m![G128 % 32]>()
@@ -1954,11 +1959,11 @@ fn load_quad(
     let base = expert * EXPERT_STRIDE;
     let at = base + 2 * PART_STRIDE;
     match part {
-        0 => HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, base)
+        0 => HbmTensorView::<f8e4m3, Chip, GuCodes>::new(bank, base)
             .to_dm_view(
                 &mut device.tdma,
                 q.gu.view_mut()
-                    .tile::<m![E4], 1, m![E4 = 1 #{!} 4, Narrow % 2, Blk, G128]>(k),
+                    .tile::<m![E4], 1, m![E4 = 1 #{!} 4, Blk, Narrow % 2, G128]>(k),
             ),
         1 => HbmTensorView::<f32, Chip, m![Proj, Narrow / 4 # 16512, Blk]>::new(
             bank,
@@ -1970,12 +1975,12 @@ fn load_quad(
                 .view_mut()
                 .tile::<m![E4], 1, m![E4 = 1 #{!} 4, Blk]>(k),
         ),
-        2 => HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, at)
+        2 => HbmTensorView::<f8e4m3, Chip, DownCodes>::new(bank, at)
             .to_dm_view(
                 &mut device.tdma,
                 q.down
                     .view_mut()
-                    .tile::<m![E4], 1, m![E4 = 1 #{!} 4, Hidden % 4, NBlk, G128]>(k),
+                    .tile::<m![E4], 1, m![E4 = 1 #{!} 4, Hidden % 4 / 2, NBlk, Hidden % 2, G128]>(k),
             ),
         _ => HbmTensorView::<f32, Chip, m![Hidden / 4, NBlk]>::new(bank, at + SCALES_AT)
             .to_dm_view(
@@ -2306,8 +2311,12 @@ pub fn bank_rows8_early(
     store_row(device, &run, out, R8 - 1);
 }
 
-/// A bank image of the checks, written expert part by expert part in the checkpoint's order, as the kernels read it.
+/// A bank image of the checks, written expert part by expert part in the checkpoint's order, as
+/// the kernels read it: the codes permuted to the pair order (`qwen4_pair::pair_image`), the
+/// scales as they are.
 pub fn bank_image(image: Vec<u8>) -> Vec<u8> {
+    let mut image = image;
+    super::qwen4_pair::pair_image(&mut image);
     image
 }
 

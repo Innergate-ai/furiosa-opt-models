@@ -234,6 +234,15 @@ pub const SCALES_AT: usize = 1 << 20;
 /// The most experts one MoE call runs: 8 routed and the shared one.
 pub const EXPERT_ROWS: usize = 9;
 
+/// The routed experts' codes are stored in pairs of rows now (`qwen4_pair`): a kernel that reads
+/// an expert through its own leaf or through `load_pick` reads nonsense, so those paths refuse
+/// before launching.
+fn paired_rows() -> io::Result<()> {
+    Err(io::Error::other(
+        "routed experts are stored in pairs of rows: read them from the bank",
+    ))
+}
+
 const PREFIX: &str = "model.language_model";
 const LAYERS: usize = 40;
 const EXPERT_COUNT: usize = 256;
@@ -397,6 +406,8 @@ impl Projections {
         (gate_up, down): (Vec<f32>, Vec<f32>),
         wide: (Vec<f32>, Vec<f32>),
     ) -> io::Result<()> {
+        // One pair of tables a layer, in order: this call's layer.
+        let layer = self.scale_tables.len();
         let mut put = async |values: Vec<f32>| -> io::Result<HbmBuffer> {
             let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
             let buffer = HbmBuffer::alloc(device, bytes.len()).map_err(io::Error::other)?;
@@ -413,6 +424,9 @@ impl Projections {
         self.scale_tables.push((gu, dn));
         let wide = (put(wide.0).await?, put(wide.1).await?);
         self.wide_tables.push(wide);
+        // The layer's weights are on the chip now (its scales are uploaded above): permute the
+        // bank's expert codes to the pair order, once for this layer.
+        super::qwen4_pair::pair_bank(device, &self.banks[layer]).await?;
         Ok(())
     }
 
@@ -476,8 +490,22 @@ impl Projections {
             Leaf::ExpertsHidden(w) => run_dense::<Hidden, Experts>(device, w, input).await,
             Leaf::VocabularyHidden(w) => run_dense::<Hidden, Vocabulary>(device, w, input).await,
             Leaf::HiddenHidden(w) => run_dense::<Hidden, Square>(device, w, input).await,
-            Leaf::Fp8NarrowHidden(w) => run_fp8::<Hidden, Narrow>(device, w, input).await,
-            Leaf::Fp8HiddenNarrow(w) => run_fp8::<Narrow, Hidden>(device, w, input).await,
+            Leaf::Fp8NarrowHidden(w) if !name.contains(".mlp.experts.") => {
+                run_fp8::<Hidden, Narrow>(device, w, input).await
+            }
+            Leaf::Fp8NarrowHidden(_) => {
+                Err(io::Error::other(
+                    "routed experts are stored in pairs of rows: read them from the bank",
+                ))
+            }
+            Leaf::Fp8HiddenNarrow(w) if !name.contains(".mlp.experts.") => {
+                run_fp8::<Narrow, Hidden>(device, w, input).await
+            }
+            Leaf::Fp8HiddenNarrow(_) => {
+                Err(io::Error::other(
+                    "routed experts are stored in pairs of rows: read them from the bank",
+                ))
+            }
         }
     }
 }
@@ -524,6 +552,8 @@ impl Projections {
         work: &mut Vec<super::qwen4_arena::Pending>,
     ) -> io::Result<()> {
         use super::qwen4_arena::pending;
+        // `routed_expert` reads the experts through their own leaves, which the pair order broke.
+        paired_rows()?;
         if routed.len() + 1 > 16 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -613,6 +643,9 @@ impl Projections {
         work: &mut Vec<super::qwen4_arena::Pending>,
     ) -> io::Result<()> {
         use super::qwen4_arena::{pending, tensor};
+        if std::env::var_os("QWEN4_FOM_BANK").is_some() {
+            return paired_rows();
+        }
         let name = format!("{PREFIX}.layers.{layer}.mlp.experts.0");
         let (g, u, d) = (
             format!("{name}.gate_proj"),
@@ -760,6 +793,8 @@ impl Projections {
         (shared, gate): (&HbmBuffer, &HbmBuffer),
     ) -> io::Result<[(usize, Option<(usize, f32, f32)>); 2]> {
         use super::qwen4_arena::tensor;
+        // The fom path reads the experts through `load_pick`, which the pair order broke.
+        paired_rows()?;
         let name = format!("{PREFIX}.layers.{layer}.mlp.experts.0");
         let (g, u, d) = (
             format!("{name}.gate_proj"),
@@ -1055,6 +1090,8 @@ impl Projections {
         picked: &HbmBuffer,
     ) -> io::Result<(usize, Option<(usize, f32, f32)>)> {
         use super::qwen4_arena::tensor;
+        // `gate_up_fom_probe` reads the expert through `load_pick`, which the pair order broke.
+        paired_rows()?;
         let name = format!("{PREFIX}.layers.{layer}.mlp.experts.0");
         let (g, u, d) = (
             format!("{name}.gate_proj"),
@@ -1329,6 +1366,9 @@ impl Projections {
         work: &mut Vec<super::qwen4_arena::Pending>,
     ) -> io::Result<()> {
         use super::qwen4_arena::{pending, tensor};
+        // `moe_first` and `moe_rest` read the experts through their own leaves, which the pair
+        // order broke.
+        paired_rows()?;
         if routed.len() != 8 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1565,6 +1605,12 @@ impl Projections {
             let leaf = (self.leaves.get(*name)).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, format!("no projection {name}"))
             })?;
+            if name.contains(".mlp.experts.")
+                && matches!(leaf, Leaf::Fp8NarrowHidden(_) | Leaf::Fp8HiddenNarrow(_))
+            {
+                // `block_fp8` reads the expert through its own leaf, which the pair order broke.
+                paired_rows()?;
+            }
             let (input_width, outputs) = self.shape(name).expect("a held leaf has a shape");
             if input_width != Hidden::SIZE {
                 return Err(io::Error::new(
@@ -1670,6 +1716,8 @@ impl Projections {
         routed: &[usize],
         input: &Row<Hidden>,
     ) -> io::Result<Vec<Vec<bf16>>> {
+        // `routed_expert` reads the experts through their own leaves, which the pair order broke.
+        paired_rows()?;
         if routed.len() + 1 > EXPERT_ROWS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

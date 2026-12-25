@@ -6,9 +6,9 @@
 //! terms added in the same order, so the bits.
 
 use super::qwen4_bank::{
-    plus_v, quantize, rows_word, store_row, Blk, Chip, CSl, DCl, DSl, FLOOR, G128, GCl, GSl,
-    MAGNITUDE, NBlk, Proj, Quantized, RSl, RECIPROCAL, Run, RowsPicked, RowsWeights, RowsX, U16,
-    Weights, XGroups,
+    plus_v, quantize, rows_word, store_row, Blk, Chip, CSl, DCl, DownCodes, DSl, FLOOR, G128,
+    GCl, GSl, GuCodes, MAGNITUDE, NBlk, Proj, Quantized, RSl, RECIPROCAL, Run, RowsPicked,
+    RowsWeights, RowsX, U16, Weights, XGroups,
 };
 use super::qwen4_project::{EXPERT_STRIDE, Hidden, Narrow, PART_STRIDE, SCALES_AT};
 use super::qwen4_route::Picks;
@@ -39,9 +39,9 @@ type DownSums8 = DmTensor<f32, Chip, DCl, DSl, m![E8x, Hidden % 4, 1 # 8]>;
 struct OctLoads {
     xd: XGroups,
     weights: Weights,
-    gu: DmTensor<f8e4m3, Chip, GCl, GSl, m![E8x, Narrow % 2, Blk, G128]>,
+    gu: DmTensor<f8e4m3, Chip, GCl, GSl, m![E8x, Blk, Narrow % 2, G128]>,
     gu_scales: DmTensor<f32, Chip, GCl, GSl, m![E8x, Blk]>,
-    down: DmTensor<f8e4m3, Chip, DCl, DSl, m![E8x, Hidden % 4, NBlk, G128]>,
+    down: DmTensor<f8e4m3, Chip, DCl, DSl, m![E8x, Hidden % 4 / 2, NBlk, Hidden % 2, G128]>,
     down_scales: DmTensor<f32, Chip, DCl, DSl, m![E8x, NBlk]>,
 }
 
@@ -70,7 +70,7 @@ fn half_sums8(device: &mut Device, q: &OctLoads, x: &Quantized, h: usize) -> Hal
         .main
         .begin(
             q.gu.view()
-                .tile::<m![Blk / 8], 1, m![E8x, Narrow % 2, Blk % 8 # 16, G128]>(h),
+                .tile::<m![Blk / 8], 1, m![E8x, Blk % 8 # 16, Narrow % 2, G128]>(h),
         )
         .fetch::<m![E8x, Narrow % 2, Blk % 8, G128 / 32], m![G128 % 32]>()
         .collect::<m![E8x, Narrow % 2, Blk % 8, G128 / 32], m![G128 % 32]>()
@@ -336,7 +336,7 @@ fn down_half8(device: &mut Device, q: &OctLoads, x: &HQuant8, h: usize) -> DownS
         .begin(
             q.down
                 .view()
-                .tile::<m![NBlk / 2], 1, m![E8x, Hidden % 4, NBlk % 2 # 4, G128]>(h),
+                .tile::<m![NBlk / 2], 1, m![E8x, Hidden % 4 / 2, NBlk % 2 # 4, Hidden % 2, G128]>(h),
         )
         .fetch::<m![E8x, Hidden % 4, NBlk % 2, G128 / 32], m![G128 % 32]>()
         .collect::<m![E8x, Hidden % 4, NBlk % 2, G128 / 32], m![G128 % 32]>()
@@ -456,12 +456,12 @@ fn load_oct(
     let base = expert * EXPERT_STRIDE;
     let at = base + 2 * PART_STRIDE;
     match part {
-        0 => HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, base)
+        0 => HbmTensorView::<f8e4m3, Chip, GuCodes>::new(bank, base)
             .to_dm_view(
                 &mut device.tdma,
                 q.gu
                     .view_mut()
-                    .tile::<m![E8x], 1, m![E8x = 1 #{!} 8, Narrow % 2, Blk, G128]>(k),
+                    .tile::<m![E8x], 1, m![E8x = 1 #{!} 8, Blk, Narrow % 2, G128]>(k),
             ),
         1 => HbmTensorView::<f32, Chip, m![Proj, Narrow / 4 # 16512, Blk]>::new(
             bank,
@@ -473,12 +473,12 @@ fn load_oct(
                 .view_mut()
                 .tile::<m![E8x], 1, m![E8x = 1 #{!} 8, Blk]>(k),
         ),
-        2 => HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, at)
+        2 => HbmTensorView::<f8e4m3, Chip, DownCodes>::new(bank, at)
             .to_dm_view(
                 &mut device.tdma,
                 q.down
                     .view_mut()
-                    .tile::<m![E8x], 1, m![E8x = 1 #{!} 8, Hidden % 4, NBlk, G128]>(k),
+                    .tile::<m![E8x], 1, m![E8x = 1 #{!} 8, Hidden % 4 / 2, NBlk, Hidden % 2, G128]>(k),
             ),
         _ => HbmTensorView::<f32, Chip, m![Hidden / 4, NBlk]>::new(bank, at + SCALES_AT)
             .to_dm_view(

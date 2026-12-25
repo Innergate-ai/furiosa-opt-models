@@ -4,7 +4,7 @@
 //! rows an item; loading 8 experts costs four copies of the weights. Here all 256 slices of a cluster
 //! are one ring sharing one copy of the expert, and an item is 128 rows (`Grp2` x `R`). Most items
 //! have fewer than 128 rows, so the fourth copy bought little. The rows come in already quantized.
-use super::qwen4_bank::{Blk, G128, NBlk, Proj};
+use super::qwen4_bank::{Blk, DownCodes, G128, GuCodes, NBlk, Proj};
 use super::qwen4_project::{EXPERT_STRIDE, Hidden, Narrow, PART_STRIDE};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
@@ -271,7 +271,7 @@ pub fn gu_one(
         .to_spm(&mut device.tdma);
     let base = (e as usize) * EXPERT_STRIDE;
     let mut l = Loads::new();
-    HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, base)
+    HbmTensorView::<f8e4m3, Chip, GuCodes>::new(bank, base)
         .to_dm_view(&mut device.tdma, l.w.view_mut());
     HbmTensorView::<f32, Chip, GuScalesOf>::new(tables.0, (e as usize) * GU_SCALES)
         .to_dm_view(&mut device.tdma, l.sw.view_mut());
@@ -547,7 +547,7 @@ pub fn experts_one(
             0 => {
                 HbmTensorView::<f32, Chip, GuScalesOf>::new(tables.0, e * GU_SCALES)
                     .to_dm_view(&mut device.tdma, l.sw.view_mut());
-                HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, base)
+                HbmTensorView::<f8e4m3, Chip, GuCodes>::new(bank, base)
                     .to_dm_view(&mut device.tdma, l.w.view_mut());
             }
             1 => ws
@@ -556,7 +556,7 @@ pub fn experts_one(
                 .to_dm_view(&mut device.tdma, l.wd.view_mut()),
             2 => HbmTensorView::<f32, Chip, DownScalesOf>::new(tables.1, e * DOWN_SCALES)
                 .to_dm_view(&mut device.tdma, l.dsd.view_mut()),
-            3 => HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, base + 2 * PART_STRIDE)
+            3 => HbmTensorView::<f8e4m3, Chip, DownCodes>::new(bank, base + 2 * PART_STRIDE)
                 .to_dm_view(&mut device.tdma, l.dw.view_mut()),
             _ => {
                 let mut s: Src = HbmTensor::new();
@@ -649,7 +649,7 @@ pub async fn one_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(St
 
     let mut image = vec![0u8; EXPERTS * EXPERT_STRIDE];
     codes(&mut image, &mut next);
-    let bank = upload(device, image).await?;
+    let bank = upload(device, super::qwen4_bank::bank_image(image)).await?;
     let mut records = vec![0u8; TOKENS * RECORDS];
     codes(&mut records, &mut next);
     for record in records.chunks_exact_mut(160) {

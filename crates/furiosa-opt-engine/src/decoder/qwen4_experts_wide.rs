@@ -3,7 +3,7 @@
 //! A switch costs (packets a slice) x (slices in its ring). `qwen4_batch` sends every 64 rows round a ring
 //! of 256; here a cluster is four rings of 64 slices, each with its own copy of the expert and a quarter of
 //! the rows. The rows come in already quantized, once a layer.
-use super::qwen4_bank::{Blk, G128, NBlk, Proj};
+use super::qwen4_bank::{Blk, DownCodes, G128, GuCodes, NBlk, Proj};
 use super::qwen4_project::{EXPERT_STRIDE, Hidden, Narrow, PART_STRIDE};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
@@ -428,8 +428,8 @@ pub fn experts_wide(
     let load = |device: &mut Device, i: usize, e: usize, piece: usize, l: &mut Loads| {
         let base = e * EXPERT_STRIDE;
         let gu = |device: &mut Device, p: usize, l: &mut Loads| {
-            HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, base)
-                .tile::<m![Proj], 1, m![Proj = 1 # 2, Narrow # 516, Blk, G128]>(p)
+            HbmTensorView::<f8e4m3, Chip, GuCodes>::new(bank, base)
+                .tile::<m![Proj], 1, m![Proj = 1 # 2, Narrow / 2 # 258, Blk, Narrow % 2, G128]>(p)
                 .to_dm_view(
                     &mut device.tdma,
                     l.w.view_mut().tile::<m![Proj], 1, m![Proj = 1 #{!} 2, Narrow % 64, G128]>(p),
@@ -450,7 +450,7 @@ pub fn experts_wide(
                     .to_dm_view(&mut device.tdma, l.dsd.view_mut());
                 gu(device, 1, l);
             }
-            3 => HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, base + 2 * PART_STRIDE)
+            3 => HbmTensorView::<f8e4m3, Chip, DownCodes>::new(bank, base + 2 * PART_STRIDE)
                 .to_dm_view(&mut device.tdma, l.dw.view_mut()),
             _ => {
                 let mut s: Src = HbmTensor::new();
@@ -542,8 +542,8 @@ pub fn experts_rings(
                 at.0.view()
                     .tile::<m![Items8], 1, m![Items8 = 1 # 8, R / 16, Proj]>(i)
                     .to_hbm_view(&mut device.tdma, o.view_mut());
-                l.w = HbmTensorView::<f8e4m3, Chip, m![Parts, Narrow, Blk, G128]>::new(bank, 0)
-                    .gather::<m![Parts], m![Narrow, Blk, G128]>()
+                l.w = HbmTensorView::<f8e4m3, Chip, m![Parts, Narrow / 2, Blk, Narrow % 2, G128]>::new(bank, 0)
+                    .gather::<m![Parts], m![Narrow / 2, Blk, Narrow % 2, G128]>()
                     .by_byte_offsets(&o)
                     .to_dm(&mut device.tdma);
             }
@@ -553,8 +553,8 @@ pub fn experts_rings(
                 .to_dm_view(&mut device.tdma, l.wd.view_mut()),
             2 => {
                 let o = one(device, at.1);
-                l.dw = HbmTensorView::<f8e4m3, Chip, m![Parts, Hidden, NBlk, G128]>::new(bank, 0)
-                    .gather::<m![Parts], m![Hidden, NBlk, G128]>()
+                l.dw = HbmTensorView::<f8e4m3, Chip, m![Parts, Hidden / 2, NBlk, Hidden % 2, G128]>::new(bank, 0)
+                    .gather::<m![Parts], m![Hidden / 2, NBlk, Hidden % 2, G128]>()
                     .by_byte_offsets(&o)
                     .to_dm(&mut device.tdma);
             }
@@ -692,19 +692,19 @@ pub fn loads_wide4(
     #[unroll]
     for i in 0..8 {
         let base = e[i] * EXPERT_STRIDE;
-        HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, base)
-            .tile::<m![Proj], 1, m![Proj = 1 # 2, Narrow # 516, Blk, G128]>(0)
+        HbmTensorView::<f8e4m3, Chip, GuCodes>::new(bank, base)
+            .tile::<m![Proj], 1, m![Proj = 1 # 2, Narrow / 2 # 258, Blk, Narrow % 2, G128]>(0)
             .to_dm_view(
                 &mut device.tdma,
                 w.view_mut().tile::<m![Proj], 1, m![Proj = 1 #{!} 2, Narrow % 64, G128]>(0),
             );
-        HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, base)
-            .tile::<m![Proj], 1, m![Proj = 1 # 2, Narrow # 516, Blk, G128]>(1)
+        HbmTensorView::<f8e4m3, Chip, GuCodes>::new(bank, base)
+            .tile::<m![Proj], 1, m![Proj = 1 # 2, Narrow / 2 # 258, Blk, Narrow % 2, G128]>(1)
             .to_dm_view(
                 &mut device.tdma,
                 w.view_mut().tile::<m![Proj], 1, m![Proj = 1 #{!} 2, Narrow % 64, G128]>(1),
             );
-        HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, base + 2 * PART_STRIDE)
+        HbmTensorView::<f8e4m3, Chip, DownCodes>::new(bank, base + 2 * PART_STRIDE)
             .to_dm_view(&mut device.tdma, dw.view_mut());
     }
     probe_store(device, &w, &dw, out, gate);
@@ -725,9 +725,9 @@ pub fn loads_wide4_whole(
     #[unroll]
     for i in 0..8 {
         let base = e[i] * EXPERT_STRIDE;
-        HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, base)
+        HbmTensorView::<f8e4m3, Chip, GuCodes>::new(bank, base)
             .to_dm_view(&mut device.tdma, w.view_mut());
-        HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, base + 2 * PART_STRIDE)
+        HbmTensorView::<f8e4m3, Chip, DownCodes>::new(bank, base + 2 * PART_STRIDE)
             .to_dm_view(&mut device.tdma, dw.view_mut());
     }
     probe_store(device, &w, &dw, out, gate);
@@ -753,9 +753,9 @@ pub fn loads_wide1(
     #[unroll]
     for i in 0..8 {
         let base = e[i] * EXPERT_STRIDE;
-        HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, base)
+        HbmTensorView::<f8e4m3, Chip, GuCodes>::new(bank, base)
             .to_dm_view(&mut device.tdma, w.view_mut());
-        HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, base + 2 * PART_STRIDE)
+        HbmTensorView::<f8e4m3, Chip, DownCodes>::new(bank, base + 2 * PART_STRIDE)
             .to_dm_view(&mut device.tdma, dw.view_mut());
     }
     // Cluster 0, slice (0, 0), the whole element — the pieces `ProbeGate` and `ProbeOut` name.
@@ -879,7 +879,7 @@ pub async fn loads_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(
             f8e4m3::from_le_bytes(&[image[at]])
         })
         .collect();
-    let bank = HostBuffer::from_vec(image)
+    let bank = HostBuffer::from_vec(super::qwen4_bank::bank_image(image))
         .slice(..)
         .map_err(other)?
         .to_hbm(&mut device.pdma)

@@ -14,7 +14,7 @@
 //!
 //! Arithmetic per row matches `qwen4_bank` except the order of the gate/up block additions (a
 //! tree over 16 slices instead of 8 + 8 in the slice).
-use super::qwen4_bank::{Blk, G128, NBlk, Proj};
+use super::qwen4_bank::{Blk, DownCodes, G128, GuCodes, NBlk, Proj};
 use super::qwen4_project::{EXPERT_STRIDE, Hidden, Narrow, PART_STRIDE};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
@@ -157,7 +157,7 @@ fn load_gu(
     loads: &mut ItemLoads,
 ) {
     let base = e * EXPERT_STRIDE;
-    let wv = HbmTensorView::<f8e4m3, Chip, m![Proj, Narrow # 516, Blk, G128]>::new(bank, base);
+    let wv = HbmTensorView::<f8e4m3, Chip, GuCodes>::new(bank, base);
     wv.to_dm_view(&mut device.tdma, loads.w.view_mut());
     let st = HbmTensorView::<f32, Chip, GuScales>::new(gu_table, e * GU_SCALES);
     st.to_dm_view(&mut device.tdma, loads.sw.view_mut());
@@ -171,8 +171,7 @@ fn load_down(
     loads: &mut ItemLoads,
 ) {
     let base = e * EXPERT_STRIDE;
-    let dv =
-        HbmTensorView::<f8e4m3, Chip, m![Hidden, NBlk, G128]>::new(bank, base + 2 * PART_STRIDE);
+    let dv = HbmTensorView::<f8e4m3, Chip, DownCodes>::new(bank, base + 2 * PART_STRIDE);
     let mut dw: DmTensor<
         f8e4m3,
         Chip,

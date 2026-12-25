@@ -51,6 +51,7 @@ pub mod qwen4_prefix;
 pub mod qwen4_mix;
 pub mod qwen4_moe;
 pub mod qwen4_ple;
+pub mod qwen4_pair;
 pub mod qwen4_prefill;
 pub mod qwen4_front16;
 pub mod qwen4_back16;
