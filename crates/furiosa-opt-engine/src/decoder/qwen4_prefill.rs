@@ -42,7 +42,7 @@ axes![
     Dim = 128
 ];
 
-type Chip = m![1];
+pub(crate) type Chip = m![1];
 /// A chunk's rows of width `W`.
 pub type Rows<W> = HbmTensor<bf16, Chip, m![Chunk, W]>;
 /// A chunk's residual streams, `[Chunk, Streams]` as 512 lines.
@@ -65,18 +65,18 @@ fn project<I: AxisName, O: AxisName>(
 }
 
 /// Whole rows in DM, one active slice per row and no vector reads of the padding.
-type RowDm<W> = DmTensor<bf16, Chip, m![2], m![Chunk, 1 # 2], m![W]>;
+pub(crate) type RowDm<W> = DmTensor<bf16, Chip, m![2], m![Chunk, 1 # 2], m![W]>;
 
 #[derive(Clone, Debug)]
 pub struct FrontChunk<I, O>(core::marker::PhantomData<(I, O)>);
 #[derive(Clone, Debug)]
 pub struct FrontSliceOutputs<I, O>(core::marker::PhantomData<(I, O)>);
 #[derive(Clone, Debug)]
-struct FrontKeptOutputs<I, O>(core::marker::PhantomData<(I, O)>);
+pub(crate) struct FrontKeptOutputs<I, O>(core::marker::PhantomData<(I, O)>);
 #[derive(Clone, Debug)]
 pub struct FrontPassOutputs<I, O>(core::marker::PhantomData<(I, O)>);
 #[derive(Clone, Debug)]
-struct FrontPair<A, B>(core::marker::PhantomData<(A, B)>);
+pub(crate) struct FrontPair<A, B>(core::marker::PhantomData<(A, B)>);
 
 /// fom's derived row tile at 64 rows a cluster. Every front projection takes one pass and one
 /// 128-row block, so only its source and destination mappings change here.
@@ -133,21 +133,21 @@ impl<I: AxisName, O: AxisName> AxisName for FrontPassOutputs<I, O> {
 
 pub(crate) type FK<I, O> = Symbol<FrontChunk<I, O>>;
 pub(crate) type FN<I, O> = Symbol<FrontSliceOutputs<I, O>>;
-type FR<I, O> = Symbol<FrontKeptOutputs<I, O>>;
+pub(crate) type FR<I, O> = Symbol<FrontKeptOutputs<I, O>>;
 pub(crate) type FP<I, O> = Symbol<FrontPassOutputs<I, O>>;
-type FCl = m![Chunk / 64];
-type FS<I, O> = m![O % ({ FP<I, O> }) / ({ FN<I, O> }), I / ({ FK<I, O> })];
-type FKS<I, O> = m![
+pub(crate) type FCl = m![Chunk / 64];
+pub(crate) type FS<I, O> = m![O % ({ FP<I, O> }) / ({ FN<I, O> }), I / ({ FK<I, O> })];
+pub(crate) type FKS<I, O> = m![
     O % ({ FP<I, O> }) / ({ FN<I, O> }),
     O % ({ FN<I, O> }) / ({ FR<I, O> }),
     Chunk % 64 / 8
 ];
-type FWeight<I, O> =
+pub(crate) type FWeight<I, O> =
     DmTensor<bf16, Chip, FCl, FS<I, O>, m![O % ({ FN<I, O> }), I % ({ FK<I, O> })]>;
-type FWeight8<I, O> =
+pub(crate) type FWeight8<I, O> =
     DmTensor<f8e4m3, Chip, FCl, FS<I, O>, m![O % ({ FN<I, O> }), I % ({ FK<I, O> })]>;
 /// A slice's 128-input-block scales of its outputs, one half (128 outputs) at a time: blocks in time.
-type FScales<I, O> = DmTensor<
+pub(crate) type FScales<I, O> = DmTensor<
     f32,
     Chip,
     FCl,
@@ -155,21 +155,21 @@ type FScales<I, O> = DmTensor<
     m![O % ({ FN<I, O> }) / 128, O % 128, I % ({ FK<I, O> }) / 128],
 >;
 /// [`FWeight8`] and [`FWeight`] with the outputs split into halves of 128 and the inputs into blocks.
-type FBlocked<I, O> = m![
+pub(crate) type FBlocked<I, O> = m![
     O % ({ FN<I, O> }) / 128,
     O % 128,
     I % ({ FK<I, O> }) / 128,
     I % 128
 ];
-type FIn<I, O, H> = DmTensor<
+pub(crate) type FIn<I, O, H> = DmTensor<
     bf16,
     Chip,
     FCl,
     FS<I, O>,
     m![I % ({ FK<I, O> }) / ({ Symbol<H> }), Chunk % 64, I % ({ Symbol<H> })],
 >;
-type FInRows<I, O> = DmTensor<bf16, Chip, FCl, FS<I, O>, m![Chunk % 64, I % ({ FK<I, O> })]>;
-type FRegister<I, O> = TrfTensor<
+pub(crate) type FInRows<I, O> = DmTensor<bf16, Chip, FCl, FS<I, O>, m![Chunk % 64, I % ({ FK<I, O> })]>;
+pub(crate) type FRegister<I, O> = TrfTensor<
     bf16,
     Chip,
     FCl,
@@ -177,15 +177,15 @@ type FRegister<I, O> = TrfTensor<
     m![Chunk % 8],
     m![I % ({ FK<I, O> }) / 4, Chunk % 64 / 32, Chunk % 32 / 8, I % 4],
 >;
-type FResult<I, O> = DmTensor<bf16, Chip, FCl, FKS<I, O>, m![Chunk % 8, O % ({ FR<I, O> })]>;
-type FFolded<I, O> = m![
+pub(crate) type FResult<I, O> = DmTensor<bf16, Chip, FCl, FKS<I, O>, m![Chunk % 8, O % ({ FR<I, O> })]>;
+pub(crate) type FFolded<I, O> = m![
     O % ({ FN<I, O> }) / ({ FR<I, O> }),
     O % ({ FR<I, O> }) / 8,
     Chunk % 64 / 8,
     O % 8
 ];
 
-type Panel<W, H> = HbmTensor<bf16, Chip, m![W / ({ Symbol<H> }), Chunk, W % ({ Symbol<H> })]>;
+pub(crate) type Panel<W, H> = HbmTensor<bf16, Chip, m![W / ({ Symbol<H> }), Chunk, W % ({ Symbol<H> })]>;
 
 fn panel_first<A: AxisName, B: AxisName, H: AxisName>(
     panel: &Panel<FrontPair<A, B>, H>,
@@ -223,7 +223,7 @@ fn panel_second<A: AxisName, B: AxisName, H: AxisName>(
 
 /// fom's row projection with the rounded result stored in whole row blocks. The packet shapes,
 /// contraction order, inter-slice FP32 sum and final cast are unchanged.
-fn contract_landed_into<I: AxisName, O: AxisName, LE: M, E: M>(
+pub(crate) fn contract_landed_into<I: AxisName, O: AxisName, LE: M, E: M>(
     device: &mut Device,
     slab: &FWeight<I, O>,
     landed: &DmTensor<bf16, Chip, FCl, FS<I, O>, LE>,
@@ -233,7 +233,7 @@ fn contract_landed_into<I: AxisName, O: AxisName, LE: M, E: M>(
 }
 
 /// [`contract_landed_into`] with `prefetch` issued under the contraction.
-fn contract_landed_kept<I: AxisName, O: AxisName, LE: M, E: M>(
+pub(crate) fn contract_landed_kept<I: AxisName, O: AxisName, LE: M, E: M>(
     device: &mut Device,
     slab: &FWeight<I, O>,
     landed: &DmTensor<bf16, Chip, FCl, FS<I, O>, LE>,
@@ -283,6 +283,56 @@ fn contract_landed_kept<I: AxisName, O: AxisName, LE: M, E: M>(
         .commit_view(kept.view_mut());
     prefetch(device);
     kept.view().to_hbm_view(&mut device.tdma, output.view_mut());
+}
+
+/// [`contract_landed_kept`] with the rounded result left in DM.
+pub(crate) fn contract_landed_dm<I: AxisName, O: AxisName, LE: M>(
+    device: &mut Device,
+    slab: &FWeight<I, O>,
+    landed: &DmTensor<bf16, Chip, FCl, FS<I, O>, LE>,
+) -> FResult<I, O> {
+    const { assert!(front_tile(I::SIZE, O::SIZE).2 == 1) };
+    let register: FRegister<I, O> = device
+        .sub
+        .begin(landed.view())
+        .fetch::<
+            m![Chunk % 8, I % ({ FK<I, O> }) / 4, Chunk % 64 / 32],
+            m![Chunk % 32 / 8, I % 4],
+        >()
+        .collect::<
+            m![Chunk % 8, I % ({ FK<I, O> }) / 4, Chunk % 64 / 32],
+            m![Chunk % 32 / 8, I % 4],
+        >()
+        .to_trf();
+    let mut kept: FResult<I, O> = DmTensor::new();
+    device
+        .main
+        .begin(slab.view())
+        .fetch::<m![O % ({ FN<I, O> }) / 8, I % ({ FK<I, O> }) / 4], m![O % 8, I % 4]>()
+        .collect::<
+            m![(O % ({ FN<I, O> }) / 8, I % ({ FK<I, O> }) / 4), O % 8 / (O % 8 / 2)],
+            m![O % 8 % (O % 8 / 2), I % 4],
+        >()
+        .contract_outer::<
+            m![O % ({ FN<I, O> }) / 8, I % ({ FK<I, O> }) / 4, Chunk % 64 / 8],
+            m![O % 8, I % 4],
+            _,
+            _,
+            _,
+        >(&register)
+        .contract_packet::<m![O % 8]>()
+        .contract_time::<m![O % ({ FN<I, O> }) / 8, Chunk % 64 / 8]>()
+        .contract_lane::<FFolded<I, O>, m![Chunk % 8]>(LaneMode::Interleaved)
+        .vector_init()
+        .vector_inter_slice_reduce::<FKS<I, O>, m![O % ({ FR<I, O> }) / 8, O % 8]>(
+            InterSliceReduceOpF32::Add,
+        )
+        .vector_final()
+        .cast::<bf16, m![Chunk % 8 # 16]>()
+        .transpose::<m![O % ({ FR<I, O> }) / 4, Chunk % 8], m![O % 4 # 16]>()
+        .commit_trim::<m![O % 4]>()
+        .commit_view(kept.view_mut());
+    kept
 }
 
 fn project_landed_into<I: AxisName, O: AxisName, LE: M, E: M>(
@@ -359,7 +409,7 @@ fn land_rows<I: AxisName, O: AxisName>(device: &mut Device, input: &Rows<I>) -> 
 }
 
 /// A block-FP8 weight as the BF16 slab the contraction streams.
-fn dense8_slab<I: AxisName, O: AxisName>(
+pub(crate) fn dense8_slab<I: AxisName, O: AxisName>(
     device: &mut Device,
     codes: &Dense8<I, O>,
     scales: &Dense8Scales<I, O>,
@@ -483,7 +533,7 @@ fn project_pair<I: AxisName, A: AxisName, B: AxisName, H: AxisName>(
 }
 
 /// The router's joint outputs: the experts' logits, then the shared gate's.
-type Routes = FrontPair<Experts, G16>;
+pub(crate) type Routes = FrontPair<Experts, G16>;
 
 /// Whether the prefill fronts copy rows between slices by the switch, not the DMA (`QWEN4_ROWS_SWITCH=0`: the DMA).
 fn rows_by_switch() -> bool {
@@ -659,7 +709,7 @@ fn rows_panel<W: AxisName, H: AxisName>(device: &mut Device, rows: &Rows<W>) -> 
     rows.to_hbm(&mut device.tdma)
 }
 
-fn store_panel_rows<W: AxisName, H: AxisName>(
+pub(crate) fn store_panel_rows<W: AxisName, H: AxisName>(
     device: &mut Device,
     panel: &Panel<W, H>,
     output: HbmTensorViewMut<'_, bf16, Chip, m![Chunk, W]>,
@@ -670,9 +720,9 @@ fn store_panel_rows<W: AxisName, H: AxisName>(
 
 /// Line layout: a slice holds one stream of one row (2048 values, 4 KB contiguous), so a
 /// line's norm reduces in its slice and every DMA moves whole lines.
-type LCl = m![Lines / 256];
-type LSl = m![Lines % 256];
-type Line<D = bf16> = DmTensor<D, Chip, LCl, LSl, m![Hidden]>;
+pub(crate) type LCl = m![Lines / 256];
+pub(crate) type LSl = m![Lines % 256];
+pub(crate) type Line<D = bf16> = DmTensor<D, Chip, LCl, LSl, m![Hidden]>;
 
 fn lines_of(device: &mut Device, rows: &Rows<Wide>) -> Line {
     // SAFETY: [128, 8192] is 512 lines of 2048 in order.
@@ -681,7 +731,7 @@ fn lines_of(device: &mut Device, rows: &Rows<Wide>) -> Line {
 }
 
 /// Half `h` of each line into the VRF in FP32.
-fn half_vrf<C: M, S: M>(
+pub(crate) fn half_vrf<C: M, S: M>(
     device: &mut Device,
     line: &DmTensor<bf16, Chip, C, S, m![Hidden]>,
     h: usize,
@@ -699,7 +749,7 @@ fn half_vrf<C: M, S: M>(
 }
 
 /// `bf16(a op b)` of half `h` of each line, `b` in the VRF, into half `h` of `out`.
-fn half_op<C: M, S: M>(
+pub(crate) fn half_op<C: M, S: M>(
     device: &mut Device,
     a: &DmTensor<bf16, Chip, C, S, m![Hidden]>,
     b: &VrfTensor<f32, Chip, C, S, m![Hidden % 1024]>,
@@ -738,7 +788,7 @@ pub fn hc_norm_rows(device: &mut Device, offsets: &Rows<Wide>, input: &StreamRow
     unsafe { out.reshape::<Chip, m![Chunk, Wide]>() }
 }
 
-fn hc_norm_rows_dm(device: &mut Device, offsets: &Rows<Wide>, input: &StreamRows) -> Line {
+pub(crate) fn hc_norm_rows_dm(device: &mut Device, offsets: &Rows<Wide>, input: &StreamRows) -> Line {
     const EPS: f32 = 1e-6;
     let x: Line = input.to_dm(&mut device.tdma);
     let variance: DmTensor<f32, Chip, LCl, LSl, m![1 # 8]> = device
@@ -1730,10 +1780,10 @@ pub fn gdn_front_rows_t8(
     project_panel_into(device, wab, &mixed_panel, ab);
 }
 
-type LowPanel = Panel<Rank, FrontKeptOutputs<Wide, Rank>>;
+pub(crate) type LowPanel = Panel<Rank, FrontKeptOutputs<Wide, Rank>>;
 
 /// A chunk's normed streams and low-rank projection; its inject gates into `gates`.
-fn front_low(
+pub(crate) fn front_low(
     device: &mut Device,
     offsets: &Rows<Wide>,
     (down, inject): (&FWeight<Wide, Rank>, &FWeight<Wide, Gates>),
@@ -1832,7 +1882,7 @@ pub fn gdn_front_rows_t8x4(
 }
 
 /// [`front_mixed`] with the switch's landings.
-fn front_mixed_sw(
+pub(crate) fn front_mixed_sw(
     device: &mut Device,
     up: &FWeight<Rank, Wide>,
     normed: &Rows<Wide>,
@@ -2556,7 +2606,21 @@ pub fn gdn_fronts4(
     let ([g0, g1, g2, g3], [q0, q1, q2, q3]) = (&mut g, &mut q);
     let ([z0, z1, z2, z3], [a0, a1, a2, a3]) = (&mut z, &mut a);
     Ok(super::qwen4_arena::pending(
-        if rows_by_switch() { launch(
+        if rows_by_switch() && super::qwen4_front_dm::front_dm() { launch(
+            super::qwen4_front_dm::gdn_front_rows_dm_x4,
+            (
+                &mut *device,
+                offsets,
+                parts.mixer,
+                (codes, scales, wz, wab),
+                (&inputs[0], &inputs[1], &inputs[2], &inputs[3]),
+                (g0, g1, g2, g3),
+                (q0, q1, q2, q3),
+                (z0, z1, z2, z3),
+                (a0, a1, a2, a3),
+            ),
+        )
+        .submit() } else if rows_by_switch() { launch(
             gdn_front_rows_t8x4_sw,
             (
                 &mut *device,
@@ -5942,7 +6006,7 @@ pub fn moe_router_rows_sw(
 
 /// [`front_mixed_sw`] that also stores the chunk's mixed rows in HBM as `x` (`moe_router_rows_sw`'s
 /// `mixed`), for [`moe_router_rows_sw_x4`].
-fn front_mixed_sw_x(
+pub(crate) fn front_mixed_sw_x(
     device: &mut Device,
     up: &FWeight<Rank, Wide>,
     normed: &Rows<Wide>,
@@ -5961,7 +6025,7 @@ fn front_mixed_sw_x(
 
 /// [`project_routes`]'s joint slab: the router's and the shared gate's weights, each loaded into its
 /// half of the slab once, for [`moe_router_rows_sw_x4`].
-fn routes_slab(
+pub(crate) fn routes_slab(
     device: &mut Device,
     weights: (&Dense<Hidden, Experts>, &Dense<Hidden, G16>),
 ) -> FWeight<Hidden, Routes> {
@@ -5983,7 +6047,7 @@ fn routes_slab(
 
 /// [`project_routes`]'s contraction and its two stores on an already-landed input, for
 /// [`moe_router_rows_sw_x4`].
-fn project_routes_landed(
+pub(crate) fn project_routes_landed(
     device: &mut Device,
     slab: &FWeight<Hidden, Routes>,
     landed: &FInRows<Hidden, Routes>,
@@ -8649,7 +8713,25 @@ pub async fn moe_half_batch(
             let [l0, l1, l2, l3] = logits else { unreachable!() };
             let [(g0, _, s0), (g1, _, s1), (g2, _, s2), (g3, _, s3)] = front else { unreachable!() };
             work.push(super::qwen4_arena::pending(
-                launch(
+                if super::qwen4_front_dm::front_dm() {
+                    launch(
+                    super::qwen4_front_dm::moe_router_rows_dm_x4,
+                    (
+                        &mut *device,
+                        offsets,
+                        parts.mixer,
+                        parts.router,
+                        parts.gate16,
+                        (&h[0], &h[1], &h[2], &h[3]),
+                        (x0, x1, x2, x3),
+                        (g0, g1, g2, g3),
+                        (l0, l1, l2, l3),
+                        (s0, s1, s2, s3),
+                    ),
+                )
+                .submit()
+                } else {
+                    launch(
                     moe_router_rows_sw_x4,
                     (
                         &mut *device,
@@ -8664,7 +8746,8 @@ pub async fn moe_half_batch(
                         (s0, s1, s2, s3),
                     ),
                 )
-                .submit(),
+                .submit()
+                },
             ));
         }
         for (c, h) in rows.iter().enumerate().skip(fours) {
