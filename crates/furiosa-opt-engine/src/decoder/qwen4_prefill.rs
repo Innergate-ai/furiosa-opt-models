@@ -6388,73 +6388,8 @@ pub fn moe_router_rows_sw_x4(
     project_routes_landed(device, &slab, &l3, (logits.3, sgl.3));
 }
 
-/// `QWEN4_ROUTE_FAST=0`: [`route_row_top8`], a softmax over all experts.
-fn route_fast() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("QWEN4_ROUTE_FAST").map_or(true, |v| v != "0") && std::is_x86_feature_detected!("avx2"))
-}
-
-/// The 8 largest of a row's BF16 logits, largest first, equal ones by expert: their experts.
-/// BF16 bits as an integer that orders like the value (-0 as +0) let a block of 16 be skipped by its maximum.
-///
-/// # Safety
-/// The CPU has AVX2.
-#[target_feature(enable = "avx2")]
-unsafe fn top8_experts(bits: &[u16; 256]) -> [usize; 8] {
-    let mut keys = [0i16; 256];
-    for (key, &v) in keys.iter_mut().zip(bits) {
-        let v = if v == 0x8000 { 0 } else { v };
-        *key = (v ^ (((v as i16 >> 15) as u16) >> 1)) as i16;
-    }
-    let mut top = [(i16::MIN, 0usize); 8];
-    let mut filled = 0;
-    for (b, block) in keys.chunks_exact(16).enumerate() {
-        let largest = block.iter().fold(i16::MIN, |m, &x| m.max(x));
-        if filled == 8 && largest <= top[7].0 {
-            continue;
-        }
-        for (i, &x) in block.iter().enumerate() {
-            if filled < 8 || x > top[7].0 {
-                let end = filled.min(7);
-                let mut at = end;
-                while at > 0 && x > top[at - 1].0 {
-                    top[at] = top[at - 1];
-                    at -= 1;
-                }
-                top[at] = (x, b * 16 + i);
-                filled = (filled + 1).min(8);
-            }
-        }
-    }
-    top.map(|(_, i)| i)
-}
-
-/// [`route_row_top8`] without the softmax over all experts: its sum cancels when the 8 weights are divided by theirs.
-/// The same experts; a weight differs in its last bits.
-fn route_row_fast(bits: &[u16; 256]) -> ([usize; 8], [f32; 8]) {
-    // SAFETY: `route_fast` has seen AVX2.
-    let experts = unsafe { top8_experts(bits) };
-    let value = |i: usize| bf16::from_bits(bits[i]).to_f32();
-    let max = value(experts[0]);
-    let w = experts.map(|i| (value(i) - max).exp());
-    let sum: f32 = w.iter().sum();
-    (experts, w.map(|v| v / sum))
-}
-
 /// Each row's experts and weights from a chunk's logits as the chip wrote them.
 fn route_chunk(bytes: &[u8]) -> Vec<([usize; 8], [f32; 8])> {
-    if route_fast() {
-        let mut row = [0u16; 256];
-        return bytes
-            .chunks_exact(512)
-            .map(|b| {
-                for (v, b) in row.iter_mut().zip(b.chunks_exact(2)) {
-                    *v = u16::from_le_bytes([b[0], b[1]]);
-                }
-                route_row_fast(&row)
-            })
-            .collect();
-    }
     let mut row = [bf16::from_bits(0); 256];
     bytes
         .chunks_exact(512)
@@ -9772,32 +9707,4 @@ pub async fn moe_half_batch(
         ),
     );
     Ok(())
-}
-
-#[cfg(test)]
-mod route_tests {
-    use super::*;
-
-    /// The same experts as the softmax over all of them, ties, zeros of both signs and negatives included.
-    #[test]
-    fn fast_routing_picks_the_same_experts() {
-        let mut seed = 88172645463325252u64;
-        for round in 0..4000 {
-            let mut bits = [0u16; 256];
-            for v in &mut bits {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                let x = (seed >> 40) as f32 / (1u64 << 24) as f32 * 20.0 - 14.0;
-                let x = match round % 3 { 0 => x, 1 => (x / 2.0).round() * 2.0, _ => -(x.abs() * 0.1).round() * 1.0 };
-                *v = (x.to_bits() >> 16) as u16;
-            }
-            let row = bits.map(bf16::from_bits);
-            let (a, b) = (route_row_top8(&row), route_row_fast(&bits));
-            assert_eq!(a.0, b.0, "round {round}");
-            for (x, y) in a.1.iter().zip(&b.1) {
-                assert!((x - y).abs() <= 4e-6 * x.abs().max(1e-30), "{x} {y}");
-            }
-        }
-    }
 }
