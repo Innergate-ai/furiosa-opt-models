@@ -7734,7 +7734,9 @@ launch(
     let mut routed16: RowsX = tensor(&routed16_b)?;
     // Each `#[device]` kernel is its own type, so the choice branches the launch, not the fn.
     if super::qwen4_bank8::bank8() {
-        work.push(super::qwen4_bank8::submit(
+        // All users' scales in two gathers, or a transfer for each expert's.
+        let submit = if super::qwen4_bank8h::bank8h() { super::qwen4_bank8h::submit } else { super::qwen4_bank8::submit };
+        work.push(submit(
             &mut *device,
             users,
             parts.bank,
