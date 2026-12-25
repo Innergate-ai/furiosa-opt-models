@@ -10,7 +10,7 @@
 //! the 128-row mappings are size 1 and go away.
 
 use super::qwen4_hc::{Gates, Rank, Streams};
-use super::qwen4_project::{Dense, Experts, Half, Hidden, Narrow, Wide};
+use super::qwen4_project::{Dense, Experts, Half, Hidden, IndexPadded, Narrow, Wide};
 use super::qwen4_prefill::{front_tile, G16};
 use furiosa_opt_models::Op;
 use furiosa_opt_models::ops::pointwise::activation::{Sigmoid, Silu};
@@ -1017,6 +1017,66 @@ pub fn gdn_front_rows16_x_split(
     mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
 }
 
+/// [`super::qwen4_prefill::attn_front_rows8_sw`] over 16 rows, without the q projection: `qwen4_head16::wide16`
+/// projects q from the stored mixed rows `x`, as `gdn_front_rows16_x_split` does. Key and value share one joint
+/// contraction (one weight a cluster), and the index projection takes the split outputs: its slice tile's
+/// input-block count is the kv pair's, so every output keeps its sum over the same input blocks in the same
+/// order. The old kernel projects the index with fom's `Linear`, whose derived row tile at 64 rows a cluster is
+/// `front_tile(Hidden, IndexPadded)` — the same 8 input blocks of 256, the same packet, the same inter-slice sum.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_front_rows16_x(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wk, wv): (&Dense<Hidden, Narrow>, &Dense<Hidden, Narrow>),
+    windex: &Dense<Hidden, IndexPadded>,
+    input: &StreamRows,
+    (x, gates, k, v, index): (
+        &mut Rows<Hidden>,
+        &mut Rows<Gates>,
+        &mut Rows<Narrow>,
+        &mut Rows<Narrow>,
+        &mut Rows<IndexPadded>,
+    ),
+) {
+    let (down, up, inject) = mixer;
+    let normed = hc_norm_rows(device, offsets, input);
+    // The mixer's down and inject share one joint contraction: cluster 0 computes the down
+    // outputs, cluster 1 the inject outputs, both over all 16 rows.
+    let landed: FInRowsSplit<Wide, FrontPair<Rank, Gates>> = land_rows_split(device, &normed);
+    let slab: FWeightSplit<Wide, FrontPair<Rank, Gates>> =
+        pair_slab_split(device, (down, inject));
+    let mut pair: Panel<
+        FrontPair<Rank, Gates>,
+        SplitKeptOutputs<Wide, FrontPair<Rank, Gates>>,
+    > = HbmTensor::new();
+    contract_landed_split(device, &slab, &landed, &mut pair);
+    let low = panel_first(&pair);
+    let injected = panel_second(&pair);
+    let low = Silu.forward(device, &low);
+    let weights = project_panel_rows_split(device, up, &low);
+    let mixed = mix_tail_rows(device, &weights, &normed);
+    let g = Sigmoid.forward(device, &injected);
+    // SAFETY: `Rank` and `Gates` are the same width; the second half is relabelled to the gate.
+    let gates_rank: HbmTensorViewMut<'_, bf16, Chip, m![Chunk, Rank]> =
+        unsafe { gates.view_mut().reshape() };
+    store_panel_rows(device, &g, gates_rank);
+    // Key and value share one joint contraction: one weight a cluster, both over all 16 rows.
+    let landed: FInRowsSplit<Hidden, KeyValue> = land_hidden_split(device, &mixed);
+    let kv_slab: FWeightSplit<Hidden, KeyValue> = pair_slab_split(device, (wk, wv));
+    let mut kv: Panel<KeyValue, SplitKeptOutputs<Hidden, KeyValue>> = HbmTensor::new();
+    contract_landed_split(device, &kv_slab, &landed, &mut kv);
+    store_panel_rows(device, &panel_first(&kv), k.view_mut());
+    store_panel_rows(device, &panel_second(&kv), v.view_mut());
+    // The index projection reads the same landed rows and takes the split outputs.
+    // SAFETY: `KeyValue` and `IndexPadded` are the same width and tile their inputs alike (the same
+    // 8 input blocks), so the landed rows have one physical layout.
+    let landed: FInRowsSplit<Hidden, IndexPadded> = unsafe { landed.reshape() };
+    project_landed_split(device, windex, &landed, index);
+    mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
+}
+
 /// The first cells of a tensor's buffer as a smaller tensor: a chunk's first 16 rows of its 128.
 pub(crate) fn first<A: M, B: M>(
     tensor: &HbmTensor<bf16, Chip, A>,
@@ -1081,6 +1141,37 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
     let su = up!(Dense<Hidden, Narrow>, m![Narrow, Hidden], s * h, 0.05);
     let sd = up!(Dense<Narrow, Hidden>, m![Hidden, Narrow], s * h, 0.05);
     let wz = up!(Dense<Hidden, Half>, m![Half, Hidden], Half::SIZE * h, 0.05);
+    let wk = up!(Dense<Hidden, Narrow>, m![Narrow, Hidden], s * h, 0.05);
+    let wv = up!(Dense<Hidden, Narrow>, m![Narrow, Hidden], s * h, 0.05);
+    let windex =
+        up!(Dense<Hidden, IndexPadded>, m![IndexPadded, Hidden], IndexPadded::SIZE * h, 0.05);
+    // The q weight as the old front's block-FP8 pair and `wide16`'s decode pair, one quantization.
+    let qw = random(w * h, 0.05);
+    let qw_bytes: Vec<u8> = qw.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
+    drop(qw);
+    let (qcodes, qprefill, qdecode) = super::qwen4_dense8::quantize_host_dual(&qw_bytes, w, h);
+    let qprefill = super::qwen4_dense8::front_tile_scales(&qprefill, w, h);
+    let wq_c: super::qwen4_dense8::Dense8<Hidden, Wide> =
+        HostTensor::<f8e4m3, m![Wide, Hidden]>::from_vec(qcodes)
+            .to_hbm(&mut device.pdma)
+            .await
+            .map_err(other)?;
+    let wq_s: super::qwen4_dense8::Dense8Scales<Hidden, Wide> = HostTensor::<
+        f32,
+        super::qwen4_dense8::ScalesLayout<Hidden, Wide>,
+    >::from_vec(qprefill)
+        .to_hbm(&mut device.pdma)
+        .await
+        .map_err(other)?;
+    use super::qwen4_gemv8::{B16, G, WIDE8Codes, WIDE8Scales};
+    use super::qwen4_head16::{wide16, HeadRows, WideRows, HU, HR};
+    // SAFETY: row-major [Wide, Hidden] codes are [Wide, B16, G] with Hidden = B16 x G, the same
+    // bytes in the same order; the alias lives no longer than the launches that read it.
+    let wc: WIDE8Codes = unsafe { wq_c.view().reshape::<Chip, m![Wide, B16, G]>().alias() };
+    let ws: WIDE8Scales = HostTensor::<f32, m![Wide / 16, B16]>::from_vec(qdecode)
+        .to_hbm(&mut device.pdma)
+        .await
+        .map_err(other)?;
     let mut report: Vec<(String, f64)> = Vec::new();
     macro_rules! outputs {
         () => {{
@@ -1112,6 +1203,49 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
             first(&split.4)?,
             first(&split.5)?,
         );
+    // The attention front's outputs: the old kernel's 128 rows, and the new kernel's first 16.
+    let mut old_a: (
+        p::Rows<Gates>,
+        p::Rows<Wide>,
+        p::Rows<Narrow>,
+        p::Rows<Narrow>,
+        p::Rows<IndexPadded>,
+    ) = (
+        HbmTensor::alloc(device).map_err(other)?,
+        HbmTensor::alloc(device).map_err(other)?,
+        HbmTensor::alloc(device).map_err(other)?,
+        HbmTensor::alloc(device).map_err(other)?,
+        HbmTensor::alloc(device).map_err(other)?,
+    );
+    let new_a: (
+        p::Rows<Hidden>,
+        p::Rows<Gates>,
+        p::Rows<Narrow>,
+        p::Rows<Narrow>,
+        p::Rows<IndexPadded>,
+    ) = (
+        HbmTensor::alloc(device).map_err(other)?,
+        HbmTensor::alloc(device).map_err(other)?,
+        HbmTensor::alloc(device).map_err(other)?,
+        HbmTensor::alloc(device).map_err(other)?,
+        HbmTensor::alloc(device).map_err(other)?,
+    );
+    let mut part_attn: (Rows<Hidden>, Rows<Gates>, Rows<Narrow>, Rows<Narrow>, Rows<IndexPadded>) =
+        (
+            first(&new_a.0)?,
+            first(&new_a.1)?,
+            first(&new_a.2)?,
+            first(&new_a.3)?,
+            first(&new_a.4)?,
+        );
+    // `wide16` reads the new kernel's x as the head's 16 rows, and writes q as the head's rows.
+    let xhead: HeadRows = {
+        let whole: Rows<Hidden> = unsafe { part_attn.0.view().alias() };
+        let buffer = whole.into_buffer();
+        let part = buffer.alias(..HeadRows::size()).map_err(other)?;
+        super::qwen4_arena::tensor(&part)?
+    };
+    let mut q16: WideRows = HbmTensor::alloc(device).map_err(other)?;
     macro_rules! moe {
         ($kernel:expr, $offsets:expr, $input:expr, $o:expr) => {
             launch(
@@ -1145,6 +1279,40 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
             )
         };
     }
+    macro_rules! attn_old {
+        ($offsets:expr, $input:expr) => {
+            launch(
+                p::attn_front_rows8_sw,
+                (
+                    &mut *device,
+                    $offsets,
+                    (&down, &up_w, &inject),
+                    (&wq_c, &wq_s, &wk, &wv),
+                    &windex,
+                    $input,
+                    &mut old_a.0,
+                    (&mut old_a.1, &mut old_a.2, &mut old_a.3),
+                    &mut old_a.4,
+                ),
+            )
+        };
+    }
+    macro_rules! attn_new {
+        ($offsets:expr, $input:expr, $o:expr) => {
+            launch(
+                attn_front_rows16_x,
+                (
+                    &mut *device,
+                    $offsets,
+                    (&down, &up_w, &inject),
+                    (&wk, &wv),
+                    &windex,
+                    $input,
+                    (&mut $o.0, &mut $o.1, &mut $o.2, &mut $o.3, &mut $o.4),
+                ),
+            )
+        };
+    }
     macro_rules! differ {
         ($name:literal, $field:tt, $e:ty) => {{
             let mut a = old.$field.to_host::<$e>(&mut device.pdma).await.map_err(other)?.into_vec();
@@ -1164,6 +1332,21 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
         ($name:literal, $field:tt, $e:ty) => {{
             let mut a = old.$field.to_host::<$e>(&mut device.pdma).await.map_err(other)?.into_vec();
             let mut b = split.$field.to_host::<$e>(&mut device.pdma).await.map_err(other)?.into_vec();
+            let kept = a.len() / 8;
+            a.truncate(kept);
+            b.truncate(kept);
+            let count = a.iter().zip(&b).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            let bad = a.iter().chain(&b).filter(|v| !v.to_f32().is_finite()).count();
+            let largest = a.iter().fold(0f32, |m, v| m.max(v.to_f32().abs()));
+            report.push((format!("{} differ of {kept}", $name), count as f64));
+            report.push((format!("{} non-finite", $name), bad as f64));
+            report.push((format!("{} largest", $name), f64::from(largest)));
+        }};
+    }
+    macro_rules! differ_attn {
+        ($name:literal, $of:tt, $nf:tt, $e:ty) => {{
+            let mut a = old_a.$of.to_host::<$e>(&mut device.pdma).await.map_err(other)?.into_vec();
+            let mut b = new_a.$nf.to_host::<$e>(&mut device.pdma).await.map_err(other)?.into_vec();
             let kept = a.len() / 8;
             a.truncate(kept);
             b.truncate(kept);
@@ -1202,6 +1385,39 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
         differ_split!("gdn gates split", 1, m![Chunk128, Gates]);
         differ_split!("gdn ab split", 2, m![Chunk128, Experts]);
         differ_split!("gdn z split", 5, m![Chunk128, Half]);
+        attn_old!(&offsets, &input).await.map_err(other)?;
+        attn_new!(&offsets16, &input16, part_attn).await.map_err(other)?;
+        launch(wide16, (&mut *device, &wc, &ws, &xhead, &mut q16))
+            .await
+            .map_err(other)?;
+        differ_attn!("attn gates", 0, 1, m![Chunk128, Gates]);
+        differ_attn!("attn k", 2, 2, m![Chunk128, Narrow]);
+        differ_attn!("attn v", 3, 3, m![Chunk128, Narrow]);
+        differ_attn!("attn index", 4, 4, m![Chunk128, IndexPadded]);
+        // `wide16` quantizes the rows to FP8 before the contraction, where the old front keeps them
+        // BF16: the bits differ wherever the quantization moves a value.
+        {
+            let mut a = old_a.1
+                .to_host::<m![Chunk128, Wide]>(&mut device.pdma)
+                .await
+                .map_err(other)?
+                .into_vec();
+            let mut b = q16
+                .to_host::<m![HU, HR, Wide]>(&mut device.pdma)
+                .await
+                .map_err(other)?
+                .into_vec();
+            a.truncate(b.len());
+            let count = a.iter().zip(&b).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            let bad = a.iter().chain(&b).filter(|v| !v.to_f32().is_finite()).count();
+            let largest = a.iter().fold(0f32, |m, v| m.max(v.to_f32().abs()));
+            report.push((
+                format!("attn q wide16 differ of {}", b.len()),
+                count as f64,
+            ));
+            report.push(("attn q wide16 non-finite".into(), bad as f64));
+            report.push(("attn q wide16 largest".into(), f64::from(largest)));
+        }
     }
     macro_rules! time {
         ($name:literal, $run:expr) => {{
@@ -1222,5 +1438,8 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
     time!("gdn 128 us", gdn!(p::gdn_front_rows_x, &offsets, &input, old));
     time!("gdn 16 us", gdn!(gdn_front_rows16_x, &offsets16, &input16, part));
     time!("gdn 16 split us", gdn!(gdn_front_rows16_x_split, &offsets16, &input16, part_split));
+    time!("attn 128 us", attn_old!(&offsets, &input));
+    time!("attn 16 us", attn_new!(&offsets16, &input16, part_attn));
+    time!("wide16 us", launch(wide16, (&mut *device, &wc, &ws, &xhead, &mut q16)));
     Ok(report)
 }
