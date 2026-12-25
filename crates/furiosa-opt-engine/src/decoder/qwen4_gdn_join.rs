@@ -57,14 +57,17 @@ pub fn gdn_recur_joined(
     dk: (&mut KeyRow, &mut KeyRow, &mut KeyRow),
     dv: (&mut ValueRow, &mut ValueRow, &mut ValueRow),
 ) {
-    gdn_block_coefs_b16_body(device, query, key, gates, masks, coefs);
-    let inputs = (query, key, value, &*coefs);
-    let mut s: Tf<Sl, m![Kd, Vr]> = state.to_dm(&mut device.tdma);
+    // What the first block needs besides the coefficients loads while they are computed.
+    let mut s: Tf<Sl, m![Kd, Vr]> = DmTensor::new();
     let mut cur = Block_mx::new();
-    cur.load(device, inputs, 0, 3);
+    gdn_block_coefs_b16_body(device, query, key, gates, masks, coefs, |device, stage| match stage {
+        0 => state.view().to_dm_view(&mut device.tdma, s.view_mut()),
+        1 => cur.load_rows(device, (query, key, value), 0, 3),
+        2 => cur.load_rows(device, (query, key, value), 0, 1),
+        _ => cur.load_rows(device, (query, key, value), 0, 0),
+    });
+    let inputs = (query, key, value, &*coefs);
     cur.load(device, inputs, 0, 2);
-    cur.load(device, inputs, 0, 1);
-    cur.load(device, inputs, 0, 0);
     #[unroll]
     for block in 0..3 {
         let mut next = Block_mx::new();

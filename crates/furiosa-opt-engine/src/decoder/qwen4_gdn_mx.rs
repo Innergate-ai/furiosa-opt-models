@@ -471,6 +471,23 @@ impl Block_mx {
     /// Issues load `piece` of 4 of a block, one at a time ahead of the long passes.
     pub(crate) fn load(&mut self, device: &mut Device, (query, key, value, coefs): Inputs_mx<'_>, block: usize, piece: usize) {
         match piece {
+            2 => coefs
+                .view()
+                .tile::<m![PGroup4], 1, m![1 # 4, Vg, Kh, CRows, J]>(block)
+                .to_dm_view(&mut device.tdma, self.coefs.view_mut()),
+            _ => self.load_rows(device, (query, key, value), block, piece),
+        }
+    }
+
+    /// [`Self::load`]'s pieces that are not the coefficients: 0 the queries, 1 the keys, 3 the values.
+    pub(crate) fn load_rows(
+        &mut self,
+        device: &mut Device,
+        (query, key, value): (&KeyChunk16, &KeyChunk16, &PreparedValueChunk),
+        block: usize,
+        piece: usize,
+    ) {
+        match piece {
             0 => query
                 .view()
                 .tile::<m![PGroup4], 1, m![1 # 4, Vg, Kh, GRows, Kd]>(block)
@@ -479,10 +496,6 @@ impl Block_mx {
                 .view()
                 .tile::<m![PGroup4], 1, m![1 # 4, Vg, Kh, GRows, Kd]>(block)
                 .to_dm_view(&mut device.tdma, self.k.view_mut()),
-            2 => coefs
-                .view()
-                .tile::<m![PGroup4], 1, m![1 # 4, Vg, Kh, CRows, J]>(block)
-                .to_dm_view(&mut device.tdma, self.coefs.view_mut()),
             _ => value
                 .view()
                 .tile::<m![PGroup4], 1, m![1 # 4, Kh, Vg, Vc, GRows, Vr]>(block)
@@ -874,10 +887,73 @@ fn gram_b16(
     out
 }
 
+/// `$body` for each `$r`, written out: `#[unroll]` only works inside a `#[device]` function.
+macro_rules! each_row {
+    ($r:ident, $($n:literal)*, $body:expr) => {
+        $({ let $r: usize = $n; $body; })*
+    };
+}
+
+/// `t[r] = t[r - 1] step[r]`.
+fn power_step(device: &mut Device, step: &T<BSl, Square>, t: &mut T<BSl, Square>, r: usize) {
+    let before: V<BSl, m![J]> = device
+        .sub
+        .begin(t.view().tile::<m![GRows], 1, m![1 # 32, J]>(r - 1))
+        .fetch::<m![J / 8], m![J % 8]>()
+        .collect::<m![J / 8], m![J % 8]>()
+        .to_vrf();
+    device
+        .main
+        .begin(step.view().tile::<m![GRows], 1, m![1 # 32, J]>(r))
+        .fetch::<m![J / 8], m![J % 8]>()
+        .collect::<m![J / 8], m![J % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![J / 4], m![J % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &before)
+        .vector_widen_concat::<m![J / 8], m![J % 8]>()
+        .vector_final()
+        .commit_trim::<m![J % 8]>()
+        .commit_view(t.view_mut().tile::<m![GRows], 1, m![1 #{!} 32, J]>(r));
+}
+
+/// Row `r` of the inverse of `lower`, from the rows before it.
+fn inverse_step(device: &mut Device, lower: &T<BSl, Square>, coefs: &mut T<BSl, m![CRows, J]>, r: usize) {
+    let row: V<BSl, m![GRows]> = device
+        .sub
+        // SAFETY: a row's 32 columns, named as the rows they weigh.
+        .begin(unsafe { lower.view().reshape::<Chip, Cl, BSl, m![J, GRows]>() }.tile::<m![J], 1, m![1 # 32, GRows]>(r))
+        .fetch::<m![GRows / 8], m![GRows % 8]>()
+        .collect::<m![GRows / 8], m![GRows % 8]>()
+        .to_vrf();
+    let inverse: T<BSl, m![J]> = device
+        .main
+        .begin(square(coefs, 0))
+        .fetch::<m![GRows, J / 8], m![J % 8]>()
+        .collect::<m![GRows, J / 8], m![J % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![GRows, J / 4], m![J % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &row)
+        .vector_intra_slice_reduce::<GRows, m![J / 4], m![J % 4]>(IntraSliceReduceOpF32::Add)
+        .vector_widen_concat::<m![J / 8], m![J % 8]>()
+        .vector_final()
+        .commit_trim::<m![J % 8]>()
+        .commit();
+    device
+        .main
+        .begin(inverse.view())
+        .fetch::<m![J / 8], m![J % 8]>()
+        .collect::<m![J / 8], m![J % 8]>()
+        .commit_trim::<m![J % 8]>()
+        .commit_view(coefs.view_mut().tile::<m![CRows], 1, m![1 #{!} 68, J]>(r));
+}
+
 /// [`super::qwen4_gdn_block::gdn_block_coefs`] with the keys and queries as one BF16 part
 /// ([`KeyChunk16`]): the two `gram`s become [`gram_b16`] contractions, everything else is unchanged.
 /// [`gdn_block_coefs_b16`]'s body, `pub(crate)` so [`super::qwen4_gdn_join::gdn_recur_joined`]
 /// runs it before the recurrence and the last copy. Same operations, same order, same bits.
+/// `prefetch(0..4)` issues the caller's own loads one at a time between the passes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gdn_block_coefs_b16_body(
     device: &mut Device,
@@ -886,6 +962,7 @@ pub(crate) fn gdn_block_coefs_b16_body(
     gates: &PreparedGateChunk,
     masks: &BlockMasks,
     out: &mut BlockCoefs,
+    mut prefetch: impl FnMut(&mut Device, usize),
 ) {
     let pairs: T<BSl, m![GRows, Gab]> = gates.to_dm(&mut device.tdma);
     let unit_b: T<BSl, m![Eq8, Ln8]> = unit8(device, masks);
@@ -927,27 +1004,11 @@ pub(crate) fn gdn_block_coefs_b16_body(
         .collect::<m![J / 8], m![J % 8]>()
         .commit_trim::<m![J % 8]>()
         .commit_view(t.view_mut().tile::<m![GRows], 1, m![1 #{!} 32, J]>(0));
-    for r in 1..32 {
-        let before: V<BSl, m![J]> = device
-            .sub
-            .begin(t.view().tile::<m![GRows], 1, m![1 # 32, J]>(r - 1))
-            .fetch::<m![J / 8], m![J % 8]>()
-            .collect::<m![J / 8], m![J % 8]>()
-            .to_vrf();
-        device
-            .main
-            .begin(step.view().tile::<m![GRows], 1, m![1 # 32, J]>(r))
-            .fetch::<m![J / 8], m![J % 8]>()
-            .collect::<m![J / 8], m![J % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![J / 4], m![J % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &before)
-            .vector_widen_concat::<m![J / 8], m![J % 8]>()
-            .vector_final()
-            .commit_trim::<m![J % 8]>()
-            .commit_view(t.view_mut().tile::<m![GRows], 1, m![1 #{!} 32, J]>(r));
-    }
+    // Written out: a loop runs on the chip as one, and the plan leaves about as long as its passes empty after it.
+    prefetch(device, 0);
+    each_row!(r, 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15, power_step(device, &step, &mut t, r));
+    prefetch(device, 1);
+    each_row!(r, 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31, power_step(device, &step, &mut t, r));
     let kk = gram_b16(device, &k8, &keys);
     let qk = gram_b16(device, &q8, &keys);
     let tv = square_vrf(device, &t);
@@ -1012,36 +1073,10 @@ pub(crate) fn gdn_block_coefs_b16_body(
         .collect::<m![GRows, J / 8], m![J % 8]>()
         .commit_trim::<m![J % 8]>()
         .commit_view(square_mut(&mut coefs, 0));
-    for r in 1..32 {
-        let row: V<BSl, m![GRows]> = device
-            .sub
-            // SAFETY: a row's 32 columns, named as the rows they weigh.
-            .begin(unsafe { lower.view().reshape::<Chip, Cl, BSl, m![J, GRows]>() }.tile::<m![J], 1, m![1 # 32, GRows]>(r))
-            .fetch::<m![GRows / 8], m![GRows % 8]>()
-            .collect::<m![GRows / 8], m![GRows % 8]>()
-            .to_vrf();
-        let inverse: T<BSl, m![J]> = device
-            .main
-            .begin(square(&coefs, 0))
-            .fetch::<m![GRows, J / 8], m![J % 8]>()
-            .collect::<m![GRows, J / 8], m![J % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![GRows, J / 4], m![J % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &row)
-            .vector_intra_slice_reduce::<GRows, m![J / 4], m![J % 4]>(IntraSliceReduceOpF32::Add)
-            .vector_widen_concat::<m![J / 8], m![J % 8]>()
-            .vector_final()
-            .commit_trim::<m![J % 8]>()
-            .commit();
-        device
-            .main
-            .begin(inverse.view())
-            .fetch::<m![J / 8], m![J % 8]>()
-            .collect::<m![J / 8], m![J % 8]>()
-            .commit_trim::<m![J % 8]>()
-            .commit_view(coefs.view_mut().tile::<m![CRows], 1, m![1 #{!} 68, J]>(r));
-    }
+    prefetch(device, 2);
+    each_row!(r, 1 2 3 4 5 6 7 8 9 10 11 12, inverse_step(device, &lower, &mut coefs, r));
+    prefetch(device, 3);
+    each_row!(r, 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31, inverse_step(device, &lower, &mut coefs, r));
     // `p_r = g_0 t[r, 0]`.
     let g0: V<BSl, One> = device
         .sub
@@ -1094,7 +1129,7 @@ pub fn gdn_block_coefs_b16(
     masks: &BlockMasks,
     out: &mut BlockCoefs,
 ) {
-    gdn_block_coefs_b16_body(device, query, key, gates, masks, out);
+    gdn_block_coefs_b16_body(device, query, key, gates, masks, out, |_, _| {});
 }
 
 /// The block recurrence with the products on the contraction engine, against the vector engine's
