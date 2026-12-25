@@ -1498,13 +1498,14 @@ pub fn gated_norm_rows(
         let v: HbmTensorView<'_, bf16, Chip, m![Chunk, H32, Dim]> = unsafe { o.view().reshape() };
         v.to_dm(&mut device.tdma)
     };
-    gated_norm_rows_core(device, weight, x, z)
+    let w = load_norm_weight(device, weight);
+    gated_norm_rows_core(device, &w, x, z)
 }
 
 /// [`gated_norm_rows`] with the recurrence's slice-major output.
-pub fn gated_norm_rows_t(
+fn gated_norm_rows_t(
     device: &mut Device,
-    weight: &Row<Half>,
+    w: &NDm,
     o: &OutputChunkT,
     z: &Rows<Half>,
 ) -> Rows<Half> {
@@ -1524,12 +1525,19 @@ pub fn gated_norm_rows_t(
         .collect::<m![Dim / 8 % 2, H32 % 4, Dim / 16], m![Chunk % 2, Dim % 8]>()
         .commit_trim::<m![Chunk % 2, Dim % 8]>()
         .commit();
-    gated_norm_rows_core(device, weight, x, z)
+    gated_norm_rows_core(device, w, x, z)
+}
+
+/// The gated norm's weights, the same in every row.
+fn load_norm_weight(device: &mut Device, weight: &Row<Half>) -> NDm {
+    // SAFETY: 4096 values are 32 heads of 128 in order.
+    let v: HbmTensorView<'_, bf16, Chip, m![H32, Dim]> = unsafe { weight.view().reshape() };
+    v.to_dm(&mut device.tdma)
 }
 
 fn gated_norm_rows_core<XE: M>(
     device: &mut Device,
-    weight: &Row<Half>,
+    w: &NDm,
     x: DmTensor<bf16, Chip, NCl, NSl, XE>,
     z: &Rows<Half>,
 ) -> Rows<Half> {
@@ -1541,11 +1549,6 @@ fn gated_norm_rows_core<XE: M>(
     let zs: NDm = {
         // SAFETY: as above.
         let v: HbmTensorView<'_, bf16, Chip, m![Chunk, H32, Dim]> = unsafe { z.view().reshape() };
-        v.to_dm(&mut device.tdma)
-    };
-    let w: NDm = {
-        // SAFETY: as above; every row reads the same weights.
-        let v: HbmTensorView<'_, bf16, Chip, m![H32, Dim]> = unsafe { weight.view().reshape() };
         v.to_dm(&mut device.tdma)
     };
     let variance: DmTensor<f32, Chip, NCl, NSl, m![Chunk % 2, H32 % 4, 1 # 8]> = device
@@ -2186,7 +2189,8 @@ pub fn gdn_back_rows_t(
     gates: &Rows<Gates>,
     h: &mut StreamRows,
 ) {
-    let core = gated_norm_rows_t(device, weight, o, z);
+    let nw = load_norm_weight(device, weight);
+    let core = gated_norm_rows_t(device, &nw, o, z);
     let core: Panel<Half, Rank> = rows_panel(device, &core);
     let y = project_panel(device, out, &core);
     let mut rows: Rows<Hidden> = HbmTensor::new();
@@ -2214,10 +2218,11 @@ pub fn gdn_back_rows_t_x4(
     h: (&mut StreamRows, &mut StreamRows, &mut StreamRows, &mut StreamRows),
 ) {
     let w: FWeight<Half, Hidden> = out.to_dm(&mut device.tdma);
-    let core0 = gated_norm_rows_t(device, weight, o.0, z.0);
-    let core1 = gated_norm_rows_t(device, weight, o.1, z.1);
-    let core2 = gated_norm_rows_t(device, weight, o.2, z.2);
-    let core3 = gated_norm_rows_t(device, weight, o.3, z.3);
+    let nw = load_norm_weight(device, weight);
+    let core0 = gated_norm_rows_t(device, &nw, o.0, z.0);
+    let core1 = gated_norm_rows_t(device, &nw, o.1, z.1);
+    let core2 = gated_norm_rows_t(device, &nw, o.2, z.2);
+    let core3 = gated_norm_rows_t(device, &nw, o.3, z.3);
     let l0 = land_rows::<Half, Hidden>(device, &core0);
     let l1 = land_rows::<Half, Hidden>(device, &core1);
     let l2 = land_rows::<Half, Hidden>(device, &core2);
