@@ -11,7 +11,7 @@
 //! slice, in the 128-row kernels' order, so every value is the same sum in the same order.
 
 use super::qwen4_front16::{
-    half_op, half_vrf, project_panel_split, store_panel_rows, Chunk, Panel, RowDm, Rows, StreamRows,
+    half_op, half_vrf, project_panel_split, Chunk, Panel, RowDm, Rows, StreamRows,
 };
 use super::qwen4_hc::{Gates, Rank, Streams};
 use super::qwen4_gdn::{Kh, OutputChunkT, Vc, Vg, Vr};
@@ -215,6 +215,24 @@ pub fn inject_rows16(device: &mut Device, h: &mut StreamRows, y: &Rows<Hidden>, 
     inject_quarters16(device, h, &hs, &y, &gates);
 }
 
+/// What a chunk's inject reads: the streams, the projected rows and the gate rows, as
+/// [`super::qwen4_prefill::InjectIn`] over 16 rows.
+type InjectIn16 = (QLine16, CDm16, CDm16<m![G64, Streams]>);
+
+/// [`super::qwen4_prefill::load_inject`] over 16 rows: the projection's own panel loads straight
+/// into the inject's quarters, the rows no longer stored to HBM and loaded again. The panel's
+/// `W % H` pieces (64 bytes at H = 32) fit the `Hidden / 512` slice factor as they are; the
+/// projection stores its panel once and the inject reads it where it lies.
+fn load_inject16<H: AxisName>(
+    device: &mut Device,
+    h: &StreamRows,
+    y: &Panel<Hidden, H>,
+    gates: &Rows<Gates>,
+) -> InjectIn16 {
+    let y: CDm16 = y.to_dm(&mut device.tdma);
+    (load_quarters16(device, h), y, load_gate_rows16(device, gates))
+}
+
 /// Check kernel: [`inject_rows16_lines`].
 #[device(chip = 1)]
 pub fn inject_rows16_kernel(
@@ -398,9 +416,8 @@ pub fn out_inject_rows16(
 ) {
     let core: Panel<Half, Rank> = rows_panel16(device, core);
     let y = project_panel_split(device, out, &core);
-    let mut rows: Rows<Hidden> = HbmTensor::new();
-    store_panel_rows(device, &y, rows.view_mut());
-    inject_rows16(device, h, &rows, gates);
+    let input = load_inject16(device, h, &y, gates);
+    inject_quarters16(device, h, &input.0, &input.1, &input.2);
 }
 
 /// A GDN layer's chunk back over 16 rows: the gated norm, `out_proj`, the inject into the streams,
@@ -422,9 +439,8 @@ pub fn gdn_back_rows16(
     let core = gated_norm_rows16(device, weight, o, z);
     let core: Panel<Half, Rank> = rows_panel16(device, &core);
     let y = project_panel_split(device, out, &core);
-    let mut rows: Rows<Hidden> = HbmTensor::new();
-    store_panel_rows(device, &y, rows.view_mut());
-    inject_rows16(device, h, &rows, gates);
+    let input = load_inject16(device, h, &y, gates);
+    inject_quarters16(device, h, &input.0, &input.1, &input.2);
 }
 
 /// [`gdn_back_rows16`] with the recurrence's slice-major output, as
@@ -441,9 +457,8 @@ pub fn gdn_back_rows16_t(
     let core = gated_norm_rows16_t(device, weight, o, z);
     let core: Panel<Half, Rank> = rows_panel16(device, &core);
     let y = project_panel_split(device, out, &core);
-    let mut rows: Rows<Hidden> = HbmTensor::new();
-    store_panel_rows(device, &y, rows.view_mut());
-    inject_rows16(device, h, &rows, gates);
+    let input = load_inject16(device, h, &y, gates);
+    inject_quarters16(device, h, &input.0, &input.1, &input.2);
 }
 
 // ---------------------------------------------------------------------------------------------
