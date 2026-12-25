@@ -810,6 +810,265 @@ pub fn gdn_tokens4(
     );
 }
 
+/// One user's inputs in DM for [`gdn_tokens4_p`]: the three conv windows, the gate inputs, the
+/// state, each filled by [`token_load`] one stage at a time.
+struct TokenLoads {
+    qw: DmTensor<bf16, Chip, Cl, Sl, RowWindow>,
+    kw: DmTensor<bf16, Chip, Cl, Sl, RowWindow>,
+    vw: DmTensor<bf16, Chip, Cl, Sl, m![Tap, Vr]>,
+    ab: DmTensor<bf16, Chip, Cl, Sl, m![Gab]>,
+    state: Dm<m![Kd, Vr]>,
+}
+
+impl TokenLoads {
+    fn new() -> Self {
+        Self {
+            qw: DmTensor::new(),
+            kw: DmTensor::new(),
+            vw: DmTensor::new(),
+            ab: DmTensor::new(),
+            state: DmTensor::new(),
+        }
+    }
+}
+
+/// One transfer of a stage of [`TokenLoads`], taken from the bodies of [`key_window`] and
+/// [`value_window`]: 0 the state, 1 the gate inputs, 2..=5 the four rows of the k window, 6..=9
+/// the four rows of the q window, 10..=13 the four rows of the v window.
+#[allow(clippy::too_many_arguments)]
+fn token_load(
+    device: &mut Device,
+    loads: &mut TokenLoads,
+    (q, k, v): (KeyIn<'_>, KeyIn<'_>, ValueIn<'_>),
+    ab: &GateInputs,
+    state: &State,
+    stage: usize,
+) {
+    match stage {
+        0 => state.view().to_dm_view(&mut device.tdma, loads.state.view_mut()),
+        1 => ab.view().to_dm_view(&mut device.tdma, loads.ab.view_mut()),
+        2 => k
+            .0
+            .view()
+            .to_dm_view(&mut device.tdma, loads.kw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Kd]>(0)),
+        3 => k
+            .1
+            .view()
+            .to_dm_view(&mut device.tdma, loads.kw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Kd]>(1)),
+        4 => k
+            .2
+            .view()
+            .to_dm_view(&mut device.tdma, loads.kw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Kd]>(2)),
+        5 => k
+            .3
+            .view()
+            .to_dm_view(&mut device.tdma, loads.kw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Kd]>(3)),
+        6 => q
+            .0
+            .view()
+            .to_dm_view(&mut device.tdma, loads.qw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Kd]>(0)),
+        7 => q
+            .1
+            .view()
+            .to_dm_view(&mut device.tdma, loads.qw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Kd]>(1)),
+        8 => q
+            .2
+            .view()
+            .to_dm_view(&mut device.tdma, loads.qw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Kd]>(2)),
+        9 => q
+            .3
+            .view()
+            .to_dm_view(&mut device.tdma, loads.qw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Kd]>(3)),
+        10 => v
+            .0
+            .view()
+            .to_dm_view(&mut device.tdma, loads.vw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Vr]>(0)),
+        11 => v
+            .1
+            .view()
+            .to_dm_view(&mut device.tdma, loads.vw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Vr]>(1)),
+        12 => v
+            .2
+            .view()
+            .to_dm_view(&mut device.tdma, loads.vw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Vr]>(2)),
+        13 => v
+            .3
+            .view()
+            .to_dm_view(&mut device.tdma, loads.vw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Vr]>(3)),
+        _ => {}
+    }
+}
+
+/// [`token_inputs`] then [`token_step`], the same passes in the same order, with the next user's
+/// transfers issued between them: `prefetch(device, 0)` before the first pass, then about one call
+/// for every two passes, in stage order. One transfer a call: a transfer queued behind another
+/// holds back every pass after it.
+#[allow(clippy::too_many_arguments)]
+fn token_compute(
+    device: &mut Device,
+    loads: &TokenLoads,
+    (q_taps, k_taps, v_taps): (&Vrf<KeyWindow>, &Vrf<KeyWindow>, &Vrf<m![Tap, Vr]>),
+    (shift, sign, factor): (&Vrf<m![Gab]>, &Vrf<m![Gab]>, &Vrf<m![Gab]>),
+    prefetch: &mut impl FnMut(&mut Device, usize),
+) -> (DmTensor<bf16, Chip, Cl, Sl, m![Vr]>, Dm<m![Kd, Vr]>) {
+    prefetch(device, 0);
+    let qc = key_conv(device, &loads.qw, q_taps);
+    let kc = key_conv(device, &loads.kw, k_taps);
+    let vc = value_conv(device, &loads.vw, v_taps);
+    let qa = key_silu(device, &qc);
+    let ka = key_silu(device, &kc);
+    let value = value_silu(device, &vc);
+    // The gate's 5020 cycles cover the two L2 norms; the state's 2277 the two convolutions and
+    // the three SiLUs; each window row the one or two passes before the next call. A transfer
+    // queued behind another holds back every pass after it, so no pass block may outlast the
+    // load issued before it.
+    prefetch(device, 1);
+    let qn = l2_normalized(device, &qa, 0.088_388_35);
+    let kn = l2_normalized(device, &ka, 1.0);
+    let kv = vrf_key(device, &kn);
+    let kq = key_dot(device, &qn, &kv);
+    let pair = gates(device, &loads.ab, shift, sign, factor);
+    prefetch(device, 2);
+    let k = vrf_key(device, &kn);
+    let q = vrf_key(device, &qn);
+    prefetch(device, 3);
+    let kq = vrf_one(device, &kq);
+    let g = pair_slot(device, &pair, 0);
+    prefetch(device, 4);
+    let b = pair_slot(device, &pair, 1);
+    let sk = state_dot(device, &loads.state, &k);
+    prefetch(device, 5);
+    let sq = state_dot(device, &loads.state, &q);
+    prefetch(device, 6);
+    let gsk = channels_one(device, &sk, FpBinaryOp::MulF(FpMulAlu::Mul0), &g);
+    let gsk = vrf_channels(device, &gsk);
+    prefetch(device, 7);
+    let residual = channels(device, &value, FpBinaryOp::SubF, &gsk);
+    let delta = channels_one(device, &residual, FpBinaryOp::MulF(FpMulAlu::Mul0), &b);
+    prefetch(device, 8);
+    let gsq = channels_one(device, &sq, FpBinaryOp::MulF(FpMulAlu::Mul0), &g);
+    let dkq = channels_one(device, &delta, FpBinaryOp::MulF(FpMulAlu::Mul0), &kq);
+    prefetch(device, 9);
+    let dkq = vrf_channels(device, &dkq);
+    prefetch(device, 10);
+    let o = rounded_sum(device, &gsq, &dkq);
+    prefetch(device, 11);
+    let decayed = state_scale(device, &loads.state, &g);
+    prefetch(device, 12);
+    let rank_one = outer(device, &delta, &k);
+    prefetch(device, 13);
+    let next = sum(device, &decayed, &rank_one);
+    (o, next)
+}
+
+/// [`gdn_tokens4`] with the next user's loads under the current user's passes: user 0's 14 stages
+/// up front, then each user's compute issues the next user's transfers one between its passes, so
+/// the DMA engine never idles between users. Same operations, same order, same bits.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_tokens4_p(
+    device: &mut Device,
+    group: &HbmScalar<usize>,
+    states: (&mut State, &mut State, &mut State, &mut State),
+    q: (KeyIn<'_>, KeyIn<'_>, KeyIn<'_>, KeyIn<'_>),
+    k: (KeyIn<'_>, KeyIn<'_>, KeyIn<'_>, KeyIn<'_>),
+    v: (ValueIn<'_>, ValueIn<'_>, ValueIn<'_>, ValueIn<'_>),
+    ab: (&GateInputs, &GateInputs, &GateInputs, &GateInputs),
+    q_next: (&mut KeyRow, &mut KeyRow, &mut KeyRow, &mut KeyRow),
+    k_next: (&mut KeyRow, &mut KeyRow, &mut KeyRow, &mut KeyRow),
+    v_next: (&mut ValueRow, &mut ValueRow, &mut ValueRow, &mut ValueRow),
+    taps: (&KeyTaps, &KeyTaps, &ValueTaps),
+    gate_constants: (&GateConstants, &GateConstants, &GateConstants),
+    out: &mut OutputChunkT,
+) {
+    let group = group.to_spm(&mut device.tdma);
+    let q_taps: Dm<KeyWindow> = taps.0.to_dm(&mut device.tdma);
+    let k_taps: Dm<KeyWindow> = taps.1.to_dm(&mut device.tdma);
+    let v_taps: Dm<m![Tap, Vr]> = taps.2.to_dm(&mut device.tdma);
+    let shift: Dm<m![Gab]> = gate_constants.0.to_dm(&mut device.tdma);
+    let sign: Dm<m![Gab]> = gate_constants.1.to_dm(&mut device.tdma);
+    let factor: Dm<m![Gab]> = gate_constants.2.to_dm(&mut device.tdma);
+    let q_taps = taps_vrf(device, &q_taps);
+    let k_taps = taps_vrf(device, &k_taps);
+    let v_taps = device
+        .sub
+        .begin(v_taps.view())
+        .fetch::<m![Tap], m![Vr]>()
+        .collect::<m![Tap], m![Vr]>()
+        .to_vrf();
+    let shift = vrf_pair(device, &shift);
+    let sign = vrf_pair(device, &sign);
+    let factor = vrf_pair(device, &factor);
+    let taps = (&q_taps, &k_taps, &v_taps);
+    let constants = (&shift, &sign, &factor);
+    let mut rows: DmTensor<bf16, Chip, Cl, Sl, m![Chunk % 4, Vr]> = DmTensor::new();
+
+    // User 0's loads up front: nothing runs before them.
+    let mut loads0 = TokenLoads::new();
+    token_load(device, &mut loads0, (q.0, k.0, v.0), ab.0, &*states.0, 0);
+    token_load(device, &mut loads0, (q.0, k.0, v.0), ab.0, &*states.0, 1);
+    token_load(device, &mut loads0, (q.0, k.0, v.0), ab.0, &*states.0, 2);
+    token_load(device, &mut loads0, (q.0, k.0, v.0), ab.0, &*states.0, 3);
+    token_load(device, &mut loads0, (q.0, k.0, v.0), ab.0, &*states.0, 4);
+    token_load(device, &mut loads0, (q.0, k.0, v.0), ab.0, &*states.0, 5);
+    token_load(device, &mut loads0, (q.0, k.0, v.0), ab.0, &*states.0, 6);
+    token_load(device, &mut loads0, (q.0, k.0, v.0), ab.0, &*states.0, 7);
+    token_load(device, &mut loads0, (q.0, k.0, v.0), ab.0, &*states.0, 8);
+    token_load(device, &mut loads0, (q.0, k.0, v.0), ab.0, &*states.0, 9);
+    token_load(device, &mut loads0, (q.0, k.0, v.0), ab.0, &*states.0, 10);
+    token_load(device, &mut loads0, (q.0, k.0, v.0), ab.0, &*states.0, 11);
+    token_load(device, &mut loads0, (q.0, k.0, v.0), ab.0, &*states.0, 12);
+    token_load(device, &mut loads0, (q.0, k.0, v.0), ab.0, &*states.0, 13);
+
+    // Each user's passes run under the next user's loads; the state's store follows.
+    let mut loads1 = TokenLoads::new();
+    let (o, next0) = token_compute(device, &loads0, taps, constants, &mut |device: &mut Device, stage: usize| {
+        token_load(device, &mut loads1, (q.1, k.1, v.1), ab.1, &*states.1, stage)
+    });
+    keep_row(device, &o, &mut rows, 0);
+    next0.view().to_hbm_view(&mut device.tdma, states.0.view_mut());
+
+    let mut loads2 = TokenLoads::new();
+    let (o, next1) = token_compute(device, &loads1, taps, constants, &mut |device: &mut Device, stage: usize| {
+        token_load(device, &mut loads2, (q.2, k.2, v.2), ab.2, &*states.2, stage)
+    });
+    keep_row(device, &o, &mut rows, 1);
+    next1.view().to_hbm_view(&mut device.tdma, states.1.view_mut());
+
+    let mut loads3 = TokenLoads::new();
+    let (o, next2) = token_compute(device, &loads2, taps, constants, &mut |device: &mut Device, stage: usize| {
+        token_load(device, &mut loads3, (q.3, k.3, v.3), ab.3, &*states.3, stage)
+    });
+    keep_row(device, &o, &mut rows, 2);
+    next2.view().to_hbm_view(&mut device.tdma, states.2.view_mut());
+
+    // The last user's passes run under the ring copies.
+    let (o, next3) = token_compute(device, &loads3, taps, constants, &mut |device: &mut Device, stage: usize| {
+        match stage {
+            0 => q.0.3.view().to_hbm_view(&mut device.tdma, q_next.0.view_mut()),
+            1 => k.0.3.view().to_hbm_view(&mut device.tdma, k_next.0.view_mut()),
+            2 => v.0.3.view().to_hbm_view(&mut device.tdma, v_next.0.view_mut()),
+            3 => q.1.3.view().to_hbm_view(&mut device.tdma, q_next.1.view_mut()),
+            4 => k.1.3.view().to_hbm_view(&mut device.tdma, k_next.1.view_mut()),
+            5 => v.1.3.view().to_hbm_view(&mut device.tdma, v_next.1.view_mut()),
+            6 => q.2.3.view().to_hbm_view(&mut device.tdma, q_next.2.view_mut()),
+            7 => k.2.3.view().to_hbm_view(&mut device.tdma, k_next.2.view_mut()),
+            8 => v.2.3.view().to_hbm_view(&mut device.tdma, v_next.2.view_mut()),
+            9 => q.3.3.view().to_hbm_view(&mut device.tdma, q_next.3.view_mut()),
+            10 => k.3.3.view().to_hbm_view(&mut device.tdma, k_next.3.view_mut()),
+            11 => v.3.3.view().to_hbm_view(&mut device.tdma, v_next.3.view_mut()),
+            _ => {}
+        }
+    });
+    keep_row(device, &o, &mut rows, 3);
+    next3.view().to_hbm_view(&mut device.tdma, states.3.view_mut());
+    rows.view().to_hbm_view(
+        &mut device.tdma,
+        out.view_mut()
+            .tile::<m![Chunk / 4], 1, m![Kh, Vg, Vc, Chunk / 4 = 1 #{!} 32, Chunk % 4, Vr]>(group),
+    );
+}
+
 fn taps_vrf(device: &mut Device, taps: &Dm<KeyWindow>) -> Vrf<KeyWindow> {
     device
         .sub
