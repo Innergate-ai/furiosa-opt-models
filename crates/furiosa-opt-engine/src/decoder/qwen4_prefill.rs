@@ -81,14 +81,26 @@ pub(crate) struct FrontPair<A, B>(core::marker::PhantomData<(A, B)>);
 
 /// fom's derived row tile at 64 rows a cluster. Every front projection takes one pass and one
 /// 128-row block, so only its source and destination mappings change here.
+///
+/// Two projections spread their inputs over twice the slices they need, for half the copies of the rows.
 pub(crate) const fn front_tile(input: usize, output: usize) -> (usize, usize, usize) {
+    match (input, output) {
+        (4096, 2048) => front_tile_from(32, input, output),
+        (8192, 256) => front_tile_from(64, input, output),
+        _ => front_tile_from(8, input, output),
+    }
+}
+
+/// The tile with the fewest input parts: what a decode step's 16-row fronts, which split the outputs over the
+/// clusters too, are built on.
+pub(crate) const fn front_tile16(input: usize, output: usize) -> (usize, usize, usize) {
+    front_tile_from(8, input, output)
+}
+
+const fn front_tile_from(least: usize, input: usize, output: usize) -> (usize, usize, usize) {
     let mut passes = 1;
     while passes <= output {
-        let mut parts = match (input, output) {
-            (4096, 2048) => 32,
-            (8192, 256) => 64,
-            _ => 8,
-        };
+        let mut parts = least;
         while parts <= 256 {
             let chunk = input / parts;
             let groups = parts / 8;

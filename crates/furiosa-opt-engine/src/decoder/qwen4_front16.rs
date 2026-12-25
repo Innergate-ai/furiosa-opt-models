@@ -11,7 +11,7 @@
 
 use super::qwen4_hc::{Gates, Rank, Streams};
 use super::qwen4_project::{Dense, Experts, Half, Hidden, IndexPadded, Narrow, Wide};
-use super::qwen4_prefill::{front_tile, G16};
+use super::qwen4_prefill::{front_tile16 as front_tile, G16};
 use furiosa_opt_models::Op;
 use furiosa_opt_models::ops::pointwise::activation::{Sigmoid, Silu};
 use furiosa_opt_models::ops::pointwise::multiply::Multiply;
