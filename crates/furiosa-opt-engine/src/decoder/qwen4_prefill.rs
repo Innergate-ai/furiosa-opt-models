@@ -8898,6 +8898,11 @@ struct MoeTables {
     picks: Vec<i32>,
 }
 
+fn quant4() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_QUANT4").map_or(true, |v| v != "0"))
+}
+
 /// Hands over a batch's tables, built already or on the call.
 type BuildTables = Box<dyn FnOnce() -> io::Result<MoeTables> + Send>;
 
@@ -9288,7 +9293,17 @@ pub async fn moe_half_batch(
     let mut quantizing = Vec::new();
     if let Some((records, _)) = wide {
         const SIZE: usize = 128 * qw::RECORDS;
-        for c in 0..chunks {
+        // Four chunks a launch: a launch costs the host more than the chip (QWEN4_QUANT4=0: a chunk a launch).
+        let fours = if quant4() { chunks / 4 * 4 } else { 0 };
+        for c in (0..fours).step_by(4) {
+            use super::qwen4_quant4 as q4;
+            let x: q4::QuantIn4 = tensor(&pass_b.alias(c * 128 * ROW..(c + 4) * 128 * ROW).map_err(other)?)?;
+            let mut out: q4::QuantOut4 = tensor(&records.alias(c * SIZE..(c + 4) * SIZE).map_err(other)?)?;
+            quantizing.push(super::qwen4_arena::pending(
+                launch(q4::quantize_rows_x4, (&mut *device, &x, &mut out)).submit(),
+            ));
+        }
+        for c in fours..chunks {
             let x: qw::QuantIn = tensor(&pass_b.alias(c * 128 * ROW..(c + 1) * 128 * ROW).map_err(other)?)?;
             let mut out: qw::QuantOut = tensor(&records.alias(c * SIZE..(c + 1) * SIZE).map_err(other)?)?;
             quantizing.push(super::qwen4_arena::pending(
