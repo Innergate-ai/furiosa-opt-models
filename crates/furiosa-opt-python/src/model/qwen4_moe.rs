@@ -40,6 +40,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(bank8_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(prep8_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(quant4_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(hoist_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(index4_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(front_dm_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(pair_check, module)?)?;
@@ -1105,6 +1106,18 @@ fn quant4_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_quant4::quant4_check(device, n))
+    })?)
+}
+
+/// The prefill experts with the scales of all eight items gathered once, against `experts_rings`
+/// (innergate).
+#[pyo3::pyfunction]
+fn hoist_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_experts_hoist::hoist_check(device, n))
     })?)
 }
 

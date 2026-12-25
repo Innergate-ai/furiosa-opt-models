@@ -9579,13 +9579,12 @@ pub async fn moe_half_batch(
                 let weights: qw::BatchW = tensor(&al(ws_b, per * 32)?)?;
                 let mut out: qw::BatchTerms = tensor(&al(terms_b, per * ROW)?)?;
                 let at = (&gu, &down, &gu_scales, &down_scales);
-                work.push(super::qwen4_arena::pending(
-                    launch(
-                        qw::experts_rings,
-                        (&mut *device, parts.bank, tables, at, &records, &src, &weights, &mut out),
-                    )
-                    .submit(),
-                ));
+                let args = (&mut *device, parts.bank, tables, at, &records, &src, &weights, &mut out);
+                work.push(if super::qwen4_experts_hoist::hoist() {
+                    super::qwen4_arena::pending(launch(super::qwen4_experts_hoist::experts_rings_h, args).submit())
+                } else {
+                    super::qwen4_arena::pending(launch(qw::experts_rings, args).submit())
+                });
                 continue;
             }
             let experts: qw::BatchExperts = tensor(&al(table_b, 8)?)?;

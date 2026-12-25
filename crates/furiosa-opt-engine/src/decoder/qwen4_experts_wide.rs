@@ -164,7 +164,7 @@ fn gate_up(device: &mut Device, Loads { w, sw, rows, .. }: &Loads, prefetch: &mu
 }
 
 /// h = bf16(bf16(silu(bf16 g)) bf16 u), as `qwen4_batch`.
-fn swiglu(device: &mut Device, sums: &SumsDm) -> DmTensor<bf16, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, Narrow % 8]> {
+pub(crate) fn swiglu(device: &mut Device, sums: &SumsDm) -> DmTensor<bf16, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, Narrow % 8]> {
     type T = m![Grp, R % 4, R / 4 % 2];
     type P = m![Narrow % 8];
     let rounded: DmTensor<bf16, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, Proj, Narrow % 8]> = device
