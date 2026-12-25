@@ -26,29 +26,29 @@ axes![
     PickHalf = 2
 ];
 
-type Chip = m![1];
+pub(crate) type Chip = m![1];
 /// fom's scale constants (`block.rs`): the reciprocal of E4M3's largest, the floor, a sign mask.
-const RECIPROCAL: f32 = 1.0 / 448.0;
-const FLOOR: f32 = 1e-10 / 448.0;
-const MAGNITUDE: f32 = f32::from_bits(0x7fff_ffff);
+pub(crate) const RECIPROCAL: f32 = 1.0 / 448.0;
+pub(crate) const FLOOR: f32 = 1e-10 / 448.0;
+pub(crate) const MAGNITUDE: f32 = f32::from_bits(0x7fff_ffff);
 
 /// The gate/up stage: cluster = projection, slice = a pair of rows.
-type GCl = m![Proj];
-type GSl = m![Narrow / 2];
+pub(crate) type GCl = m![Proj];
+pub(crate) type GSl = m![Narrow / 2];
 /// A half's quantized input row in every gate/up slice's TRF.
-type GLanes = TrfTensor<f8e4m3, Chip, GCl, GSl, m![1], m![Blk % 8, G128]>;
+pub(crate) type GLanes = TrfTensor<f8e4m3, Chip, GCl, GSl, m![1], m![Blk % 8, G128]>;
 /// A half's 8 scales (activation or weight) a slice, each in the first of 8 lanes.
-type GScales = VrfTensor<f32, Chip, GCl, GSl, m![Blk % 8, 1 # 8]>;
+pub(crate) type GScales = VrfTensor<f32, Chip, GCl, GSl, m![Blk % 8, 1 # 8]>;
 
 /// The input row quantized for the gate/up stage: per half, its activation scales and codes.
 pub(crate) struct Quantized {
-    scales: [GScales; 2],
-    lanes: [GLanes; 2],
+    pub(crate) scales: [GScales; 2],
+    pub(crate) lanes: [GLanes; 2],
 }
 
 /// `x` quantized as fom's block-FP8 projection does, in every gate/up slice.
 /// `x` as one copy a group of 128 slices, 16 values a slice (the switch broadcasts it in the group).
-type XGroups = DmTensor<bf16, Chip, GCl, m![Narrow / 256, Blk, G128 / 16], m![G128 % 16]>;
+pub(crate) type XGroups = DmTensor<bf16, Chip, GCl, m![Narrow / 256, Blk, G128 / 16], m![G128 % 16]>;
 
 pub(crate) fn load_x(device: &mut Device, x: &Row<Hidden>) -> XGroups {
     // SAFETY: 2048 inputs are 16 blocks of 128 in order.
@@ -1444,7 +1444,7 @@ fn scaled4(device: &mut Device, y: &Run4, weights: &Weights, pair: usize) -> Run
 }
 
 /// `plus` of two row views.
-fn plus_v<A: M, B: M>(
+pub(crate) fn plus_v<A: M, B: M>(
     device: &mut Device,
     acc: DmTensorView<'_, bf16, Chip, DCl, RSl, A>,
     term: DmTensorView<'_, bf16, Chip, DCl, RSl, B>,
@@ -1910,7 +1910,7 @@ fn down_sum4(device: &mut Device, first: &DownSums4, second: &DownSums4) -> Quad
 }
 
 /// Row `u`'s picks `4 pair..4 pair + 4` packed.
-fn rows_word(device: &mut Device, picked: &RowsPicked, u: usize, pair: usize) -> usize {
+pub(crate) fn rows_word(device: &mut Device, picked: &RowsPicked, u: usize, pair: usize) -> usize {
     let word: i32 = picked
         .view()
         .tile::<m![U16], 1, m![U16 = 1 # 16, PickHalf, 1 # 2]>(u)
@@ -2036,7 +2036,7 @@ fn quad(
     plus_v(device, acc.view(), term(3))
 }
 
-fn store_row(device: &mut Device, run: &Run, out: &mut RowsX, u: usize) {
+pub(crate) fn store_row(device: &mut Device, run: &Run, out: &mut RowsX, u: usize) {
     run.view().to_hbm_view(
         &mut device.tdma,
         out.view_mut()
