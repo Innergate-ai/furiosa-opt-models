@@ -1246,15 +1246,25 @@ pub async fn mx_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, 
         .await
         .map_err(other)?
         .into_vec();
-    let (ratio, nonfinite, _, _) = cmp(&coefs_old_f, &coefs_new_f);
-    let largest_diff: f64 = coefs_old_f
-        .iter()
-        .zip(&coefs_new_f)
-        .map(|(o, nn)| f64::from((nn - o).abs()))
-        .fold(0.0, f64::max);
-    report.push(("coefs rms diff / rms old".into(), ratio));
-    report.push(("coefs largest diff".into(), largest_diff));
-    report.push(("coefs non-finite".into(), nonfinite as f64));
+    // By part: the inverse, the outputs' factors, `p`, `b`, `t[31]`; row 67 is padding no kernel writes.
+    for (name, rows) in [
+        ("coefs inverse", 0..32),
+        ("coefs outputs", 32..64),
+        ("coefs p b t", P_ROW..E_ROW + 1),
+        ("coefs unwritten row", E_ROW + 1..CRows::SIZE),
+    ] {
+        let part = |all: &[f32]| -> Vec<f32> {
+            all.chunks(CRows::SIZE * J::SIZE)
+                .flat_map(|block| block[rows.start * J::SIZE..rows.end * J::SIZE].to_vec())
+                .collect()
+        };
+        let (old, new) = (part(&coefs_old_f), part(&coefs_new_f));
+        let (ratio, nonfinite, _, _) = cmp(&old, &new);
+        let largest = old.iter().zip(&new).map(|(o, nn)| f64::from((nn - o).abs())).fold(0.0, f64::max);
+        report.push((format!("{name} rms diff / rms old"), ratio));
+        report.push((format!("{name} largest diff"), largest));
+        report.push((format!("{name} non-finite"), nonfinite as f64));
+    }
 
     // Microseconds a launch over n launches of each, the state uploaded again before the run.
     put_state!(&mut state_old);
