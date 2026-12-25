@@ -8,17 +8,22 @@
 
 use super::qwen4_attn::{AttendedRows, Cache, D, G, Kv, Ps, Query};
 use super::qwen4_prefill::Chunk as UnionChunk;
-use super::qwen4_kvpool::{ATTN_LAYERS, ENTRIES, MAX_PAGES, PAGE_BYTES};
+use super::qwen4_kvpool::{ATTN_LAYERS, ENTRIES, MAX_PAGES, PAGE_BYTES, PICKED, QSA_BLOCK};
 use furiosa_opt_models::Op;
 use furiosa_opt_models::ops::pointwise::cast::Convert;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
 use std::io;
+use std::sync::OnceLock;
 
 mod host;
-pub use host::{decode_bias, decode_table, reference};
+pub use host::{
+    decode_bias, decode_bias2, decode_bias3, decode_table, decode_table2, decode_table3, reference,
+};
 
 axes![P16 = 16, E4 = 4, E2 = 2, E1 = 1, B4 = 4, R16 = 16, R128 = 128];
+// The two- and three-block kernels: a slice gathers `E` blocks of four tokens.
+axes![P12 = 12, P8 = 8, E3 = 3];
 
 type Chip = m![1];
 type Cl = m![Kv];
@@ -44,6 +49,74 @@ pub type Biases<R> = HbmTensor<f32, Chip, m![R, Ps, P16]>;
 pub type Queries<R> = HbmTensor<f32, Chip, m![R, Kv, G, D]>;
 /// One launch's BF16 outputs, each in the per-row kernel's head order.
 pub type AttendedMany<R> = HbmTensor<bf16, Chip, m![R, Kv, G, D]>;
+/// The three-block kernel's `[256, 3]` table of block byte offsets, built by [`decode_table3`].
+pub type Table3 = HbmTensor<i32, Chip, m![Ps, E3]>;
+/// The three-block kernel's `[256, 12]` additive position bias, built by [`decode_bias3`].
+pub type Bias3 = HbmTensor<f32, Chip, m![Ps, P12]>;
+/// The two-block kernel's `[256, 2]` table of block byte offsets, built by [`decode_table2`].
+pub type Table2 = HbmTensor<i32, Chip, m![Ps, E2]>;
+/// The two-block kernel's `[256, 8]` additive position bias, built by [`decode_bias2`].
+pub type Bias2 = HbmTensor<f32, Chip, m![Ps, P8]>;
+
+/// Whether rows take the two- and three-block kernels (`QWEN4_ATTN23=0` keeps [`attend_rows_g8`]
+/// and its layouts for every row). Read once.
+fn attn23() -> bool {
+    static ATTN23: OnceLock<bool> = OnceLock::new();
+    *ATTN23.get_or_init(|| std::env::var("QWEN4_ATTN23").as_deref() != Ok("0"))
+}
+
+/// The blocks a slice gathers for a row at `position`, and with it the row's table, bias and
+/// kernel: two while the row's complete blocks plus the tail fit in 512 places (at most 511
+/// complete), three otherwise, and four — [`attend_rows_g8`] — with the kernels off. Every place
+/// that builds a table or a bias for `Place::decode_table`/`decode_bias` and the launch of
+/// `submit_attention_row` ask this one function for the same position.
+pub fn blocks_a_slice(position: usize) -> usize {
+    if !attn23() {
+        return 4;
+    }
+    let complete = (position + 1) / QSA_BLOCK;
+    if complete < PICKED {
+        2
+    } else {
+        3
+    }
+}
+
+/// The buffer's first bytes as a tensor of mapping `A`: the e2 and e3 tables and biases are
+/// smaller than the `decode_table` and `decode_bias` buffers and live at their start.
+pub fn prefix_tensor<D: MaterializableScalar, A: M>(
+    buffer: &HbmBuffer,
+) -> io::Result<HbmTensor<D, Chip, A>> {
+    HbmTensor::try_from(
+        buffer
+            .alias(..HbmTensor::<D, Chip, A>::size())
+            .map_err(io::Error::other)?,
+    )
+    .map_err(io::Error::other)
+}
+
+/// A row's table at `position` as little-endian bytes for the front of its `decode_table` buffer:
+/// [`blocks_a_slice`] picks the layout, so the bytes match the kernel the engine launches for the
+/// row, and the buffer keeps its size behind them.
+pub fn table_bytes(position: usize, entries: &[i32; ENTRIES]) -> Vec<u8> {
+    let table: Vec<i32> = match blocks_a_slice(position) {
+        2 => decode_table2(entries),
+        3 => decode_table3(entries),
+        _ => decode_table(entries),
+    };
+    table.into_iter().flat_map(i32::to_le_bytes).collect()
+}
+
+/// A row's 513 x 4 bias at `position` as little-endian bytes for the front of its `decode_bias`
+/// buffer: [`blocks_a_slice`] picks the layout, as in [`table_bytes`].
+pub fn bias_bytes(position: usize, bias: &[f32]) -> Vec<u8> {
+    let bias: Vec<f32> = match blocks_a_slice(position) {
+        2 => decode_bias2(bias),
+        3 => decode_bias3(bias),
+        _ => decode_bias(bias),
+    };
+    bias.into_iter().flat_map(f32::to_le_bytes).collect()
+}
 
 fn vrf_one(device: &mut Device, x: &Dm<One>) -> Vrf<One> {
     device
@@ -500,6 +573,244 @@ pub fn attend_rows_g8(
     let row = load_row(device, key_pool, value_pool, table, query, bias);
     attend_loaded_row8(device, row, out);
 }
+
+/// The decode attention passes for one block count, written once for any number of blocks: a
+/// module per kernel with the `$P` position axis, the `$E` block axis, the `$Table` and `$Bias`
+/// mappings and the `#[device]` entry `$kernel`. The passes and their order are `attend_groups`'s:
+/// Convert keys, Convert values, scores4 twice, total8 Max, exponent8, total8 Add, weights8,
+/// weighted8, with the query spread through the switch (`spread_query`).
+macro_rules! attend_blocks {
+    ($m:ident, $kernel:ident, $P:ident, $E:ident, $Table:ty, $Bias:ty) => {
+        pub mod $m {
+            use super::*;
+
+            type Positions = m![$E, B4];
+            type Keys<T> = DmTensor<T, Chip, Cl, Sl, m![{ Positions }, D]>;
+            type Values<T> = DmTensor<T, Chip, Cl, Sl, m![D / 32, { Positions }, D % 32]>;
+
+            /// Four positions a flit: twelve are no whole number of eights.
+            fn bias_vrf(device: &mut Device, b: &Dm<m![$P]>) -> Vrf<m![$P / 4, $P % 4 # 8]> {
+                device
+                    .sub
+                    .begin(b.view())
+                    .fetch::<m![$P / 4], m![$P % 4]>()
+                    .collect::<m![$P / 4], m![$P % 4 # 8]>()
+                    .to_vrf()
+            }
+
+            /// `scores` of groups `4 h..4 h + 4` into their half of `out`.
+            fn scores4(
+                device: &mut Device,
+                k: &DmTensor<bf16, Chip, Cl, Sl, m![$P, D]>,
+                q: &Vrf<m![G % 4, D]>,
+                bias: &Vrf<m![$P / 4, $P % 4 # 8]>,
+                out: &mut Dm<m![G, $P, 1 # 8]>,
+                h: usize,
+            ) {
+                device
+                    .main
+                    .begin(k.view())
+                    .fetch::<m![G % 4, $P, D / 8], m![D % 8]>()
+                    .fetch_cast::<f32>()
+                    .collect::<m![G % 4, $P, D / 8], m![D % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_split::<m![G % 4, $P, D / 4], m![D % 4]>()
+                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), q)
+                    .vector_fp_binary(FpBinaryOp::AddF, bias)
+                    .vector_intra_slice_reduce::<D, m![G % 4, $P], m![1 # 4]>(
+                        IntraSliceReduceOpF32::Add,
+                    )
+                    .vector_widen_pad::<One>()
+                    .vector_final()
+                    .commit_trim::<One>()
+                    .commit_view(
+                        out.view_mut()
+                            .tile::<Halves, 1, m![1 #{!} 2, G % 4, $P, 1 # 8]>(h),
+                    );
+            }
+
+            /// `total` of every group, one value each, in every slice.
+            fn total8(
+                device: &mut Device,
+                x: &Dm<m![G, $P, 1 # 8]>,
+                op: IntraSliceReduceOpF32,
+                across: InterSliceReduceOpF32,
+            ) -> Vrf<m![G, 1 # 8]> {
+                let reduced: Reduced<m![G, 1 # 8]> = device
+                    .main
+                    .begin(x.view())
+                    .fetch::<m![G, $P], One>()
+                    .collect::<m![G, $P], One>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_trim::<m![1 # 4]>()
+                    .vector_intra_slice_reduce::<$P, m![G], m![1 # 4]>(op)
+                    .vector_widen_pad::<One>()
+                    .vector_inter_slice_reduce::<m![1 # 256], m![G]>(across)
+                    .vector_final()
+                    .commit_trim::<One>()
+                    .commit();
+                // SAFETY: every slice of a cluster holds the cluster's totals.
+                let reduced: Dm<m![G, 1 # 8]> = unsafe { reduced.reshape() };
+                device
+                    .sub
+                    .begin(reduced.view())
+                    .fetch::<m![G], One>()
+                    .collect::<m![G], One>()
+                    .to_vrf()
+            }
+
+            fn exponent8(
+                device: &mut Device,
+                x: &Dm<m![G, $P, 1 # 8]>,
+                m: &Vrf<m![G, 1 # 8]>,
+            ) -> Dm<m![G, $P, 1 # 8]> {
+                device
+                    .main
+                    .begin(x.view())
+                    .fetch::<m![G, $P], One>()
+                    .collect::<m![G, $P], One>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_trim::<m![1 # 4]>()
+                    .vector_fp_binary(FpBinaryOp::SubF, m)
+                    .vector_fp_unary(FpUnaryOp::Exp)
+                    .vector_widen_pad::<One>()
+                    .vector_final()
+                    .commit_trim::<One>()
+                    .commit()
+            }
+
+            fn weights8(
+                device: &mut Device,
+                e: &Dm<m![G, $P, 1 # 8]>,
+                l: &Vrf<m![G, 1 # 8]>,
+            ) -> Vrf<m![G, $P, 1 # 8]> {
+                let w: Dm<m![G, $P, 1 # 8]> = device
+                    .main
+                    .begin(e.view())
+                    .fetch::<m![G, $P], One>()
+                    .collect::<m![G, $P], One>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_trim::<m![1 # 4]>()
+                    .vector_fp_div(l)
+                    .vector_widen_pad::<One>()
+                    .vector_final()
+                    .commit_trim::<One>()
+                    .commit();
+                device
+                    .sub
+                    .begin(w.view())
+                    .fetch::<m![G, $P], One>()
+                    .collect::<m![G, $P], One>()
+                    .to_vrf()
+            }
+
+            fn weighted8(
+                device: &mut Device,
+                v: &DmTensor<bf16, Chip, Cl, Sl, m![D / 32, $P, D % 32]>,
+                w: &Vrf<m![G, $P, 1 # 8]>,
+            ) -> DmTensor<bf16, Chip, Cl, m![1 # 256], m![G, D]> {
+                device
+                    .main
+                    .begin(v.view())
+                    .fetch::<m![G, D / 32, $P, D % 32 / 8], m![D % 8]>()
+                    .fetch_cast::<f32>()
+                    .collect::<m![G, D / 32, $P, D % 32 / 8], m![D % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_split::<m![G, D / 32, $P, D % 32 / 4], m![D % 4]>()
+                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), w)
+                    .vector_intra_slice_reduce::<$P, m![G, D / 32, D % 32 / 4], m![D % 4]>(
+                        IntraSliceReduceOpF32::Add,
+                    )
+                    .vector_widen_concat::<m![G, D / 32, D % 32 / 8], m![D % 8]>()
+                    .vector_inter_slice_reduce::<m![1 # 256], m![G, D / 32, D % 32 / 8]>(
+                        InterSliceReduceOpF32::Add,
+                    )
+                    .vector_final()
+                    .cast::<bf16, m![D % 8 # 16]>()
+                    .commit_trim::<m![D % 8]>()
+                    .commit()
+            }
+
+            /// `attend_groups` with `$E` blocks a slice: the same passes in the same order over
+            /// the `$P` positions.
+            fn attend_groups(
+                device: &mut Device,
+                keys: Keys<f8e4m3>,
+                values: Values<f8e4m3>,
+                query: Dm<m![G, D]>,
+                bias: Dm<m![$P]>,
+            ) -> DmTensor<bf16, Chip, Cl, m![1 # 256], m![G, D]> {
+                let gathered = Convert::<bf16>::default().forward(device, keys);
+                // SAFETY: the gathered blocks define every one of the slice's positions.
+                let keys: DmTensor<bf16, Chip, Cl, Sl, m![$P, D]> =
+                    unsafe { gathered.reshape() };
+                let gathered = Convert::<bf16>::default().forward(device, values);
+                // SAFETY: the panel and position labels retain the gather's physical element mapping.
+                let values: DmTensor<bf16, Chip, Cl, Sl, m![D / 32, $P, D % 32]> =
+                    unsafe { gathered.reshape() };
+                let mut s: Dm<m![G, $P, 1 # 8]> = DmTensor::new();
+                {
+                    let b = bias_vrf(device, &bias);
+                    let q = query4(device, &query, 0);
+                    scores4(device, &keys, &q, &b, &mut s, 0);
+                    drop(q);
+                    let q = query4(device, &query, 1);
+                    scores4(device, &keys, &q, &b, &mut s, 1);
+                }
+                let m = total8(
+                    device,
+                    &s,
+                    IntraSliceReduceOpF32::Max,
+                    InterSliceReduceOpF32::Max,
+                );
+                let e = exponent8(device, &s, &m);
+                let l = total8(device, &e, IntraSliceReduceOpF32::Add, InterSliceReduceOpF32::Add);
+                let w = weights8(device, &e, &l);
+                weighted8(device, &values, &w)
+            }
+
+            /// Gathers one row's keys and values with `$E` blocks a slice and attends its query.
+            /// The output is BF16 `[Kv, G, D]` in head order, like [`attend_rows_g8`]'s.
+            #[device(chip = 1)]
+            pub fn $kernel(
+                device: &mut Device,
+                key_pool: &HbmBuffer,
+                value_pool: &HbmBuffer,
+                table: &$Table,
+                query: &Query,
+                bias: &$Bias,
+                out: &mut AttendedRows,
+            ) {
+                let query = spread_query(device, query);
+                let bias = bias.to_dm(&mut device.tdma);
+                let keys: Keys<f8e4m3> =
+                    HbmTensorView::<f8e4m3, Chip, BlockPayload>::gather_buffer(key_pool)
+                        .by_byte_offsets(table)
+                        .to_dm(&mut device.tdma);
+                let values: Values<f8e4m3> =
+                    HbmTensorView::<f8e4m3, Chip, BlockPayload>::gather_buffer(value_pool)
+                        .by_byte_offsets(table)
+                        .to_dm(&mut device.tdma);
+                let o = attend_groups(device, keys, values, query, bias);
+                o.view().to_hbm_view(&mut device.tdma, out.view_mut());
+            }
+        }
+    };
+}
+
+// Three blocks a slice: the old layouts without the fourth block, the visible positions in the
+// same places, so the output bits equal `attend_rows_g8`'s.
+attend_blocks!(e3, attend_rows_e3, P12, E3, Table3, Bias3);
+pub use e3::attend_rows_e3;
+// Two blocks a slice: 8 positions for rows whose blocks all fit in 512 places, the tail in the
+// last place. The tail is summed in another slice than before, so last bits may differ from g8.
+attend_blocks!(e2, attend_rows_e2, P8, E2, Table2, Bias2);
+pub use e2::attend_rows_e2;
 
 fn load_row16(
     device: &mut Device,
@@ -1305,5 +1616,239 @@ pub async fn g8_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, 
     }
     report.push(("16 users values that differ (of 65536)".into(), differ as f64));
     report.push(("16 users attend_rows16 us".into(), us));
+    Ok(report)
+}
+
+/// `attend_rows_e2` and `attend_rows_e3` against `attend_rows_g8` on the same random pools with
+/// the blocks scattered (innergate check), in the form of [`g8_check`]: three rows — a full sparse
+/// one (512 scattered picks and a tail with two visible tokens, e3 only), a 511-complete-block
+/// dense one and a 5-complete-block one whose other entries cycle over the five blocks hidden
+/// (both built by [`super::qwen4_kvpool`]'s `dense_entries` and `dense_bias` rules, e3 and e2).
+/// Every run starts from 0xff bytes and runs twice, so a value no kernel writes stays NaN. The
+/// report carries the bits and values against g8, the non-finite counts, and the microseconds a
+/// launch of each of the three takes on the 511 row (n launches submitted together and awaited,
+/// the first launch of a kernel not timed).
+pub async fn attn23_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
+    use std::time::Instant;
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let unit = |r: u64| (r >> 40) as f32 / (1u64 << 24) as f32;
+    // 16,384 blocks: a user's cache at 64k tokens, as in g8_check.
+    const PAGES: usize = 16384 * BlockPayload::SIZE / PAGE_BYTES;
+    let attention = KvDecodeAttention {
+        keys: vec![HbmBuffer::alloc(device, PAGES * PAGE_BYTES).map_err(io::Error::other)?],
+        values: vec![HbmBuffer::alloc(device, PAGES * PAGE_BYTES).map_err(io::Error::other)?],
+        pages: PAGES,
+    };
+    let mut pool = || -> Vec<u8> {
+        (0..PAGES * PAGE_BYTES)
+            // E4M3 of either sign and magnitude 2^-3 to 2.
+            .map(|_| {
+                let r = next() >> 32;
+                (0x20 + (r % 0x21) as u8) | ((r >> 20) as u8 & 0x80)
+            })
+            .collect()
+    };
+    let (keys, values) = (pool(), pool());
+    attention.upload(device, 0, &keys, &values).await?;
+    let blocks = PAGES * PAGE_BYTES / BlockPayload::SIZE;
+    let (key_pool, value_pool) = (&attention.keys[0], &attention.values[0]);
+    let query: Vec<f32> = (0..Kv::SIZE * G::SIZE * D::SIZE)
+        .map(|_| 0.4 * unit(next()) - 0.2)
+        .collect();
+    let query: Query = upload(device, query).await?;
+    let total = Kv::SIZE * G::SIZE * D::SIZE;
+
+    /// One kernel twice on one row: every run starts from 0xff bytes, so a value the kernel does
+    /// not write stays NaN; the second run's output is the one returned.
+    macro_rules! rows_of {
+        ($device:expr, $key:expr, $value:expr, $query:expr, $kernel:expr, $table:expr, $bias:expr) =>
+        {{
+            let mut out: AttendedRows =
+                HbmTensor::alloc($device).map_err(io::Error::other)?;
+            for _ in 0..2 {
+                let filler: HostTensor<bf16, m![Kv, G, D]> = HostTensor::from_vec(
+                    vec![bf16::from_bits(0xffff); Kv::SIZE * G::SIZE * D::SIZE],
+                );
+                filler
+                    .to_hbm::<Chip, m![Kv, G, D]>(&mut $device.pdma)
+                    .output(&mut out)
+                    .await
+                    .map_err(io::Error::other)?;
+                launch($kernel, (&mut *$device, $key, $value, $table, $query, $bias, &mut out))
+                    .await
+                    .map_err(io::Error::other)?;
+            }
+            out.to_host::<m![Kv, G, D]>(&mut $device.pdma)
+                .await
+                .map_err(io::Error::other)?
+                .into_vec()
+        }};
+    }
+
+    /// One kernel's microseconds a launch: the first launch is not timed (it loads the image),
+    /// then `$n` launches are submitted together and awaited. The output starts as 0xff bytes.
+    macro_rules! timed {
+        ($device:expr, $n:expr, $key:expr, $value:expr, $query:expr, $name:expr, $kernel:expr, $table:expr, $bias:expr) =>
+        {{
+            let mut out: AttendedRows =
+                HbmTensor::alloc($device).map_err(io::Error::other)?;
+            let filler: HostTensor<bf16, m![Kv, G, D]> = HostTensor::from_vec(
+                vec![bf16::from_bits(0xffff); Kv::SIZE * G::SIZE * D::SIZE],
+            );
+            filler
+                .to_hbm::<Chip, m![Kv, G, D]>(&mut $device.pdma)
+                .output(&mut out)
+                .await
+                .map_err(io::Error::other)?;
+            launch($kernel, (&mut *$device, $key, $value, $table, $query, $bias, &mut out))
+                .await
+                .map_err(io::Error::other)?;
+            // The chip starts on the first launch while the others are still submitted.
+            let t = Instant::now();
+            let mut submitted = Vec::with_capacity($n);
+            for _ in 0..$n {
+                submitted.push(
+                    launch($kernel, (&mut *$device, $key, $value, $table, $query, $bias, &mut out))
+                        .submit(),
+                );
+            }
+            for work in submitted {
+                work.await.map_err(io::Error::other)?;
+            }
+            (
+                format!("{} us", $name),
+                t.elapsed().as_secs_f64() * 1e6 / $n as f64,
+            )
+        }};
+    }
+
+    let bits = |a: &[bf16], b: &[bf16]| {
+        a.iter()
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count()
+    };
+    let nonfinite = |rows: &[bf16]| {
+        rows.iter().filter(|v| !v.to_f32().is_finite()).count()
+    };
+
+    // "full": 512 scattered picks and a tail with two visible tokens, as g8_check scatters.
+    let mut order: Vec<i32> = (0..blocks as i32).collect();
+    for i in (1..blocks).rev() {
+        order.swap(i, next() as usize % (i + 1));
+    }
+    let full_entries: [i32; ENTRIES] = order[..ENTRIES]
+        .iter()
+        .map(|b| b * BlockPayload::SIZE as i32)
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("entries");
+    let mut full_bias = vec![0f32; ENTRIES * B4::SIZE];
+    full_bias[ENTRIES * B4::SIZE - 2..].fill(-1e30);
+
+    // The dense rows' entries and biases, by qwen4_kvpool's dense_entries and dense_bias rules
+    // over the pool's blocks in order: "511" is 511 complete blocks and a tail with two visible
+    // tokens, "5" is five complete blocks and the tail, the other entries cycling over them.
+    let dense_form = |position: usize| -> ([i32; ENTRIES], Vec<f32>) {
+        let complete = (position + 1) / QSA_BLOCK;
+        let mut entries: [i32; ENTRIES] =
+            std::array::from_fn(|at| ((at % complete) * BlockPayload::SIZE) as i32);
+        entries[PICKED] = ((position / QSA_BLOCK) * BlockPayload::SIZE) as i32;
+        let mut bias = vec![-1e30f32; ENTRIES * B4::SIZE];
+        bias[..complete * B4::SIZE].fill(0.0);
+        if (position + 1) % B4::SIZE != 0 {
+            let own = position % B4::SIZE;
+            bias[PICKED * B4::SIZE..PICKED * B4::SIZE + own + 1].fill(0.0);
+        }
+        (entries, bias)
+    };
+    let (n511_entries, n511_bias) = dense_form(2045);
+    let (n5_entries, n5_bias) = dense_form(21);
+
+    let mut report = Vec::new();
+    for (case, entries, bias513) in [
+        ("full", &full_entries, full_bias.as_slice()),
+        ("511", &n511_entries, n511_bias.as_slice()),
+        ("5", &n5_entries, n5_bias.as_slice()),
+    ] {
+        let table: Table = upload(device, decode_table(entries)).await?;
+        let bias: Bias = upload(device, decode_bias(bias513)).await?;
+        let g8 = rows_of!(device, key_pool, value_pool, &query, attend_rows_g8, &table, &bias);
+        let e3_table: Table3 = upload(device, decode_table3(entries)).await?;
+        let e3_bias: Bias3 = upload(device, decode_bias3(bias513)).await?;
+        let e3 = rows_of!(device, key_pool, value_pool, &query, attend_rows_e3, &e3_table, &e3_bias);
+        report.push((format!("e3 {case} differ of {total}"), bits(&e3, &g8) as f64));
+        // "full" is past the two-block bound: the engine gives it e3 alone.
+        let e2_layout = if case == "full" {
+            None
+        } else {
+            Some((
+                upload(device, decode_table2(entries)).await?,
+                upload(device, decode_bias2(bias513)).await?,
+            ))
+        };
+        let e2 = if let Some((e2_table, e2_bias)) = &e2_layout {
+            let e2 =
+                rows_of!(device, key_pool, value_pool, &query, attend_rows_e2, e2_table, e2_bias);
+            report.push((
+                format!("e2 {case} values off of {total}"),
+                bits(&e2, &g8) as f64,
+            ));
+            let worst = e2
+                .iter()
+                .zip(&g8)
+                .map(|(a, b)| f64::from((a.to_f32() - b.to_f32()).abs()))
+                .fold(0.0, f64::max);
+            report.push((format!("e2 {case} worst difference"), worst));
+            let largest = g8
+                .iter()
+                .map(|v| f64::from(v.to_f32().abs()))
+                .fold(0.0, f64::max);
+            report.push((format!("e2 {case} largest value"), largest));
+            Some(e2)
+        } else {
+            None
+        };
+        report.push((format!("g8 {case} non-finite"), nonfinite(&g8) as f64));
+        report.push((format!("e3 {case} non-finite"), nonfinite(&e3) as f64));
+        if let Some(e2) = &e2 {
+            report.push((format!("e2 {case} non-finite"), nonfinite(e2) as f64));
+        }
+        if case == "511" {
+            report.push(timed!(
+                device, n, key_pool, value_pool, &query, "g8", attend_rows_g8, &table, &bias
+            ));
+            report.push(timed!(
+                device,
+                n,
+                key_pool,
+                value_pool,
+                &query,
+                "e3",
+                attend_rows_e3,
+                &e3_table,
+                &e3_bias
+            ));
+            if let Some((e2_table, e2_bias)) = &e2_layout {
+                report.push(timed!(
+                    device,
+                    n,
+                    key_pool,
+                    value_pool,
+                    &query,
+                    "e2",
+                    attend_rows_e2,
+                    e2_table,
+                    e2_bias
+                ));
+            }
+        }
+    }
     Ok(report)
 }
