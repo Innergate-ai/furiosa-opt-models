@@ -22,7 +22,7 @@ use super::qwen4_hc::{Rank, Streams};
 use super::qwen4_ple::{ConvWeight, NormWeight, Tap};
 use super::qwen4_project::{Dense, Hidden, Square, Wide};
 use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::HbmBuffer;
+use furiosa_opt_std::runtime::{HbmBuffer, launch};
 use std::io;
 
 type Chip = m![1];
@@ -286,6 +286,220 @@ fn tap_of16(device: &mut Device, rows: &Rows<Wide>) -> PLine {
     let lines: HbmTensorView<'_, bf16, Chip, m![Chunk, Streams, Hidden]> =
         unsafe { rows.view().reshape() };
     lines.to_dm(&mut device.tdma)
+}
+
+/// Whether a batched decode step injects its n-grams on the chip (default) or on the host (`QWEN4_PLE16=0`).
+pub(crate) fn ple16() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_PLE16").map_or(true, |v| v != "0"))
+}
+
+/// Rows of history the convolution reaches back.
+const PAST: usize = 9;
+const RING: usize = PAST + 1;
+const ROW_BYTES: usize = Wide::SIZE * 2;
+const STEP_BYTES: usize = Chunk::SIZE * ROW_BYTES;
+
+/// A sequence's last nine normed rows, oldest first, as the host keeps them.
+pub(crate) type History = Vec<Vec<f32>>;
+
+/// The batched step's convolution history on the chip: ten steps of 16 rows, row `u` the batch's user `u`. A slot's
+/// history is here (its row in `users`), or in `stash` when its batch went on without it, or with the slot itself;
+/// the slot's `conv_away` tells the last case from the first two. Rows of absent users are zero.
+pub(crate) struct PleRing {
+    steps: HbmBuffer,
+    embeddings: HbmBuffer,
+    /// The slots of rows 0, 1, ..
+    users: Vec<usize>,
+    /// The step slot of the oldest of the nine rows.
+    oldest: usize,
+    stash: std::collections::HashMap<usize, History>,
+    /// `QWEN4_PLE16_CHECK=1`: every slot's history kept apart, row by row as the steps leave them, and the counts of
+    /// histories compared with it and found different.
+    shadow: Option<(std::collections::HashMap<usize, History>, usize, usize)>,
+}
+
+impl PleRing {
+    pub(crate) fn new(device: &mut Device) -> io::Result<Self> {
+        Ok(Self {
+            steps: HbmBuffer::alloc(device, RING * STEP_BYTES).map_err(io::Error::other)?,
+            embeddings: HbmBuffer::alloc(device, Chunk::SIZE * Hidden::SIZE * 2).map_err(io::Error::other)?,
+            users: Vec::new(),
+            oldest: 0,
+            stash: std::collections::HashMap::new(),
+            shadow: std::env::var_os("QWEN4_PLE16_CHECK").map(|_| Default::default()),
+        })
+    }
+
+    /// The history rows of the ring's rows `rows`, a history each.
+    async fn read(&self, device: &mut Device, rows: std::ops::Range<usize>) -> io::Result<Vec<History>> {
+        let bytes = rows.len() * ROW_BYTES;
+        let mut host = vec![0u8; PAST * bytes];
+        let places = (0..PAST)
+            .map(|back| {
+                let at = (self.oldest + back) % RING * STEP_BYTES + rows.start * ROW_BYTES;
+                self.steps.alias(at..at + bytes).map_err(io::Error::other)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut pairs = Vec::with_capacity(PAST);
+        for (place, target) in places.iter().zip(host.chunks_exact_mut(bytes)) {
+            pairs.push((place.slice(0, ..).map_err(io::Error::other)?, target));
+        }
+        device.pdma.to_host(pairs).await.map_err(io::Error::other)?;
+        let row = |back: usize, r: usize| -> Vec<f32> {
+            host[back * bytes + r * ROW_BYTES..][..ROW_BYTES]
+                .chunks_exact(2)
+                .map(|b| bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+                .collect()
+        };
+        Ok((0..rows.len()).map(|r| (0..PAST).map(|back| row(back, r)).collect()).collect())
+    }
+
+    /// Slot `at`'s history, which its `conv_away` says is not with the slot.
+    pub(crate) async fn take(&mut self, device: &mut Device, at: usize) -> io::Result<History> {
+        let history = match self.users.iter().position(|&user| user == at) {
+            Some(u) => self.read(device, u..u + 1).await?.remove(0),
+            None => self
+                .stash
+                .remove(&at)
+                .ok_or_else(|| io::Error::other(format!("slot {at}'s n-gram history is nowhere")))?,
+        };
+        self.compare("hand-back", at, &history);
+        Ok(history)
+    }
+
+    fn compare(&mut self, place: &str, at: usize, history: &History) {
+        if let Some((kept, compared, wrong)) = &mut self.shadow {
+            *compared += 1;
+            if kept.get(&at) != Some(history) {
+                *wrong += 1;
+                eprintln!("qwen4 ple ring check: slot {at} differs at a {place}");
+            }
+            if *compared % 200 == 0 {
+                eprintln!("qwen4 ple ring check: {compared} histories compared, {wrong} different");
+            }
+        }
+    }
+
+    /// Whether the ring's rows are these slots', in order.
+    pub(crate) fn holds(&self, users: &[usize]) -> bool {
+        self.users == users
+    }
+
+    /// Keeps the rows of the slots that are not in `next` for [`Self::take`], before [`Self::fill`].
+    pub(crate) async fn retire(&mut self, device: &mut Device, next: &[usize]) -> io::Result<()> {
+        if self.users.iter().any(|user| !next.contains(user)) {
+            let rows = self.read(device, 0..self.users.len()).await?;
+            for (user, history) in self.users.iter().zip(rows) {
+                if !next.contains(user) {
+                    self.stash.insert(*user, history);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the ring's rows `histories`, the slots `users`'.
+    pub(crate) async fn fill(&mut self, device: &mut Device, users: Vec<usize>, histories: &[&History]) -> io::Result<()> {
+        if users.len() > Chunk::SIZE
+            || histories.len() != users.len()
+            || histories.iter().any(|h| h.len() != PAST || h.iter().any(|row| row.len() != Wide::SIZE))
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "nine rows of history for each of at most 16 users"));
+        }
+        // Every row: an absent user's must be zero, whatever an earlier batch left there.
+        let mut bytes = vec![0u8; RING * STEP_BYTES];
+        for (u, history) in histories.iter().enumerate() {
+            for (back, row) in history.iter().enumerate() {
+                let place = &mut bytes[back * STEP_BYTES + u * ROW_BYTES..][..ROW_BYTES];
+                for (b, v) in place.chunks_exact_mut(2).zip(row) {
+                    b.copy_from_slice(&bf16::from_f32(*v).to_bits().to_le_bytes());
+                }
+            }
+        }
+        // Nobody's until the transfer ends.
+        self.users.clear();
+        let mut place = self.steps.alias(..).map_err(io::Error::other)?;
+        let target = place.slice_mut(0, ..).map_err(io::Error::other)?;
+        device.pdma.to_hbm(vec![(bytes.as_slice(), target)]).await.map_err(io::Error::other)?;
+        for user in &users {
+            self.stash.remove(user);
+        }
+        if let Some((kept, ..)) = &mut self.shadow {
+            for (user, history) in users.iter().zip(histories) {
+                kept.insert(*user, (*history).clone());
+            }
+            eprintln!("qwen4 ple ring check: filled for slots {users:?}");
+        }
+        self.users = users;
+        self.oldest = 0;
+        Ok(())
+    }
+
+    /// Uploads the users' n-gram embeddings, queues their injection into the first 16 rows of `h` and moves the ring
+    /// one step on.
+    pub(crate) async fn step(
+        &mut self,
+        device: &mut Device,
+        projections: (&Dense<Hidden, Wide>, &Dense<Hidden, Square>),
+        weights: &super::qwen4_ple::PleWeights,
+        embeddings: &[Vec<bf16>],
+        h: &mut StreamRows,
+        work: &mut Vec<super::qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        if embeddings.len() != self.users.len() || embeddings.iter().any(|e| e.len() != Hidden::SIZE) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "one n-gram embedding for each of the ring's users"));
+        }
+        if self.shadow.is_some() {
+            let rows = self.read(device, 0..self.users.len()).await?;
+            for (user, history) in self.users.clone().into_iter().zip(&rows) {
+                self.compare("step", user, history);
+            }
+        }
+        let mut bytes: Vec<u8> = embeddings.iter().flatten().flat_map(|v| v.to_bits().to_le_bytes()).collect();
+        bytes.resize(Chunk::SIZE * Hidden::SIZE * 2, 0);
+        {
+            let mut place = self.embeddings.alias(..).map_err(io::Error::other)?;
+            let target = place.slice_mut(0, ..).map_err(io::Error::other)?;
+            device.pdma.to_hbm(vec![(bytes.as_slice(), target)]).await.map_err(io::Error::other)?;
+        }
+        let rows = |back: usize| -> io::Result<Rows<Wide>> {
+            let at = (self.oldest + back) % RING * STEP_BYTES;
+            super::qwen4_arena::tensor(&self.steps.alias(at..at + STEP_BYTES).map_err(io::Error::other)?)
+        };
+        let e: Rows<Hidden> = super::qwen4_arena::tensor(&self.embeddings)?;
+        let (h9, h6, h3, mut now) = (rows(0)?, rows(3)?, rows(6)?, rows(PAST)?);
+        work.push(super::qwen4_arena::pending(
+            launch(
+                ple_rows16,
+                (
+                    &mut *device,
+                    projections,
+                    (&weights.norm_key, &weights.norm_query, &weights.norm_conv),
+                    &weights.conv,
+                    &e,
+                    (&h9, &h6, &h3),
+                    &mut now,
+                    h,
+                ),
+            )
+            .submit(),
+        ));
+        if self.shadow.is_some() {
+            super::qwen4_arena::finish(device, std::mem::take(work), &[]).await?;
+            // This step's rows from where the kernel was told to put them.
+            let left = super::qwen4_prefill::fetch::<m![Chunk, Wide]>(device, rows(PAST)?).await?;
+            if let Some((kept, ..)) = &mut self.shadow {
+                for (user, row) in self.users.iter().zip(left.chunks_exact(Wide::SIZE)) {
+                    let history = kept.get_mut(user).expect("filled with the ring");
+                    history.remove(0);
+                    history.push(row.iter().map(|v| v.to_f32()).collect());
+                }
+            }
+        }
+        self.oldest = (self.oldest + 1) % RING;
+        Ok(())
+    }
 }
 
 /// [`super::qwen4_prefill::ple_proj_rows`], [`super::qwen4_ple::ple_gate_rows`] and

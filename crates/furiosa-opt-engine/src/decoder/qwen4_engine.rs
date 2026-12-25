@@ -497,6 +497,8 @@ struct Slot {
     context: [i64; 2],
     /// The PLE convolution's input rows at t-3, t-6, t-9 and those between: the last 9, oldest first.
     conv: Vec<Vec<f32>>,
+    /// `conv` is behind: a batched step left the rows on the chip; [`Qwen4Engine::conv_home`] brings them back.
+    conv_away: bool,
 }
 
 /// One sequence's chunks in a prefill batch: `at` is its slot, `tokens` its whole 128-token
@@ -696,6 +698,8 @@ pub struct Qwen4 {
     /// Host staging of `batch_streams` in huge pages, taken for a step's transfers and put back. The
     /// rows past [`SLOTS`] are always zero.
     batch_staging: std::sync::Mutex<Option<super::qwen4_hugebuf::HugeBuf>>,
+    /// The batched step's n-gram history on the chip, made at its first use.
+    ple_ring: tokio::sync::Mutex<Option<super::qwen4_ple16::PleRing>>,
     /// The users' row buffers of a batched step's attention layers.
     batch_attn: tokio::sync::Mutex<Option<super::qwen4_prefill::UserRows>>,
     /// The batched step's per-user sparse score regions, made by the warm-up.
@@ -1291,6 +1295,7 @@ impl Qwen4 {
                 index_decode: 0,
                 context: [EOS; 2],
                 conv: vec![vec![0.0; WIDE]; (CONV_TAPS - 1) * NGRAM],
+                conv_away: false,
             });
         }
         let positions = qwen4_attn::max_positions().map_err(fail)?;
@@ -1476,6 +1481,7 @@ impl Qwen4 {
             scratch,
             batch_streams: tokio::sync::Mutex::new(None),
             batch_staging: std::sync::Mutex::new(None),
+            ple_ring: tokio::sync::Mutex::new(None),
             batch_attn: Default::default(),
             batch_scores: tokio::sync::Mutex::new(None),
             batch_gdn: Default::default(),
@@ -1828,7 +1834,64 @@ impl Qwen4 {
         slot.index_decode = 0;
         slot.context = [EOS; 2];
         slot.conv = vec![vec![0.0; WIDE]; (CONV_TAPS - 1) * NGRAM];
+        slot.conv_away = false;
         Ok(())
+    }
+
+    /// Slot `at`'s n-gram history back with the slot, if a batched step left it on the chip: before anything on
+    /// the host reads or replaces `slot.conv`.
+    async fn conv_home(&self, device: &mut Device, at: usize, slot: &mut Slot) -> io::Result<()> {
+        if slot.conv_away {
+            let mut ring = self.ple_ring.lock().await;
+            let ring = ring.as_mut().ok_or_else(|| io::Error::other("an n-gram history away without a ring"))?;
+            slot.conv = ring.take(device, at).await?;
+            slot.conv_away = false;
+        }
+        Ok(())
+    }
+
+    /// The n-gram injection of every user's token into the first rows of `h`, on the chip and queued into `work`: the
+    /// history stays there from step to step while the batch keeps its users.
+    async fn ple_users_on_chip(
+        &self,
+        device: &mut Device,
+        users: &mut [(usize, &mut Slot, i64)],
+        h: &mut super::qwen4_prefill::StreamRows,
+        work: &mut Vec<qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        use super::qwen4_ple16::PleRing;
+        let at = format!("{P}.layers.{PLE_LAYER}.ple");
+        let key_w = self.projections.wide(&format!("{at}.key_proj"))?;
+        let value_w = self.projections.square(&format!("{at}.value_proj"))?;
+        let ats: Vec<usize> = users.iter().map(|(at, _, _)| *at).collect();
+        let held = users.iter().all(|(_, slot, _)| slot.conv_away)
+            && self.ple_ring.lock().await.as_ref().is_some_and(|ring| ring.holds(&ats));
+        if !held {
+            let t = Instant::now();
+            for (at, slot, _) in users.iter_mut() {
+                self.conv_home(device, *at, slot).await?;
+            }
+            let mut ring = self.ple_ring.lock().await;
+            if ring.is_none() {
+                *ring = Some(PleRing::new(device)?);
+            }
+            let ring = ring.as_mut().expect("just made");
+            ring.retire(device, &ats).await?;
+            let histories: Vec<&super::qwen4_ple16::History> = users.iter().map(|(_, slot, _)| &slot.conv).collect();
+            ring.fill(device, ats, &histories).await?;
+            for (_, slot, _) in users.iter_mut() {
+                slot.conv_away = true;
+            }
+            profile::record("ple.ring", t);
+        }
+        let embeddings: Vec<Vec<bf16>> = users
+            .iter_mut()
+            .map(|(_, slot, token)| to_bf16(&self.ngram_embedding(slot, *token)))
+            .collect();
+        let mut rows = super::qwen4_front16::first(&*h)?;
+        let mut ring = self.ple_ring.lock().await;
+        let ring = ring.as_mut().expect("filled above");
+        ring.step(device, (key_w, value_w), &self.ple.device, &embeddings, &mut rows, work).await
     }
 
     /// The n-gram injection of token `token` into the streams `h`.
@@ -3045,6 +3108,7 @@ impl Qwen4 {
         layers: std::ops::Range<usize>,
     ) -> io::Result<super::qwen4_prefill::StreamRows> {
         use super::qwen4_prefill as pf;
+        self.conv_home(device, slot_index, slot).await?;
         if tokens.len() != 128 || tokens.iter().any(|&t| t < 0 || t as usize >= VOCABULARY) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -3299,6 +3363,9 @@ impl Qwen4 {
         layers: std::ops::Range<usize>,
     ) -> io::Result<Vec<super::qwen4_prefill::StreamRows>> {
         use super::qwen4_prefill as pf;
+        for run in runs.iter_mut() {
+            self.conv_home(device, run.at, run.slot).await?;
+        }
         let chunks: usize = runs.iter().map(|r| r.tokens.len() / 128).sum();
         if runs.is_empty() || chunks == 0 || chunks > pf::BATCH_CHUNKS {
             return Err(io::Error::new(
@@ -4718,6 +4785,7 @@ impl Qwen4 {
         stream: Option<Vec<bf16>>,
         layers: std::ops::Range<usize>,
     ) -> io::Result<Vec<qwen4_arena::Pending>> {
+        self.conv_home(device, slot_index, slot).await?;
         if token < 0 || token as usize >= VOCABULARY || slot.position >= self.positions {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -6014,6 +6082,13 @@ largest difference {largest:e}, relative rms {rms:e}"
         for layer in layers.clone() {
             if layer == PLE_LAYER {
                 let t = Instant::now();
+                if super::qwen4_ple16::ple16() {
+                    self.ple_users_on_chip(device, users, &mut rows, &mut work).await?;
+                    profile::record("layer.ple", t);
+                } else {
+                for (at, slot, _) in users.iter_mut() {
+                    self.conv_home(device, *at, slot).await?;
+                }
                 // The projections need the tokens only: the host looks the n-grams up while the
                 // device still runs the layers before.
                 let projected = self.ple_project_users(device, users).await?;
@@ -6047,6 +6122,7 @@ largest difference {largest:e}, relative rms {rms:e}"
                     .await
                     .map_err(other)?;
                 profile::record("layer.ple", t);
+                }
                 }
                 // The step's last use of the staging buffer.
                 if let Some(bytes) = staging.take() {
@@ -6890,6 +6966,7 @@ impl Decoder for Qwen4 {
                                 slot.reused = count;
                                 slot.context = context;
                                 slot.conv = conv;
+                                slot.conv_away = false;
                             }
                         }
                         if b >= prefix_min
@@ -6980,6 +7057,7 @@ impl Decoder for Qwen4 {
                                             work.push(target.submit_copy_from(device, source)?);
                                         }
                                         qwen4_arena::finish(device, work, &[]).await?;
+                                        self.conv_home(device, at, slot).await?;
                                         state.context = slot.context;
                                         state.conv = slot.conv.clone();
                                         if pool.store_prefix(at, &text[..p], state).is_ok() {
