@@ -1686,6 +1686,42 @@ impl Qwen4 {
             self.step_inner(device, pool, 0, slot, 0, false).await,
         )?;
         sparse_context("warm final clear", self.clear(device, pool, 0, slot).await)?;
+        // Every warm-up decode row is short (positions 0-15), so they take the two-block kernel
+        // only; the three-block kernel must load its image before a request can use it, or its
+        // first launch inside a request loads it with the serving pool in place. Into buffers no
+        // request reads: the warm pool is zeroed, so the launch computes finite values.
+        {
+            let entries: [i32; qwen4_kvpool::ENTRIES] =
+                std::array::from_fn(|at| ((at % 4) * qwen4_kvpool::BLOCK_BYTES) as i32);
+            let table: qwen4_kvattn_decode::Table3 =
+                put(device, qwen4_kvattn_decode::decode_table3(&entries)).await?;
+            let bias: qwen4_kvattn_decode::Bias3 = put(
+                device,
+                qwen4_kvattn_decode::decode_bias3(&vec![
+                    0.0;
+                    qwen4_kvpool::ENTRIES * qwen4_kvpool::QSA_BLOCK
+                ]),
+            )
+            .await?;
+            let query: qwen4_attn::Query =
+                put(device, vec![0.0; qwen4_attn::Query::size() / 4]).await?;
+            let mut out: qwen4_attn::AttendedRows =
+                HbmTensor::alloc(device).map_err(io::Error::other)?;
+            launch(
+                qwen4_kvattn_decode::attend_rows_e3,
+                (
+                    &mut *device,
+                    pool.key_pool(0)?,
+                    pool.value_pool(0)?,
+                    &table,
+                    &query,
+                    &bias,
+                    &mut out,
+                ),
+            )
+            .await
+            .map_err(io::Error::other)?;
+        }
         if step_batching() {
             // Before the serving pool takes the free HBM.
             *self.batch_scores.lock().await =
@@ -2254,48 +2290,81 @@ impl Qwen4 {
         device.pdma.to_hbm(pairs).await.map_err(other)
     }
 
-    /// Submits pooled decode attention with the current row's shared table and bias.
+    /// Submits pooled decode attention with the current row's shared table and bias, with the
+    /// kernel [`qwen4_kvattn_decode::blocks_a_slice`] gives the row's `position`: the two- and
+    /// three-block kernels read their smaller table and bias at the front of the row's `place`
+    /// buffers, as [`Self::position_parts`] and [`Self::sparse_position`] wrote them.
     fn submit_attention(
         &self,
         device: &mut Device,
         pool: &KvPool,
         layer: usize,
         place: &Place,
+        position: usize,
         work: &mut Vec<qwen4_arena::Pending>,
     ) -> io::Result<()> {
         let s = &self.scratch;
-        self.submit_attention_row(device, pool, layer, place, (&s.staged, &s.attended), work)
+        self.submit_attention_row(
+            device,
+            pool,
+            layer,
+            place,
+            position,
+            (&s.staged, &s.attended),
+            work,
+        )
     }
 
-    /// [`Self::submit_attention`] from the scaled query `staged` into `attended`.
+    /// [`Self::submit_attention`] from the scaled query `staged` into `attended`. The `position` is
+    /// the row's, the same one its table and bias were built for; it does not advance between the
+    /// two (a step advances `slot.position` only after its last layer).
     fn submit_attention_row(
         &self,
         device: &mut Device,
         pool: &KvPool,
         layer: usize,
         place: &Place,
+        position: usize,
         (staged, attended): (&HbmBuffer, &HbmBuffer),
         work: &mut Vec<qwen4_arena::Pending>,
     ) -> io::Result<()> {
-        let table: qwen4_kvattn_decode::Table = qwen4_arena::tensor(&place.decode_table)?;
         let query: qwen4_attn::Query = qwen4_arena::tensor(staged)?;
-        let bias: qwen4_kvattn_decode::Bias = qwen4_arena::tensor(&place.decode_bias)?;
         let mut out: qwen4_attn::AttendedRows = qwen4_arena::tensor(attended)?;
-        work.push(qwen4_arena::pending(
-            launch(
-                qwen4_kvattn_decode::attend_rows_g8,
-                (
-                    &mut *device,
-                    pool.key_pool(layer)?,
-                    pool.value_pool(layer)?,
-                    &table,
-                    &query,
-                    &bias,
-                    &mut out,
-                ),
-            )
-            .submit(),
-        ));
+        let (key_pool, value_pool) = (pool.key_pool(layer)?, pool.value_pool(layer)?);
+        let submitted = match qwen4_kvattn_decode::blocks_a_slice(position) {
+            2 => {
+                let table: qwen4_kvattn_decode::Table2 =
+                    qwen4_kvattn_decode::prefix_tensor(&place.decode_table)?;
+                let bias: qwen4_kvattn_decode::Bias2 =
+                    qwen4_kvattn_decode::prefix_tensor(&place.decode_bias)?;
+                launch(
+                    qwen4_kvattn_decode::attend_rows_e2,
+                    (&mut *device, key_pool, value_pool, &table, &query, &bias, &mut out),
+                )
+                .submit()
+            }
+            3 => {
+                let table: qwen4_kvattn_decode::Table3 =
+                    qwen4_kvattn_decode::prefix_tensor(&place.decode_table)?;
+                let bias: qwen4_kvattn_decode::Bias3 =
+                    qwen4_kvattn_decode::prefix_tensor(&place.decode_bias)?;
+                launch(
+                    qwen4_kvattn_decode::attend_rows_e3,
+                    (&mut *device, key_pool, value_pool, &table, &query, &bias, &mut out),
+                )
+                .submit()
+            }
+            _ => {
+                let table: qwen4_kvattn_decode::Table = qwen4_arena::tensor(&place.decode_table)?;
+                let bias: qwen4_kvattn_decode::Bias = qwen4_arena::tensor(&place.decode_bias)?;
+                launch(
+                    qwen4_kvattn_decode::attend_rows_g8,
+                    (&mut *device, key_pool, value_pool, &table, &query, &bias, &mut out),
+                )
+                .submit()
+            }
+        };
+        work.push(qwen4_arena::pending(submitted));
         Ok(())
     }
 
@@ -2326,7 +2395,7 @@ impl Qwen4 {
         );
         self.sparse_position(device, pool, slot_index, slot, layer, place, work)
             .await?;
-        self.submit_attention(device, pool, index, place, work)?;
+        self.submit_attention(device, pool, index, place, slot.position, work)?;
         let attended: qwen4_tail::QHeadRows = qwen4_arena::tensor(&s.attended)?;
         let rows: qwen4_tail::QRows = qwen4_arena::tensor(&s.q)?;
         let mut core: qwen4_tail::QHeadRows = qwen4_arena::tensor(&s.core)?;
@@ -2373,15 +2442,11 @@ impl Qwen4 {
         let listed = (position + 1) / qwen4_kvpool::QSA_BLOCK;
         let (table, bias) = if listed <= qwen4_kvpool::PICKED {
             let entries = qwen4_kvpool::dense_entries(pool.table(slot)?, position);
-            let table = qwen4_kvattn_decode::decode_table(&entries)
-                .into_iter()
-                .flat_map(i32::to_le_bytes)
-                .collect::<Vec<_>>();
-            let bias =
-                qwen4_kvattn_decode::decode_bias(&qwen4_kvpool::dense_bias(position, listed))
-                    .into_iter()
-                    .flat_map(f32::to_le_bytes)
-                    .collect::<Vec<_>>();
+            let table = qwen4_kvattn_decode::table_bytes(position, &entries);
+            let bias = qwen4_kvattn_decode::bias_bytes(
+                position,
+                &qwen4_kvpool::dense_bias(position, listed),
+            );
             (table, bias)
         } else {
             (Vec::new(), Vec::new())
@@ -2425,8 +2490,11 @@ impl Qwen4 {
         let whole = |buffer: &HbmBuffer| buffer.alias(..).map_err(other);
         let mut parts = Vec::with_capacity(5);
         if listed <= qwen4_kvpool::PICKED {
-            parts.push((table, whole(&place.decode_table)?));
-            parts.push((bias, whole(&place.decode_bias)?));
+            // The two- and three-block layouts are shorter than the buffers: alias their bytes.
+            let table_place = place.decode_table.alias(..table.len()).map_err(other)?;
+            let bias_place = place.decode_bias.alias(..bias.len()).map_err(other)?;
+            parts.push((table, table_place));
+            parts.push((bias, bias_place));
         }
         parts.push((angles, whole(&place.angles)?));
         parts.push((index_angles, whole(&place.index_angles)?));
@@ -2502,22 +2570,19 @@ impl Qwen4 {
             &selected.picked,
             slot.position,
         );
-        let table = qwen4_kvattn_decode::decode_table(&entries)
-            .into_iter()
-            .flat_map(i32::to_le_bytes)
-            .collect::<Vec<_>>();
-        let bias = qwen4_kvattn_decode::decode_bias(&qwen4_kvpool::sparse_bias(slot.position))
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect::<Vec<_>>();
+        let table = qwen4_kvattn_decode::table_bytes(slot.position, &entries);
+        let bias = qwen4_kvattn_decode::bias_bytes(
+            slot.position,
+            &qwen4_kvpool::sparse_bias(slot.position),
+        );
         let (mut table_place, mut bias_place) = (
             sparse_context(
                 "sparse decode table upload view",
-                place.decode_table.alias(..),
+                place.decode_table.alias(..table.len()),
             )?,
             sparse_context(
                 "sparse decode bias upload view",
-                place.decode_bias.alias(..),
+                place.decode_bias.alias(..bias.len()),
             )?,
         );
         let table_target = sparse_context(
@@ -2721,7 +2786,7 @@ impl Qwen4 {
         work.push(pool.submit_commit_row_at(device, index, &offset, &key, &value)?);
         self.sparse_position(device, pool, slot_index, slot, layer, place, work)
             .await?;
-        self.submit_attention(device, pool, index, place, work)?;
+        self.submit_attention(device, pool, index, place, slot.position, work)?;
         if !gate {
             return Ok(());
         }
@@ -2766,7 +2831,7 @@ impl Qwen4 {
         ];
         self.sparse_position(device, pool, slot_index, slot, layer, place, &mut work)
             .await?;
-        self.submit_attention(device, pool, index, place, &mut work)?;
+        self.submit_attention(device, pool, index, place, slot.position, &mut work)?;
         let attended = qwen4_arena::finish(device, work, &[&self.scratch.attended])
             .await?
             .into_iter()
@@ -6346,19 +6411,15 @@ largest difference {largest:e}, relative rms {rms:e}"
                                 })?;
                             let mut parts = Vec::with_capacity(sparse.len());
                             for (u, _, position, _) in &sparse {
-                                let bias = qwen4_kvattn_decode::decode_bias(
+                                let bias = qwen4_kvattn_decode::bias_bytes(
+                                    *position,
                                     &qwen4_kvpool::sparse_bias(*position),
-                                )
-                                .into_iter()
-                                .flat_map(f32::to_le_bytes)
-                                .collect::<Vec<_>>();
-                                parts.push((
-                                    bias,
-                                    self.scratch.places[*u]
-                                        .decode_bias
-                                        .alias(..)
-                                        .map_err(other)?,
-                                ));
+                                );
+                                let target = self.scratch.places[*u]
+                                    .decode_bias
+                                    .alias(..bias.len())
+                                    .map_err(other)?;
+                                parts.push((bias, target));
                             }
                             let mut pairs = Vec::with_capacity(parts.len());
                             for (bytes, buffer) in parts.iter_mut() {
@@ -6397,17 +6458,12 @@ largest difference {largest:e}, relative rms {rms:e}"
                         for ((u, at, position, _), row) in sparse.iter().zip(&picked) {
                             let entries =
                                 qwen4_kvpool::sparse_entries(pool.table(*at)?, row, *position);
-                            let table = qwen4_kvattn_decode::decode_table(&entries)
-                                .into_iter()
-                                .flat_map(i32::to_le_bytes)
-                                .collect::<Vec<_>>();
-                            parts.push((
-                                table,
-                                self.scratch.places[*u]
-                                    .decode_table
-                                    .alias(..)
-                                    .map_err(other)?,
-                            ));
+                            let table = qwen4_kvattn_decode::table_bytes(*position, &entries);
+                            let target = self.scratch.places[*u]
+                                .decode_table
+                                .alias(..table.len())
+                                .map_err(other)?;
+                            parts.push((table, target));
                         }
                         let mut pairs = Vec::with_capacity(parts.len());
                         for (bytes, buffer) in parts.iter_mut() {
@@ -6418,11 +6474,19 @@ largest difference {largest:e}, relative rms {rms:e}"
                             device.pdma.to_hbm(pairs).await,
                         )?;
                     }
-                    for (u, _) in users.iter().enumerate() {
+                    for (u, (_, slot, _)) in users.iter().enumerate() {
                         let place = &self.scratch.places[u];
                         let staged = UserRows::row(&b.queries, u, 16384)?;
                         let attended = UserRows::row(&b.attended, u, 8192)?;
-                        self.submit_attention_row(device, pool, layer / 4, place, (&staged, &attended), &mut work)?;
+                        self.submit_attention_row(
+                            device,
+                            pool,
+                            layer / 4,
+                            place,
+                            slot.position,
+                            (&staged, &attended),
+                            &mut work,
+                        )?;
                     }
                 } else {
                     for (u, (at, slot, _)) in users.iter_mut().enumerate() {
@@ -6437,7 +6501,15 @@ largest difference {largest:e}, relative rms {rms:e}"
                             .await?;
                         let staged = UserRows::row(&b.queries, u, 16384)?;
                         let attended = UserRows::row(&b.attended, u, 8192)?;
-                        self.submit_attention_row(device, pool, layer / 4, place, (&staged, &attended), &mut work)?;
+                        self.submit_attention_row(
+                            device,
+                            pool,
+                            layer / 4,
+                            place,
+                            slot.position,
+                            (&staged, &attended),
+                            &mut work,
+                        )?;
                     }
                 }
                 pf::attn_users_back(device, &parts, &mut rows, b, &mut work)?;

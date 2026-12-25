@@ -15,6 +15,14 @@ pub const SLICES: usize = 256;
 pub const ENTRIES_PER_SLICE: usize = 4;
 /// Tokens in one table entry.
 pub const BLOCK_TOKENS: usize = 4;
+/// Table entries gathered into one slice by the three-block kernel.
+pub const ENTRIES_PER_SLICE3: usize = 3;
+/// Positions in one slice of the three-block kernel.
+pub const POSITIONS_PER_SLICE3: usize = ENTRIES_PER_SLICE3 * BLOCK_TOKENS;
+/// Table entries gathered into one slice by the two-block kernel.
+pub const ENTRIES_PER_SLICE2: usize = 2;
+/// Positions in one slice of the two-block kernel.
+pub const POSITIONS_PER_SLICE2: usize = ENTRIES_PER_SLICE2 * BLOCK_TOKENS;
 /// Positions in one kernel slice, including its hidden filler block.
 pub const POSITIONS_PER_SLICE: usize = ENTRIES_PER_SLICE * BLOCK_TOKENS;
 /// Bytes of one FP8 block, four tokens of two 256-wide KV heads.
@@ -58,6 +66,75 @@ pub fn decode_bias(bias_513x4: &[f32]) -> Vec<f32> {
                 .copy_from_slice(&bias_513x4[PICKED * BLOCK_TOKENS..ENTRIES * BLOCK_TOKENS]);
         }
     }
+    bias
+}
+
+/// Lays out a 513-entry table as `[256, 3]` I32 byte offsets: [`decode_table`]'s layout without
+/// the fourth block. Slice `s` reads entries `2s` and `2s + 1`; its third entry is the tail in
+/// slice 0 and, elsewhere, filler repeating entry `2s` under a hidden bias. The visible positions
+/// are the same places as [`decode_table`]'s, so the kernel's output bits match.
+pub fn decode_table3(entries: &[i32; ENTRIES]) -> Vec<i32> {
+    let mut table = vec![0; SLICES * ENTRIES_PER_SLICE3];
+    for slice in 0..SLICES {
+        table[slice * ENTRIES_PER_SLICE3] = entries[2 * slice];
+        table[slice * ENTRIES_PER_SLICE3 + 1] = entries[2 * slice + 1];
+        table[slice * ENTRIES_PER_SLICE3 + 2] =
+            entries[if slice == 0 { PICKED } else { 2 * slice }];
+    }
+    table
+}
+
+/// Lays out a 513 x 4 bias as `[256, 12]` FP32 positions: [`decode_bias`]'s layout without the
+/// fourth block, the tail in slice 0's third block and hidden filler elsewhere.
+pub fn decode_bias3(bias_513x4: &[f32]) -> Vec<f32> {
+    assert_eq!(bias_513x4.len(), ENTRIES * BLOCK_TOKENS);
+    let mut bias = vec![HIDDEN; SLICES * POSITIONS_PER_SLICE3];
+    for slice in 0..SLICES {
+        for entry in 0..2 {
+            let source = (2 * slice + entry) * BLOCK_TOKENS;
+            let target = slice * POSITIONS_PER_SLICE3 + entry * BLOCK_TOKENS;
+            bias[target..target + BLOCK_TOKENS]
+                .copy_from_slice(&bias_513x4[source..source + BLOCK_TOKENS]);
+        }
+        if slice == 0 {
+            bias[2 * BLOCK_TOKENS..3 * BLOCK_TOKENS]
+                .copy_from_slice(&bias_513x4[PICKED * BLOCK_TOKENS..ENTRIES * BLOCK_TOKENS]);
+        }
+    }
+    bias
+}
+
+/// Lays out a 513-entry table as `[256, 2]` I32 byte offsets for a row whose blocks all fit in
+/// 512 places (at most 511 complete blocks): entries `0..511` fill the places in order and the
+/// tail, entry `512`, takes the last place, which a row of at most 511 complete blocks leaves
+/// free. The hidden places repeat the row's blocks as the 513-entry form cycles them, never one
+/// single block while the row holds more. The tail is summed in another slice than [`decode_table`]'s,
+/// so the last bits may differ.
+pub fn decode_table2(entries: &[i32; ENTRIES]) -> Vec<i32> {
+    let last = SLICES * ENTRIES_PER_SLICE2 - 1;
+    let mut table = vec![0; SLICES * ENTRIES_PER_SLICE2];
+    for place in 0..last {
+        table[place] = entries[place];
+    }
+    table[last] = entries[PICKED];
+    table
+}
+
+/// Lays out a 513 x 4 bias as `[256, 8]` FP32 positions for the two-block kernel: places
+/// `0..511` take the 513-entry form's biases in order and the tail's bias the last place.
+pub fn decode_bias2(bias_513x4: &[f32]) -> Vec<f32> {
+    assert_eq!(bias_513x4.len(), ENTRIES * BLOCK_TOKENS);
+    let last = SLICES * ENTRIES_PER_SLICE2 - 1;
+    let mut bias = vec![HIDDEN; SLICES * POSITIONS_PER_SLICE2];
+    for place in 0..last {
+        let source = place * BLOCK_TOKENS;
+        bias[source..source + BLOCK_TOKENS]
+            .copy_from_slice(&bias_513x4[source..source + BLOCK_TOKENS]);
+    }
+    let source = PICKED * BLOCK_TOKENS;
+    let target = last * BLOCK_TOKENS;
+    bias[target..target + BLOCK_TOKENS]
+        .copy_from_slice(&bias_513x4[source..source + BLOCK_TOKENS]);
     bias
 }
 
@@ -212,5 +289,193 @@ mod tests {
         assert_eq!(fp8_e4m3(0x01), 2f32.powi(-9));
         assert_eq!(fp8_e4m3(0x07), 7.0 * 2f32.powi(-9));
         assert!(fp8_e4m3(0x7f).is_nan());
+    }
+
+    /// The dense 513-entry form of a row at `position` as `qwen4_kvpool` builds it: the row's
+    /// blocks cycling over the entries, the tail last, and the biases of both.
+    fn dense_form(position: usize) -> ([i32; ENTRIES], [f32; ENTRIES * BLOCK_TOKENS]) {
+        let complete = (position + 1) / BLOCK_TOKENS;
+        let tail = position / BLOCK_TOKENS;
+        let mut bias = [HIDDEN; ENTRIES * BLOCK_TOKENS];
+        bias[..complete * BLOCK_TOKENS].fill(0.0);
+        if (position + 1) % BLOCK_TOKENS != 0 {
+            let own = position % BLOCK_TOKENS;
+            bias[PICKED * BLOCK_TOKENS..PICKED * BLOCK_TOKENS + own + 1].fill(0.0);
+        }
+        let mut entries = std::array::from_fn(|at| ((at % complete.max(1)) * BLOCK_BYTES) as i32);
+        entries[PICKED] = (tail * BLOCK_BYTES) as i32;
+        (entries, bias)
+    }
+
+    /// The sparse 513-entry form of a row at `position` with `picked` scattered complete blocks.
+    fn sparse_form(
+        position: usize,
+        picked: &[usize; PICKED],
+    ) -> ([i32; ENTRIES], [f32; ENTRIES * BLOCK_TOKENS]) {
+        let mut bias = [0.0; ENTRIES * BLOCK_TOKENS];
+        if (position + 1) % BLOCK_TOKENS != 0 {
+            let own = position % BLOCK_TOKENS;
+            bias[PICKED * BLOCK_TOKENS + own + 1..].fill(HIDDEN);
+        }
+        let entries = std::array::from_fn(|at| {
+            if at == PICKED {
+                ((position / BLOCK_TOKENS) * BLOCK_BYTES) as i32
+            } else {
+                (picked[at] * BLOCK_BYTES) as i32
+            }
+        });
+        (entries, bias)
+    }
+
+    /// Every visible (block, position) of the 513-entry form appears exactly once and visible in
+    /// the laid-out form, every other place hidden, and every table entry a readable block offset.
+    fn check_layout(
+        name: &str,
+        entries: &[i32; ENTRIES],
+        bias513: &[f32],
+        table: &[i32],
+        bias: &[f32],
+    ) {
+        let mut want: Vec<(i32, usize)> = Vec::new();
+        for entry in 0..ENTRIES {
+            for token in 0..BLOCK_TOKENS {
+                if bias513[entry * BLOCK_TOKENS + token] != HIDDEN {
+                    want.push((entries[entry], token));
+                }
+            }
+        }
+        want.sort_unstable();
+        let mut got: Vec<(i32, usize)> = Vec::new();
+        for (place, &block) in table.iter().enumerate() {
+            assert_eq!(block % BLOCK_BYTES as i32, 0, "{name}: place {place} is no block offset");
+            let tokens = &bias[place * BLOCK_TOKENS..(place + 1) * BLOCK_TOKENS];
+            for (token, &value) in tokens.iter().enumerate() {
+                if value == HIDDEN {
+                    continue;
+                }
+                assert_eq!(value, 0.0, "{name}: place {place} token {token} is neither visible nor hidden");
+                got.push((block, token));
+            }
+        }
+        got.sort_unstable();
+        assert_eq!(want, got, "{name}: the visible (block, position) multiset");
+    }
+
+    /// The hidden places repeat the row's blocks in turn: with at least two hidden filler places
+    /// and a row of at least two blocks, they never name one single block.
+    fn check_filler_varies(name: &str, table: &[i32], entries: &[i32; ENTRIES], complete: usize) {
+        let last = table.len() - 1;
+        let mut filler: Vec<i32> = Vec::new();
+        for place in 0..last {
+            if place >= complete {
+                filler.push(table[place]);
+            }
+        }
+        if filler.len() >= 2 && complete >= 2 {
+            let mut distinct: Vec<i32> = filler.clone();
+            distinct.sort_unstable();
+            distinct.dedup();
+            assert!(
+                distinct.len() >= 2,
+                "{name}: {} hidden places all read one block",
+                filler.len()
+            );
+            for &block in &filler {
+                assert!(
+                    entries[..complete.max(1)].contains(&block),
+                    "{name}: filler block {block} is not one of the row's blocks"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn three_block_layouts_keep_every_visible_position() {
+        for position in [0, 1, 3, 4, 100, 2042, 2043] {
+            let (entries, bias) = dense_form(position);
+            let table = decode_table3(&entries);
+            let bias3 = decode_bias3(&bias);
+            assert_eq!(table.len(), SLICES * ENTRIES_PER_SLICE3);
+            assert_eq!(bias3.len(), SLICES * POSITIONS_PER_SLICE3);
+            check_layout(
+                &format!("e3 dense {position}"),
+                &entries,
+                &bias,
+                &table,
+                &bias3,
+            );
+        }
+    }
+
+    #[test]
+    fn two_block_layouts_keep_every_visible_position() {
+        for position in [0, 1, 3, 4, 100, 2042, 2043] {
+            let (entries, bias) = dense_form(position);
+            let table = decode_table2(&entries);
+            let bias2 = decode_bias2(&bias);
+            assert_eq!(table.len(), SLICES * ENTRIES_PER_SLICE2);
+            assert_eq!(bias2.len(), SLICES * POSITIONS_PER_SLICE2);
+            check_layout(
+                &format!("e2 dense {position}"),
+                &entries,
+                &bias,
+                &table,
+                &bias2,
+            );
+            check_filler_varies(
+                &format!("e2 dense {position}"),
+                &table,
+                &entries,
+                (position + 1) / BLOCK_TOKENS,
+            );
+            // The tail takes the last place, whose bias is the 513-entry form's tail bias.
+            let last = SLICES * ENTRIES_PER_SLICE2 - 1;
+            assert_eq!(table[last], entries[PICKED]);
+            assert_eq!(
+                &bias2[last * BLOCK_TOKENS..(last + 1) * BLOCK_TOKENS],
+                &bias[PICKED * BLOCK_TOKENS..ENTRIES * BLOCK_TOKENS]
+            );
+        }
+    }
+
+    #[test]
+    fn three_block_layout_keeps_a_sparse_rows_positions() {
+        let picked = std::array::from_fn(|at| (at * 13 + 5) % PICKED);
+        for position in [2052, 2320] {
+            let (entries, bias) = sparse_form(position, &picked);
+            let table = decode_table3(&entries);
+            let bias3 = decode_bias3(&bias);
+            check_layout(
+                &format!("e3 sparse {position}"),
+                &entries,
+                &bias,
+                &table,
+                &bias3,
+            );
+        }
+    }
+
+    #[test]
+    fn three_block_layouts_match_the_old_ones_without_the_fourth_block() {
+        let entries = std::array::from_fn(|at| (at * BLOCK_BYTES) as i32);
+        let source = (0..ENTRIES * BLOCK_TOKENS)
+            .map(|at| if at % 7 == 3 { HIDDEN } else { at as f32 * 0.1 })
+            .collect::<Vec<_>>();
+        let (table4, bias4) = (decode_table(&entries), decode_bias(&source));
+        let (table3, bias3) = (decode_table3(&entries), decode_bias3(&source));
+        for slice in 0..SLICES {
+            for entry in 0..2 {
+                assert_eq!(table3[slice * 3 + entry], table4[slice * 4 + entry]);
+                assert_eq!(
+                    &bias3[slice * 12 + entry * 4..slice * 12 + entry * 4 + 4],
+                    &bias4[slice * 16 + entry * 4..slice * 16 + entry * 4 + 4]
+                );
+            }
+            assert_eq!(table3[slice * 3 + 2], table4[slice * 4 + 2]);
+            assert_eq!(
+                &bias3[slice * 12 + 8..slice * 12 + 12],
+                &bias4[slice * 16 + 8..slice * 16 + 12]
+            );
+        }
     }
 }

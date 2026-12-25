@@ -53,6 +53,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(one_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(rings_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(attend_g8_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(attn23_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(mix_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(route_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(trace_stop, module)?)?;
@@ -1244,6 +1245,17 @@ fn attend_g8_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(Str
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_kvattn_decode::g8_check(device, n))
+    })?)
+}
+
+/// The two- and three-block decode attention kernels against the four-block one (innergate).
+#[pyo3::pyfunction]
+fn attn23_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_kvattn_decode::attn23_check(device, n))
     })?)
 }
 
