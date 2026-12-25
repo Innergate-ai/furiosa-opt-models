@@ -28,6 +28,13 @@ pub(crate) fn prep8() -> bool {
     *ON.get_or_init(|| std::env::var("QWEN4_PREP8").map_or(true, |v| v != "0"))
 }
 
+/// `QWEN4_PREP9=0`: [`super::qwen4_prep8::gdn_prep_rows_b16_s8`] instead of
+/// [`gdn_prep_rows_b16_s9`].
+pub(crate) fn prep9() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_PREP9").map_or(true, |v| v != "0"))
+}
+
 /// The eight batches (2 halves x 4 phases) by 16 key heads, side by side: `Vc`'s 16 slots stand for
 /// `[PHalf 2][PPhase 4][2 unused]`, the last factor padded to a full cluster. One slice holds the
 /// 16 rows of one batch.
@@ -41,6 +48,62 @@ type PrepOut16 = DmTensor<bf16, Chip, Cl, PrepSl, m![BRows, Kd]>;
 /// The output view of a [`PrepOut16`] store: [`super::qwen4_gdn_mx::KeyChunk16`] regrouped.
 type KeyOutView<'l> =
     HbmTensorViewMut<'l, bf16, Chip, m![PHalf, BRows / 8, Vg, Kh, BRows % 8, PPhase, Kd]>;
+
+/// The key conv taps already rotated for the four phases, as [`gdn_prep_rows_b16_s9`] loads them:
+/// per key head and phase, `[Tap, Kd]` (a phase's slices read one 2 KB run), broadcast over
+/// `PHalf`, both `Vg` clusters and the padded slices straight into [`PrepTaps`]. Built by
+/// [`rotated_key_taps`] from the [`super::qwen4_gdn::KeyTaps`] layout.
+pub type RotKeyTaps = HbmTensor<f32, Chip, m![Kh, PPhase, Tap, Kd]>;
+/// The value conv taps already rotated for the four phases: per slice of `Sl` and cluster,
+/// `[PPhase, Tap, Vr]` (one 512 B run); the four phases read their tile of the one DM tensor.
+/// Built by [`rotated_value_taps`] from the [`super::qwen4_gdn::ValueTaps`] layout.
+pub type RotValueTaps = HbmTensor<f32, Chip, m![Kh, Vg, Vc, PPhase, Tap, Vr]>;
+
+/// The key conv taps rotated for the four phases, in the [`RotKeyTaps`] layout: per key head and
+/// phase, `[Tap, Kd]`, slot `s` holding tap `(s + 4 - phase) % 4`, the channels in `Kd` order (the
+/// old layout `[Kh, Kd / 16, Tap, Kd % 16]` groups them in blocks of 16 channels). Plain index
+/// loops; the four phases each get their own copy of the head's taps.
+pub fn rotated_key_taps(old: &[f32]) -> Vec<f32> {
+    // old: [Kh, Kd / 16, Tap, Kd % 16]; out: [Kh, PPhase, Tap, Kd].
+    let mut out = vec![0.0f32; old.len() * 4];
+    for kh in 0..16 {
+        for phase in 0..4 {
+            for slot in 0..4 {
+                let tap = (slot + 4 - phase) % 4;
+                for d in 0..128 {
+                    let o = ((kh * 4 + phase) * 4 + slot) * 128 + d;
+                    let i = ((kh * 8 + d / 16) * 4 + tap) * 16 + d % 16;
+                    out[o] = old[i];
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The value conv taps rotated for the four phases, in the [`RotValueTaps`] layout: per key head,
+/// value head, value chunk and phase, `[Tap, Vr]`, slot `s` holding tap `(s + 4 - phase) % 4`. The
+/// old layout is `[Kh, Vg, Vc, Tap, Vr]`.
+pub fn rotated_value_taps(old: &[f32]) -> Vec<f32> {
+    let mut out = vec![0.0f32; old.len() * 4];
+    for kh in 0..16 {
+        for vg in 0..2 {
+            for vc in 0..16 {
+                for phase in 0..4 {
+                    for slot in 0..4 {
+                        let tap = (slot + 4 - phase) % 4;
+                        for vr in 0..8 {
+                            let o = ((((kh * 2 + vg) * 16 + vc) * 4 + phase) * 4 + slot) * 8 + vr;
+                            let i = (((kh * 2 + vg) * 16 + vc) * 4 + tap) * 8 + vr;
+                            out[o] = old[i];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
 
 /// [`super::qwen4_gdn::prep_key_window`] for [`PrepSl`]: slot `slot` of every phase's slices, both
 /// halves at once. HBM view `m![PHalf, BRows, PPhase, Qkv, Kh, Kd]` at offset `shift * QKV_ROW`,
@@ -300,11 +363,177 @@ pub fn gdn_prep_rows_b16_s8(
     );
 }
 
-/// `gdn_prep_rows_b16_s8` against `gdn_prep_rows_b16` on random inputs of the normal size, both
-/// kernels on the same inputs: values whose bits differ (of the byte count), non-finite values and
-/// the largest magnitude of the old q, then microseconds a launch of each over `n` launches
-/// submitted together. Every output buffer starts as `0xff` bytes, so a kernel that writes nothing
-/// shows. As `bank8_check` is the form.
+/// One of q or k over [`PrepSl`] with the taps already rotated in HBM ([`RotKeyTaps`], built by
+/// [`rotated_key_taps`]): the taps load straight into [`PrepTaps`], the windows load as
+/// [`key_batch_path`] does, then one conv, silu and normalize for all 128 rows. `part` picks the
+/// q (0) or k (1) half of `ext`. Same operations in the same order as [`key_batch_path`].
+///
+/// A single broadcast load of rows `4b + s` for all slots and phases, with one overwriting load
+/// a phase for the slots below `p` (rows `4b + 4 + s`, a view from 3 rows on so it ends at row
+/// 130 as `value_rows3` does), lowers the window loads from 32 to 8 transfers and their cycles
+/// from 26.5k to 18.4k, but every variant of it made the scheduler hold the final stores a
+/// constant ~14.1k cycles with the device idle, for a worse end (87.4k against 83.5k); the 16
+/// loads stay.
+fn key_batch_path_s9(
+    device: &mut Device,
+    ext: &furiosa_opt_std::runtime::HbmBuffer,
+    rtaps: &RotKeyTaps,
+    part: usize,
+    scale: f32,
+    out: &mut PrepOut16,
+) {
+    let taps: PrepTaps = rtaps.to_dm(&mut device.tdma);
+
+    let mut win: PrepWin16 = DmTensor::new();
+    for slot in 0..4 {
+        for phase in 0..4 {
+            let shift = (slot + 4 - phase) % 4;
+            prep_key_window8(device, ext, (shift, phase, part), &mut win, slot);
+        }
+    }
+
+    let tv: VrfTensor<f32, Chip, Cl, PrepSl, m![Tap, Kd]> = device
+        .sub
+        .begin(taps.view())
+        .fetch::<m![Tap, Kd / 8], m![Kd % 8]>()
+        .collect::<m![Tap, Kd / 8], m![Kd % 8]>()
+        .to_vrf();
+    let c = key_conv_rows(device, &win, &tv);
+    drop(tv);
+    let a = key_silu_rows(device, &c);
+    l2_normalized_into_b16_preps(device, &a, scale, out);
+}
+
+/// [`value_phase`] with the taps read from the one rotated DM tensor ([`RotValueTaps`]): phase
+/// `phase`'s tile of `vrot` into the VRF, the same convolution and activation as before.
+fn value_phase_s9(
+    device: &mut Device,
+    vrot: &Dm<m![PPhase, Tap, Vr]>,
+    window: &ValueWindow,
+    out: &mut PrepDm<Sl, m![Vr]>,
+    phase: usize,
+    group: usize,
+) {
+    let vt: Vrf<m![Tap, Vr]> = device
+        .sub
+        .begin(vrot.view().tile::<m![PPhase], 1, m![1 # PPhase, Tap, Vr]>(phase))
+        .fetch::<m![Tap], m![Vr]>()
+        .collect::<m![Tap], m![Vr]>()
+        .to_vrf();
+    let vc = value_conv_wide(device, window, &vt);
+    drop(vt);
+    value_silu_into(device, &vc, out, (phase, group));
+}
+
+/// [`gdn_prep_body_b16_s8`] with the conv taps already rotated in HBM: the four phases' taps are
+/// one load each instead of a base load and sixteen DM-to-DM copies, and the value taps one load
+/// whose four tiles feed the value convolutions. The passes are the old ones, in the old order.
+#[allow(clippy::too_many_arguments)]
+fn gdn_prep_body_b16_s9(
+    device: &mut Device,
+    ext: &furiosa_opt_std::runtime::HbmBuffer,
+    ab: &GateInputChunk,
+    q_rtaps: &RotKeyTaps,
+    k_rtaps: &RotKeyTaps,
+    v_rtaps: &RotValueTaps,
+    shift: &GateConstants,
+    sign: &GateConstants,
+    factor: &GateConstants,
+    q_out: &mut super::qwen4_gdn_mx::KeyChunk16,
+    k_out: &mut super::qwen4_gdn_mx::KeyChunk16,
+    v_out: &mut PreparedValueChunk,
+    gates_out: &mut PreparedGateChunk,
+) {
+    let vrot: Dm<m![PPhase, Tap, Vr]> = v_rtaps.to_dm(&mut device.tdma);
+    let shift: Dm<m![Gab]> = shift.to_dm(&mut device.tdma);
+    let sign: Dm<m![Gab]> = sign.to_dm(&mut device.tdma);
+    let factor: Dm<m![Gab]> = factor.to_dm(&mut device.tdma);
+    let shift = vrf_pair(device, &shift);
+    let sign = vrf_pair(device, &sign);
+    let factor = vrf_pair(device, &factor);
+    for group in 0..4 {
+        let first = group * GRows::SIZE;
+        let inputs: DmTensor<bf16, Chip, Cl, Sl, m![PRows = 32, Gab]> = ab
+            .view()
+            .tile::<m![PRows], 32, m![Kh, Vg, PRows = 32 # PRows, Gab]>(first)
+            .to_dm(&mut device.tdma);
+        // SAFETY: the tile's 32 rows are in order.
+        let inputs: DmTensor<bf16, Chip, Cl, Sl, m![GRows, Gab]> = unsafe { inputs.reshape() };
+        let pairs = gates_rows(device, &inputs, &shift, &sign, &factor);
+        pairs
+            .view()
+            .slice_tile::<m![Vc], 1, m![Kh, 1 # Vc]>(0)
+            .to_hbm_view(
+                &mut device.tdma,
+                gates_out
+                    .view_mut()
+                    .tile::<m![PGroup4], 1, m![PGroup4 = 1 #{!} 4, Kh, Vg, GRows, Gab]>(group),
+            );
+    }
+
+    let mut q_all: PrepOut16 = DmTensor::new();
+    let mut k_all: PrepOut16 = DmTensor::new();
+    key_batch_path_s9(device, ext, q_rtaps, 0, 0.088_388_35, &mut q_all);
+    key_batch_path_s9(device, ext, k_rtaps, 1, 1.0, &mut k_all);
+
+    // The value path, unchanged: two groups of 64 rows, the window rotated a phase at a time; the
+    // taps come from the one rotated DM tensor's tiles.
+    let mut v_all: PrepDm<Sl, m![Vr]> = DmTensor::new();
+    for group in 0..2 {
+        let mut vw: ValueWindow = DmTensor::new();
+        value_rows4(device, ext, group * 64, &mut vw);
+        let mut ahead: ValueWindow = DmTensor::new();
+        value_rows3(device, ext, group * 64 + 3, &mut ahead);
+        value_phase_s9(device, &vrot, &vw, &mut v_all, 0, group);
+        value_slot(device, &ahead, &mut vw, 0);
+        value_phase_s9(device, &vrot, &vw, &mut v_all, 1, group);
+        value_slot(device, &ahead, &mut vw, 1);
+        value_phase_s9(device, &vrot, &vw, &mut v_all, 2, group);
+        value_slot(device, &ahead, &mut vw, 2);
+        value_phase_s9(device, &vrot, &vw, &mut v_all, 3, group);
+    }
+
+    store_key16(device, q_all, q_out);
+    store_key16(device, k_all, k_out);
+    // SAFETY: 2 halves of 16 batch rows of 4 phases are 4 groups of 32 rows in order.
+    let v: Dm<m![PGroup4, GRows, Vr]> = unsafe { v_all.reshape() };
+    v.view().to_hbm_view(&mut device.tdma, v_out.view_mut());
+}
+
+/// [`gdn_prep_rows_b16_s8`] with the conv taps already rotated in HBM (`GdnWeights` builds them
+/// with [`rotated_key_taps`] and [`rotated_value_taps`]). Same output bits: the passes are the
+/// old ones in the old order, and the rotated taps hold the same values `rotate_taps_phase` and
+/// `rotate_value_taps` produced.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_prep_rows_b16_s9(
+    device: &mut Device,
+    ext: &furiosa_opt_std::runtime::HbmBuffer,
+    ab: &GateInputChunk,
+    q_rtaps: &RotKeyTaps,
+    k_rtaps: &RotKeyTaps,
+    v_rtaps: &RotValueTaps,
+    shift: &GateConstants,
+    sign: &GateConstants,
+    factor: &GateConstants,
+    q_out: &mut super::qwen4_gdn_mx::KeyChunk16,
+    k_out: &mut super::qwen4_gdn_mx::KeyChunk16,
+    v_out: &mut PreparedValueChunk,
+    gates_out: &mut PreparedGateChunk,
+) {
+    gdn_prep_body_b16_s9(
+        device, ext, ab, q_rtaps, k_rtaps, v_rtaps, shift, sign, factor, q_out, k_out, v_out,
+        gates_out,
+    );
+}
+
+/// `gdn_prep_rows_b16_s8` and `gdn_prep_rows_b16_s9` against `gdn_prep_rows_b16` on random inputs
+/// of the normal size, all kernels on the same inputs: values whose bits differ (of the byte
+/// count), non-finite values and the largest magnitude of the old q, then microseconds a launch of
+/// each over `n` launches submitted together. The s9 lines start with "s9 "; "s9 taps differ of N"
+/// checks the rotated taps of [`rotated_key_taps`] and [`rotated_value_taps`] against the same
+/// arrays built directly from the rotation rule. Every output buffer starts as `0xff` bytes, so a
+/// kernel that writes nothing shows. As `bank8_check` is the form.
 pub async fn prep8_check(
     device: &mut Device,
     n: usize,
@@ -353,12 +582,61 @@ pub async fn prep8_check(
     let mut key_taps = || -> Vec<f32> {
         (0..16 * 8 * 4 * 16).map(|_| 0.5 * unit(next()) - 0.25).collect()
     };
-    let q_taps: KeyTaps = tensor(&upload(device, f32_bytes(&key_taps())).await?)?;
-    let k_taps: KeyTaps = tensor(&upload(device, f32_bytes(&key_taps())).await?)?;
+    let q_taps_vals = key_taps();
+    let k_taps_vals = key_taps();
+    let q_taps: KeyTaps = tensor(&upload(device, f32_bytes(&q_taps_vals)).await?)?;
+    let k_taps: KeyTaps = tensor(&upload(device, f32_bytes(&k_taps_vals)).await?)?;
     let v_taps_vals: Vec<f32> = (0..16 * 2 * 16 * 4 * 8)
         .map(|_| 0.5 * unit(next()) - 0.25)
         .collect();
     let v_taps: ValueTaps = tensor(&upload(device, f32_bytes(&v_taps_vals)).await?)?;
+    // The rotated taps, with the host functions `GdnWeights::new` uses, and the same arrays built
+    // a second way straight from the rule — tap `t` of phase `p` goes to slot `(t + p) % 4`, the
+    // gather written as a scatter — against the host functions'.
+    let q_rt_vals = rotated_key_taps(&q_taps_vals);
+    let k_rt_vals = rotated_key_taps(&k_taps_vals);
+    let v_rt_vals = rotated_value_taps(&v_taps_vals);
+    let rot_key_direct = |old: &[f32]| -> Vec<f32> {
+        let mut out = vec![0.0f32; old.len() * 4];
+        for kh in 0..16 {
+            for d in 0..128 {
+                for tap in 0..4 {
+                    for phase in 0..4 {
+                        let slot = (tap + phase) % 4;
+                        out[((kh * 4 + phase) * 4 + slot) * 128 + d] =
+                            old[((kh * 8 + d / 16) * 4 + tap) * 16 + d % 16];
+                    }
+                }
+            }
+        }
+        out
+    };
+    let rot_val_direct = |old: &[f32]| -> Vec<f32> {
+        let mut out = vec![0.0f32; old.len() * 4];
+        for kh in 0..16 {
+            for vg in 0..2 {
+                for vc in 0..16 {
+                    for vr in 0..8 {
+                        for tap in 0..4 {
+                            for phase in 0..4 {
+                                let slot = (tap + phase) % 4;
+                                out[((((kh * 2 + vg) * 16 + vc) * 4 + phase) * 4 + slot) * 8 + vr] =
+                                    old[(((kh * 2 + vg) * 16 + vc) * 4 + tap) * 8 + vr];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    };
+    let fdiffer = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(x, y)| x != y).count();
+    let taps_differ = fdiffer(&q_rt_vals, &rot_key_direct(&q_taps_vals))
+        + fdiffer(&k_rt_vals, &rot_key_direct(&k_taps_vals))
+        + fdiffer(&v_rt_vals, &rot_val_direct(&v_taps_vals));
+    let q_rtaps: RotKeyTaps = tensor(&upload(device, f32_bytes(&q_rt_vals)).await?)?;
+    let k_rtaps: RotKeyTaps = tensor(&upload(device, f32_bytes(&k_rt_vals)).await?)?;
+    let v_rtaps: RotValueTaps = tensor(&upload(device, f32_bytes(&v_rt_vals)).await?)?;
     let (mut shift_v, mut sign_v, mut factor_v) =
         (vec![0f32; 256], vec![0f32; 256], vec![0f32; 256]);
     for head in 0..32 {
@@ -436,6 +714,56 @@ pub async fn prep8_check(
         "prep8 q largest".into(),
         f64::from(q_ref_vals.iter().fold(0f32, |m, x| m.max(x.to_f32().abs()))),
     ));
+    report.push((
+        format!(
+            "s9 taps differ of {}",
+            q_rt_vals.len() + k_rt_vals.len() + v_rt_vals.len()
+        ),
+        taps_differ as f64,
+    ));
+
+    // The new kernel, twice against the same reference bytes.
+    let mut s9_q_vals = Vec::new();
+    for _ in 0..2 {
+        let (mut qn, mut kn, mut vn, mut gn) = alloc_filled(device).await?;
+        launch(
+            gdn_prep_rows_b16_s9,
+            (
+                &mut *device,
+                &ext,
+                &ab,
+                &q_rtaps,
+                &k_rtaps,
+                &v_rtaps,
+                &shift,
+                &sign,
+                &factor,
+                &mut qn,
+                &mut kn,
+                &mut vn,
+                &mut gn,
+            ),
+        )
+        .await
+        .map_err(other)?;
+        let (q, k, v, g, qb) = read_outputs(device, &qn, &kn, &vn, &gn).await?;
+        report.push((format!("s9 q bytes differ of {}", q_ref.len()), differ(&q_ref, &q) as f64));
+        report.push((format!("s9 k bytes differ of {}", k_ref.len()), differ(&k_ref, &k) as f64));
+        report.push((format!("s9 v bytes differ of {}", v_ref.len()), differ(&v_ref, &v) as f64));
+        report.push((
+            format!("s9 gates bytes differ of {}", g_ref.len()),
+            differ(&g_ref, &g) as f64,
+        ));
+        s9_q_vals = qb;
+    }
+    report.push((
+        "s9 q non-finite".into(),
+        s9_q_vals.iter().filter(|x| !x.to_f32().is_finite()).count() as f64,
+    ));
+    report.push((
+        "s9 q largest".into(),
+        f64::from(s9_q_vals.iter().fold(0f32, |m, x| m.max(x.to_f32().abs()))),
+    ));
 
     // n launches of each, awaited together.
     let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
@@ -498,6 +826,36 @@ pub async fn prep8_check(
         w.await?;
     }
     report.push(("new us".into(), t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64));
+
+    let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
+    let t = Instant::now();
+    for _ in 0..n {
+        work.push(pending(
+            launch(
+                gdn_prep_rows_b16_s9,
+                (
+                    &mut *device,
+                    &ext,
+                    &ab,
+                    &q_rtaps,
+                    &k_rtaps,
+                    &v_rtaps,
+                    &shift,
+                    &sign,
+                    &factor,
+                    &mut q_t,
+                    &mut k_t,
+                    &mut v_t,
+                    &mut g_t,
+                ),
+            )
+            .submit(),
+        ));
+    }
+    for w in work {
+        w.await?;
+    }
+    report.push(("s9 us".into(), t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64));
     Ok(report)
 }
 
