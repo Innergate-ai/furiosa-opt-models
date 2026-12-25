@@ -58,6 +58,7 @@ pub mod qwen4_prep8;
 pub mod qwen4_front16;
 pub mod qwen4_back16;
 pub mod qwen4_ple16;
+pub mod qwen4_quant4;
 pub mod qwen4_profile;
 pub mod qwen4_project;
 pub mod qwen4_rope;
