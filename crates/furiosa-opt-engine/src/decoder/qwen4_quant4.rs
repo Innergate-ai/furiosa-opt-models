@@ -2,13 +2,11 @@
 //!
 //! `qwen4_experts_wide::quantize_rows` quantizes one 128-row chunk a launch and a prefill batch
 //! launches it sixteen times; the host launch (~40 us) outweighs the kernel (~9 us). Here the same
-//! body runs over four chunks at once: the axis `Four` is added to the element part of every DM
-//! tensor and to the outermost factor of every fetch/collect time, so a slice holds four blocks of
-//! one row of each of the four chunks and the whole thing is one load and one store. In HBM the
+//! body runs over four chunks at once, a slice holding the 16 blocks of one row of one chunk (there
+//! four blocks of a row), and the whole thing is one load and one store. In HBM the
 //! four chunks lie one after the other, exactly as four consecutive `QuantIn` / `QuantOut`.
 //!
-//! Every value is computed by the same operations in the same order as `quantize_rows`; only the
-//! `Four` factor is new. The scale operand is 16 values of one flit each (512 bytes a slice), well
+//! Every value is computed by the same operations in the same order as `quantize_rows`. The scale operand is 16 values of one flit each (512 bytes a slice), well
 //! inside the 8 KB register file, so no pass loops over the chunks.
 
 use super::qwen4_bank::{Blk, FLOOR, G128, MAGNITUDE, RECIPROCAL};
@@ -26,68 +24,69 @@ pub type QuantIn4 = HbmTensor<bf16, Chip, m![Four, Q128, Blk, G128]>;
 /// [`QuantOut`](super::qwen4_experts_wide::QuantOut).
 pub type QuantOut4 = HbmTensor<f8e4m3, Chip, m![Four, Q128, Blk, Rec]>;
 
-/// `qwen4_experts_wide::quantize_rows` over four chunks in one launch: the same body, the axis
-/// `Four` added to the element part of every DM tensor and as the outermost factor of every
-/// fetch/collect time. One load, one store.
+/// `qwen4_experts_wide::quantize_rows` over four chunks in one launch: the same body, a slice holding
+/// a whole row of one chunk. One load, one store.
 #[device(chip = 1)]
 pub fn quantize_rows_x4(device: &mut Device, x: &QuantIn4, out: &mut QuantOut4) {
     type QCl = m![Q128 / 64];
-    type QSl = m![Q128 % 64, Blk / 4];
-    let xd: DmTensor<bf16, Chip, QCl, QSl, m![Four, Blk % 4, G128]> = x.to_dm(&mut device.tdma);
-    let xscale: DmTensor<f32, Chip, QCl, QSl, m![Four, Blk % 4, 1 # 8]> = device
+    // A slice holds one whole row of one chunk: its 16 records are 2,560 contiguous bytes. A write to HBM that is
+    // not a multiple of 256 bytes is read, changed and written back (four records, 640 bytes: 53.8k cycles).
+    type QSl = m![Q128 % 64, Four];
+    let xd: DmTensor<bf16, Chip, QCl, QSl, m![Blk, G128]> = x.to_dm(&mut device.tdma);
+    let xscale: DmTensor<f32, Chip, QCl, QSl, m![Blk, 1 # 8]> = device
         .main
         .begin(xd.view())
-        .fetch::<m![Four, Blk % 4, G128 / 8], m![G128 % 8]>()
+        .fetch::<m![Blk, G128 / 8], m![G128 % 8]>()
         .fetch_cast::<f32>()
-        .collect::<m![Four, Blk % 4, G128 / 8], m![G128 % 8]>()
+        .collect::<m![Blk, G128 / 8], m![G128 % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_logic(LogicBinaryOpF32::BitAnd, MAGNITUDE)
-        .vector_narrow_split::<m![Four, Blk % 4, G128 / 4], m![G128 % 4]>()
+        .vector_narrow_split::<m![Blk, G128 / 4], m![G128 % 4]>()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), RECIPROCAL)
-        .vector_intra_slice_reduce::<G128, m![Four, Blk % 4], m![1 # 4]>(IntraSliceReduceOpF32::Max)
+        .vector_intra_slice_reduce::<G128, m![Blk], m![1 # 4]>(IntraSliceReduceOpF32::Max)
         .vector_widen_pad::<m![1 # 8]>()
         .vector_clip(ClipBinaryOpF32::Max, FLOOR)
         .vector_final()
         .commit_trim::<m![1 # 8]>()
         .commit();
-    let xsv: VrfTensor<f32, Chip, QCl, QSl, m![Four, Blk % 4, 1 # 8]> = device
+    let xsv: VrfTensor<f32, Chip, QCl, QSl, m![Blk, 1 # 8]> = device
         .sub
         .begin(xscale.view())
-        .fetch::<m![Four, Blk % 4], m![1 # 8]>()
-        .collect::<m![Four, Blk % 4], m![1 # 8]>()
+        .fetch::<m![Blk], m![1 # 8]>()
+        .collect::<m![Blk], m![1 # 8]>()
         .to_vrf();
-    let mut rec: DmTensor<f8e4m3, Chip, QCl, QSl, m![Four, Blk % 4, Rec]> = DmTensor::new();
+    let mut rec: DmTensor<f8e4m3, Chip, QCl, QSl, m![Blk, Rec]> = DmTensor::new();
     device
         .main
         .begin(xd.view())
-        .fetch::<m![Four, Blk % 4, G128 / 8], m![G128 % 8]>()
+        .fetch::<m![Blk, G128 / 8], m![G128 % 8]>()
         .fetch_cast::<f32>()
-        .collect::<m![Four, Blk % 4, G128 / 8], m![G128 % 8]>()
+        .collect::<m![Blk, G128 / 8], m![G128 % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Four, Blk % 4, G128 / 4], m![G128 % 4]>()
+        .vector_narrow_split::<m![Blk, G128 / 4], m![G128 % 4]>()
         .vector_fp_div(&xsv)
-        .vector_widen_concat::<m![Four, Blk % 4, G128 / 8], m![G128 % 8]>()
+        .vector_widen_concat::<m![Blk, G128 / 8], m![G128 % 8]>()
         .vector_final()
         .cast::<f8e4m3, m![G128 % 8 # 32]>()
         .commit_trim::<m![G128 % 8]>()
-        .commit_view::<QSl, m![Four, Blk % 4, G128 #{!} 160]>(
+        .commit_view::<QSl, m![Blk, G128 #{!} 160]>(
             // SAFETY: a record is 128 codes and 32 bytes more.
-            unsafe { rec.view_mut().reshape::<Chip, QCl, QSl, m![Four, Blk % 4, G128 #{!} 160]>() },
+            unsafe { rec.view_mut().reshape::<Chip, QCl, QSl, m![Blk, G128 #{!} 160]>() },
         );
     // SAFETY: the scale's flit as bytes; only its first FP32 is read back.
-    let flit = unsafe { xscale.view().reinterpret::<f8e4m3, m![Four, Blk % 4, Bytes]>() };
+    let flit = unsafe { xscale.view().reinterpret::<f8e4m3, m![Blk, Bytes]>() };
     device
         .main
         .begin(flit)
-        .fetch::<m![Four, Blk % 4], m![Bytes]>()
-        .collect::<m![Four, Blk % 4], m![Bytes]>()
+        .fetch::<m![Blk], m![Bytes]>()
+        .collect::<m![Blk], m![Bytes]>()
         .commit_trim::<m![Bytes]>()
-        .commit_view::<QSl, m![Four, Blk % 4, Flits = 1 #{!} 5, Bytes]>(
+        .commit_view::<QSl, m![Blk, Flits = 1 #{!} 5, Bytes]>(
             // SAFETY: a record is 5 flits.
-            unsafe { rec.view_mut().reshape::<Chip, QCl, QSl, m![Four, Blk % 4, Flits, Bytes]>() }
-                .tile::<m![Flits], 1, m![Four, Blk % 4, Flits = 1 #{!} 5, Bytes]>(4),
+            unsafe { rec.view_mut().reshape::<Chip, QCl, QSl, m![Blk, Flits, Bytes]>() }
+                .tile::<m![Flits], 1, m![Blk, Flits = 1 #{!} 5, Bytes]>(4),
         );
     rec.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
