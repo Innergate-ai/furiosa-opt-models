@@ -1481,8 +1481,8 @@ pub fn inject_rows_kernel(
 
 /// A gated norm's layout: a slice holds 8 heads (128 values each) of one row.
 type NCl = m![Chunk / 64];
-type NSl = m![Chunk % 64, H32 / 8];
-type NE = m![H32 % 8, Dim];
+type NSl = m![H32 / 4, Chunk % 64 / 2];
+type NE = m![Chunk % 2, H32 % 4, Dim];
 type NDm<D = bf16> = DmTensor<D, Chip, NCl, NSl, NE>;
 
 /// `bf16(sigmoid(z) bf16(bf16(o / rms(o)) w))` per head of every row, as
@@ -1508,26 +1508,34 @@ pub fn gated_norm_rows_t(
     o: &OutputChunkT,
     z: &Rows<Half>,
 ) -> Rows<Half> {
-    let x: NDm = {
+    // The DMA writes 1 KiB runs, 64 rows of 8 channels, a slice of a head group; one switch pass then turns pairs of
+    // rows into slices. Straight into the rows' slices it writes 16 bytes a piece (18.3k cycles).
+    let runs: DmTensor<bf16, Chip, NCl, m![H32 / 4, H32 % 4, Dim / 16], m![Dim / 8 % 2, Chunk % 64, Dim % 8]> = {
         // SAFETY: H32 is (Kh, Vg), and Dim is (Vc, Vr); the view retains memory order.
-        let v: HbmTensorView<'_, bf16, Chip, m![H32, Vc, Chunk, Vr]> =
+        let v: HbmTensorView<'_, bf16, Chip, m![H32, Dim / 8, Chunk, Dim % 8]> =
             unsafe { o.view().reshape() };
-        let x: DmTensor<bf16, Chip, NCl, NSl, m![H32 % 8, Vc, Vr]> = v.to_dm(&mut device.tdma);
-        // SAFETY: Vc, Vr are the 128 Dim values in order.
-        unsafe { x.reshape() }
+        v.to_dm(&mut device.tdma)
     };
+    let x: DmTensor<bf16, Chip, NCl, NSl, m![H32 % 4, Dim / 8, Chunk % 2, Dim % 8]> = device
+        .main
+        .begin(runs.view())
+        .fetch::<m![Dim / 8 % 2, Chunk % 64 / 2], m![Chunk % 2, Dim % 8]>()
+        .switch::<NSl, m![Dim / 8 % 2, H32 % 4, Dim / 16]>(SwitchConfig::InterTranspose { slice1: 32, slice0: 1, time0: 1 })
+        .collect::<m![Dim / 8 % 2, H32 % 4, Dim / 16], m![Chunk % 2, Dim % 8]>()
+        .commit_trim::<m![Chunk % 2, Dim % 8]>()
+        .commit();
     gated_norm_rows_core(device, weight, x, z)
 }
 
-fn gated_norm_rows_core(
+fn gated_norm_rows_core<XE: M>(
     device: &mut Device,
     weight: &Row<Half>,
-    x: NDm,
+    x: DmTensor<bf16, Chip, NCl, NSl, XE>,
     z: &Rows<Half>,
 ) -> Rows<Half> {
-    type T = m![H32 % 8, Dim / 8];
+    type T = m![Chunk % 2, H32 % 4, Dim / 8];
     type P = m![Dim % 8];
-    type Nw = m![H32 % 8, Dim / 4];
+    type Nw = m![Chunk % 2, H32 % 4, Dim / 4];
     type Hf = m![Dim % 4];
     const EPS: f32 = 1e-6;
     let zs: NDm = {
@@ -1540,7 +1548,7 @@ fn gated_norm_rows_core(
         let v: HbmTensorView<'_, bf16, Chip, m![H32, Dim]> = unsafe { weight.view().reshape() };
         v.to_dm(&mut device.tdma)
     };
-    let variance: DmTensor<f32, Chip, NCl, NSl, m![H32 % 8, 1 # 8]> = device
+    let variance: DmTensor<f32, Chip, NCl, NSl, m![Chunk % 2, H32 % 4, 1 # 8]> = device
         .main
         .begin(x.view())
         .fetch::<T, P>()
@@ -1551,17 +1559,17 @@ fn gated_norm_rows_core(
         .vector_narrow_split::<Nw, Hf>()
         .vector_stash()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
-        .vector_intra_slice_reduce::<Dim, m![H32 % 8], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+        .vector_intra_slice_reduce::<Dim, m![Chunk % 2, H32 % 4], m![1 # 4]>(IntraSliceReduceOpF32::Add)
         .vector_fp_div(128.0f32)
         .vector_widen_pad::<m![1 # 8]>()
         .vector_final()
         .commit_trim::<m![1 # 8]>()
         .commit();
-    let inverse: VrfTensor<f32, Chip, NCl, NSl, m![H32 % 8, 1 # 8]> = device
+    let inverse: VrfTensor<f32, Chip, NCl, NSl, m![Chunk % 2, H32 % 4, 1 # 8]> = device
         .sub
         .begin(variance.view())
-        .fetch::<m![H32 % 8], m![1 # 8]>()
-        .collect::<m![H32 % 8], m![1 # 8]>()
+        .fetch::<m![Chunk % 2, H32 % 4], m![1 # 8]>()
+        .collect::<m![Chunk % 2, H32 % 4], m![1 # 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_narrow_trim::<m![1 # 4]>()
