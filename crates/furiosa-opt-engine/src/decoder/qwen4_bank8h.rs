@@ -23,6 +23,12 @@ fn sum8() -> bool {
     *ON.get_or_init(|| std::env::var("QWEN4_SUM8").map_or(true, |v| v != "0"))
 }
 
+/// `QWEN4_SUM8=all`: also for one and two users, slower than their own kernel (tests).
+fn sum8_always() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_SUM8").is_ok_and(|v| v == "all"))
+}
+
 // A packed word's four picks; the bank of 256 experts in steps of one part's 8 KB of scales.
 axes![Four = 4, Steps = 99072];
 const _: () = assert!(Steps::SIZE * 8192 == 256 * EXPERT_STRIDE);
@@ -264,6 +270,8 @@ pub(crate) fn submit(
     x: &RowsX,
     out: &mut RowsX,
 ) -> super::qwen4_arena::Pending {
+    // The sums cover 4 users and up; for a test that feeds one at a time, 4 rows of which it reads its own.
+    let users = if sum8() && sum8_always() { users.max(4) } else { users };
     submit_with(sum8(), device, users, bank, picked, weights, x, out)
 }
 
