@@ -2310,9 +2310,20 @@ pub fn attn_users_back(
     ));
     let core: Rows<Half> = tensor(&b.core)?;
     let gates: Rows<Gates> = tensor(&b.gates)?;
-    work.push(super::qwen4_arena::pending(
-        launch(out_inject_rows, (&mut *device, &core, parts.out, &gates, &mut *input)).submit(),
-    ));
+    if super::qwen4_back16::back16() {
+        use super::qwen4_front16::first;
+        work.push(super::qwen4_arena::pending(
+            launch(
+                super::qwen4_back16::out_inject_rows16,
+                (&mut *device, &first(&core)?, parts.out, &first(&gates)?, &mut first(&*input)?),
+            )
+            .submit(),
+        ));
+    } else {
+        work.push(super::qwen4_arena::pending(
+            launch(out_inject_rows, (&mut *device, &core, parts.out, &gates, &mut *input)).submit(),
+        ));
+    }
     Ok(())
 }
 
@@ -3120,20 +3131,39 @@ fn gdn_half_body(
         ));
     } else {
         let o: Rows<Half> = tensor(&o_b)?;
-        work.push(super::qwen4_arena::pending(
-            launch(
-                gdn_back_rows,
-                (
-                    &mut *device,
-                    parts.tiled,
-                    (&o, &z),
-                    parts.out,
-                    &gates,
-                    &mut *input,
-                ),
-            )
-            .submit(),
-        ));
+        if parts.wide16.is_some() && super::qwen4_back16::back16() {
+            // `wide16` parts are a decode step's: at most 16 rows.
+            use super::qwen4_front16::first;
+            work.push(super::qwen4_arena::pending(
+                launch(
+                    super::qwen4_back16::gdn_back_rows16,
+                    (
+                        &mut *device,
+                        parts.tiled,
+                        (&first(&o)?, &first(&z)?),
+                        parts.out,
+                        &first(&gates)?,
+                        &mut first(&*input)?,
+                    ),
+                )
+                .submit(),
+            ));
+        } else {
+            work.push(super::qwen4_arena::pending(
+                launch(
+                    gdn_back_rows,
+                    (
+                        &mut *device,
+                        parts.tiled,
+                        (&o, &z),
+                        parts.out,
+                        &gates,
+                        &mut *input,
+                    ),
+                )
+                .submit(),
+            ));
+        }
     }
     Ok(())
 }
@@ -7388,13 +7418,31 @@ launch(
         ));
     }
     let routed: Rows<Hidden> = tensor(&scratch.routed)?;
-    work.push(super::qwen4_arena::pending(
-        launch(
-            moe_combine_routed,
-            (&mut *device, &routed, &shared, &sgl, &gates, &mut *h),
-        )
-        .submit(),
-    ));
+    if super::qwen4_back16::back16() {
+        use super::qwen4_front16::first;
+        work.push(super::qwen4_arena::pending(
+            launch(
+                super::qwen4_back16::moe_combine_routed16,
+                (
+                    &mut *device,
+                    &first(&routed)?,
+                    &first(&shared)?,
+                    &first(&sgl)?,
+                    &first(&gates)?,
+                    &mut first(&*h)?,
+                ),
+            )
+            .submit(),
+        ));
+    } else {
+        work.push(super::qwen4_arena::pending(
+            launch(
+                moe_combine_routed,
+                (&mut *device, &routed, &shared, &sgl, &gates, &mut *h),
+            )
+            .submit(),
+        ));
+    }
     Ok(())
 }
 

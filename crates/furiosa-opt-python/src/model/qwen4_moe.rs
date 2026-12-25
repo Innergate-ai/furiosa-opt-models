@@ -35,6 +35,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(wide_loads_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(router_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(front16_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(back16_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(gdn_backs_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(chunk_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(attn_fronts_check, module)?)?;
@@ -1026,6 +1027,17 @@ fn front16_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(Strin
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_front16::front16_check(device, n))
+    })?)
+}
+
+/// A decode step's backs over 16 rows against the 128-row ones (innergate).
+#[pyo3::pyfunction]
+fn back16_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_back16::back16_check(device, n))
     })?)
 }
 

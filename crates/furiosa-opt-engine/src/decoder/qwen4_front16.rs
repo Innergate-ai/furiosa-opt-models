@@ -31,7 +31,7 @@ pub type Rows<W> = HbmTensor<bf16, Chip, m![Chunk, W]>;
 pub type StreamRows = HbmTensor<bf16, Chip, m![Lines, Hidden]>;
 
 /// Whole rows in DM, one active slice per row and no vector reads of the padding.
-type RowDm<W> = DmTensor<bf16, Chip, m![2], m![Chunk, 1 # 16], m![W]>;
+pub(crate) type RowDm<W> = DmTensor<bf16, Chip, m![2], m![Chunk, 1 # 16], m![W]>;
 
 #[derive(Clone, Debug)]
 pub struct FrontSliceOutputs<I, O>(core::marker::PhantomData<(I, O)>);
@@ -106,7 +106,7 @@ type FFolded<I, O> = m![
     O % 8
 ];
 
-type Panel<W, H> = HbmTensor<bf16, Chip, m![W / ({ Symbol<H> }), Chunk, W % ({ Symbol<H> })]>;
+pub(crate) type Panel<W, H> = HbmTensor<bf16, Chip, m![W / ({ Symbol<H> }), Chunk, W % ({ Symbol<H> })]>;
 
 fn panel_first<A: AxisName, B: AxisName, H: AxisName>(
     panel: &Panel<FrontPair<A, B>, H>,
@@ -322,7 +322,7 @@ fn project_panel_rows<I: AxisName, O: AxisName, H: AxisName>(
     output
 }
 
-fn store_panel_rows<W: AxisName, H: AxisName>(
+pub(crate) fn store_panel_rows<W: AxisName, H: AxisName>(
     device: &mut Device,
     panel: &Panel<W, H>,
     output: HbmTensorViewMut<'_, bf16, Chip, m![Chunk, W]>,
@@ -344,7 +344,7 @@ struct SplitChunk<I, O>(core::marker::PhantomData<(I, O)>);
 #[derive(Clone, Debug)]
 struct SplitSliceOutputs<I, O>(core::marker::PhantomData<(I, O)>);
 #[derive(Clone, Debug)]
-struct SplitKeptOutputs<I, O>(core::marker::PhantomData<(I, O)>);
+pub(crate) struct SplitKeptOutputs<I, O>(core::marker::PhantomData<(I, O)>);
 #[derive(Clone, Debug)]
 struct SplitPassOutputs<I, O>(core::marker::PhantomData<(I, O)>);
 
@@ -534,7 +534,7 @@ fn project_panel_rows_split<I: AxisName, O: AxisName, H: AxisName>(
 }
 
 /// [`project_panel`]'s split-cluster counterpart.
-fn project_panel_split<I: AxisName, O: AxisName, H: AxisName>(
+pub(crate) fn project_panel_split<I: AxisName, O: AxisName, H: AxisName>(
     device: &mut Device,
     weight: &Dense<I, O>,
     input: &Panel<I, H>,
@@ -608,7 +608,7 @@ fn lines_of(device: &mut Device, rows: &Rows<Wide>) -> Line {
 }
 
 /// Half `h` of each line into the VRF in FP32.
-fn half_vrf<C: M, S: M>(
+pub(crate) fn half_vrf<C: M, S: M>(
     device: &mut Device,
     line: &DmTensor<bf16, Chip, C, S, m![Hidden]>,
     h: usize,
@@ -626,7 +626,7 @@ fn half_vrf<C: M, S: M>(
 }
 
 /// `bf16(a op b)` of half `h` of each line, `b` in the VRF, into half `h` of `out`.
-fn half_op<C: M, S: M>(
+pub(crate) fn half_op<C: M, S: M>(
     device: &mut Device,
     a: &DmTensor<bf16, Chip, C, S, m![Hidden]>,
     b: &VrfTensor<f32, Chip, C, S, m![Hidden % 1024]>,
