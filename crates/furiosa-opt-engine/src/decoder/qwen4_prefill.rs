@@ -2211,6 +2211,20 @@ pub fn gdn_front_rows_ref(
     o.view().to_hbm_view(&mut device.tdma, ab.view_mut());
 }
 
+/// A back's output projection of a chunk's core rows, landed as whole rows: its slices hold fewer inputs than a panel's
+/// 256.
+fn project_back(
+    device: &mut Device,
+    out: &Dense<Half, Hidden>,
+    core: &Rows<Half>,
+) -> Panel<Hidden, FrontKeptOutputs<Half, Hidden>> {
+    let w: FWeight<Half, Hidden> = out.to_dm(&mut device.tdma);
+    let landed = land_rows::<Half, Hidden>(device, core);
+    let mut y = HbmTensor::new();
+    contract_landed_into(device, &w, &landed, &mut y);
+    y
+}
+
 /// A GDN layer's chunk back: the gated norm, `out_proj`, the inject into the streams.
 #[device(chip = 1)]
 pub fn gdn_back_rows(
@@ -2259,8 +2273,7 @@ pub fn gdn_back_rows_t(
 ) {
     let nw = load_norm_weight(device, weight);
     let core = gated_norm_rows_t(device, &nw, o, z);
-    let core: Panel<Half, Rank> = rows_panel(device, &core);
-    let y = project_panel(device, out, &core);
+    let y = project_back(device, out, &core);
     let input = load_inject(device, h, &y, gates);
     inject_quarters(device, h, &input.0, &input.1, &input.2);
 }
@@ -3921,8 +3934,7 @@ pub fn out_inject_rows(
     gates: &Rows<Gates>,
     h: &mut StreamRows,
 ) {
-    let core: Panel<Half, Rank> = rows_panel(device, core);
-    let y = project_panel(device, out, &core);
+    let y = project_back(device, out, core);
     let input = load_inject(device, h, &y, gates);
     inject_quarters(device, h, &input.0, &input.1, &input.2);
 }
