@@ -839,6 +839,12 @@ pub struct GdnWeights {
     pub q_taps: KeyTaps,
     pub k_taps: KeyTaps,
     pub v_taps: ValueTaps,
+    /// The conv taps rotated for the four phases, for [`super::qwen4_prep8::gdn_prep_rows_b16_s9`];
+    /// built from the taps above by [`super::qwen4_prep8::rotated_key_taps`] and
+    /// [`super::qwen4_prep8::rotated_value_taps`].
+    pub q_rtaps: super::qwen4_prep8::RotKeyTaps,
+    pub k_rtaps: super::qwen4_prep8::RotKeyTaps,
+    pub v_rtaps: super::qwen4_prep8::RotValueTaps,
     pub shift: GateConstants,
     pub sign: GateConstants,
     pub factor: GateConstants,
@@ -966,10 +972,16 @@ impl GdnWeights {
         sign: Vec<f32>,
         factor: Vec<f32>,
     ) -> io::Result<Self> {
+        let q_rtaps = super::qwen4_prep8::rotated_key_taps(&q_taps);
+        let k_rtaps = super::qwen4_prep8::rotated_key_taps(&k_taps);
+        let v_rtaps = super::qwen4_prep8::rotated_value_taps(&v_taps);
         Ok(Self {
             q_taps: put_as(device, q_taps).await?,
             k_taps: put_as(device, k_taps).await?,
             v_taps: put_as(device, v_taps).await?,
+            q_rtaps: put_as(device, q_rtaps).await?,
+            k_rtaps: put_as(device, k_rtaps).await?,
+            v_rtaps: put_as(device, v_rtaps).await?,
             shift: put_as(device, shift).await?,
             sign: put_as(device, sign).await?,
             factor: put_as(device, factor).await?,
@@ -3896,29 +3908,64 @@ impl GdnSequence {
         if b16 {
             let mut q16_rows: KeyChunk16 = tensor(&q_b.alias(..KeyChunk16::size())?)?;
             let mut k16_rows: KeyChunk16 = tensor(&k_b.alias(..KeyChunk16::size())?)?;
-            let args = (
-                &mut *device,
-                ext,
-                &ab_rows,
-                &weights.q_taps,
-                &weights.k_taps,
-                &weights.v_taps,
-                &weights.shift,
-                &weights.sign,
-                &weights.factor,
-                &mut q16_rows,
-                &mut k16_rows,
-                &mut v_rows,
-                &mut gate_rows,
-            );
             // Each `#[device]` kernel is its own type, so the choice branches the launch, not the fn.
-            work.push(pending(
-                if super::qwen4_prep8::prep8() {
-                    launch(super::qwen4_prep8::gdn_prep_rows_b16_s8, args).submit()
-                } else {
-                    launch(gdn_prep_rows_b16, args).submit()
-                },
-            ));
+            // `QWEN4_PREP9=0`: `gdn_prep_rows_b16_s8`; `QWEN4_PREP8=0` as well: the old kernel.
+            if super::qwen4_prep8::prep9() && super::qwen4_prep8::prep8() {
+                let args = (
+                    &mut *device,
+                    ext,
+                    &ab_rows,
+                    &weights.q_rtaps,
+                    &weights.k_rtaps,
+                    &weights.v_rtaps,
+                    &weights.shift,
+                    &weights.sign,
+                    &weights.factor,
+                    &mut q16_rows,
+                    &mut k16_rows,
+                    &mut v_rows,
+                    &mut gate_rows,
+                );
+                work.push(pending(
+                    launch(super::qwen4_prep8::gdn_prep_rows_b16_s9, args).submit(),
+                ));
+            } else if super::qwen4_prep8::prep8() {
+                let args = (
+                    &mut *device,
+                    ext,
+                    &ab_rows,
+                    &weights.q_taps,
+                    &weights.k_taps,
+                    &weights.v_taps,
+                    &weights.shift,
+                    &weights.sign,
+                    &weights.factor,
+                    &mut q16_rows,
+                    &mut k16_rows,
+                    &mut v_rows,
+                    &mut gate_rows,
+                );
+                work.push(pending(
+                    launch(super::qwen4_prep8::gdn_prep_rows_b16_s8, args).submit(),
+                ));
+            } else {
+                let args = (
+                    &mut *device,
+                    ext,
+                    &ab_rows,
+                    &weights.q_taps,
+                    &weights.k_taps,
+                    &weights.v_taps,
+                    &weights.shift,
+                    &weights.sign,
+                    &weights.factor,
+                    &mut q16_rows,
+                    &mut k16_rows,
+                    &mut v_rows,
+                    &mut gate_rows,
+                );
+                work.push(pending(launch(gdn_prep_rows_b16, args).submit()));
+            }
         } else {
             let mut q_rows: PreparedKeyChunk = tensor(&q_b)?;
             let mut k_rows: PreparedKeyChunk = tensor(&k_b)?;
