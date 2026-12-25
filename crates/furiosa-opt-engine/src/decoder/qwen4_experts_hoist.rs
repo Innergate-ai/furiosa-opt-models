@@ -1,20 +1,15 @@
-//! `experts_rings` with the scales of all eight items gathered once (innergate).
-//!
-//! [`experts_rings`](super::qwen4_experts_wide::experts_rings) copies each item's offset pieces into
-//! HBM tensors of their own (a gather takes its offsets from a whole tensor) and gathers the item's
-//! scales in two small gathers. Here the two scale gathers run once for all eight items before the
-//! first item: the whole offset tables at.2 and at.3 ([`Items8`, R / 16]) are the gathers' indices,
-//! and the results are DM tensors with an extra [`Items8`] axis in the elements, which each item
-//! reads its own tile of. The scales of eight items are 128 bytes a slice, beside two items' codes
-//! of tens of kilobytes a slice.
-//!
-//! The codes' and rows' gathers, the weights, the arithmetic and the order of the other prefetches
-//! are as they were; every value is computed by the same operations in the same order, so the terms
-//! are bit-identical. The rows' copy after their gather stays: a gather fills one cluster only.
+//! `experts_rings` with fewer waits (innergate, 2026-12-25). Three changes to
+//! [`experts_rings`](super::qwen4_experts_wide::experts_rings):
+//! - the scales of all eight items in two gathers before the first item, each item reading its tile;
+//! - every item's offsets a launch input of its own: a gather by a table the kernel copied waits for the copy, and
+//!   the passes wait for it; one by an input table issues while the transfer before it lands;
+//! - each gather behind a long pass, as it runs beside the one pass queued before it.
+//! By the compiler's count 356,228 -> 322,205 cycles. Every value is computed by the same operations in the same
+//! order, so the bits. The rows' copy after their gather stays: a gather fills one cluster only.
 
 use super::qwen4_bank::{Blk, FLOOR, G128, MAGNITUDE, NBlk, Proj, RECIPROCAL};
 use super::qwen4_experts_wide::{
-    swiglu, BatchSrc, BatchTerms, BatchW, Exps, Flits, Grp, Items8, Parts, Rec, Records, RingGu,
+    swiglu, BatchTerms, BatchW, Exps, Flits, Grp, Items8, Parts, Rec, Records,
     RingOne, R, Src, Tok, Words2,
 };
 use super::qwen4_project::{Hidden, Narrow};
@@ -109,7 +104,7 @@ fn gate_up_h(
         .fetch::<m![Narrow % 8, Proj, Narrow % 64 / 8, G128 / 32], m![G128 % 32]>()
         .collect::<m![Narrow % 8, Proj, Narrow % 64 / 8, G128 / 32], m![G128 % 32]>()
         .to_trf();
-    device
+    let sums = device
         .main
         .begin(xd)
         .fetch::<m![Grp, R % 4, G128 / 32], m![G128 % 32]>()
@@ -135,7 +130,9 @@ fn gate_up_h(
         .vector_inter_slice_reduce::<SSl, m![Grp, R % 4, R / 4 % 2, Proj]>(InterSliceReduceOpF32::Add)
         .vector_final()
         .commit_trim::<m![Narrow % 8]>()
-        .commit()
+        .commit();
+    prefetch(device, 5);
+    sums
 }
 
 /// `qwen4_experts_wide::down` with the down scales as a view of the tensor gathered for all items.
@@ -197,6 +194,7 @@ fn down_h(
         .vector_final()
         .commit_trim::<m![1 # 8]>()
         .commit();
+    prefetch(device, 6);
     let hsv: VrfTensor<f32, Chip, OCl, DSl, m![NBlk / 2, Grp, R % 16, 1 # 8]> = device
         .sub
         .begin(hscale.view())
@@ -311,32 +309,37 @@ fn down_h(
         .commit()
 }
 
-/// Eight items of four experts, one a ring with up to 64 rows of its own: `experts_rings` with the
-/// scales of all eight items gathered once before the first item, the whole offset tables at.2 and
-/// at.3 as the gathers' indices, each item reading its own tile of the two DM tensors.
+/// A table an item. A gather by a launch input reads it where it lies and issues while the one before lands; one by a
+/// copy the kernel made waits for the copy, and the passes wait for it (SDK CHANGES, 0.9.0).
+pub type Of8<'a, T> = (&'a T, &'a T, &'a T, &'a T, &'a T, &'a T, &'a T, &'a T);
+pub type ItemGu = HbmTensor<i32, Chip, m![R / 16, Proj]>;
+pub type ItemDown = HbmTensor<i32, Chip, m![R / 16]>;
+
+/// `experts_rings` with the scales of all eight items gathered once before the first item (each item reads its tile of
+/// the two DM tensors) and every item's offsets a launch input of its own.
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
 pub fn experts_rings_h(
     device: &mut Device,
     bank: &HbmBuffer,
     tables: (&HbmBuffer, &HbmBuffer),
-    at: (&RingGu, &RingOne, &RingOne, &RingOne),
+    items: (Of8<'_, ItemGu>, Of8<'_, ItemDown>, Of8<'_, Src>),
+    at: (&RingOne, &RingOne),
     records: &Records,
-    src: &BatchSrc,
     ws: &BatchW,
     out: &mut BatchTerms,
 ) {
+    let (g, d, r) = items;
+    let gu_at = [g.0, g.1, g.2, g.3, g.4, g.5, g.6, g.7];
+    let down_at = [d.0, d.1, d.2, d.3, d.4, d.5, d.6, d.7];
+    let src = [r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7];
     let load = |device: &mut Device, i: usize, piece: usize, l: &mut LoadsH| {
         // A gather takes its offsets from a whole tensor.
         match piece {
             0 => {
-                let mut o: HbmTensor<i32, Chip, m![R / 16, Proj]> = HbmTensor::new();
-                at.0.view()
-                    .tile::<m![Items8], 1, m![Items8 = 1 # 8, R / 16, Proj]>(i)
-                    .to_hbm_view(&mut device.tdma, o.view_mut());
                 l.w = HbmTensorView::<f8e4m3, Chip, m![Parts, Narrow / 2, Blk, Narrow % 2, G128]>::new(bank, 0)
                     .gather::<m![Parts], m![Narrow / 2, Blk, Narrow % 2, G128]>()
-                    .by_byte_offsets(&o)
+                    .by_byte_offsets(gu_at[i])
                     .to_dm(&mut device.tdma);
             }
             1 => ws
@@ -344,29 +347,22 @@ pub fn experts_rings_h(
                 .tile::<m![Items8], 1, m![Items8 = 1 # 8, Grp, R, 1 # 8]>(i)
                 .to_dm_view(&mut device.tdma, l.wd.view_mut()),
             2 => {
-                let mut o: HbmTensor<i32, Chip, m![R / 16]> = HbmTensor::new();
-                at.1.view()
-                    .tile::<m![Items8], 1, m![Items8 = 1 # 8, R / 16]>(i)
-                    .to_hbm_view(&mut device.tdma, o.view_mut());
                 l.dw = HbmTensorView::<f8e4m3, Chip, m![Parts, Hidden / 2, NBlk, Hidden % 2, G128]>::new(bank, 0)
                     .gather::<m![Parts], m![Hidden / 2, NBlk, Hidden % 2, G128]>()
-                    .by_byte_offsets(&o)
+                    .by_byte_offsets(down_at[i])
                     .to_dm(&mut device.tdma);
             }
             // The scales are gathered once for all items above; there is no piece 3 to prefetch.
             3 => {}
-            _ => {
-                let mut s: Src = HbmTensor::new();
-                src.view()
-                    .tile::<m![Items8], 1, m![Items8 = 1 # 8, Grp, R]>(i)
-                    .to_hbm_view(&mut device.tdma, s.view_mut());
+            4 => {
                 // A gather fills one cluster; the copy gives the other its rows.
                 let one: DmTensor<f8e4m3, Chip, m![1 # 2], XSl, m![Grp, R % 4, Rec]> = records
                     .gather::<m![Tok], m![Blk, Rec]>()
-                    .by_byte_offsets(&s)
+                    .by_byte_offsets(src[i])
                     .to_dm(&mut device.tdma);
                 one.view().to_dm_view(&mut device.tdma, l.rows.view_mut());
             }
+            _ => {}
         }
     };
     // The scales of all eight items, once: the whole offset tables as the gathers' indices, an
@@ -375,7 +371,7 @@ pub fn experts_rings_h(
     let sw_all: DmTensor<f32, Chip, Cl, GSl, m![Items8, Proj, 1 # 2]> = unsafe {
         HbmTensorView::<f32, Chip, m![Exps, Narrow / 256, Narrow % 256 / 64, Blk, Proj, Words2]>::new(tables.0, 0)
             .gather::<m![Exps], m![Narrow / 256, Narrow % 256 / 64, Blk, Proj, Words2]>()
-            .by_byte_offsets(at.2)
+            .by_byte_offsets(at.0)
             .to_dm::<Cl, GSl, m![Items8, Proj, Words2]>(&mut device.tdma)
             .reshape()
     };
@@ -386,7 +382,7 @@ pub fn experts_rings_h(
             m![Exps, Hidden / 1024, Hidden % 1024 / 32, NBlk % 2, NBlk / 2, Words2],
         >::new(tables.1, 0)
         .gather::<m![Exps], m![Hidden / 1024, Hidden % 1024 / 32, NBlk % 2, NBlk / 2, Words2]>()
-        .by_byte_offsets(at.3)
+        .by_byte_offsets(at.1)
         .to_dm::<OCl, DSl, m![Items8, NBlk / 2, Words2]>(&mut device.tdma)
         .reshape()
     };
@@ -410,7 +406,18 @@ pub fn experts_rings_h(
     #[unroll]
     for i in 0..7 {
         let mut next = LoadsH::new();
-        let mut prefetch = |device: &mut Device, piece: usize| load(device, i + 1, piece, &mut next);
+        // A gather runs beside the one pass queued before it: each goes behind a long one, the gate/up codes behind the
+        // gate/up contraction, the down codes and the rows behind the two passes that quantize `h`.
+        let mut prefetch = |device: &mut Device, hook: usize| {
+            let piece = match hook {
+                5 => 0,
+                1 => 1,
+                6 => 2,
+                3 => 4,
+                _ => return,
+            };
+            load(device, i + 1, piece, &mut next)
+        };
         let sums = gate_up_h(device, &cur, scale(i), &mut prefetch);
         prefetch(device, 1);
         let h = swiglu(device, &sums);
@@ -429,6 +436,39 @@ pub fn experts_rings_h(
         &mut device.tdma,
         out.view_mut().tile::<m![Items8], 1, m![Items8 = 1 #{!} 8, Grp, R, Hidden]>(7),
     );
+}
+
+/// A launch's offsets as [`experts_rings_h`] takes them: its `RING_TABLE` bytes and its `src`, cut by item.
+pub struct ItemTables {
+    gu: Vec<ItemGu>,
+    down: Vec<ItemDown>,
+    src: Vec<Src>,
+    gu_scales: RingOne,
+    down_scales: RingOne,
+}
+
+impl ItemTables {
+    pub fn new(ring: &HbmBuffer, src: &HbmBuffer) -> std::io::Result<Self> {
+        use super::qwen4_arena::tensor;
+        let cut = |b: &HbmBuffer, from: usize, bytes: usize| b.alias(from..from + bytes).map_err(std::io::Error::other);
+        let items = 0..Items8::SIZE;
+        Ok(Self {
+            gu: items.clone().map(|i| tensor(&cut(ring, i * 32, 32)?)).collect::<Result<_, _>>()?,
+            down: items.clone().map(|i| tensor(&cut(ring, 256 + i * 16, 16)?)).collect::<Result<_, _>>()?,
+            src: items.map(|i| tensor(&cut(src, i * 1024, 1024)?)).collect::<Result<_, _>>()?,
+            gu_scales: tensor(&cut(ring, 384, 128)?)?,
+            down_scales: tensor(&cut(ring, 512, 128)?)?,
+        })
+    }
+    pub fn items(&self) -> (Of8<'_, ItemGu>, Of8<'_, ItemDown>, Of8<'_, Src>) {
+        fn of8<T>(v: &[T]) -> Of8<'_, T> {
+            (&v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7])
+        }
+        (of8(&self.gu), of8(&self.down), of8(&self.src))
+    }
+    pub fn scales(&self) -> (&RingOne, &RingOne) {
+        (&self.gu_scales, &self.down_scales)
+    }
 }
 
 /// Whether the prefill takes [`experts_rings_h`] (`QWEN4_EXPERTS_HOIST=0`: `experts_rings`).
@@ -569,7 +609,12 @@ pub async fn hoist_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(
         ws.extend(words(&[(1 + next() % 1000) as f32 / 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
     }
     let records: wide::Records = tensor(&records_b)?;
-    let src: wide::BatchSrc = tensor(&upload(device, src).await?)?;
+    let src_b = upload(device, src).await?;
+    let src: wide::BatchSrc = tensor(&src_b)?;
+    let mut cut = Vec::new();
+    for l in 0..4 {
+        cut.push(ItemTables::new(&ring_b.alias(l * RING_TABLE..(l + 1) * RING_TABLE).map_err(other)?, &src_b)?);
+    }
     let ws: BatchW = tensor(&upload(device, ws).await?)?;
 
     let mut report = Vec::new();
@@ -588,7 +633,7 @@ pub async fn hoist_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(
             ));
             let mut new_out: BatchTerms = tensor(&new_parts[l])?;
             work.push(pending(
-                launch(experts_rings_h, (&mut *device, &bank, tables, at, &records, &src, &ws, &mut new_out))
+                launch(experts_rings_h, (&mut *device, &bank, tables, cut[l].items(), cut[l].scales(), &records, &ws, &mut new_out))
                     .submit(),
             ));
         }
@@ -640,13 +685,11 @@ pub async fn hoist_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(
     }
     {
         let mut new_out: BatchTerms = HbmTensor::alloc(device).map_err(other)?;
-        let (gu, down, gu_scales, down_scales) = &ats[0];
-        let at = (gu, down, gu_scales, down_scales);
         let t = Instant::now();
         let mut work: Vec<Pending> = Vec::new();
         for _ in 0..n {
             work.push(pending(
-                launch(experts_rings_h, (&mut *device, &bank, tables, at, &records, &src, &ws, &mut new_out))
+                launch(experts_rings_h, (&mut *device, &bank, tables, cut[0].items(), cut[0].scales(), &records, &ws, &mut new_out))
                     .submit(),
             ));
         }
