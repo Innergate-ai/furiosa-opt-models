@@ -5961,7 +5961,7 @@ largest difference {largest:e}, relative rms {rms:e}"
         let attn_min = std::env::var("QWEN4_ATTN_ROWS_MIN")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(4);
+            .unwrap_or(2);
         let mut batch_attn = self.batch_attn.lock().await;
         if batch_attn.is_none() {
             let workspace = self.prefill.lock().await;
@@ -5973,7 +5973,7 @@ largest difference {largest:e}, relative rms {rms:e}"
         let gdn_min = std::env::var("QWEN4_GDN_ROWS_MIN")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(4);
+            .unwrap_or(2);
         let moe_min = std::env::var("QWEN4_MOE_ROWS_MIN")
             .ok()
             .and_then(|v| v.parse().ok())
