@@ -497,16 +497,13 @@ pub(crate) fn load_oct(
     }
 }
 
-/// [`super::qwen4_bank::quad_early`] with the eight experts of a user in one group: the next
-/// user's 33 load stages spread between the passes the way `quad_early` spreads its 17, the
-/// copies between the clusters ahead of the queued weight loads, and the eight terms added in
-/// `bank_rows16_early`'s order.
-pub(crate) fn oct_early(
+/// A user's eight experts up to their rows, before the weights.
+fn oct_runs(
     device: &mut Device,
     q: &OctLoads,
     (gu_scales, down_scales): (GuScales<'_>, DownScales<'_>),
-    mut prefetch: impl FnMut(&mut Device, usize),
-) -> Run {
+    prefetch: &mut impl FnMut(&mut Device, usize),
+) -> Run8 {
     prefetch(device, 0);
     prefetch(device, 1);
     prefetch(device, 2);
@@ -552,6 +549,20 @@ pub(crate) fn oct_early(
     prefetch(device, 29);
     prefetch(device, 30);
     prefetch(device, 31);
+    r
+}
+
+/// [`super::qwen4_bank::quad_early`] with the eight experts of a user in one group: the next
+/// user's 33 load stages spread between the passes the way `quad_early` spreads its 17, the
+/// copies between the clusters ahead of the queued weight loads, and the eight terms added in
+/// `bank_rows16_early`'s order.
+pub(crate) fn oct_early(
+    device: &mut Device,
+    q: &OctLoads,
+    (gu_scales, down_scales): (GuScales<'_>, DownScales<'_>),
+    mut prefetch: impl FnMut(&mut Device, usize),
+) -> Run {
+    let r = oct_runs(device, q, (gu_scales, down_scales), &mut prefetch);
     let terms = scaled8(device, &r, &q.weights);
     prefetch(device, 32);
     let term = |k: usize| terms.view().tile::<m![E8x], 1, m![1 # 8, Hidden % 128]>(k);
@@ -562,6 +573,51 @@ pub(crate) fn oct_early(
     let acc = plus_v(device, acc.view(), term(5));
     let acc = plus_v(device, acc.view(), term(6));
     plus_v(device, acc.view(), term(7))
+}
+
+/// [`oct_early`] with the experts' rows weighted and added in one pass, in FP32 and rounded to BF16 once (there: a
+/// rounding for every product and every sum, eight passes): last bits differ, for the better.
+pub(crate) fn oct_one_sum(
+    device: &mut Device,
+    q: &OctLoads,
+    scales: (GuScales<'_>, DownScales<'_>),
+    mut prefetch: impl FnMut(&mut Device, usize),
+) -> Run {
+    let r = oct_runs(device, q, scales, &mut prefetch);
+    let y = weighted_sum8(device, &r, &q.weights);
+    prefetch(device, 32);
+    y
+}
+
+/// `sum_k w[k] y[k, :]` over the user's eight experts.
+fn weighted_sum8(device: &mut Device, y: &Run8, weights: &Weights) -> Run {
+    // SAFETY: 8 picks are the 8 experts in order.
+    let w: DmTensorView<'_, f32, Chip, DCl, RSl, m![E8x, 1 # 8]> =
+        unsafe { weights.view().reshape() };
+    let w: VrfTensor<f32, Chip, DCl, RSl, m![E8x, 1 # 8]> = device
+        .sub
+        .begin(w)
+        .fetch::<m![E8x], m![1 # 8]>()
+        .collect::<m![E8x], m![1 # 8]>()
+        .to_vrf();
+    device
+        .main
+        .begin(y.view())
+        .fetch::<m![Hidden % 128 / 8, E8x], m![Hidden % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hidden % 128 / 8, E8x], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hidden % 128 / 8, E8x, Hidden % 8 / 4], m![Hidden % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &w)
+        .vector_intra_slice_reduce::<E8x, m![Hidden % 128 / 8, Hidden % 8 / 4], m![Hidden % 4]>(
+            IntraSliceReduceOpF32::Add,
+        )
+        .vector_widen_concat::<m![Hidden % 128 / 8], m![Hidden % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Hidden % 8 # 16]>()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit()
 }
 
 // A kernel a row count: the passes and loads cost the same for every row, so a batch pays only for its users (and one
