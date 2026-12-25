@@ -10,9 +10,7 @@
 //!
 //! The codes' and rows' gathers, the weights, the arithmetic and the order of the other prefetches
 //! are as they were; every value is computed by the same operations in the same order, so the terms
-//! are bit-identical. One further copy goes with the hoisting: `experts_rings` gathers an item's
-//! rows and copies them into the item's tensor, here the gather fills the item's own tensor (both
-//! clusters' copies in one broadcast) and `gate_up_h` reads a view of it.
+//! are bit-identical. The rows' copy after their gather stays: a gather fills one cluster only.
 
 use super::qwen4_bank::{Blk, FLOOR, G128, MAGNITUDE, NBlk, Proj, RECIPROCAL};
 use super::qwen4_experts_wide::{
@@ -41,8 +39,8 @@ type YSl = m![R / 16, Hidden % 1024 / 32, R % 16 / 8];
 /// Terms: (ring, 256 outputs, row).
 type TSl = m![R / 16, Hidden % 1024 / 256, R % 8, R % 16 / 8];
 
-/// An item's rows as the records gather fills them: both clusters' copies in one broadcast.
-type RowsDm = DmTensor<f8e4m3, Chip, m![1 # 2], XSl, m![Grp, R % 4, Rec]>;
+/// An item's rows, a copy a cluster.
+type RowsDm = DmTensor<f8e4m3, Chip, Cl, XSl, m![Grp, R % 4, Rec]>;
 /// One expert's gate and up sums of 256 rows.
 type SumsDm = DmTensor<f32, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, Proj, Narrow % 8]>;
 
@@ -79,7 +77,6 @@ fn gate_up_h(
     // SAFETY: the record's last 32 bytes hold FP32 values, the scale first.
     let xs = unsafe {
         rows.reinterpret::<f32, m![Grp, R % 4, Flits, 1 # 8]>()
-            .reshape::<Chip, Cl, XSl, m![Grp, R % 4, Flits, 1 # 8]>()
     };
     let xs = xs.tile::<m![Flits], 1, m![Grp, R % 4, Flits = 1 # 5, 1 # 8]>(4);
     let sx: DmTensor<f32, Chip, Cl, GSl, m![Grp, R % 4, R % 16 / 4, 1 # 8]> = device
@@ -316,8 +313,7 @@ fn down_h(
 
 /// Eight items of four experts, one a ring with up to 64 rows of its own: `experts_rings` with the
 /// scales of all eight items gathered once before the first item, the whole offset tables at.2 and
-/// at.3 as the gathers' indices, each item reading its own tile of the two DM tensors; and the rows
-/// gathered straight into the item's own tensor, without `experts_rings`' copy of them.
+/// at.3 as the gathers' indices, each item reading its own tile of the two DM tensors.
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
 pub fn experts_rings_h(
@@ -364,12 +360,12 @@ pub fn experts_rings_h(
                 src.view()
                     .tile::<m![Items8], 1, m![Items8 = 1 # 8, Grp, R]>(i)
                     .to_hbm_view(&mut device.tdma, s.view_mut());
-                // The gather fills both clusters' copies in the item's own tensor; gate_up_h reads
-                // a view of it, so there is no copy of its own as `experts_rings` has.
-                l.rows = records
+                // A gather fills one cluster; the copy gives the other its rows.
+                let one: DmTensor<f8e4m3, Chip, m![1 # 2], XSl, m![Grp, R % 4, Rec]> = records
                     .gather::<m![Tok], m![Blk, Rec]>()
                     .by_byte_offsets(&s)
                     .to_dm(&mut device.tdma);
+                one.view().to_dm_view(&mut device.tdma, l.rows.view_mut());
             }
         }
     };
