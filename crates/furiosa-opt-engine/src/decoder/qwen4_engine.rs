@@ -3386,6 +3386,7 @@ impl Qwen4 {
                         None,
                         false,
                         None,
+                        None,
                     )
                     .await?;
                 } else {
@@ -4325,6 +4326,16 @@ impl Qwen4 {
                     }
                     let run = &mut runs[chunk.run];
                     let seq = &mut run.slot.deltas[layer - layer / 4];
+                    // The chunk after this one, if it is the run's and nothing reads the conv ring in between: a
+                    // save at this chunk copies it.
+                    let next = (pf::gdn_chain_on()
+                        && tail_blocks
+                        && in_four
+                        && chunk.tail == 0
+                        && (c + 1) / 4 * 4 + 4 <= chunks
+                        && batch_chunks[c + 1].run == chunk.run
+                        && !run.saves.iter().any(|(count, _)| c - run_first[chunk.run] + 1 == *count / 128))
+                    .then(|| &workspace.gdn4[(c + 1) % 4]);
                     if tail_blocks {
                         // The padded chunk's gate inputs are capped and its recurrence runs the full
                         // chunk's fast path; a full chunk's tail is None.
@@ -4342,6 +4353,7 @@ impl Qwen4 {
                             } else {
                                 None
                             },
+                            next,
                         )
                         .await?;
                     } else if chunk.tail != 0 {
@@ -4384,6 +4396,7 @@ impl Qwen4 {
                             if in_four { &workspace.gdn4[c % 4] } else { &workspace.gdn },
                             defer.as_mut(),
                             in_four,
+                            None,
                             None,
                         )
                         .await?;
