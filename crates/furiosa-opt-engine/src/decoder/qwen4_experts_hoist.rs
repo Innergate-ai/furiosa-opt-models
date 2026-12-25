@@ -10,9 +10,7 @@
 //!
 //! The codes' and rows' gathers, the weights, the arithmetic and the order of the other prefetches
 //! are as they were; every value is computed by the same operations in the same order, so the terms
-//! are bit-identical. One further copy goes with the hoisting: `experts_rings` gathers an item's
-//! rows and copies them into the item's tensor, here the gather fills the item's own tensor (both
-//! clusters' copies in one broadcast) and `gate_up_h` reads a view of it.
+//! are bit-identical. The rows' copy after their gather stays: a gather fills one cluster only.
 
 use super::qwen4_bank::{Blk, FLOOR, G128, MAGNITUDE, NBlk, Proj, RECIPROCAL};
 use super::qwen4_experts_wide::{
@@ -41,8 +39,8 @@ type YSl = m![R / 16, Hidden % 1024 / 32, R % 16 / 8];
 /// Terms: (ring, 256 outputs, row).
 type TSl = m![R / 16, Hidden % 1024 / 256, R % 8, R % 16 / 8];
 
-/// An item's rows as the records gather fills them: both clusters' copies in one broadcast.
-type RowsDm = DmTensor<f8e4m3, Chip, m![1 # 2], XSl, m![Grp, R % 4, Rec]>;
+/// An item's rows, a copy a cluster.
+type RowsDm = DmTensor<f8e4m3, Chip, Cl, XSl, m![Grp, R % 4, Rec]>;
 /// One expert's gate and up sums of 256 rows.
 type SumsDm = DmTensor<f32, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, Proj, Narrow % 8]>;
 
@@ -79,7 +77,6 @@ fn gate_up_h(
     // SAFETY: the record's last 32 bytes hold FP32 values, the scale first.
     let xs = unsafe {
         rows.reinterpret::<f32, m![Grp, R % 4, Flits, 1 # 8]>()
-            .reshape::<Chip, Cl, XSl, m![Grp, R % 4, Flits, 1 # 8]>()
     };
     let xs = xs.tile::<m![Flits], 1, m![Grp, R % 4, Flits = 1 # 5, 1 # 8]>(4);
     let sx: DmTensor<f32, Chip, Cl, GSl, m![Grp, R % 4, R % 16 / 4, 1 # 8]> = device
@@ -316,8 +313,7 @@ fn down_h(
 
 /// Eight items of four experts, one a ring with up to 64 rows of its own: `experts_rings` with the
 /// scales of all eight items gathered once before the first item, the whole offset tables at.2 and
-/// at.3 as the gathers' indices, each item reading its own tile of the two DM tensors; and the rows
-/// gathered straight into the item's own tensor, without `experts_rings`' copy of them.
+/// at.3 as the gathers' indices, each item reading its own tile of the two DM tensors.
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
 pub fn experts_rings_h(
@@ -364,12 +360,12 @@ pub fn experts_rings_h(
                 src.view()
                     .tile::<m![Items8], 1, m![Items8 = 1 # 8, Grp, R]>(i)
                     .to_hbm_view(&mut device.tdma, s.view_mut());
-                // The gather fills both clusters' copies in the item's own tensor; gate_up_h reads
-                // a view of it, so there is no copy of its own as `experts_rings` has.
-                l.rows = records
+                // A gather fills one cluster; the copy gives the other its rows.
+                let one: DmTensor<f8e4m3, Chip, m![1 # 2], XSl, m![Grp, R % 4, Rec]> = records
                     .gather::<m![Tok], m![Blk, Rec]>()
                     .by_byte_offsets(&s)
                     .to_dm(&mut device.tdma);
+                one.view().to_dm_view(&mut device.tdma, l.rows.view_mut());
             }
         }
     };
@@ -444,8 +440,8 @@ pub fn hoist() -> bool {
 /// Bytes of a launch's offsets for `experts_rings`, as `qwen4_prefill::moe_tables` lays them out:
 /// gate/up codes, down codes, their scales.
 const RING_TABLE: usize = 640;
-/// The eight experts of the bank, four launches of eight items naming them in mixed order.
-const EXPS: usize = 8;
+/// The bank's experts: the kernels declare all 256, so the buffers must hold them.
+const EXPS: usize = 256;
 /// The records' tokens; [`Records`](super::qwen4_experts_wide::Records) holds 8192 of them.
 const TOKENS: usize = 8192;
 /// One launch's terms: 8 items x 4 rings x 64 rows x 2048 BF16.
@@ -471,16 +467,16 @@ async fn outputs(device: &mut Device) -> std::io::Result<(HbmBuffer, Vec<HbmBuff
     Ok((all, parts))
 }
 
-/// `experts_rings_h` against `experts_rings` on a small bank of 8 experts: the terms that differ
+/// `experts_rings_h` against `experts_rings` on a bank of 256 random experts: the terms that differ
 /// (bytes of the 33,554,432 the four launches hold, twice: a launch that differs from its repeat is
 /// a race), the values of the new kernel's terms that are not finite, its largest value (not 0: the
 /// kernels computed something), then microseconds a launch for `n` launches submitted together
 /// (`old us` the eight-item `experts_rings`, `new us` the hoisted `experts_rings_h`).
 ///
-/// The bank is 8 experts of random FP8 codes without the NaN ones, their records and the two scale
+/// The bank is 256 experts of random FP8 codes without the NaN ones, their records and the two scale
 /// tables as `qwen4_prefill::moe_tables` lays the offsets out, and 32 ring items — four launches of
-/// eight — naming those 8 experts in mixed order, item `j`'s ring `q` of launch `l` the expert
-/// `(slot * 5 + slot / 4 * 3 + slot / 32) % 8`, `slot = l * 32 + j * 4 + q`.
+/// eight — naming 128 of them, item `j`'s ring `q` of launch `l` the expert `(slot * 7 + 3) % 256`,
+/// `slot = l * 32 + j * 4 + q`.
 pub async fn hoist_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(String, f64)>> {
     use super::qwen4_arena::{finish, pending, tensor, Pending};
     use super::qwen4_experts_wide::{self as wide, BatchTerms, BatchW};
@@ -514,7 +510,7 @@ pub async fn hoist_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(
         v.iter().flat_map(|x| x.to_le_bytes()).collect()
     }
 
-    // The bank: 8 experts of random codes in the pair order, and their records.
+    // The bank: 256 experts of random codes in the pair order, and their records.
     let mut image = vec![0u8; EXPS * EXPERT_STRIDE];
     codes(&mut image, &mut next);
     let bank = upload(device, super::qwen4_bank::bank_image(image)).await?;
@@ -534,8 +530,8 @@ pub async fn hoist_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(
 
     // The four launches' ring tables: slot `l * 32 + j`'s expert, the words as `moe_tables` puts
     // them — the gate and up codes, the down codes, their scales.
-    // Each item of a launch names its experts in an order of its own, so an item reading another's scales shows.
-    let expert = |slot: usize| (slot * 5 + slot / 4 * 3 + slot / 32) % EXPS;
+    // 128 different experts, so an item reading another's scales shows.
+    let expert = |slot: usize| (slot * 7 + 3) % EXPS;
     let mut ring_bytes = Vec::new();
     for l in 0..4 {
         let mut table = vec![0u8; RING_TABLE];
