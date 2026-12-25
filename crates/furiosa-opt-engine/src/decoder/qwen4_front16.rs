@@ -465,6 +465,104 @@ fn contract_landed_split<I: AxisName, O: AxisName, LE: M, E: M>(
     kept.view().to_hbm_view(&mut device.tdma, output.view_mut());
 }
 
+/// [`contract_landed_split`] with the rounded result left in DM. The packet shapes, contraction
+/// order, inter-slice FP32 sum and final cast are unchanged.
+fn contract_landed_split_dm<I: AxisName, O: AxisName, LE: M>(
+    device: &mut Device,
+    slab: &FWeightSplit<I, O>,
+    landed: &DmTensor<bf16, Chip, FClSplit<O>, FSSplit<I, O>, LE>,
+) -> FResultSplit<I, O> {
+    // The slice tile's input-block count is today's, so every output keeps its sum order.
+    const { assert!(front_tile(I::SIZE, O::SIZE).0 == front_tile(I::SIZE, O::SIZE / 2).0) };
+    const { assert!(front_tile(I::SIZE, O::SIZE / 2).2 == 1) };
+    let register: FRegisterSplit<I, O> = device
+        .sub
+        .begin(landed.view())
+        .fetch::<m![Chunk % 8, I % ({ FSC<I, O> }) / 8], m![Chunk / 8, I % 8]>()
+        .collect::<m![Chunk % 8, I % ({ FSC<I, O> }) / 8], m![Chunk / 8, I % 8]>()
+        .to_trf();
+    let mut kept: FResultSplit<I, O> = DmTensor::new();
+    device
+        .main
+        .begin(slab.view())
+        .fetch::<m![O % ({ FSN<I, O> }) / 8, I % ({ FSC<I, O> }) / 4], m![O % 8, I % 4]>()
+        .collect::<
+            m![(O % ({ FSN<I, O> }) / 8, I % ({ FSC<I, O> }) / 4), O % 8 / (O % 8 / 2)],
+            m![O % 8 % (O % 8 / 2), I % 4],
+        >()
+        .contract_outer::<
+            m![O % ({ FSN<I, O> }) / 8, I % ({ FSC<I, O> }) / 4, Chunk / 8],
+            m![O % 8, I % 4],
+            _,
+            _,
+            _,
+        >(&register)
+        .contract_packet::<m![O % 8]>()
+        .contract_time::<m![O % ({ FSN<I, O> }) / 8, Chunk / 8]>()
+        .contract_lane::<FFoldedSplit<I, O>, m![Chunk % 8]>(LaneMode::Interleaved)
+        .vector_init()
+        .vector_inter_slice_reduce::<FKSsSplit<I, O>, m![O % ({ FSR<I, O> }) / 8, O % 8]>(
+            InterSliceReduceOpF32::Add,
+        )
+        .vector_final()
+        .cast::<bf16, m![Chunk % 8 # 16]>()
+        .transpose::<m![O % ({ FSR<I, O> }) / 4, Chunk % 8], m![O % 4 # 16]>()
+        .commit_trim::<m![O % 4]>()
+        .commit_view(kept.view_mut());
+    kept
+}
+
+/// An activation of the split contraction's kept result where it lies, rounded again, as the
+/// models' `Silu` and `Sigmoid` do on a tensor in HBM: one FP32 pass over the kept elements,
+/// `x` narrowed to four lanes, rounded once to BF16.
+macro_rules! activate_split {
+    ($device:expr, $kept:expr, $i:ty, $o:ty, |$x:ident| $f:expr) => {{
+        let kept: &FResultSplit<$i, $o> = &$kept;
+        let $x = $device
+            .main
+            .begin(kept.view())
+            .fetch::<
+                m![Chunk % 8, { Symbol<$o> } % ({ FSR<$i, $o> }) / 8],
+                m![{ Symbol<$o> } % 8],
+            >()
+            .fetch_cast::<f32>()
+            .collect::<
+                m![Chunk % 8, { Symbol<$o> } % ({ FSR<$i, $o> }) / 8],
+                m![{ Symbol<$o> } % 8],
+            >()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![Chunk % 8, { Symbol<$o> } % ({ FSR<$i, $o> }) / 4],
+                m![{ Symbol<$o> } % 4],
+            >();
+        let out: FResultSplit<$i, $o> = $f
+            .vector_widen_concat::<
+                m![Chunk % 8, { Symbol<$o> } % ({ FSR<$i, $o> }) / 8],
+                m![{ Symbol<$o> } % 8],
+            >()
+            .vector_final()
+            .cast::<bf16, m![{ Symbol<$o> } % 8 # 16]>()
+            .commit_trim::<m![{ Symbol<$o> } % 8]>()
+            .commit();
+        out
+    }};
+}
+
+/// The split contraction's kept result as whole rows of one output half in DM: the cluster names
+/// the half (`FClSplit`), a slice one row's half-width outputs, so a store from it moves whole
+/// rows. A DM copy may regroup a mapping only while it names the source's axes, so the rows keep
+/// the joint output axis, factored as the store reads it.
+type SplitRows<O> = DmTensor<bf16, Chip, FClSplit<O>, m![Chunk, 1 # 16], m![O % (O / 2)]>;
+
+/// The kept result as [`SplitRows`]: one DM copy, each cluster's half in its own rows.
+fn kept_split_rows<I: AxisName, O: AxisName>(
+    device: &mut Device,
+    kept: FResultSplit<I, O>,
+) -> SplitRows<O> {
+    kept.to_dm(&mut device.tdma)
+}
+
 /// [`project_landed_into`] over the split-cluster layout: the weight loads into one cluster half,
 /// every weight byte once.
 fn project_landed_split<I: AxisName, O: AxisName, LE: M, E: M>(
@@ -519,18 +617,6 @@ fn land_panel_split<I: AxisName, O: AxisName, H: AxisName>(
         .tile::<m![1], 1, m![I / ({ Symbol<H> }), 1 = 1 # 1, Chunk, I % ({ Symbol<H> })]>(0)
         .to_dm_view(&mut device.tdma, landed.view_mut());
     landed
-}
-
-/// [`project_panel_rows`]'s split-cluster counterpart.
-fn project_panel_rows_split<I: AxisName, O: AxisName, H: AxisName>(
-    device: &mut Device,
-    weight: &Dense<I, O>,
-    input: &Panel<I, H>,
-) -> Rows<O> {
-    let mut output = HbmTensor::new();
-    let landed = land_panel_split(device, input);
-    project_landed_split(device, weight, &landed, &mut output);
-    output
 }
 
 /// [`project_panel`]'s split-cluster counterpart.
@@ -899,6 +985,85 @@ pub fn gdn_front_rows16_x(
     mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
 }
 
+/// The mixer over 16 rows from its landed inputs: the gates stored, the mixed rows returned. Both results of the pair
+/// stay on the chip through their activations, so HBM gets whole rows of the gates instead of 32 to 128-byte pieces.
+fn mix_split(
+    device: &mut Device,
+    (slab, up): (&FWeightSplit<Wide, FrontPair<Rank, Gates>>, &Dense<Rank, Wide>),
+    landed: &FInRowsSplit<Wide, FrontPair<Rank, Gates>>,
+    normed: &Rows<Wide>,
+    gates: &mut Rows<Gates>,
+) -> Rows<Hidden> {
+    // The mixer's two results stay on the chip: each activation runs where the kept elements lie
+    // (one FP32 pass, rounded once, as the models' ops do), and the stores below move whole rows.
+    let kept = contract_landed_split_dm(device, slab, landed);
+    let low = activate_split!(device, kept, Wide, FrontPair<Rank, Gates>, |x| x
+        .vector_stash()
+        .vector_fp_unary(FpUnaryOp::Sigmoid)
+        .vector_fp_binary_with_mode(
+            FpBinaryOp::MulF(FpMulAlu::Mul0),
+            BinaryArgMode::Mode10,
+            Stash,
+        ));
+    let g = activate_split!(device, kept, Wide, FrontPair<Rank, Gates>, |x| {
+        x.vector_fp_unary(FpUnaryOp::Sigmoid)
+    });
+    // The Silu'd low rows go to HBM in the panel layout `up`'s landing reads in whole blocks. The
+    // store must name the joint axis the kept result carries, so it goes through a view of the
+    // same bytes under that name; the landing reads the panel as `Rank` always has.
+    let mut low_panel: Panel<Rank, SplitKeptOutputs<Wide, FrontPair<Rank, Gates>>> =
+        HbmTensor::new();
+    // SAFETY: the panel is 32 blocks of 16 rows of 8 values in order; the joint-named view covers
+    // the same 4,096 values in the same order.
+    let low_store: HbmTensorViewMut<
+        '_,
+        bf16,
+        Chip,
+        m![
+            { FJoint<Rank, Gates> } % ({ FJoint<Rank, Gates> } / 2) /
+                ({ FSR<Wide, FrontPair<Rank, Gates>> }),
+            Chunk,
+            { FJoint<Rank, Gates> } % ({ FSR<Wide, FrontPair<Rank, Gates>> })
+        ],
+    > = unsafe { low_panel.view_mut().reshape() };
+    low
+        .view()
+        .cluster_tile::<
+            FClSplit<FrontPair<Rank, Gates>>,
+            1,
+            m![{ FClSplit<FrontPair<Rank, Gates>> } = 1 # 2]
+        >(0)
+        .to_hbm_view(&mut device.tdma, low_store);
+    let landed_up: FInSplit<
+        Rank,
+        Wide,
+        SplitKeptOutputs<Wide, FrontPair<Rank, Gates>>,
+    > = land_panel_split(device, &low_panel);
+    let mut weights: Rows<Wide> = HbmTensor::new();
+    project_landed_split(device, up, &landed_up, &mut weights);
+    let mixed = mix_tail_rows(device, &weights, normed);
+    // The gates store reads whole rows of the second output half, where the Sigmoid'd inject
+    // results lie; only that cluster's tile is stored.
+    let g_rows: SplitRows<FrontPair<Rank, Gates>> = kept_split_rows(device, g);
+    // SAFETY: `Rows<Gates>` is 16 rows of 256 values in order: the same bytes as the joint axis'
+    // second half.
+    let gates_half: HbmTensorViewMut<
+        '_,
+        bf16,
+        Chip,
+        m![Chunk, { FJoint<Rank, Gates> } % ({ FJoint<Rank, Gates> } / 2)],
+    > = unsafe { gates.view_mut().reshape() };
+    g_rows
+        .view()
+        .cluster_tile::<
+            FClSplit<FrontPair<Rank, Gates>>,
+            1,
+            m![{ FClSplit<FrontPair<Rank, Gates>> } = 1 # 2]
+        >(1)
+        .to_hbm_view(&mut device.tdma, gates_half);
+    mixed
+}
+
 /// [`moe_front_rows16`] with the split-cluster layout: `down` and `inject`, the router pair and
 /// the shared gate/up each load their weights once (one weight per cluster), `up` and the shared
 /// `down` load one half per cluster, over all 16 rows.
@@ -931,45 +1096,148 @@ pub fn moe_front_rows16_split(
     let landed: FInRowsSplit<Wide, FrontPair<Rank, Gates>> = land_rows_split(device, &normed);
     let slab: FWeightSplit<Wide, FrontPair<Rank, Gates>> =
         pair_slab_split(device, (down, inject));
-    let mut pair: Panel<
-        FrontPair<Rank, Gates>,
-        SplitKeptOutputs<Wide, FrontPair<Rank, Gates>>,
-    > = HbmTensor::new();
-    contract_landed_split(device, &slab, &landed, &mut pair);
-    let low = panel_first(&pair);
-    let injected = panel_second(&pair);
-    let low = Silu.forward(device, &low);
-    let weights = project_panel_rows_split(device, up, &low);
-    let mixed = mix_tail_rows(device, &weights, &normed);
-    let g = Sigmoid.forward(device, &injected);
-    // SAFETY: `Rank` and `Gates` are the same width; the second half is relabelled to the gate.
-    let gates_rank: HbmTensorViewMut<'_, bf16, Chip, m![Chunk, Rank]> =
-        unsafe { gates.view_mut().reshape() };
-    store_panel_rows(device, &g, gates_rank);
+    let mixed = mix_split(device, (&slab, up), &landed, &normed, gates);
     // The mixed rows land once; the router pair and the shared expert both read them.
     let landed = land_hidden_split::<Routes>(device, &mixed);
     let slab: FWeightSplit<Hidden, Routes> = pair_slab_split(device, (router, gate16));
-    let mut routes: Panel<Routes, SplitKeptOutputs<Hidden, Routes>> = HbmTensor::new();
-    contract_landed_split(device, &slab, &landed, &mut routes);
-    let l = panel_first(&routes);
-    store_panel_rows(device, &l, logits.view_mut());
-    let l = panel_second(&routes);
-    let sgl_experts: HbmTensorViewMut<'_, bf16, Chip, m![Chunk, Experts]> =
-        unsafe { sgl.view_mut().reshape() };
-    store_panel_rows(device, &l, sgl_experts);
+    // The router's kept result stays on the chip: one DM copy lays it out as whole rows of each
+    // output half, and the two stores each read one cluster's tile.
+    let kept_r = contract_landed_split_dm(device, &slab, &landed);
+    let r_rows: SplitRows<Routes> = kept_split_rows(device, kept_r);
+    // SAFETY: `Rows<Experts>` is 16 rows of 256 values in order: the same bytes as the joint
+    // axis' first half.
+    let logits_half: HbmTensorViewMut<
+        '_,
+        bf16,
+        Chip,
+        m![Chunk, { FJoint<Experts, G16> } % ({ FJoint<Experts, G16> } / 2)],
+    > = unsafe { logits.view_mut().reshape() };
+    r_rows
+        .view()
+        .cluster_tile::<
+            FClSplit<Routes>,
+            1,
+            m![{ FClSplit<Routes> } = 1 # 2]
+        >(0)
+        .to_hbm_view(&mut device.tdma, logits_half);
+    // SAFETY: as above, for the second half.
+    let sgl_half: HbmTensorViewMut<
+        '_,
+        bf16,
+        Chip,
+        m![Chunk, { FJoint<Experts, G16> } % ({ FJoint<Experts, G16> } / 2)],
+    > = unsafe { sgl.view_mut().reshape() };
+    r_rows
+        .view()
+        .cluster_tile::<
+            FClSplit<Routes>,
+            1,
+            m![{ FClSplit<Routes> } = 1 # 2]
+        >(1)
+        .to_hbm_view(&mut device.tdma, sgl_half);
     // SAFETY: the router and the shared expert tile their inputs alike, so the landed rows have one
     // physical layout; the shared gate and up read the same landed rows as the router.
     let landed: FInRowsSplit<Hidden, KeyValue> = unsafe { landed.reshape() };
     let gup_slab: FWeightSplit<Hidden, KeyValue> =
         pair_slab_split(device, (shared_gate, shared_up));
-    let mut gate_up: Panel<KeyValue, SplitKeptOutputs<Hidden, KeyValue>> = HbmTensor::new();
-    contract_landed_split(device, &gup_slab, &landed, &mut gate_up);
-    let a = panel_first(&gate_up);
-    let b = panel_second(&gate_up);
-    let a = Silu.forward(device, &a);
-    let hh = Multiply.forward(device, (&a, &b));
-    let y = project_panel_split(device, shared_down, &hh);
-    store_panel_rows(device, &y, shared.view_mut());
+    // The gate and up results stay on the chip. The product `silu(a) * b` needs both factors in
+    // one slice, and the joint kept result holds them in different clusters: each half goes to
+    // HBM as whole rows and comes back in both clusters, where one Silu pass and one product
+    // pass (each rounded once, as the models' ops do) compute the product in DM.
+    let kept_gu = contract_landed_split_dm(device, &gup_slab, &landed);
+    let gu_rows: SplitRows<KeyValue> = kept_split_rows(device, kept_gu);
+    // The store must name the joint axis the kept result carries, so it goes through views of the
+    // rows under that name; the DM loads read them as `Narrow`.
+    let mut a_hbm: Rows<Narrow> = HbmTensor::new();
+    let mut b_hbm: Rows<Narrow> = HbmTensor::new();
+    // SAFETY: `Rows<Narrow>` is 16 rows of 512 values in order: the joint-named view covers the
+    // same bytes as the joint axis' halves.
+    let a_store: HbmTensorViewMut<
+        '_,
+        bf16,
+        Chip,
+        m![Chunk, { FJoint<Narrow, Narrow> } % ({ FJoint<Narrow, Narrow> } / 2)],
+    > = unsafe { a_hbm.view_mut().reshape() };
+    let b_store: HbmTensorViewMut<
+        '_,
+        bf16,
+        Chip,
+        m![Chunk, { FJoint<Narrow, Narrow> } % ({ FJoint<Narrow, Narrow> } / 2)],
+    > = unsafe { b_hbm.view_mut().reshape() };
+    gu_rows
+        .view()
+        .cluster_tile::<
+            FClSplit<KeyValue>,
+            1,
+            m![{ FClSplit<KeyValue> } = 1 # 2]
+        >(0)
+        .to_hbm_view(&mut device.tdma, a_store);
+    gu_rows
+        .view()
+        .cluster_tile::<
+            FClSplit<KeyValue>,
+            1,
+            m![{ FClSplit<KeyValue> } = 1 # 2]
+        >(1)
+        .to_hbm_view(&mut device.tdma, b_store);
+    let a_dm: RowDm<Narrow> = a_hbm.to_dm(&mut device.tdma);
+    let b_dm: RowDm<Narrow> = b_hbm.to_dm(&mut device.tdma);
+    // bf16(silu(a)), one FP32 pass rounded once, as `Silu.forward` does on a tensor in HBM.
+    let a_silu: RowDm<Narrow> = device
+        .main
+        .begin(a_dm.view())
+        .fetch::<m![Narrow / 8], m![Narrow % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Narrow / 8], m![Narrow % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Narrow / 4], m![Narrow % 4]>()
+        .vector_stash()
+        .vector_fp_unary(FpUnaryOp::Sigmoid)
+        .vector_fp_binary_with_mode(
+            FpBinaryOp::MulF(FpMulAlu::Mul0),
+            BinaryArgMode::Mode10,
+            Stash,
+        )
+        .vector_widen_concat::<m![Narrow / 8], m![Narrow % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Narrow % 8 # 16]>()
+        .commit_trim::<m![Narrow % 8]>()
+        .commit();
+    // b in the VRF, the product in one FP32 pass rounded once, as `Multiply.forward` does.
+    let b_vrf: VrfTensor<f32, Chip, m![2], m![Chunk, 1 # 16], m![Narrow]> = device
+        .sub
+        .begin(b_dm.view())
+        .fetch::<m![Narrow / 8], m![Narrow % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Narrow / 8], m![Narrow % 8]>()
+        .to_vrf::<m![Narrow]>();
+    let hh: RowDm<Narrow> = device
+        .main
+        .begin(a_silu.view())
+        .fetch::<m![Narrow / 8], m![Narrow % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Narrow / 8], m![Narrow % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Narrow / 4], m![Narrow % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &b_vrf)
+        .vector_widen_concat::<m![Narrow / 8], m![Narrow % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Narrow % 8 # 16]>()
+        .commit_trim::<m![Narrow % 8]>()
+        .commit();
+    // The product lands for `shared_down` in DM: both clusters hold every row, as the landing
+    // reads them.
+    let landed_hh: FInSplit<
+        Narrow,
+        Hidden,
+        SplitKeptOutputs<Narrow, Hidden>,
+    > = hh.to_dm(&mut device.tdma);
+    let down_slab: FWeightSplit<Narrow, Hidden> = shared_down.to_dm(&mut device.tdma);
+    let kept_shared = contract_landed_split_dm(device, &down_slab, &landed_hh);
+    let shared_rows: SplitRows<Hidden> = kept_split_rows(device, kept_shared);
+    shared_rows.view().to_hbm_view(&mut device.tdma, shared.view_mut());
     mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
 }
 
@@ -991,25 +1259,15 @@ pub fn gdn_front_rows16_x_split(
     let landed: FInRowsSplit<Wide, FrontPair<Rank, Gates>> = land_rows_split(device, &normed);
     let slab: FWeightSplit<Wide, FrontPair<Rank, Gates>> =
         pair_slab_split(device, (down, inject));
-    let mut pair: Panel<
-        FrontPair<Rank, Gates>,
-        SplitKeptOutputs<Wide, FrontPair<Rank, Gates>>,
-    > = HbmTensor::new();
-    contract_landed_split(device, &slab, &landed, &mut pair);
-    let low = panel_first(&pair);
-    let injected = panel_second(&pair);
-    let low = Silu.forward(device, &low);
-    let weights = project_panel_rows_split(device, up, &low);
-    let mixed = mix_tail_rows(device, &weights, &normed);
-    let g = Sigmoid.forward(device, &injected);
-    // SAFETY: `Rank` and `Gates` are the same width; the second half is relabelled to the gate.
-    let gates_rank: HbmTensorViewMut<'_, bf16, Chip, m![Chunk, Rank]> =
-        unsafe { gates.view_mut().reshape() };
-    store_panel_rows(device, &g, gates_rank);
+    let mixed = mix_split(device, (&slab, up), &landed, &normed, gates);
     // `wz` reads the split-cluster landed rows (its weight loads once); `wab` keeps the old row
     // split and lands the rows a second time in its own layout.
     let landed_wz: FInRowsSplit<Hidden, Half> = land_hidden_split(device, &mixed);
-    project_landed_split(device, wz, &landed_wz, z);
+    let slab_wz: FWeightSplit<Hidden, Half> = wz.to_dm(&mut device.tdma);
+    let kept_z = contract_landed_split_dm(device, &slab_wz, &landed_wz);
+    // The kept result as whole rows of each output half: the store reads both clusters.
+    let z_rows: SplitRows<Half> = kept_split_rows(device, kept_z);
+    z_rows.view().to_hbm_view(&mut device.tdma, z.view_mut());
     let landed_ab: FInRows<Hidden, Experts> = land_hidden(device, &mixed);
     let mut o: Panel<Experts, FrontKeptOutputs<Hidden, Experts>> = HbmTensor::new();
     project_landed_into(device, wab, &landed_ab, &mut o);
@@ -1047,21 +1305,7 @@ pub fn attn_front_rows16_x(
     let landed: FInRowsSplit<Wide, FrontPair<Rank, Gates>> = land_rows_split(device, &normed);
     let slab: FWeightSplit<Wide, FrontPair<Rank, Gates>> =
         pair_slab_split(device, (down, inject));
-    let mut pair: Panel<
-        FrontPair<Rank, Gates>,
-        SplitKeptOutputs<Wide, FrontPair<Rank, Gates>>,
-    > = HbmTensor::new();
-    contract_landed_split(device, &slab, &landed, &mut pair);
-    let low = panel_first(&pair);
-    let injected = panel_second(&pair);
-    let low = Silu.forward(device, &low);
-    let weights = project_panel_rows_split(device, up, &low);
-    let mixed = mix_tail_rows(device, &weights, &normed);
-    let g = Sigmoid.forward(device, &injected);
-    // SAFETY: `Rank` and `Gates` are the same width; the second half is relabelled to the gate.
-    let gates_rank: HbmTensorViewMut<'_, bf16, Chip, m![Chunk, Rank]> =
-        unsafe { gates.view_mut().reshape() };
-    store_panel_rows(device, &g, gates_rank);
+    let mixed = mix_split(device, (&slab, up), &landed, &normed, gates);
     // Key and value share one joint contraction: one weight a cluster, both over all 16 rows.
     let landed: FInRowsSplit<Hidden, KeyValue> = land_hidden_split(device, &mixed);
     let kv_slab: FWeightSplit<Hidden, KeyValue> = pair_slab_split(device, (wk, wv));
@@ -1069,11 +1313,15 @@ pub fn attn_front_rows16_x(
     contract_landed_split(device, &kv_slab, &landed, &mut kv);
     store_panel_rows(device, &panel_first(&kv), k.view_mut());
     store_panel_rows(device, &panel_second(&kv), v.view_mut());
-    // The index projection reads the same landed rows and takes the split outputs.
+    // The index projection reads the same landed rows and takes the split outputs. Its kept
+    // result stays on the chip and goes to HBM as whole rows of each output half.
     // SAFETY: `KeyValue` and `IndexPadded` are the same width and tile their inputs alike (the same
     // 8 input blocks), so the landed rows have one physical layout.
     let landed: FInRowsSplit<Hidden, IndexPadded> = unsafe { landed.reshape() };
-    project_landed_split(device, windex, &landed, index);
+    let slab_index: FWeightSplit<Hidden, IndexPadded> = windex.to_dm(&mut device.tdma);
+    let kept_index = contract_landed_split_dm(device, &slab_index, &landed);
+    let index_rows: SplitRows<IndexPadded> = kept_split_rows(device, kept_index);
+    index_rows.view().to_hbm_view(&mut device.tdma, index.view_mut());
     mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
 }
 
