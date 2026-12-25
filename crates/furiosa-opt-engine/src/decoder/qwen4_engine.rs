@@ -5977,9 +5977,12 @@ largest difference {largest:e}, relative rms {rms:e}"
         let moe_min = std::env::var("QWEN4_MOE_ROWS_MIN")
             .ok()
             .and_then(|v| v.parse().ok())
-            // Default 5: `bank_rows8` covers at most 8 users; 8 when it is switched off.
+            // Default 2 with a kernel for every even number of users (`qwen4_bank8::submit`). Without it 5:
+            // `bank_rows8` covers at most 8 users; 8 when that is switched off.
             .unwrap_or(if std::env::var("QWEN4_BANK_ROWS8").as_deref() == Ok("0") {
                 8
+            } else if super::qwen4_bank8::bank8() {
+                2
             } else {
                 5
             });
