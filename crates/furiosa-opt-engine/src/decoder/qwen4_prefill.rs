@@ -146,6 +146,36 @@ pub(crate) type FWeight<I, O> =
     DmTensor<bf16, Chip, FCl, FS<I, O>, m![O % ({ FN<I, O> }), I % ({ FK<I, O> })]>;
 pub(crate) type FWeight8<I, O> =
     DmTensor<f8e4m3, Chip, FCl, FS<I, O>, m![O % ({ FN<I, O> }), I % ({ FK<I, O> })]>;
+
+/// `load_up_turned`'s temporary slices: `FS<Rank, Wide>`'s outputs' slice part (32 output groups)
+/// times the outputs' sub-division `Wide % 256 / 32` (8) that the switch swaps with `Rank / 32`.
+/// Both factors come from the outputs, so a slice's 32 rows are whole 512-byte HBM runs.
+type UpTurnedSl = m![
+    Wide % ({ FP<Rank, Wide> }) / ({ FN<Rank, Wide> }),
+    Wide % 256 / 32
+];
+/// `load_up_turned`'s temporary elements: 32 outputs x the whole Rank, i.e. whole rows.
+type UpTurnedEl = m![Wide % 32, Rank];
+
+/// [`up`] as the contraction's [`FWeight<Rank, Wide>`] without the direct load's 64-byte DMA pieces
+/// (28.2k cycles for the 8 MB, both clusters): whole rows land in a temporary in 512-byte runs, then
+/// one InterTranspose pass (about 4k cycles, no arithmetic, no cast) turns the outputs'
+/// sub-division `Wide % 256 / 32` into the slices' `Rank / 32`. The bits are the direct load's.
+pub(crate) fn load_up_turned(device: &mut Device, up: &Dense<Rank, Wide>) -> FWeight<Rank, Wide> {
+    let rows: DmTensor<bf16, Chip, FCl, UpTurnedSl, UpTurnedEl> = up.to_dm(&mut device.tdma);
+    let out: FWeight<Rank, Wide> = device
+        .main
+        .begin(rows.view())
+        .fetch::<m![Wide % 32, Rank / 32, Rank % 32 / 16], m![Rank % 16]>()
+        .switch::<FS<Rank, Wide>, m![Wide % 32, Rank % 32 / 16, Wide % 256 / 32]>(
+            SwitchConfig::InterTranspose { slice1: 8, slice0: 1, time0: 2 },
+        )
+        .collect::<m![Wide % 32, Rank % 32 / 16, Wide % 256 / 32], m![Rank % 16]>()
+        .commit_trim::<m![Rank % 16]>()
+        .commit();
+    out
+}
+
 /// A slice's 128-input-block scales of its outputs, one half (128 outputs) at a time: blocks in time.
 pub(crate) type FScales<I, O> = DmTensor<
     f32,
@@ -3745,11 +3775,11 @@ pub fn attn_front_rows8_sw_x4(
     let (down, up, inject) = mixer;
     let down: FWeight<Wide, Rank> = down.to_dm(&mut device.tdma);
     let inject: FWeight<Wide, Gates> = inject.to_dm(&mut device.tdma);
+    let up = load_up_turned(device, up);
     let (n0, low0) = front_low(device, offsets, (&down, &inject), inputs.0, gates.0);
     let (n1, low1) = front_low(device, offsets, (&down, &inject), inputs.1, gates.1);
     let (n2, low2) = front_low(device, offsets, (&down, &inject), inputs.2, gates.2);
     let (n3, low3) = front_low(device, offsets, (&down, &inject), inputs.3, gates.3);
-    let up: FWeight<Rank, Wide> = up.to_dm(&mut device.tdma);
     let l0 = front_mixed_sw(device, &up, &n0, &low0);
     let l1 = front_mixed_sw(device, &up, &n1, &low1);
     let l2 = front_mixed_sw(device, &up, &n2, &low2);

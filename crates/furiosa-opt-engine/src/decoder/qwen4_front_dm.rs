@@ -12,8 +12,8 @@ use super::qwen4_hc::{Gates, Rank, Streams};
 use super::qwen4_prefill::{gdn_front_rows_t8x4_sw, moe_router_rows_sw_x4};
 use super::qwen4_prefill::{
     contract_landed_dm, contract_landed_into, contract_landed_kept, dense8_slab, half_op, half_vrf, hc_norm_rows_dm,
-    project_routes_landed, routes_slab, AbPanel, Chip, Chunk, FCl, FInRows, FR, FResult, FWeight, G16, GateRows16,
-    Line, Routes, RowDm, Rows, StreamRows, FS,
+    load_up_turned, project_routes_landed, routes_slab, AbPanel, Chip, Chunk, FCl, FInRows, FR, FResult, FWeight, G16,
+    GateRows16, Line, Routes, RowDm, Rows, StreamRows, FS,
 };
 use super::qwen4_project::{Dense, Experts, Half, Hidden, Wide};
 use furiosa_opt_std::prelude::*;
@@ -210,11 +210,11 @@ pub fn moe_router_rows_dm_x4(
     let (down, up, inject) = mixer;
     let down: FWeight<Wide, Rank> = down.to_dm(&mut device.tdma);
     let inject: FWeight<Wide, Gates> = inject.to_dm(&mut device.tdma);
+    let up = load_up_turned(device, up);
     let (n0, low0) = front_low_dm(device, offsets, (&down, &inject), inputs.0, gates.0);
     let (n1, low1) = front_low_dm(device, offsets, (&down, &inject), inputs.1, gates.1);
     let (n2, low2) = front_low_dm(device, offsets, (&down, &inject), inputs.2, gates.2);
     let (n3, low3) = front_low_dm(device, offsets, (&down, &inject), inputs.3, gates.3);
-    let up: FWeight<Rank, Wide> = up.to_dm(&mut device.tdma);
     let l0 = front_mixed_dm(device, &up, n0, &low0, Some(x.0));
     let l1 = front_mixed_dm(device, &up, n1, &low1, Some(x.1));
     let l2 = front_mixed_dm(device, &up, n2, &low2, Some(x.2));
@@ -248,11 +248,11 @@ pub fn gdn_front_rows_dm_x4(
     let (down, up, inject) = mixer;
     let down: FWeight<Wide, Rank> = down.to_dm(&mut device.tdma);
     let inject: FWeight<Wide, Gates> = inject.to_dm(&mut device.tdma);
+    let up = load_up_turned(device, up);
     let (n0, low0) = front_low_dm(device, offsets, (&down, &inject), inputs.0, gates.0);
     let (n1, low1) = front_low_dm(device, offsets, (&down, &inject), inputs.1, gates.1);
     let (n2, low2) = front_low_dm(device, offsets, (&down, &inject), inputs.2, gates.2);
     let (n3, low3) = front_low_dm(device, offsets, (&down, &inject), inputs.3, gates.3);
-    let up: FWeight<Rank, Wide> = up.to_dm(&mut device.tdma);
     let l0 = front_mixed_dm(device, &up, n0, &low0, None);
     let l1 = front_mixed_dm(device, &up, n1, &low1, None);
     let l2 = front_mixed_dm(device, &up, n2, &low2, None);
