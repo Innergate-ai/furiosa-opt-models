@@ -556,87 +556,162 @@ fn oct_early(
     plus_v(device, acc.view(), term(7))
 }
 
-/// The routed experts' weighted sums of 16 rows, each the bits of `bank_rows16_early`: a user's
-/// eight experts in one group, 16 groups a launch, the row quantized once a user. Two users a
-/// turn over three operand buffers, as `bank_rows16_early` does with its two groups: with two
-/// buffers the compiler hands the prefetched operands over by copying them (a whole-tensor
-/// `sto_s` a turn); with three it rotates the loads into the buffer the next turn reads.
-#[device(chip = 1)]
-pub fn bank_rows16_e8(
+// A kernel a row count: the passes and loads cost the same for every row, so a batch pays only for its users (and one
+// row more when they are odd). The rows of `out` past the count are not written.
+macro_rules! bank_rows_e8 {
+    ($(#[$doc:meta])* $name:ident, $rows:literal) => {
+        $(#[$doc])*
+        #[device(chip = 1)]
+        pub fn $name(
+            device: &mut Device,
+            bank: &HbmBuffer,
+            picked: &RowsPicked,
+            weights: &RowsWeights,
+            x: &RowsX,
+            out: &mut RowsX,
+        ) {
+            let mut a = OctLoads::new();
+            let (w0, w1) = (rows_word(device, picked, 0, 0), rows_word(device, picked, 0, 1));
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 0);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 1);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 2);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 3);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 4);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 5);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 6);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 7);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 8);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 9);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 10);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 11);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 12);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 13);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 14);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 15);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 16);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 17);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 18);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 19);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 20);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 21);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 22);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 23);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 24);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 25);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 26);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 27);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 28);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 29);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 30);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 31);
+            load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 32);
+            for u in 0..$rows / 2 - 1 {
+                let mut b = OctLoads::new();
+                let (n0, n1) = (
+                    rows_word(device, picked, 2 * u + 1, 0),
+                    rows_word(device, picked, 2 * u + 1, 1),
+                );
+                let first = oct_early(device, &a, |device: &mut Device, stage| {
+                    load_oct(device, bank, (n0, n1), weights, x, 2 * u + 1, &mut b, stage)
+                });
+                let mut c = OctLoads::new();
+                let (m0, m1) = (
+                    rows_word(device, picked, 2 * u + 2, 0),
+                    rows_word(device, picked, 2 * u + 2, 1),
+                );
+                let second = oct_early(device, &b, |device: &mut Device, stage| {
+                    load_oct(device, bank, (m0, m1), weights, x, 2 * u + 2, &mut c, stage)
+                });
+                store_row(device, &first, out, 2 * u);
+                store_row(device, &second, out, 2 * u + 1);
+                a = c;
+            }
+            let mut b = OctLoads::new();
+            let (n0, n1) = (
+                rows_word(device, picked, $rows - 1, 0),
+                rows_word(device, picked, $rows - 1, 1),
+            );
+            let first = oct_early(device, &a, |device: &mut Device, stage| {
+                load_oct(device, bank, (n0, n1), weights, x, $rows - 1, &mut b, stage)
+            });
+            store_row(device, &first, out, $rows - 2);
+            let second = oct_early(device, &b, |_: &mut Device, _| {});
+            store_row(device, &second, out, $rows - 1);
+        }
+    };
+}
+
+bank_rows_e8!(
+    /// The routed experts' weighted sums of the first rows, each the bits of `bank_rows16_early`: a user's
+    /// eight experts in one group, 16 groups a launch, the row quantized once a user. Two users a
+    /// turn over three operand buffers, as `bank_rows16_early` does with its two groups: with two
+    /// buffers the compiler hands the prefetched operands over by copying them (a whole-tensor
+    /// `sto_s` a turn); with three it rotates the loads into the buffer the next turn reads.
+    bank_rows16_e8,
+    16
+);
+bank_rows_e8!(
+    /// [`bank_rows16_e8`] over the first 14 rows.
+    bank_rows14_e8,
+    14
+);
+bank_rows_e8!(
+    /// [`bank_rows16_e8`] over the first 12 rows.
+    bank_rows12_e8,
+    12
+);
+bank_rows_e8!(
+    /// [`bank_rows16_e8`] over the first 10 rows.
+    bank_rows10_e8,
+    10
+);
+bank_rows_e8!(
+    /// [`bank_rows16_e8`] over the first 8 rows.
+    bank_rows8_e8,
+    8
+);
+bank_rows_e8!(
+    /// [`bank_rows16_e8`] over the first 6 rows.
+    bank_rows6_e8,
+    6
+);
+bank_rows_e8!(
+    /// [`bank_rows16_e8`] over the first 4 rows.
+    bank_rows4_e8,
+    4
+);
+bank_rows_e8!(
+    /// [`bank_rows16_e8`] over the first 2 rows.
+    bank_rows2_e8,
+    2
+);
+
+/// Queues the kernel for the first `users` rows: the smallest even count that covers them, or all 16 rows with
+/// `QWEN4_BANK_ROWS8=0`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn submit(
     device: &mut Device,
+    users: usize,
     bank: &HbmBuffer,
     picked: &RowsPicked,
     weights: &RowsWeights,
     x: &RowsX,
     out: &mut RowsX,
-) {
-    let mut a = OctLoads::new();
-    let (w0, w1) = (rows_word(device, picked, 0, 0), rows_word(device, picked, 0, 1));
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 0);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 1);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 2);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 3);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 4);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 5);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 6);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 7);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 8);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 9);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 10);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 11);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 12);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 13);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 14);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 15);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 16);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 17);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 18);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 19);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 20);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 21);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 22);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 23);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 24);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 25);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 26);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 27);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 28);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 29);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 30);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 31);
-    load_oct(device, bank, (w0, w1), weights, x, 0, &mut a, 32);
-    for u in 0..U16::SIZE / 2 - 1 {
-        let mut b = OctLoads::new();
-        let (n0, n1) = (
-            rows_word(device, picked, 2 * u + 1, 0),
-            rows_word(device, picked, 2 * u + 1, 1),
-        );
-        let first = oct_early(device, &a, |device: &mut Device, stage| {
-            load_oct(device, bank, (n0, n1), weights, x, 2 * u + 1, &mut b, stage)
-        });
-        let mut c = OctLoads::new();
-        let (m0, m1) = (
-            rows_word(device, picked, 2 * u + 2, 0),
-            rows_word(device, picked, 2 * u + 2, 1),
-        );
-        let second = oct_early(device, &b, |device: &mut Device, stage| {
-            load_oct(device, bank, (m0, m1), weights, x, 2 * u + 2, &mut c, stage)
-        });
-        store_row(device, &first, out, 2 * u);
-        store_row(device, &second, out, 2 * u + 1);
-        a = c;
+) -> super::qwen4_arena::Pending {
+    use super::qwen4_arena::pending;
+    let all = std::env::var("QWEN4_BANK_ROWS8").as_deref() == Ok("0");
+    let args = (device, bank, picked, weights, x, out);
+    // Each `#[device]` kernel is its own type, so the choice branches the launch, not the fn.
+    match if all { 16 } else { users.div_ceil(2) * 2 } {
+        0..=2 => pending(launch(bank_rows2_e8, args).submit()),
+        4 => pending(launch(bank_rows4_e8, args).submit()),
+        6 => pending(launch(bank_rows6_e8, args).submit()),
+        8 => pending(launch(bank_rows8_e8, args).submit()),
+        10 => pending(launch(bank_rows10_e8, args).submit()),
+        12 => pending(launch(bank_rows12_e8, args).submit()),
+        14 => pending(launch(bank_rows14_e8, args).submit()),
+        _ => pending(launch(bank_rows16_e8, args).submit()),
     }
-    let mut b = OctLoads::new();
-    let (n0, n1) = (
-        rows_word(device, picked, U16::SIZE - 1, 0),
-        rows_word(device, picked, U16::SIZE - 1, 1),
-    );
-    let first = oct_early(device, &a, |device: &mut Device, stage| {
-        load_oct(device, bank, (n0, n1), weights, x, U16::SIZE - 1, &mut b, stage)
-    });
-    store_row(device, &first, out, U16::SIZE - 2);
-    let second = oct_early(device, &b, |_: &mut Device, _| {});
-    store_row(device, &second, out, U16::SIZE - 1);
 }
 
 /// `bank_rows16_e8` against `bank_rows16_early` on a random bank of 256 experts, both kernels
@@ -780,6 +855,28 @@ pub async fn bank8_check(
         report.push(("checksum bank_rows16_e8".into(), super::qwen4_bank::checksum(&new)));
         report.push(("bank8 out non-finite".into(), bad as f64));
         report.push(("bank8 out largest".into(), f64::from(largest)));
+    }
+
+    // The kernels of fewer rows, twice each, against the first rows of the same reference.
+    let old = out_old.to_host::<m![U16, Hidden]>(&mut device.pdma).await.map_err(other)?.into_vec();
+    for users in (2..=14).step_by(2) {
+        for _ in 0..2 {
+            // Nothing of the kernel before may pass for this one's rows.
+            out_new = tensor(&upload(device, vec![0xff; rows * Hidden::SIZE * 2]).await?)?;
+            submit(device, users, &bank, &all_picked, &all_weights, &all_x, &mut out_new).await?;
+            let new = out_new.to_host::<m![U16, Hidden]>(&mut device.pdma).await.map_err(other)?.into_vec();
+            let differ = new[..users * Hidden::SIZE].iter().zip(&old).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            report.push((format!("bank8 {users} rows differ of {}", users * Hidden::SIZE), differ as f64));
+        }
+        let t = Instant::now();
+        let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
+        for _ in 0..n {
+            work.push(submit(device, users, &bank, &all_picked, &all_weights, &all_x, &mut out_new));
+        }
+        for w in work {
+            w.await?;
+        }
+        report.push((format!("{users} rows us"), t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64));
     }
 
     let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
