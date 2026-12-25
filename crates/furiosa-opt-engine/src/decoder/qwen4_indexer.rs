@@ -658,7 +658,7 @@ impl IndexerWeights {
 pub struct IndexSlot {
     pub ring: HbmBuffer,
     pub query: HbmBuffer,
-    pub check: IndexCheck,
+    pub check: std::sync::Mutex<IndexCheck>,
 }
 
 impl IndexSlot {
@@ -667,7 +667,7 @@ impl IndexSlot {
         Ok(Self {
             ring: arena.take(RawKeyRing::size())?,
             query: arena.take(QueryChunk::size())?,
-            check: IndexCheck::default(),
+            check: Default::default(),
         })
     }
 
@@ -683,7 +683,7 @@ impl IndexSlot {
         Ok(Self {
             ring,
             query,
-            check: IndexCheck::default(),
+            check: Default::default(),
         })
     }
 }

@@ -1363,6 +1363,65 @@ impl ScoreScratch {
         Ok((Selected { picked, scores }, timing))
     }
 
+    /// The first half of [`ScoreScratch::select128`]: waits for the score launches and downloads the scores.
+    pub async fn fetch128(
+        &self,
+        device: &mut Device,
+        start: usize,
+        work: Vec<super::qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        for pending in work {
+            sparse_site("index_scores128 kernel", pending.await)?;
+        }
+        let complete = (start + 128) / super::qwen4_kvpool::QSA_BLOCK;
+        let used = complete.div_ceil(TILE_BLOCKS) * Scores::<R128>::size();
+        let mut host = self.host.lock().await;
+        // A new selection invalidates the previous one's encoded operands.
+        host.decode_ready = false;
+        if complete > super::qwen4_kvpool::PICKED {
+            let scores = sparse_site(
+                "index_scores128 read-back view",
+                self.scores128.alias(..used),
+            )?;
+            let source = sparse_site("index_scores128 read-back slice", scores.slice(0, ..))?;
+            sparse_site(
+                "index_scores128 score download",
+                device
+                    .pdma
+                    .to_host(vec![(source, &mut host.bytes128[..used])])
+                    .await,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The second half, on the host alone: every row's picked blocks from the downloaded scores, as
+    /// [`ScoreScratch::select128`] picks them. Several chunks' scratches can pick at once.
+    pub fn pick128(&self, start: usize) -> io::Result<Vec<[usize; super::qwen4_kvpool::PICKED]>> {
+        let complete = (start + 128) / super::qwen4_kvpool::QSA_BLOCK;
+        let tiles = complete.div_ceil(TILE_BLOCKS);
+        let mut host = (self.host.try_lock()).map_err(|_| invalid("a chunk's scores are in use"))?;
+        let host = &mut *host;
+        let bytes = &host.bytes128[..];
+        super::qwen4_union_attn::host_pool().scope(|scope| {
+            for (worker, picked) in host.picked.chunks_mut(4).enumerate() {
+                scope.spawn(move |_| {
+                    let mut row_scores = vec![0.0; tiles * TILE_BLOCKS];
+                    for (local, picked) in picked.iter_mut().enumerate() {
+                        let row = worker * 4 + local;
+                        let row_complete = (start + row + 1) / super::qwen4_kvpool::QSA_BLOCK;
+                        if row_complete > super::qwen4_kvpool::PICKED {
+                            decode_score_row(bytes, row, tiles, &mut row_scores);
+                            *picked = super::qwen4_kvpool::top_picked(&row_scores[..row_complete]);
+                        }
+                    }
+                });
+            }
+        });
+        select_dump(start, host.picked.as_slice());
+        Ok(host.picked.clone())
+    }
+
     /// Encodes and uploads this selection's 128-row decode tables and biases into device storage,
     /// once per selection. The union path consumes only `picked`; the decode operands are read by
     /// the non-union `attend_rows128` fallback and the `QWEN4_UNION_CHECK` comparison, so the rest

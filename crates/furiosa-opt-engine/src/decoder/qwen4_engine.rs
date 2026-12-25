@@ -785,6 +785,8 @@ struct Scratch {
     places: Vec<Place>,
     qsa: super::qwen4_index_score::ScoreScratch,
     qsa_next: super::qwen4_index_score::ScoreScratch,
+    /// The scores of the chunks in flight in [`super::qwen4_prefill::AttnAhead`].
+    qsa_ahead: Vec<super::qwen4_index_score::ScoreScratch>,
 }
 
 impl Scratch {
@@ -821,6 +823,14 @@ impl Scratch {
                 .collect::<io::Result<_>>()?,
             qsa: super::qwen4_index_score::ScoreScratch::new(device, positions).await?,
             qsa_next: super::qwen4_index_score::ScoreScratch::new(device, positions).await?,
+            qsa_ahead: {
+                let count = if super::qwen4_prefill::qsa_ahead() { 2 * super::qwen4_prefill::AHEAD } else { 0 };
+                let mut scratch = Vec::with_capacity(count);
+                for _ in 0..count {
+                    scratch.push(super::qwen4_index_score::ScoreScratch::new(device, positions).await?);
+                }
+                scratch
+            },
         })
     }
 }
@@ -1821,7 +1831,7 @@ impl Qwen4 {
         profile::record("slot.clear", t);
         use qwen4_indexer::{Block, Hd};
         for index in &mut slot.index {
-            index.check.clear();
+            index.check.get_mut().unwrap().clear();
             let mut ring: qwen4_indexer::RawKeyRing = qwen4_arena::tensor(&index.ring)?;
             (HostTensor::<bf16, m![Block, Hd]>::from_vec(vec![bf16::from_bits(0); 4 * 128])
                 .to_hbm::<m![1], m![Block, Hd]>(&mut device.pdma))
@@ -2570,6 +2580,8 @@ impl Qwen4 {
             let expected =
                 slot.index[0]
                     .check
+                    .get_mut()
+                    .unwrap()
                     .row(position, &projected, &q_norm, &k_norm, &self.rotary)?;
             if decode % 64 == 0 {
                 let context = format!("decode {decode} (position {position})");
@@ -2589,7 +2601,7 @@ impl Qwen4 {
                 let keys = pool
                     .read_block_keys(device, 0, slot_index, (position + 1) / 4)
                     .await?;
-                qwen4_indexer::check_keys(&context, &keys, slot.index[0].check.keys());
+                qwen4_indexer::check_keys(&context, &keys, slot.index[0].check.get_mut().unwrap().keys());
             }
         }
         Ok(())
@@ -3269,11 +3281,12 @@ impl Qwen4 {
                     layer / 4,
                     start,
                     (start / 128) % pf::BATCH_CHUNKS,
-                    &mut slot.index[layer / 4],
+                    &slot.index[layer / 4],
                     &self.scratch.qsa,
                     &offsets,
                     &mut rows,
                     Some(&workspace.attn),
+                    None,
                     None,
                     None,
                     None,
@@ -4022,9 +4035,7 @@ impl Qwen4 {
                 std::env::var_os("QWEN4_GDN_WAIT_CHUNK")
                     .is_none()
                     .then(Vec::new);
-            let qsa_pipeline = runs.len() == 1
-                && is_attention(layer)
-                && runs[0].slot.position >= qwen4_attn::POSITIONS
+            let qsa_pipelines = is_attention(layer)
                 // On by default (2026-12-19: long forced set 42/42 equal with and without it);
                 // QWEN4_QSA_PIPELINE=0 turns it off.
                 && std::env::var_os("QWEN4_QSA_PIPELINE").as_deref()
@@ -4042,11 +4053,95 @@ impl Qwen4 {
                 .iter()
                 .all(|name| std::env::var_os(name).is_none());
             let mut qsa_pipeline_state = pf::AttnPipeline::default();
+            // Every chunk selects blocks: whole groups' selections run ahead of their attention.
+            let ahead = if qsa_pipelines
+                && pf::qsa_ahead()
+                && batch_chunks.iter().all(|m| m.start >= qwen4_attn::POSITIONS)
+                && ["QWEN4_QSA_EAGER_DECODE", "QWEN4_ATTN_PER_ROW", "QWEN4_ATTN_WAIT_CHUNK"]
+                    .iter()
+                    .all(|name| std::env::var_os(name).is_none())
+            {
+                let a = format!("{at}.self_attn");
+                let host = &self.attentions[&layer];
+                let parts = pf::AttnParts {
+                    offset,
+                    mixer: (down, up, inject),
+                    inputs: (
+                        self.wide_weight(layer, &format!("{a}.q_proj"))?,
+                        p.narrow(&format!("{a}.k_proj"))?,
+                        p.narrow(&format!("{a}.v_proj"))?,
+                    ),
+                    index: &host.index_weight,
+                    index_norms: &host.index,
+                    q_norm: &host.q_rows,
+                    k_norm: &host.k_rows,
+                    rotary: &self.rotary,
+                    out: p.from_half(&format!("{a}.o_proj"))?,
+                };
+                pf::attn_fronts4_on(&parts).then_some(parts)
+            } else {
+                None
+            };
+            let queued_ahead = ahead.is_some();
+            if let Some(parts) = ahead {
+                let places = (batch_chunks.iter().enumerate())
+                    .map(|(c, chunk)| {
+                        let run = &runs[chunk.run];
+                        pf::AheadChunk {
+                            slot: run.at,
+                            state: &run.slot.index[layer / 4],
+                            start: chunk.start,
+                            place: if multi { c } else { (chunk.start / 128) % pf::BATCH_CHUNKS },
+                        }
+                    })
+                    .collect();
+                let mut ahead = pf::AttnAhead::new(
+                    parts,
+                    (pool, layer / 4),
+                    &offsets,
+                    &workspace.attn,
+                    &self.scratch.qsa_ahead,
+                    places,
+                );
+                ahead.start(device, &all_rows[..chunks]).await?;
+                for c in 0..chunks {
+                    ahead.take(&mut qsa_pipeline_state)?;
+                    let (current, later) = all_rows[..chunks].split_at_mut(c + 1);
+                    let (slot, state) = (ahead.chunks[c].slot, ahead.chunks[c].state);
+                    let (start, place) = (ahead.chunks[c].start, ahead.chunks[c].place);
+                    let qsa = &self.scratch.qsa_ahead[pf::AttnAhead::at(c)];
+                    let parts = ahead.parts;
+                    let mut step = pf::AheadStep { ahead: &mut ahead, c, later: &*later };
+                    pf::attn_half(
+                        device,
+                        &parts,
+                        pool,
+                        slot,
+                        layer / 4,
+                        start,
+                        place,
+                        state,
+                        qsa,
+                        &offsets,
+                        &mut current[c],
+                        Some(&workspace.attn),
+                        None,
+                        Some((None, qsa, &mut qsa_pipeline_state)),
+                        Some(pf::AttnAhead::at(c)),
+                        Some(&mut step),
+                    )
+                    .await?;
+                    profile::record("prefill.attn", t);
+                }
+            }
+            let qsa_pipeline = qsa_pipelines
+                && runs.len() == 1
+                && runs[0].slot.position >= qwen4_attn::POSITIONS;
             // The same for an attention layer's chunks (QWEN4_ATTN_WAIT_CHUNK=1: waits within each chunk).
             let mut attn_defer: Option<Vec<qwen4_arena::Pending>> =
                 (!qsa_pipeline && std::env::var_os("QWEN4_ATTN_WAIT_CHUNK").is_none())
                     .then(Vec::new);
-            for c in 0..chunks {
+            for c in 0..if queued_ahead { 0 } else { chunks } {
                 let chunk = batch_chunks[c];
                 // One control buffer per chunk of a multi-run batch: the page offsets in it are one
                 // slot's, and two runs at the same start must not overwrite each other's.
@@ -4086,7 +4181,7 @@ impl Qwen4 {
                         && pf::attn_fronts4_on(&parts);
                     if let (true, 0, Some(queue)) = (in_four, c % 4, attn_defer.as_mut()) {
                         let inputs = &all_rows[c..c + 4];
-                        queue.push(pf::attn_fronts4(device, &parts, &offsets, inputs, &workspace.attn)?);
+                        queue.push(pf::attn_fronts4(device, &parts, &offsets, inputs, &workspace.attn, 0)?);
                     }
                     let (current, later) = all_rows.split_at_mut(c + 1);
                     let rows = &mut current[c];
@@ -4099,7 +4194,7 @@ impl Qwen4 {
                         layer / 4,
                         chunk.start,
                         place,
-                        &mut run.slot.index[layer / 4],
+                        &run.slot.index[layer / 4],
                         qsa,
                         &offsets,
                         rows,
@@ -4111,6 +4206,7 @@ impl Qwen4 {
                             &mut qsa_pipeline_state,
                         )),
                         in_four.then_some(c % 4),
+                        None,
                     )
                     .await?;
                     profile::record("prefill.attn", t);
