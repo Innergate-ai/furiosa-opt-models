@@ -1,9 +1,10 @@
 //! `qwen4_bank8`'s routed experts with every expert's scales gathered once a launch (innergate, 2026-12-25): there a
 //! launch of 16 users has 256 transfers of 8 KB scales, about a quarter of its transfer cycles, each mostly fixed
 //! cost. Here the packed picks become byte offsets on the chip and two gathers bring all users' scales; a user's
-//! passes read its tile. The passes are `qwen4_bank8::oct_early` itself, so the bits.
+//! passes read its tile. On the chip 912 -> 751 us for 16 users, 360 -> 323 for 6. The codes in gathers as well gain
+//! nothing (755 us; 949 with the gathers behind the passes): a gather keeps the passes on both sides apart. The passes are `qwen4_bank8::oct_early` itself, so the bits.
 
-use super::qwen4_bank::{Blk, Chip, DCl, DSl, G128, GCl, GSl, NBlk, PickHalf, Proj, RowsPicked, RowsWeights, RowsX, U16};
+use super::qwen4_bank::{Blk, Chip, DCl, DSl, GCl, GSl, NBlk, PickHalf, Proj, RowsPicked, RowsWeights, RowsX, U16};
 use super::qwen4_bank::{rows_word, store_row};
 use super::qwen4_bank8::{DownScales, E8x, GuScales, OctLoads, load_oct, oct_early};
 use super::qwen4_project::{EXPERT_STRIDE, Hidden, Narrow, PART_STRIDE, SCALES_AT};
@@ -17,7 +18,7 @@ pub(crate) fn bank8h() -> bool {
 }
 
 // A packed word's four picks; the bank of 256 experts in steps of one part's 8 KB of scales.
-axes![Four = 4, Steps = 99072, Parts = 768];
+axes![Four = 4, Steps = 99072];
 const _: () = assert!(Steps::SIZE * 8192 == 256 * EXPERT_STRIDE);
 
 type Words = DmTensor<i32, Chip, m![1 # 2], m![U16 # 256], m![PickHalf, 1 # 2]>;
@@ -196,122 +197,6 @@ bank_rows_h!(
     bank_rows4_h,
     4
 );
-bank_rows_h!(
-    /// [`bank_rows16_h`] over the first 2 rows.
-    bank_rows2_h,
-    2
-);
-
-/// Byte offsets of every user's gate and up codes, and of the down codes.
-type GuAt = HbmTensor<i32, Chip, m![U16, Proj, E8x]>;
-type DownAt = HbmTensor<i32, Chip, m![U16, E8x]>;
-
-fn code_offsets(device: &mut Device, picked: &RowsPicked) -> (GuAt, DownAt) {
-    let words: Words = picked.view().to_dm(&mut device.tdma);
-    let gate = offsets(device, &words, 0);
-    let up = offsets(device, &words, const { PART_STRIDE as i32 });
-    let down = offsets(device, &words, const { (2 * PART_STRIDE) as i32 });
-    let mut gu_at: GuAt = HbmTensor::new();
-    gate.view()
-        .to_hbm_view(&mut device.tdma, gu_at.view_mut().tile::<m![Proj], 1, m![U16, Proj = 1 #{!} 2, E8x]>(0));
-    up.view()
-        .to_hbm_view(&mut device.tdma, gu_at.view_mut().tile::<m![Proj], 1, m![U16, Proj = 1 #{!} 2, E8x]>(1));
-    let mut down_at: DownAt = HbmTensor::new();
-    down.view().to_hbm_view(&mut device.tdma, down_at.view_mut());
-    (gu_at, down_at)
-}
-
-/// User `u`'s loads with the codes in two gathers, which take the experts from HBM: the core never waits for the
-/// picks (two reads a user, ~2,900 cycles each with nothing else running). The gate/up codes go out first, the down
-/// codes behind the copies between the clusters.
-#[allow(clippy::too_many_arguments)]
-fn load_gathered(
-    device: &mut Device,
-    bank: &HbmBuffer,
-    at: &(GuAt, DownAt),
-    weights: &RowsWeights,
-    x: &RowsX,
-    u: usize,
-    q: &mut OctLoads,
-    stage: usize,
-    (gu_stage, down_stage): (usize, usize),
-) {
-    if stage == 0 {
-        load_oct(device, bank, (0, 0), weights, x, u, q, 0);
-    }
-    if stage == gu_stage {
-            // A gather takes its offsets from a whole tensor.
-            let mut o: HbmTensor<i32, Chip, m![Proj, E8x]> = HbmTensor::new();
-            at.0.view().tile::<m![U16], 1, m![U16 = 1 # 16, Proj, E8x]>(u).to_hbm_view(&mut device.tdma, o.view_mut());
-            q.gu = HbmTensorView::<f8e4m3, Chip, m![Parts, Narrow / 2, Blk, Narrow % 2, G128]>::new(bank, 0)
-                .gather::<m![Parts], m![Narrow / 2, Blk, Narrow % 2, G128]>()
-                .by_byte_offsets(&o)
-                .to_dm(&mut device.tdma);
-    }
-    if stage == down_stage {
-            let mut o: HbmTensor<i32, Chip, m![E8x]> = HbmTensor::new();
-            at.1.view().tile::<m![U16], 1, m![U16 = 1 # 16, E8x]>(u).to_hbm_view(&mut device.tdma, o.view_mut());
-            q.down = HbmTensorView::<f8e4m3, Chip, m![Parts, Hidden / 2, NBlk, Hidden % 2, G128]>::new(bank, 0)
-                .gather::<m![Parts], m![Hidden / 2, NBlk, Hidden % 2, G128]>()
-                .by_byte_offsets(&o)
-                .to_dm(&mut device.tdma);
-    }
-}
-
-macro_rules! bank_rows_g {
-    ($(#[$doc:meta])* $name:ident, $rows:literal, $at:expr) => {
-        $(#[$doc])*
-        #[device(chip = 1)]
-        pub fn $name(
-            device: &mut Device,
-            bank: &HbmBuffer,
-            picked: &RowsPicked,
-            weights: &RowsWeights,
-            x: &RowsX,
-            out: &mut RowsX,
-        ) {
-            let scales = all_scales(device, bank, picked);
-            let at = code_offsets(device, picked);
-            let mut a = OctLoads::new();
-            load_gathered(device, bank, &at, weights, x, 0, &mut a, 0, $at);
-            load_gathered(device, bank, &at, weights, x, 0, &mut a, $at.0, $at);
-            load_gathered(device, bank, &at, weights, x, 0, &mut a, $at.1, $at);
-            for u in 0..$rows / 2 - 1 {
-                let mut b = OctLoads::new();
-                let first = oct_early(device, &a, of_user(&scales, 2 * u), |device: &mut Device, stage| {
-                    load_gathered(device, bank, &at, weights, x, 2 * u + 1, &mut b, stage, $at)
-                });
-                let mut c = OctLoads::new();
-                let second = oct_early(device, &b, of_user(&scales, 2 * u + 1), |device: &mut Device, stage| {
-                    load_gathered(device, bank, &at, weights, x, 2 * u + 2, &mut c, stage, $at)
-                });
-                store_row(device, &first, out, 2 * u);
-                store_row(device, &second, out, 2 * u + 1);
-                a = c;
-            }
-            let mut b = OctLoads::new();
-            let first = oct_early(device, &a, of_user(&scales, $rows - 2), |device: &mut Device, stage| {
-                load_gathered(device, bank, &at, weights, x, $rows - 1, &mut b, stage, $at)
-            });
-            store_row(device, &first, out, $rows - 2);
-            let second = oct_early(device, &b, of_user(&scales, $rows - 1), |_: &mut Device, _| {});
-            store_row(device, &second, out, $rows - 1);
-        }
-    };
-}
-
-bank_rows_g!(
-    /// [`bank_rows16_h`] with a user's codes in two gathers.
-    bank_rows16_g,
-    16,
-    (1, 18)
-);
-bank_rows_g!(
-    /// [`bank_rows16_g`] with the gathers behind the passes: the down codes behind the gate/up ones, then the reverse.
-    bank_rows16_gb,
-    16,
-    (34, 33)
-);
 
 /// `qwen4_bank8::submit` of these kernels: the smallest even count that covers `users`.
 #[allow(clippy::too_many_arguments)]
@@ -327,7 +212,8 @@ pub(crate) fn submit(
     use super::qwen4_arena::pending;
     let args = (device, bank, picked, weights, x, out);
     match users.div_ceil(2) * 2 {
-        0..=2 => pending(launch(bank_rows2_h, args).submit()),
+        // The scales of 16 users for two cost more than theirs alone: 152 us against 137.
+        0..=2 => pending(launch(super::qwen4_bank8::bank_rows2_e8, args).submit()),
         4 => pending(launch(bank_rows4_h, args).submit()),
         6 => pending(launch(bank_rows6_h, args).submit()),
         8 => pending(launch(bank_rows8_h, args).submit()),
@@ -338,7 +224,7 @@ pub(crate) fn submit(
     }
 }
 
-/// The kernels here against `qwen4_bank8`'s on a random bank of 256 experts, 16 and 6 users, every output prefilled,
+/// The kernels here against `qwen4_bank8`'s on a random bank of 256 experts, 16, 6 and 4 users, every output prefilled,
 /// twice: values whose bits differ, non-finite values, the largest magnitude, then microseconds a launch.
 pub async fn bank8h_check(
     device: &mut Device,
@@ -439,34 +325,7 @@ pub async fn bank8h_check(
     let all_weights: RowsWeights = tensor(&upload(device, lanes(&weights)).await?)?;
     let all_x: RowsX = tensor(&upload(device, bf16s(&x)).await?)?;
     let mut report = Vec::new();
-    // The kernels with the codes gathered too: bits against `bank_rows16_e8`, then microseconds.
-    let mut out: RowsX = HbmTensor::alloc(device).map_err(other)?;
-    super::qwen4_bank8::submit(device, 16, &bank, &all_picked, &all_weights, &all_x, &mut out).await?;
-    let old = out.to_host::<m![U16, Hidden]>(&mut device.pdma).await.map_err(other)?.into_vec();
-    macro_rules! gathered {
-        ($name:literal, $kernel:expr) => {
-            for _ in 0..2 {
-                out = tensor(&upload(device, vec![0xff; rows * Hidden::SIZE * 2]).await?)?;
-                launch($kernel, (&mut *device, &bank, &all_picked, &all_weights, &all_x, &mut out)).await.map_err(other)?;
-                let new = out.to_host::<m![U16, Hidden]>(&mut device.pdma).await.map_err(other)?.into_vec();
-                let differ = old.iter().zip(&new).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-                report.push((format!("{} differ of {}", $name, old.len()), differ as f64));
-            }
-            let t = Instant::now();
-            let mut work = Vec::new();
-            for _ in 0..n {
-                let args = (&mut *device, &bank, &all_picked, &all_weights, &all_x, &mut out);
-                work.push(super::qwen4_arena::pending(launch($kernel, args).submit()));
-            }
-            for w in work {
-                w.await?;
-            }
-            report.push((format!("{} us", $name), t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64));
-        };
-    }
-    gathered!("g", bank_rows16_g);
-    gathered!("gb", bank_rows16_gb);
-    for users in [16usize, 6, 2] {
+    for users in [16usize, 6, 4] {
         // Twice: a launch that differs from its repeat is a race, not a formula.
         for _ in 0..2 {
             let mut outs = Vec::new();

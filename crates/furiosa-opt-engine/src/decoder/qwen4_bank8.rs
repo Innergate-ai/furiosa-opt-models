@@ -41,12 +41,12 @@ pub(crate) type DownScales<'a> = DmTensorView<'a, f32, Chip, DCl, DSl, m![E8x, N
 
 /// One user's eight experts' operands.
 pub(crate) struct OctLoads {
-    pub(crate) xd: XGroups,
-    pub(crate) weights: Weights,
-    pub(crate) gu: DmTensor<f8e4m3, Chip, GCl, GSl, m![E8x, Blk, Narrow % 2, G128]>,
-    pub(crate) gu_scales: DmTensor<f32, Chip, GCl, GSl, m![E8x, Blk]>,
-    pub(crate) down: DmTensor<f8e4m3, Chip, DCl, DSl, m![E8x, Hidden % 4 / 2, NBlk, Hidden % 2, G128]>,
-    pub(crate) down_scales: DmTensor<f32, Chip, DCl, DSl, m![E8x, NBlk]>,
+    xd: XGroups,
+    weights: Weights,
+    gu: DmTensor<f8e4m3, Chip, GCl, GSl, m![E8x, Blk, Narrow % 2, G128]>,
+    gu_scales: DmTensor<f32, Chip, GCl, GSl, m![E8x, Blk]>,
+    down: DmTensor<f8e4m3, Chip, DCl, DSl, m![E8x, Hidden % 4 / 2, NBlk, Hidden % 2, G128]>,
+    down_scales: DmTensor<f32, Chip, DCl, DSl, m![E8x, NBlk]>,
 }
 
 impl OctLoads {
@@ -451,10 +451,6 @@ pub(crate) fn load_oct(
             .to_dm_view(&mut device.tdma, q.weights.view_mut());
         return;
     }
-    // The stages of `qwen4_bank8h`'s gathers.
-    if stage > 32 {
-        return;
-    }
     let (k, part) = ((stage - 1) / 4, (stage - 1) % 4);
     // `k` stays the expert's place in the group: the loads below go to its tile.
     let word = if k < 4 { words.0 } else { words.1 };
@@ -523,7 +519,6 @@ pub(crate) fn oct_early(
         prefetch(device, 7);
     });
     drop(xq);
-    prefetch(device, 33);
     let gu = gather8(device, first);
     prefetch(device, 8);
     prefetch(device, 9);
@@ -552,7 +547,6 @@ pub(crate) fn oct_early(
     prefetch(device, 27);
     let second = down_half8(device, q, down_scales, &hq, 1);
     let y = down_sum8(device, &first, &second);
-    prefetch(device, 34);
     let r = runs8(device, &y);
     prefetch(device, 28);
     prefetch(device, 29);
