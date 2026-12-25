@@ -795,7 +795,7 @@ pub async fn rings_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(
 
     let mut image = vec![0u8; EXPERTS * EXPERT_STRIDE];
     codes(&mut image, &mut next);
-    let bank = upload(device, image).await?;
+    let bank = upload(device, super::qwen4_bank::bank_image(image)).await?;
     let mut records = vec![0u8; TOKENS * RECORDS];
     codes(&mut records, &mut next);
     for record in records.chunks_exact_mut(160) {
@@ -890,6 +890,8 @@ pub async fn rings_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(
     }
     report.push(("terms".into(), (8 * 256 * Hidden::SIZE) as f64));
     report.push(("terms that differ".into(), differ as f64));
+    report.push(("checksum experts_rings".into(), super::qwen4_bank::checksum(&got)));
+    report.push(("checksum experts_wide".into(), want.iter().map(|w| super::qwen4_bank::checksum(w)).sum()));
     report.push(("terms not finite".into(), bad as f64));
     report.push(("old terms that are zero".into(), zero as f64));
     report.push(("relative error".into(), (err / norm).sqrt()));

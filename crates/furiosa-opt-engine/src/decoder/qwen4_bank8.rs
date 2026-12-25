@@ -675,7 +675,7 @@ pub async fn bank8_check(
             scale.copy_from_slice(&(3e-4 * (0.5 + unit(next()))).to_le_bytes());
         }
     }
-    let bank = HostBuffer::from_vec(image);
+    let bank = HostBuffer::from_vec(super::qwen4_bank::bank_image(image));
     let bank = bank
         .slice(..)
         .map_err(other)?
@@ -776,6 +776,8 @@ pub async fn bank8_check(
             .iter()
             .fold(0f32, |m, v| m.max(v.to_f32().abs()));
         report.push((format!("bank8 out differ of {kept}"), differ as f64));
+        report.push(("checksum bank_rows16_early".into(), super::qwen4_bank::checksum(&old)));
+        report.push(("checksum bank_rows16_e8".into(), super::qwen4_bank::checksum(&new)));
         report.push(("bank8 out non-finite".into(), bad as f64));
         report.push(("bank8 out largest".into(), f64::from(largest)));
     }

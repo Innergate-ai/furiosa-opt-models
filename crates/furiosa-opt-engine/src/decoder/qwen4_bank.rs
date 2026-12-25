@@ -2306,6 +2306,19 @@ pub fn bank_rows8_early(
     store_row(device, &run, out, R8 - 1);
 }
 
+/// A bank image of the checks, written expert part by expert part in the checkpoint's order, as the kernels read it.
+pub fn bank_image(image: Vec<u8>) -> Vec<u8> {
+    image
+}
+
+/// A number below 1e6 that depends on every bit and place of `values`, to compare a kernel's outputs between builds.
+pub fn checksum(values: &[bf16]) -> f64 {
+    let hash = values
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, v| (h ^ u64::from(v.to_bits())).wrapping_mul(0x100_0000_01b3).rotate_left(23));
+    (hash % 999_983) as f64
+}
+
 /// `bank_rows16` against today's two launches a row on a random bank of 256 experts: values that
 /// differ (of 16 x 2048), non-finite values, the largest magnitude, and microseconds per step of
 /// each over `n` steps (innergate check).
@@ -2342,7 +2355,7 @@ pub async fn rows16_check(
             scale.copy_from_slice(&(3e-4 * (0.5 + unit(next()))).to_le_bytes());
         }
     }
-    let bank = HostBuffer::from_vec(image);
+    let bank = HostBuffer::from_vec(bank_image(image));
     let bank = bank
         .slice(..)
         .map_err(other)?
@@ -2477,6 +2490,16 @@ pub async fn rows16_check(
             report.push(("differ between passes".into(), moved as f64));
         }
     }
+
+    report.push(("checksum bank_rows16".into(), checksum(&ours_first)));
+    launch(
+        bank_rows8_early,
+        (&mut *device, &bank, &all_picked, &all_weights, &all_x, &mut out),
+    )
+    .await
+    .map_err(other)?;
+    let eight = out.to_host::<m![U16, Hidden]>(&mut device.pdma).await.map_err(other)?.into_vec();
+    report.push(("checksum bank_rows8_early".into(), checksum(&eight[..8 * Hidden::SIZE])));
 
     let t = Instant::now();
     for _ in 0..n {
