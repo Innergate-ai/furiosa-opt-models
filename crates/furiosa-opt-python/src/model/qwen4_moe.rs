@@ -40,6 +40,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(bank8_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(prep8_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(quant4_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(index4_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(front_dm_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(pair_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(ple16_check, module)?)?;
@@ -1104,6 +1105,18 @@ fn quant4_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_quant4::quant4_check(device, n))
+    })?)
+}
+
+/// The indexer and commit kernels of four users in one launch against the old per-user kernels
+/// (innergate).
+#[pyo3::pyfunction]
+fn index4_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_index4::index4_check(device, n))
     })?)
 }
 

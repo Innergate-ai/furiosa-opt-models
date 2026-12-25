@@ -42,6 +42,7 @@ pub mod qwen4_head16;
 pub mod qwen4_head8;
 pub mod qwen4_hugebuf;
 pub mod qwen4_index_score;
+pub mod qwen4_index4;
 pub mod qwen4_indexer;
 pub mod qwen4_kvattn;
 pub mod qwen4_kvattn_decode;
