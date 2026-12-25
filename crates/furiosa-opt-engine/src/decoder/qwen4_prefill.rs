@@ -84,7 +84,11 @@ pub(crate) struct FrontPair<A, B>(core::marker::PhantomData<(A, B)>);
 pub(crate) const fn front_tile(input: usize, output: usize) -> (usize, usize, usize) {
     let mut passes = 1;
     while passes <= output {
-        let mut parts = 8;
+        let mut parts = match (input, output) {
+            (4096, 2048) => 32,
+            (8192, 256) => 64,
+            _ => 8,
+        };
         while parts <= 256 {
             let chunk = input / parts;
             let groups = parts / 8;
