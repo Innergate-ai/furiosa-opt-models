@@ -8886,6 +8886,98 @@ impl BatchScratch {
     }
 }
 
+/// A batch's experts and rows as the experts' kernels and the combines read them.
+struct MoeTables {
+    items: usize,
+    launches: usize,
+    /// The experts of the items without rings.
+    table: Vec<i32>,
+    /// The rows' offsets, then their weights: one staging buffer, whose upload is what the chip waits for.
+    staged: super::qwen4_hugebuf::HugeBuf,
+    ring_table: Vec<u8>,
+    picks: Vec<i32>,
+}
+
+/// Hands over a batch's tables, built already or on the call.
+type BuildTables = Box<dyn FnOnce() -> io::Result<MoeTables> + Send>;
+
+/// `QWEN4_TABLES_EARLY=0`: the tables wait for the shared experts' and the quantizing's submissions, as before.
+fn tables_early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_TABLES_EARLY").map_or(true, |v| v != "0"))
+}
+
+/// [`MoeTables`] of the rows' `routes`; items of `per` rows, a row's experts' input `stride` bytes.
+fn moe_tables(
+    routes: &[([usize; 8], [f32; 8])],
+    (wide, rings): (bool, bool),
+    (per, stride): (usize, usize),
+    mut staged: super::qwen4_hugebuf::HugeBuf,
+) -> io::Result<MoeTables> {
+    use super::qwen4_experts_wide as qw;
+    const ROW: usize = Hidden::SIZE * 2;
+    let chunks = routes.len() / 128;
+    let mut by_expert: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); 256];
+    for g in 0..chunks * 128 {
+        let (picks, w) = routes[g];
+        for k in 0..8 {
+            by_expert[picks[k]].push((g, k, w[k]));
+        }
+    }
+    let mut items: Vec<(usize, Vec<(usize, usize, f32)>)> = Vec::new();
+    for (e, list) in by_expert.into_iter().enumerate() {
+        for c in list.chunks(if rings { 64 } else { per }) {
+            items.push((e, c.to_vec()));
+        }
+    }
+    // With `rings` an entry of `items` is a ring's, four to an item of the kernel.
+    let launches = items.len().div_ceil(if rings { 32 } else { 8 });
+    let n = launches * 8;
+    if n * per > if wide { TermRowsW::SIZE } else { TermRowsB::SIZE } {
+        return Err(io::Error::other("too many expert items for one batch"));
+    }
+    let mut table = vec![0i32; n * 2];
+    let staging = &mut staged[..n * per * 36];
+    staging.fill(0);
+    let (src, ws) = staging.split_at_mut(n * per * 4);
+    let mut picks = vec![0i32; chunks * 8 * 128];
+    if wide {
+        // Unused slots read rows of their own (weight 0): many reads of one block slow a gather down.
+        for (at, slot) in src.chunks_exact_mut(4).enumerate() {
+            slot.copy_from_slice(&((at % (chunks * 128) * stride) as i32).to_le_bytes());
+        }
+    }
+    let mut ring_table = vec![0u8; if rings { launches * RING_TABLE } else { 0 }];
+    if rings {
+        use super::qwen4_project::{EXPERT_STRIDE, PART_STRIDE};
+        for slot in 0..launches * 32 {
+            let e = items.get(slot).map_or(slot % 256, |(e, _)| *e);
+            let table = &mut ring_table[slot / 32 * RING_TABLE..][..RING_TABLE];
+            let mut put = |word: usize, v: usize| table[word * 4..word * 4 + 4].copy_from_slice(&(v as i32).to_le_bytes());
+            let j = slot % 32;
+            put(j * 2, e * EXPERT_STRIDE);
+            put(j * 2 + 1, e * EXPERT_STRIDE + PART_STRIDE);
+            put(64 + j, e * EXPERT_STRIDE + 2 * PART_STRIDE);
+            put(96 + j, e * qw::GU_SCALES);
+            put(128 + j, e * qw::DOWN_SCALES);
+        }
+    }
+    for (i, (e, list)) in items.iter().enumerate() {
+        if !rings {
+            table[2 * i] = *e as i32;
+        }
+        for (j, &(g, k, w)) in list.iter().enumerate() {
+            // Ring `i % 4` of an item holds slices of 16 rows of each 64.
+            let at = if rings { i / 4 * per + j / 16 * 64 + i % 4 * 16 + j % 16 } else { i * per + j };
+            src[at * 4..at * 4 + 4].copy_from_slice(&((g * stride) as i32).to_le_bytes());
+            ws[at * 32..at * 32 + 4].copy_from_slice(&w.to_le_bytes());
+            let (c, r) = (g / 128, g % 128);
+            picks[c * 1024 + k * 128 + r] = (at * ROW) as i32;
+        }
+    }
+    Ok(MoeTables { items: items.len(), launches, table, staged, ring_table, picks })
+}
+
 /// The MoE half over several chunks at once (innergate batch prefill, 2026-12-13): each chunk's
 /// front, one routing over all rows, every expert's rows (up to 64 an item) through
 /// `qwen4_batch::experts_batch`, then each chunk's combine.
@@ -9104,6 +9196,11 @@ pub async fn moe_half_batch(
         (None, _) => None,
         _ => return Err(io::Error::other("no wide scale tables")),
     };
+    // Rows an item, and a row's bytes in the experts' input.
+    let (per, stride) = match wide.is_some() {
+        true => (256, qw::RECORDS),
+        false => (64, ROW),
+    };
     let mut logits_host = None;
     // The parts of `front` after the routers: the logits' transfer, and the submissions up to the routing.
     let (mut t_read, mut t_queued) = (0.0, 0.0);
@@ -9132,15 +9229,40 @@ pub async fn moe_half_batch(
             // The worker threads route while this one queues the shared experts and the quantizing (~0.7 ms).
             let host = std::sync::Arc::new(host);
             let (send, receive) = std::sync::mpsc::channel();
+            // The task that routes the last chunk builds the tables too.
+            let routed = std::sync::Arc::new(std::sync::Mutex::new((
+                vec![None; chunks],
+                Some(scratch.host_buffer(1, TermRowsW::SIZE * 36)),
+            )));
+            let (paths, sizes) = ((wide.is_some(), wide.is_some() && moe_rings()), (per, stride));
             for c in 0..chunks {
-                let (host, send) = (host.clone(), send.clone());
+                let (host, send, routed) = (host.clone(), send.clone(), routed.clone());
                 super::qwen4_union_attn::host_pool().spawn(move || {
                     let routes = route_chunk(&host[c * SIZE..(c + 1) * SIZE]);
                     // The buffer goes back to the scratch once every task has let go of it.
                     drop(host);
-                    let _ = send.send((c, routes));
+                    let ready = {
+                        let mut routed = routed.lock().unwrap();
+                        routed.0[c] = Some(routes);
+                        match routed.0.iter().all(Option::is_some) {
+                            true => routed.1.take().map(|staged| (std::mem::take(&mut routed.0), staged)),
+                            false => None,
+                        }
+                    };
+                    if let Some((parts, staged)) = ready {
+                        let routes: Vec<_> = parts.into_iter().flatten().flatten().collect();
+                        let build = move || moe_tables(&routes, paths, sizes, staged);
+                        let _ = send.send(match tables_early() {
+                            true => {
+                                let built = build();
+                                Box::new(move || built) as BuildTables
+                            }
+                            false => Box::new(build),
+                        });
+                    }
                 });
             }
+            drop(send);
             early = Some((host, receive));
         } else {
             logits_host = Some(host);
@@ -9175,16 +9297,13 @@ pub async fn moe_half_batch(
         }
     }
     let mut streamed: Vec<([usize; 8], [f32; 8])> = Vec::new();
+    let mut built: Option<io::Result<MoeTables>> = None;
     if route_first {
         t_queued = ms(t0) - t_wait - t_read;
     }
     if let Some((host, receive)) = early {
-        let mut parts: Vec<(usize, Vec<_>)> = receive.iter().collect();
-        if parts.len() != chunks {
-            return Err(io::Error::other("a routing task failed"));
-        }
-        parts.sort_unstable_by_key(|(c, _)| *c);
-        streamed.extend(parts.into_iter().flat_map(|(_, routes)| routes));
+        let build: BuildTables = receive.recv().map_err(|_| io::Error::other("a routing task failed"))?;
+        built = Some(build());
         if let Ok(host) = std::sync::Arc::try_unwrap(host) {
             scratch.keep_host_buffer(0, host);
         }
@@ -9222,11 +9341,6 @@ pub async fn moe_half_batch(
     if let Some(host) = logits_host {
         scratch.keep_host_buffer(0, host);
     }
-    // Rows an item, and a row's bytes in the experts' input.
-    let (per, stride) = match wide.is_some() {
-        true => (256, qw::RECORDS),
-        false => (64, ROW),
-    };
     if std::env::var_os("QWEN4_FRONT_CHECK").is_some() {
         for w in std::mem::take(&mut shared_work) {
             w.await?;
@@ -9374,67 +9488,17 @@ pub async fn moe_half_batch(
     });
     }
     let t_topk = ms(t1);
-    let mut by_expert: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); 256];
-    for g in 0..chunks * 128 {
-        let (picks, w) = routes[g];
-        for k in 0..8 {
-            by_expert[picks[k]].push((g, k, w[k]));
-        }
-    }
     let rings = wide.is_some() && moe_rings();
-    let mut items: Vec<(usize, Vec<(usize, usize, f32)>)> = Vec::new();
-    for (e, list) in by_expert.into_iter().enumerate() {
-        for c in list.chunks(if rings { 64 } else { per }) {
-            items.push((e, c.to_vec()));
+    let built = match built {
+        Some(built) => built?,
+        None => {
+            let staged = scratch.host_buffer(1, TermRowsW::SIZE * 36);
+            moe_tables(&routes, (wide.is_some(), rings), (per, stride), staged)?
         }
-    }
-    // With `rings` an entry of `items` is a ring's, four to an item of the kernel.
-    let launches = items.len().div_ceil(if rings { 32 } else { 8 });
+    };
+    let MoeTables { items, launches, table, mut staged, ring_table, picks } = built;
     let n = launches * 8;
-    if n * per > if wide.is_some() { TermRowsW::SIZE } else { TermRowsB::SIZE } {
-        return Err(io::Error::other("too many expert items for one batch"));
-    }
-    let mut table = vec![0i32; n * 2];
-    // One staging buffer for the rows' offsets and weights: its upload is what the chip waits for.
-    let mut staged = scratch.host_buffer(1, TermRowsW::SIZE * 36);
-    let staging = &mut staged[..n * per * 36];
-    staging.fill(0);
-    let (src, ws) = staging.split_at_mut(n * per * 4);
-    let mut picks = vec![0i32; chunks * 8 * 128];
-    if wide.is_some() {
-        // Unused slots read rows of their own (weight 0): many reads of one block slow a gather down.
-        for (at, slot) in src.chunks_exact_mut(4).enumerate() {
-            slot.copy_from_slice(&((at % (chunks * 128) * stride) as i32).to_le_bytes());
-        }
-    }
-    let mut ring_table = vec![0u8; if rings { launches * RING_TABLE } else { 0 }];
-    if rings {
-        use super::qwen4_project::{EXPERT_STRIDE, PART_STRIDE};
-        for slot in 0..launches * 32 {
-            let e = items.get(slot).map_or(slot % 256, |(e, _)| *e);
-            let table = &mut ring_table[slot / 32 * RING_TABLE..][..RING_TABLE];
-            let mut put = |word: usize, v: usize| table[word * 4..word * 4 + 4].copy_from_slice(&(v as i32).to_le_bytes());
-            let j = slot % 32;
-            put(j * 2, e * EXPERT_STRIDE);
-            put(j * 2 + 1, e * EXPERT_STRIDE + PART_STRIDE);
-            put(64 + j, e * EXPERT_STRIDE + 2 * PART_STRIDE);
-            put(96 + j, e * qw::GU_SCALES);
-            put(128 + j, e * qw::DOWN_SCALES);
-        }
-    }
-    for (i, (e, list)) in items.iter().enumerate() {
-        if !rings {
-            table[2 * i] = *e as i32;
-        }
-        for (j, &(g, k, w)) in list.iter().enumerate() {
-            // Ring `i % 4` of an item holds slices of 16 rows of each 64.
-            let at = if rings { i / 4 * per + j / 16 * 64 + i % 4 * 16 + j % 16 } else { i * per + j };
-            src[at * 4..at * 4 + 4].copy_from_slice(&((g * stride) as i32).to_le_bytes());
-            ws[at * 32..at * 32 + 4].copy_from_slice(&w.to_le_bytes());
-            let (c, r) = (g / 128, g % 128);
-            picks[c * 1024 + k * 128 + r] = (at * ROW) as i32;
-        }
-    }
+    let (src, ws) = staged[..n * per * 36].split_at_mut(n * per * 4);
     let bytes = |v: Vec<u8>| v;
     let t_tables = ms(t1);
     let (table_b, src_b, ws_b) = (&scratch.table, &scratch.src, &scratch.ws);
@@ -9598,7 +9662,7 @@ pub async fn moe_half_batch(
             front - t_wait,
             t_tables - t_topk,
             route - t_tables,
-            items.len(),
+            items,
             ms(t3)
         ),
     );
