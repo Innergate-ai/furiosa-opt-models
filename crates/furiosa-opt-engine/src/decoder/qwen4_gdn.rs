@@ -3821,6 +3821,10 @@ impl GdnSequence {
             }
             None => 128,
         };
+        // The coefficients, the recurrence and the last copy in one launch ([`super::qwen4_gdn_join`]),
+        // on the b16 path.
+        let join = super::qwen4_gdn_join::join_on()
+            && std::env::var_os("QWEN4_GDN_RING_EACH").is_none();
         if std::env::var_os("QWEN4_GDN_RING_EACH").is_some() {
             for (j, &slot) in order.iter().enumerate() {
                 let mut q: KeyRow = tensor(&part(j, 0, 4096)?)?;
@@ -4007,12 +4011,60 @@ impl GdnSequence {
                 let coefs_b = whole(&prep.coefs)?;
                 let mut coefs: BlockCoefs = tensor(&coefs_b)?;
                 let mut o: OutputChunkT = tensor(out)?;
-                work.push(pending(
-                    launch(gdn_block_coefs_b16, (&mut *device, &q16, &k16, &gates, &weights.masks, &mut coefs)).submit(),
-                ));
-                work.push(pending(
-                    launch(gdn_recur_blocks_mx, (&mut *device, &mut self.state, &q16, &k16, &v, &coefs, &mut o)).submit(),
-                ));
+                if join {
+                    // Coefficients, recurrence and the last copy in one launch. The last copy
+                    // reads `ext` rows (separate tensor arguments; the launch never writes `ext`) into the
+                    // ring slots; `coefs` is one `&mut BlockCoefs`, written by the coefficients part
+                    // and read by the recurrence.
+                    let (q0, q1, q2): (KeyRow, KeyRow, KeyRow) = (
+                        tensor(&part(ring, 0, 4096)?)?,
+                        tensor(&part(ring + 1, 0, 4096)?)?,
+                        tensor(&part(ring + 2, 0, 4096)?)?,
+                    );
+                    let (k0, k1, k2): (KeyRow, KeyRow, KeyRow) = (
+                        tensor(&part(ring, 4096, 4096)?)?,
+                        tensor(&part(ring + 1, 4096, 4096)?)?,
+                        tensor(&part(ring + 2, 4096, 4096)?)?,
+                    );
+                    let (v0, v1, v2): (ValueRow, ValueRow, ValueRow) = (
+                        tensor(&part(ring, 8192, 8192)?)?,
+                        tensor(&part(ring + 1, 8192, 8192)?)?,
+                        tensor(&part(ring + 2, 8192, 8192)?)?,
+                    );
+                    let [dq0, dq1, dq2] = self.q.get_disjoint_mut(order).map_err(io::Error::other)?;
+                    let [dk0, dk1, dk2] = self.k.get_disjoint_mut(order).map_err(io::Error::other)?;
+                    let [dv0, dv1, dv2] = self.v.get_disjoint_mut(order).map_err(io::Error::other)?;
+                    work.push(pending(
+                        launch(
+                            super::qwen4_gdn_join::gdn_recur_joined,
+                            (
+                                &mut *device,
+                                &mut self.state,
+                                &q16,
+                                &k16,
+                                &v,
+                                &gates,
+                                &weights.masks,
+                                &mut coefs,
+                                &mut o,
+                                (&q0, &q1, &q2),
+                                (&k0, &k1, &k2),
+                                (&v0, &v1, &v2),
+                                (dq0, dq1, dq2),
+                                (dk0, dk1, dk2),
+                                (dv0, dv1, dv2),
+                            ),
+                        )
+                        .submit(),
+                    ));
+                } else {
+                    work.push(pending(
+                        launch(gdn_block_coefs_b16, (&mut *device, &q16, &k16, &gates, &weights.masks, &mut coefs)).submit(),
+                    ));
+                    work.push(pending(
+                        launch(gdn_recur_blocks_mx, (&mut *device, &mut self.state, &q16, &k16, &v, &coefs, &mut o)).submit(),
+                    ));
+                }
             } else {
                 use super::qwen4_gdn_block::{gdn_block_coefs, gdn_recur_blocks};
                 let q: PreparedKeyChunk = tensor(&q_b)?;
@@ -4116,7 +4168,7 @@ impl GdnSequence {
                     launch(copy_value, (&mut *device, &v, &mut self.v[slot])).submit(),
                 ));
             }
-        } else {
+        } else if !(join && b16) {
             let (q0, q1, q2): (KeyRow, KeyRow, KeyRow) = (
                 tensor(&part(ring, 0, 4096)?)?,
                 tensor(&part(ring + 1, 0, 4096)?)?,

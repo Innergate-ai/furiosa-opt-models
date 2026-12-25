@@ -41,6 +41,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(bank8h_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(combine_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(prep8_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(join_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(quant4_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(hoist_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(index4_check, module)?)?;
@@ -1119,6 +1120,18 @@ fn prep8_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String,
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_prep8::prep8_check(device, n))
+    })?)
+}
+
+/// The recurrent prefill's five launches joined into two against the five, on their own copies of
+/// everything, three chunks in a row, compared in bits after each chunk (innergate).
+#[pyo3::pyfunction]
+fn join_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_gdn_join::join_check(device, n))
     })?)
 }
 
