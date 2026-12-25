@@ -4698,6 +4698,8 @@ async fn finish_next(
 
 /// The chunks whose fronts and block selection run ahead together.
 pub const AHEAD: usize = 4;
+/// The positions [`AttnAhead`]'s score scratches cover (~33 MB each); later chunks go one at a time.
+pub const AHEAD_POSITIONS: usize = 262_144;
 
 /// One chunk of [`AttnAhead`].
 pub struct AheadChunk<'a> {

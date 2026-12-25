@@ -827,7 +827,7 @@ impl Scratch {
                 let count = if super::qwen4_prefill::qsa_ahead() { 2 * super::qwen4_prefill::AHEAD } else { 0 };
                 let mut scratch = Vec::with_capacity(count);
                 for _ in 0..count {
-                    scratch.push(super::qwen4_index_score::ScoreScratch::new(device, positions).await?);
+                    scratch.push(super::qwen4_index_score::ScoreScratch::new(device, positions.min(super::qwen4_prefill::AHEAD_POSITIONS)).await?);
                 }
                 scratch
             },
@@ -4053,10 +4053,9 @@ impl Qwen4 {
                 .iter()
                 .all(|name| std::env::var_os(name).is_none());
             let mut qsa_pipeline_state = pf::AttnPipeline::default();
-            // Every chunk selects blocks: whole groups' selections run ahead of their attention.
+            // Stretches of chunks that select blocks: whole groups' selections run ahead of their attention.
             let ahead = if qsa_pipelines
                 && pf::qsa_ahead()
-                && batch_chunks.iter().all(|m| m.start >= qwen4_attn::POSITIONS)
                 && ["QWEN4_QSA_EAGER_DECODE", "QWEN4_ATTN_PER_ROW", "QWEN4_ATTN_WAIT_CHUNK"]
                     .iter()
                     .all(|name| std::env::var_os(name).is_none())
@@ -4082,58 +4081,11 @@ impl Qwen4 {
             } else {
                 None
             };
-            let queued_ahead = ahead.is_some();
-            if let Some(parts) = ahead {
-                let places = (batch_chunks.iter().enumerate())
-                    .map(|(c, chunk)| {
-                        let run = &runs[chunk.run];
-                        pf::AheadChunk {
-                            slot: run.at,
-                            state: &run.slot.index[layer / 4],
-                            start: chunk.start,
-                            place: if multi { c } else { (chunk.start / 128) % pf::BATCH_CHUNKS },
-                        }
-                    })
-                    .collect();
-                let mut ahead = pf::AttnAhead::new(
-                    parts,
-                    (pool, layer / 4),
-                    &offsets,
-                    &workspace.attn,
-                    &self.scratch.qsa_ahead,
-                    places,
-                );
-                ahead.start(device, &all_rows[..chunks]).await?;
-                for c in 0..chunks {
-                    ahead.take(&mut qsa_pipeline_state)?;
-                    let (current, later) = all_rows[..chunks].split_at_mut(c + 1);
-                    let (slot, state) = (ahead.chunks[c].slot, ahead.chunks[c].state);
-                    let (start, place) = (ahead.chunks[c].start, ahead.chunks[c].place);
-                    let qsa = &self.scratch.qsa_ahead[pf::AttnAhead::at(c)];
-                    let parts = ahead.parts;
-                    let mut step = pf::AheadStep { ahead: &mut ahead, c, later: &*later };
-                    pf::attn_half(
-                        device,
-                        &parts,
-                        pool,
-                        slot,
-                        layer / 4,
-                        start,
-                        place,
-                        state,
-                        qsa,
-                        &offsets,
-                        &mut current[c],
-                        Some(&workspace.attn),
-                        None,
-                        Some((None, qsa, &mut qsa_pipeline_state)),
-                        Some(pf::AttnAhead::at(c)),
-                        Some(&mut step),
-                    )
-                    .await?;
-                    profile::record("prefill.attn", t);
-                }
-            }
+            let in_ahead = |m: &RunChunk| {
+                ahead.is_some()
+                    && m.start >= qwen4_attn::POSITIONS
+                    && m.start + 128 <= pf::AHEAD_POSITIONS
+            };
             let qsa_pipeline = qsa_pipelines
                 && runs.len() == 1
                 && runs[0].slot.position >= qwen4_attn::POSITIONS;
@@ -4141,8 +4093,69 @@ impl Qwen4 {
             let mut attn_defer: Option<Vec<qwen4_arena::Pending>> =
                 (!qsa_pipeline && std::env::var_os("QWEN4_ATTN_WAIT_CHUNK").is_none())
                     .then(Vec::new);
-            for c in 0..if queued_ahead { 0 } else { chunks } {
+            let mut next = 0;
+            while next < chunks {
+                let c = next;
                 let chunk = batch_chunks[c];
+                if let (Some(parts), true) = (ahead, in_ahead(&chunk)) {
+                    let end = c + batch_chunks[c..].iter().take_while(|&m| in_ahead(m)).count();
+                    next = end;
+                    // The windows of an earlier stretch's last chunk are free once it has run.
+                    for work in qsa_pipeline_state.take_tail() {
+                        work.await?;
+                    }
+                    let places = (batch_chunks[c..end].iter().enumerate())
+                        .map(|(i, chunk)| {
+                            let run = &runs[chunk.run];
+                            pf::AheadChunk {
+                                slot: run.at,
+                                state: &run.slot.index[layer / 4],
+                                start: chunk.start,
+                                place: if multi { c + i } else { (chunk.start / 128) % pf::BATCH_CHUNKS },
+                            }
+                        })
+                        .collect();
+                    let mut ahead = pf::AttnAhead::new(
+                        parts,
+                        (pool, layer / 4),
+                        &offsets,
+                        &workspace.attn,
+                        &self.scratch.qsa_ahead,
+                        places,
+                    );
+                    ahead.start(device, &all_rows[c..end]).await?;
+                    for i in 0..end - c {
+                        ahead.take(&mut qsa_pipeline_state)?;
+                        let (current, later) = all_rows[c..end].split_at_mut(i + 1);
+                        let (slot, state) = (ahead.chunks[i].slot, ahead.chunks[i].state);
+                        let (start, place) = (ahead.chunks[i].start, ahead.chunks[i].place);
+                        let qsa = &self.scratch.qsa_ahead[pf::AttnAhead::at(i)];
+                        let parts = ahead.parts;
+                        let mut step = pf::AheadStep { ahead: &mut ahead, c: i, later: &*later };
+                        pf::attn_half(
+                            device,
+                            &parts,
+                            pool,
+                            slot,
+                            layer / 4,
+                            start,
+                            place,
+                            state,
+                            qsa,
+                            &offsets,
+                            &mut current[i],
+                            Some(&workspace.attn),
+                            None,
+                            Some((None, qsa, &mut qsa_pipeline_state)),
+                            Some(pf::AttnAhead::at(i)),
+                            Some(&mut step),
+                        )
+                        .await?;
+                        profile::record("prefill.attn", t);
+                    }
+                    continue;
+                }
+                next += 1;
                 // One control buffer per chunk of a multi-run batch: the page offsets in it are one
                 // slot's, and two runs at the same start must not overwrite each other's.
                 let place = if multi { c } else { (chunk.start / 128) % pf::BATCH_CHUNKS };
@@ -4177,6 +4190,7 @@ impl Qwen4 {
                     // Whole groups of four chunks take their stateless fronts in one launch, ahead of the
                     // group's first.
                     let in_four = c / 4 * 4 + 4 <= chunks
+                        && !batch_chunks[c / 4 * 4..c / 4 * 4 + 4].iter().any(in_ahead)
                         && attn_defer.is_some()
                         && pf::attn_fronts4_on(&parts);
                     if let (true, 0, Some(queue)) = (in_four, c % 4, attn_defer.as_mut()) {
