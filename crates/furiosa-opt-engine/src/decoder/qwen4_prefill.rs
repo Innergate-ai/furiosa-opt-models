@@ -2179,6 +2179,27 @@ pub fn gdn_back_rows(
     inject_rows(device, h, &y, gates);
 }
 
+/// Check kernel: [`gdn_back_rows_t`] from row-major outputs by the first versions of its steps: no turn on the chip,
+/// the projected rows through HBM, a stream a slice at the inject.
+#[device(chip = 1)]
+pub fn gdn_back_rows_first(
+    device: &mut Device,
+    weight: &Row<Half>,
+    (o, z): (&Rows<Half>, &Rows<Half>),
+    out: &Dense<Half, Hidden>,
+    gates: &Rows<Gates>,
+    h: &mut StreamRows,
+) {
+    let core = gated_norm_rows(device, weight, o, z);
+    let w: FWeight<Half, Hidden> = out.to_dm(&mut device.tdma);
+    let landed = land_rows::<Half, Hidden>(device, &core);
+    let mut y: Panel<Hidden, FrontKeptOutputs<Half, Hidden>> = HbmTensor::new();
+    contract_landed_into(device, &w, &landed, &mut y);
+    let mut rows: Rows<Hidden> = HbmTensor::new();
+    store_panel_rows(device, &y, rows.view_mut());
+    inject_rows_lines(device, h, &rows, gates);
+}
+
 /// [`gdn_back_rows`] with the recurrence's slice-major output.
 #[device(chip = 1)]
 pub fn gdn_back_rows_t(
@@ -6698,8 +6719,17 @@ pub async fn gdn_backs_check(device: &mut Device, n: usize) -> io::Result<Vec<(S
     let out = up!(Dense<Half, Hidden>, m![Hidden, Half], random(Hidden::SIZE * half, 0.03));
     let (mut o, mut z, mut gates, mut before, mut old, mut new) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut o_rows = Vec::new();
     for _ in 0..4 {
-        o.push(up!(OutputChunkT, m![Kh, Vg, Vc, Chunk, Vr], random(128 * half, 1.0)));
+        let x = random(128 * half, 1.0);
+        // The same outputs row by row: `x` is [32 heads, 16, 128 rows, 8].
+        let mut by_row = vec![bf16::from_f32(0.0); x.len()];
+        for (at, v) in x.iter().enumerate() {
+            let (lane, row, group) = (at % 8, at / 8 % 128, at / 1024);
+            by_row[row * half + group * 8 + lane] = *v;
+        }
+        o_rows.push(up!(Rows<Half>, m![Chunk, Half], by_row));
+        o.push(up!(OutputChunkT, m![Kh, Vg, Vc, Chunk, Vr], x));
         z.push(up!(Rows<Half>, m![Chunk, Half], random(128 * half, 2.0)));
         gates.push(up!(Rows<Gates>, m![Chunk, Gates], random(128 * Gates::SIZE, 1.0)));
         let h = random(512 * Hidden::SIZE, 1.0);
@@ -6735,6 +6765,17 @@ pub async fn gdn_backs_check(device: &mut Device, n: usize) -> io::Result<Vec<(S
         }};
     }
     let mut report = Vec::new();
+    macro_rules! first {
+        ($k:expr, $h:expr) => {
+            launch(gdn_back_rows_first, (&mut *device, &weight, (&o_rows[$k], &z[$k]), &out, &gates[$k], $h))
+        };
+    }
+    first!(0, &mut warm).await.map_err(other)?;
+    let mut first = Vec::new();
+    for (k, h) in before.iter().enumerate() {
+        first.push(up!(StreamRows, m![Lines, Hidden], h.clone()));
+        first!(k, &mut first[k]).await.map_err(other)?;
+    }
     // The first launch of an image in a process may differ: both run on spare rows first.
     one!(0, &mut warm).await.map_err(other)?;
     four!(spare).await.map_err(other)?;
@@ -6742,11 +6783,13 @@ pub async fn gdn_backs_check(device: &mut Device, n: usize) -> io::Result<Vec<(S
         one!(k, &mut old[k]).await.map_err(other)?;
     }
     four!(new).await.map_err(other)?;
-    for (k, (a, b)) in old.into_iter().zip(new).enumerate() {
+    for (k, ((a, b), c)) in old.into_iter().zip(new).zip(first).enumerate() {
+        let c = c.to_host::<m![Lines, Hidden]>(&mut device.pdma).await.map_err(other)?.into_vec();
         let a = a.to_host::<m![Lines, Hidden]>(&mut device.pdma).await.map_err(other)?.into_vec();
         let b = b.to_host::<m![Lines, Hidden]>(&mut device.pdma).await.map_err(other)?.into_vec();
         let count = |x: &[bf16], y: &[bf16]| x.iter().zip(y).filter(|(x, y)| x.to_bits() != y.to_bits()).count() as f64;
         report.push((format!("back chunk {k} differ of {}", a.len()), count(&a, &b)));
+        report.push((format!("back chunk {k} against the first version differ of {}", c.len()), count(&c, &b)));
         report.push((format!("back chunk {k} changed by the kernel"), count(&a, &before[k])));
         let bad = a.iter().chain(&b).filter(|v| !v.to_f32().is_finite()).count();
         report.push((format!("back chunk {k} non-finite"), bad as f64));
