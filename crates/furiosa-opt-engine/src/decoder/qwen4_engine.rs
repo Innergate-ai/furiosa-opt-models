@@ -6270,7 +6270,12 @@ largest difference {largest:e}, relative rms {rms:e}"
                     rotary: &self.rotary,
                     out: p.from_half(&format!("{a}.o_proj"))?,
                 };
-                pf::attn_users_front(device, &parts, &offsets, &rows, b, &mut work)?;
+                let wide16 = self
+                    .dense8
+                    .get(&layer)
+                    .filter(|_| super::qwen4_front16::attn16())
+                    .map(|d8| (d8.decode_codes(), &d8.decode_scales));
+                pf::attn_users_front(device, &parts, &offsets, &rows, b, wide16, &mut work)?;
                 // QWEN4_SPARSE_USERS=0 or QWEN4_QSA_CHECK keeps the per-user sparse loop; else the
                 // users' score tiles, selections and tables go together: one wait a layer.
                 if std::env::var("QWEN4_SPARSE_USERS").as_deref() != Ok("0")

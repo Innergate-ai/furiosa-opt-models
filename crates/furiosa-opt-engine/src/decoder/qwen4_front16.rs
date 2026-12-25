@@ -1250,6 +1250,13 @@ pub(crate) fn first<A: M, B: M>(
     super::qwen4_arena::tensor(&part)
 }
 
+/// Whether a decode step's attention front runs over its 16 rows too, with q from `wide16` (`QWEN4_ATTN16=0`: over a
+/// chunk of 128, q's rows not rounded to FP8).
+pub(crate) fn attn16() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_ATTN16").map_or(true, |v| v != "0"))
+}
+
 /// Whether a decode step's fronts run over its 16 rows (default) or over a chunk of 128 (`QWEN4_FRONT16=0`).
 pub(crate) fn front16() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

@@ -2339,6 +2339,8 @@ pub struct UserRows {
     pub index: HbmBuffer,
     pub queries: HbmBuffer,
     gates: HbmBuffer,
+    /// The mixed rows, between `attn_front_rows16_x` and `wide16`.
+    x: HbmBuffer,
     /// Query cos and sin, key cos and sin, as [`row_angles`] lays them out.
     pub angles: [HbmBuffer; 4],
 }
@@ -2358,6 +2360,7 @@ impl UserRows {
             index: whole(&s.index)?,
             queries: whole(&s.queries)?,
             gates: whole(&s.gates)?,
+            x: buffer(device, super::qwen4_head16::HeadRows::size())?,
             angles: [
                 buffer(device, 128 * 2048)?,
                 buffer(device, 128 * 2048)?,
@@ -2374,19 +2377,55 @@ impl UserRows {
 }
 
 /// An attention layer's front and prologue for every user of a decode step, a launch each: the projections, the
-/// index projection, the scaled queries and the staged key and value rows.
+/// index projection, the scaled queries and the staged key and value rows. With `wide16`, the q weight as decode's
+/// block FP8, over the step's 16 rows, q in the one-user kernel's arithmetic as the recurrent layers' qkv; else over a
+/// chunk of 128.
 pub fn attn_users_front(
     device: &mut Device,
     parts: &AttnParts<'_>,
     offsets: &Rows<Wide>,
     input: &StreamRows,
     b: &UserRows,
+    wide16: Option<(super::qwen4_gemv8::WIDE8Codes, &super::qwen4_gemv8::WIDE8Scales)>,
     work: &mut Vec<super::qwen4_arena::Pending>,
 ) -> io::Result<()> {
     let (WideWeight::Fp8(codes, scales), wk, wv) = parts.inputs else {
         return Err(io::Error::other("the users' front takes the FP8 q projection"));
     };
-    {
+    if let Some((codes, scales)) = &wide16 {
+        use super::qwen4_front16::{attn_front_rows16_x, first};
+        use super::qwen4_head16::{HeadRows, WideRows, wide16};
+        // A step's rows are its users', at most 16.
+        let x: HeadRows = tensor(&b.x)?;
+        let (gates, k, v): (Rows<Gates>, Rows<Narrow>, Rows<Narrow>) =
+            (tensor(&b.gates)?, tensor(&b.k)?, tensor(&b.v)?);
+        let index: Rows<IndexPadded> = tensor(&b.index)?;
+        work.push(super::qwen4_arena::pending(
+            launch(
+                attn_front_rows16_x,
+                (
+                    &mut *device,
+                    &first(offsets)?,
+                    parts.mixer,
+                    (wk, wv),
+                    parts.index,
+                    &first(input)?,
+                    (
+                        &mut first(&x)?,
+                        &mut first(&gates)?,
+                        &mut first(&k)?,
+                        &mut first(&v)?,
+                        &mut first(&index)?,
+                    ),
+                ),
+            )
+            .submit(),
+        ));
+        let mut q: WideRows = tensor(&b.q.alias(..WideRows::size()).map_err(other)?)?;
+        work.push(super::qwen4_arena::pending(
+            launch(wide16, (&mut *device, codes, *scales, &x, &mut q)).submit(),
+        ));
+    } else {
         let mut gates: Rows<Gates> = tensor(&b.gates)?;
         let (mut q, mut k, mut v): (Rows<Wide>, Rows<Narrow>, Rows<Narrow>) =
             (tensor(&b.q)?, tensor(&b.k)?, tensor(&b.v)?);
