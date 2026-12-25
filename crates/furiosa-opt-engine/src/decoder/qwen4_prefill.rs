@@ -9782,10 +9782,13 @@ pub async fn moe_half_batch(
                 let weights: qw::BatchW = tensor(&al(ws_b, per * 32)?)?;
                 let mut out: qw::BatchTerms = tensor(&al(terms_b, per * ROW)?)?;
                 let at = (&gu, &down, &gu_scales, &down_scales);
-                let args = (&mut *device, parts.bank, tables, at, &records, &src, &weights, &mut out);
                 work.push(if super::qwen4_experts_hoist::hoist() {
-                    super::qwen4_arena::pending(launch(super::qwen4_experts_hoist::experts_rings_h, args).submit())
+                    use super::qwen4_experts_hoist::{ItemTables, experts_rings_h};
+                    let cut = ItemTables::new(&part(0, RING_TABLE)?, &al(src_b, per * 4)?)?;
+                    let args = (&mut *device, parts.bank, tables, cut.items(), cut.scales(), &records, &weights, &mut out);
+                    super::qwen4_arena::pending(launch(experts_rings_h, args).submit())
                 } else {
+                    let args = (&mut *device, parts.bank, tables, at, &records, &src, &weights, &mut out);
                     super::qwen4_arena::pending(launch(qw::experts_rings, args).submit())
                 });
                 continue;
