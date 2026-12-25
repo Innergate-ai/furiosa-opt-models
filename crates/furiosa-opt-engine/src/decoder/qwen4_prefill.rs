@@ -3155,10 +3155,24 @@ fn gdn_front_rows_launch(
     if let Some((codes, scales)) = &parts.wide16 {
         // `wide16` below projects 16 rows, so the front needs no more of them either.
         if super::qwen4_front16::front16() {
-            use super::qwen4_front16::{first, gdn_front_rows16_x};
+            use super::qwen4_front16::{first, front16_split, gdn_front_rows16_x, gdn_front_rows16_x_split};
             let x: Rows<Hidden> = tensor(x_b)?;
             work.push(super::qwen4_arena::pending(
-                launch(
+                if front16_split() {
+launch(
+                    gdn_front_rows16_x_split,
+                    (
+                        &mut *device,
+                        &first(offsets)?,
+                        parts.mixer,
+                        (wz, wab),
+                        &first(input)?,
+                        (&mut first(&x)?, &mut first(gates)?),
+                        (&mut first(z)?, &mut first(ab)?),
+                    ),
+                ).submit()
+} else {
+launch(
                     gdn_front_rows16_x,
                     (
                         &mut *device,
@@ -3169,8 +3183,8 @@ fn gdn_front_rows_launch(
                         (&mut first(&x)?, &mut first(gates)?),
                         (&mut first(z)?, &mut first(ab)?),
                     ),
-                )
-                .submit(),
+                ).submit()
+},
             ));
         } else {
             let mut x: Rows<Hidden> = tensor(x_b)?;
@@ -7262,9 +7276,30 @@ pub fn moe_half_users(
     let mut shared: Rows<Hidden> = tensor(&scratch.shared)?;
     let mut sgl: Rows<G16> = tensor(&scratch.sgl)?;
     if super::qwen4_front16::front16() {
-        use super::qwen4_front16::{first, moe_front_rows16};
+        use super::qwen4_front16::{first, front16_split, moe_front_rows16, moe_front_rows16_split};
         work.push(super::qwen4_arena::pending(
-            launch(
+            if front16_split() {
+launch(
+                moe_front_rows16_split,
+                (
+                    &mut *device,
+                    &first(offsets)?,
+                    parts.mixer,
+                    parts.router,
+                    parts.gate16,
+                    parts.shared,
+                    &first(&*h)?,
+                    (
+                        &mut first(&x)?,
+                        &mut first(&gates)?,
+                        &mut first(&logits)?,
+                        &mut first(&shared)?,
+                        &mut first(&sgl)?,
+                    ),
+                ),
+            ).submit()
+} else {
+launch(
                 moe_front_rows16,
                 (
                     &mut *device,
@@ -7282,8 +7317,8 @@ pub fn moe_half_users(
                         &mut first(&sgl)?,
                     ),
                 ),
-            )
-            .submit(),
+            ).submit()
+},
         ));
     } else {
         work.push(super::qwen4_arena::pending(

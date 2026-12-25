@@ -331,6 +331,269 @@ fn store_panel_rows<W: AxisName, H: AxisName>(
     panel.view().to_hbm_view(&mut device.tdma, output);
 }
 
+// ---------------------------------------------------------------------------------------------
+// The split-cluster variant: both clusters get ALL 16 rows (2 time steps of 8 lanes, `Chunk / 8`
+// and `Chunk % 8`), and each cluster gets different outputs — the cluster is the outermost output
+// factor `O / (O / 2)` — so every weight byte is loaded once. The slice tile comes from
+// `front_tile(I, O / 2)` (the outputs of one cluster); its input-block count `.0` is today's, so
+// every output stays the same sum over the same input blocks in the same order.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct SplitChunk<I, O>(core::marker::PhantomData<(I, O)>);
+#[derive(Clone, Debug)]
+struct SplitSliceOutputs<I, O>(core::marker::PhantomData<(I, O)>);
+#[derive(Clone, Debug)]
+struct SplitKeptOutputs<I, O>(core::marker::PhantomData<(I, O)>);
+#[derive(Clone, Debug)]
+struct SplitPassOutputs<I, O>(core::marker::PhantomData<(I, O)>);
+
+impl<I: AxisName, O: AxisName> AxisName for SplitChunk<I, O> {
+    const NAME: Ident = Ident::new("Front16SplitChunk");
+    const SIZE: usize = I::SIZE / front_tile(I::SIZE, O::SIZE / 2).0;
+}
+impl<I: AxisName, O: AxisName> AxisName for SplitSliceOutputs<I, O> {
+    const NAME: Ident = Ident::new("Front16SplitSliceOutputs");
+    const SIZE: usize = front_tile(I::SIZE, O::SIZE / 2).0 / 8 * front_tile(I::SIZE, O::SIZE / 2).1;
+}
+impl<I: AxisName, O: AxisName> AxisName for SplitKeptOutputs<I, O> {
+    const NAME: Ident = Ident::new("Front16SplitKeptOutputs");
+    const SIZE: usize = front_tile(I::SIZE, O::SIZE / 2).1;
+}
+impl<I: AxisName, O: AxisName> AxisName for SplitPassOutputs<I, O> {
+    const NAME: Ident = Ident::new("Front16SplitPassOutputs");
+    const SIZE: usize = 256 / front_tile(I::SIZE, O::SIZE / 2).0
+        * SplitSliceOutputs::<I, O>::SIZE
+        * front_tile(I::SIZE, O::SIZE / 2).2;
+}
+
+type FSC<I, O> = Symbol<SplitChunk<I, O>>;
+type FSN<I, O> = Symbol<SplitSliceOutputs<I, O>>;
+type FSR<I, O> = Symbol<SplitKeptOutputs<I, O>>;
+type FSP<I, O> = Symbol<SplitPassOutputs<I, O>>;
+/// A joint pair output as the m! macro names it (a concrete generic type needs braces).
+type FJoint<A, B> = Symbol<FrontPair<A, B>>;
+
+/// The cluster: the outermost output factor; cluster 0 computes outputs `[0, O / 2)`, cluster 1
+/// `[O / 2, O)`, each over all 16 rows.
+type FClSplit<O: AxisName> = m![O / (O / 2)];
+type FSSplit<I, O> = m![O % ({ FSP<I, O> }) / ({ FSN<I, O> }), I / ({ FSC<I, O> })];
+type FKSsSplit<I, O> = m![
+    O % ({ FSP<I, O> }) / ({ FSN<I, O> }),
+    O % ({ FSN<I, O> }) / ({ FSR<I, O> }),
+    Chunk / 8 # 8
+];
+type FWeightSplit<I, O> = DmTensor<
+    bf16,
+    Chip,
+    FClSplit<O>,
+    FSSplit<I, O>,
+    m![O % ({ FSN<I, O> }), I % ({ FSC<I, O> })],
+>;
+type FInSplit<I, O, H> = DmTensor<
+    bf16,
+    Chip,
+    FClSplit<O>,
+    FSSplit<I, O>,
+    m![I % ({ FSC<I, O> }) / ({ Symbol<H> }), Chunk, I % ({ Symbol<H> })],
+>;
+type FInRowsSplit<I, O> =
+    DmTensor<bf16, Chip, FClSplit<O>, FSSplit<I, O>, m![Chunk, I % ({ FSC<I, O> })]>;
+type FRegisterSplit<I, O> = TrfTensor<
+    bf16,
+    Chip,
+    FClSplit<O>,
+    FSSplit<I, O>,
+    m![Chunk % 8],
+    m![I % ({ FSC<I, O> }) / 8, Chunk / 8, I % 8],
+>;
+type FResultSplit<I, O> =
+    DmTensor<bf16, Chip, FClSplit<O>, FKSsSplit<I, O>, m![Chunk % 8, O % ({ FSR<I, O> })]>;
+type FFoldedSplit<I, O> = m![
+    O % ({ FSN<I, O> }) / ({ FSR<I, O> }),
+    O % ({ FSR<I, O> }) / 8,
+    Chunk / 8,
+    O % 8
+];
+
+/// [`contract_landed_kept`] over the split-cluster layout: the slab holds one cluster's `O / 2`
+/// outputs, both clusters read all 16 rows as 2 time steps of 8 lanes, and the result stores 16
+/// rows. The packet shapes, contraction order, inter-slice FP32 sum and final cast are unchanged.
+fn contract_landed_split<I: AxisName, O: AxisName, LE: M, E: M>(
+    device: &mut Device,
+    slab: &FWeightSplit<I, O>,
+    landed: &DmTensor<bf16, Chip, FClSplit<O>, FSSplit<I, O>, LE>,
+    output: &mut HbmTensor<bf16, Chip, E>,
+) {
+    // The slice tile's input-block count is today's, so every output keeps its sum order.
+    const { assert!(front_tile(I::SIZE, O::SIZE).0 == front_tile(I::SIZE, O::SIZE / 2).0) };
+    const { assert!(front_tile(I::SIZE, O::SIZE / 2).2 == 1) };
+    let register: FRegisterSplit<I, O> = device
+        .sub
+        .begin(landed.view())
+        .fetch::<m![Chunk % 8, I % ({ FSC<I, O> }) / 8], m![Chunk / 8, I % 8]>()
+        .collect::<m![Chunk % 8, I % ({ FSC<I, O> }) / 8], m![Chunk / 8, I % 8]>()
+        .to_trf();
+    let mut kept: FResultSplit<I, O> = DmTensor::new();
+    device
+        .main
+        .begin(slab.view())
+        .fetch::<m![O % ({ FSN<I, O> }) / 8, I % ({ FSC<I, O> }) / 4], m![O % 8, I % 4]>()
+        .collect::<
+            m![(O % ({ FSN<I, O> }) / 8, I % ({ FSC<I, O> }) / 4), O % 8 / (O % 8 / 2)],
+            m![O % 8 % (O % 8 / 2), I % 4],
+        >()
+        .contract_outer::<
+            m![O % ({ FSN<I, O> }) / 8, I % ({ FSC<I, O> }) / 4, Chunk / 8],
+            m![O % 8, I % 4],
+            _,
+            _,
+            _,
+        >(&register)
+        .contract_packet::<m![O % 8]>()
+        .contract_time::<m![O % ({ FSN<I, O> }) / 8, Chunk / 8]>()
+        .contract_lane::<FFoldedSplit<I, O>, m![Chunk % 8]>(LaneMode::Interleaved)
+        .vector_init()
+        .vector_inter_slice_reduce::<FKSsSplit<I, O>, m![O % ({ FSR<I, O> }) / 8, O % 8]>(
+            InterSliceReduceOpF32::Add,
+        )
+        .vector_final()
+        .cast::<bf16, m![Chunk % 8 # 16]>()
+        .transpose::<m![O % ({ FSR<I, O> }) / 4, Chunk % 8], m![O % 4 # 16]>()
+        .commit_trim::<m![O % 4]>()
+        .commit_view(kept.view_mut());
+    kept.view().to_hbm_view(&mut device.tdma, output.view_mut());
+}
+
+/// [`project_landed_into`] over the split-cluster layout: the weight loads into one cluster half,
+/// every weight byte once.
+fn project_landed_split<I: AxisName, O: AxisName, LE: M, E: M>(
+    device: &mut Device,
+    weight: &Dense<I, O>,
+    landed: &DmTensor<bf16, Chip, FClSplit<O>, FSSplit<I, O>, LE>,
+    output: &mut HbmTensor<bf16, Chip, E>,
+) {
+    let slab: FWeightSplit<I, O> = weight.to_dm(&mut device.tdma);
+    contract_landed_split(device, &slab, landed, output);
+}
+
+/// [`land_hidden`]'s split-cluster counterpart: all 16 rows land in both clusters.
+fn land_rows_split<I: AxisName, O: AxisName>(
+    device: &mut Device,
+    rows: &Rows<I>,
+) -> FInRowsSplit<I, O> {
+    let mut landed: FInRowsSplit<I, O> = DmTensor::new();
+    // SAFETY: the front has exactly one 16-row block.
+    let blocked: HbmTensorView<'_, bf16, Chip, m![1, Chunk, I]> =
+        unsafe { rows.view().reshape() };
+    blocked
+        .tile::<m![1], 1, m![1 = 1 # 1, Chunk, I]>(0)
+        .to_dm_view(&mut device.tdma, landed.view_mut());
+    landed
+}
+
+/// The mixed rows landed for a split-cluster projection to `O`: all 16 rows in both clusters.
+fn land_hidden_split<O: AxisName>(
+    device: &mut Device,
+    rows: &Rows<Hidden>,
+) -> FInRowsSplit<Hidden, O> {
+    let mut landed: FInRowsSplit<Hidden, O> = DmTensor::new();
+    rows.view().to_dm_view(&mut device.tdma, landed.view_mut());
+    landed
+}
+
+/// [`land_panel`]'s split-cluster counterpart.
+fn land_panel_split<I: AxisName, O: AxisName, H: AxisName>(
+    device: &mut Device,
+    input: &Panel<I, H>,
+) -> FInSplit<I, O, H> {
+    let mut landed: FInSplit<I, O, H> = DmTensor::new();
+    // SAFETY: the front has exactly one panel and one 16-row block.
+    let blocked: HbmTensorView<
+        '_,
+        bf16,
+        Chip,
+        m![I / ({ Symbol<H> }), 1, Chunk, I % ({ Symbol<H> })],
+    > = unsafe { input.view().reshape() };
+    blocked
+        .tile::<m![1], 1, m![I / ({ Symbol<H> }), 1 = 1 # 1, Chunk, I % ({ Symbol<H> })]>(0)
+        .to_dm_view(&mut device.tdma, landed.view_mut());
+    landed
+}
+
+/// [`project_panel_rows`]'s split-cluster counterpart.
+fn project_panel_rows_split<I: AxisName, O: AxisName, H: AxisName>(
+    device: &mut Device,
+    weight: &Dense<I, O>,
+    input: &Panel<I, H>,
+) -> Rows<O> {
+    let mut output = HbmTensor::new();
+    let landed = land_panel_split(device, input);
+    project_landed_split(device, weight, &landed, &mut output);
+    output
+}
+
+/// [`project_panel`]'s split-cluster counterpart.
+fn project_panel_split<I: AxisName, O: AxisName, H: AxisName>(
+    device: &mut Device,
+    weight: &Dense<I, O>,
+    input: &Panel<I, H>,
+) -> Panel<O, SplitKeptOutputs<I, O>> {
+    let mut output: Panel<O, SplitKeptOutputs<I, O>> = HbmTensor::new();
+    let landed = land_panel_split(device, input);
+    project_landed_split(device, weight, &landed, &mut output);
+    output
+}
+
+/// The joint weight of two equal-output projections as one slab, split by cluster: cluster 0 gets
+/// the first weight's outputs, cluster 1 the second's — each weight byte loaded once.
+fn pair_slab_split<I: AxisName, A: AxisName, B: AxisName>(
+    device: &mut Device,
+    weights: (&Dense<I, A>, &Dense<I, B>),
+) -> FWeightSplit<I, FrontPair<A, B>> {
+    const { assert!(A::SIZE == B::SIZE) };
+    let mut slab: FWeightSplit<I, FrontPair<A, B>> = DmTensor::new();
+    {
+        // SAFETY: a weight's `O / 2` outputs are the first half of the joint outputs, in order.
+        let half: HbmTensorView<
+            '_,
+            bf16,
+            Chip,
+            m![{ FJoint<A, B> } % ({ FJoint<A, B> } / 2), I],
+        > = unsafe { weights.0.view().reshape() };
+        half.to_dm_view(
+            &mut device.tdma,
+            slab
+                .view_mut()
+                .cluster_tile::<
+                    m![{ FJoint<A, B> } / ({ FJoint<A, B> } / 2)],
+                    1,
+                    m![{ FJoint<A, B> } / ({ FJoint<A, B> } / 2) = 1 #{!} 2]
+                >(0),
+        );
+    }
+    {
+        // SAFETY: the equal-width second weight follows the first in feature-block order.
+        let half: HbmTensorView<
+            '_,
+            bf16,
+            Chip,
+            m![{ FJoint<A, B> } % ({ FJoint<A, B> } / 2), I],
+        > = unsafe { weights.1.view().reshape() };
+        half.to_dm_view(
+            &mut device.tdma,
+            slab
+                .view_mut()
+                .cluster_tile::<
+                    m![{ FJoint<A, B> } / ({ FJoint<A, B> } / 2)],
+                    1,
+                    m![{ FJoint<A, B> } / ({ FJoint<A, B> } / 2) = 1 #{!} 2]
+                >(1),
+        );
+    }
+    slab
+}
+
 /// Line layout: a slice holds one stream of one row (2048 values, 4 KB contiguous), so a
 /// line's norm reduces in its slice and every DMA moves whole lines. 64 lines over 2 clusters:
 /// 32 lines a cluster, the rest of the 256 slices padding.
@@ -636,6 +899,124 @@ pub fn gdn_front_rows16_x(
     mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
 }
 
+/// [`moe_front_rows16`] with the split-cluster layout: `down` and `inject`, the router pair and
+/// the shared gate/up each load their weights once (one weight per cluster), `up` and the shared
+/// `down` load one half per cluster, over all 16 rows.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_front_rows16_split(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    router: &Dense<Hidden, Experts>,
+    gate16: &GateRows16,
+    (shared_gate, shared_up, shared_down): (
+        &Dense<Hidden, Narrow>,
+        &Dense<Hidden, Narrow>,
+        &Dense<Narrow, Hidden>,
+    ),
+    input: &StreamRows,
+    (x, gates, logits, shared, sgl): (
+        &mut Rows<Hidden>,
+        &mut Rows<Gates>,
+        &mut Rows<Experts>,
+        &mut Rows<Hidden>,
+        &mut Rows<G16>,
+    ),
+) {
+    let (down, up, inject) = mixer;
+    let normed = hc_norm_rows(device, offsets, input);
+    // The mixer's down and inject share one joint contraction: cluster 0 computes the down
+    // outputs, cluster 1 the inject outputs, both over all 16 rows.
+    let landed: FInRowsSplit<Wide, FrontPair<Rank, Gates>> = land_rows_split(device, &normed);
+    let slab: FWeightSplit<Wide, FrontPair<Rank, Gates>> =
+        pair_slab_split(device, (down, inject));
+    let mut pair: Panel<
+        FrontPair<Rank, Gates>,
+        SplitKeptOutputs<Wide, FrontPair<Rank, Gates>>,
+    > = HbmTensor::new();
+    contract_landed_split(device, &slab, &landed, &mut pair);
+    let low = panel_first(&pair);
+    let injected = panel_second(&pair);
+    let low = Silu.forward(device, &low);
+    let weights = project_panel_rows_split(device, up, &low);
+    let mixed = mix_tail_rows(device, &weights, &normed);
+    let g = Sigmoid.forward(device, &injected);
+    // SAFETY: `Rank` and `Gates` are the same width; the second half is relabelled to the gate.
+    let gates_rank: HbmTensorViewMut<'_, bf16, Chip, m![Chunk, Rank]> =
+        unsafe { gates.view_mut().reshape() };
+    store_panel_rows(device, &g, gates_rank);
+    // The mixed rows land once; the router pair and the shared expert both read them.
+    let landed = land_hidden_split::<Routes>(device, &mixed);
+    let slab: FWeightSplit<Hidden, Routes> = pair_slab_split(device, (router, gate16));
+    let mut routes: Panel<Routes, SplitKeptOutputs<Hidden, Routes>> = HbmTensor::new();
+    contract_landed_split(device, &slab, &landed, &mut routes);
+    let l = panel_first(&routes);
+    store_panel_rows(device, &l, logits.view_mut());
+    let l = panel_second(&routes);
+    let sgl_experts: HbmTensorViewMut<'_, bf16, Chip, m![Chunk, Experts]> =
+        unsafe { sgl.view_mut().reshape() };
+    store_panel_rows(device, &l, sgl_experts);
+    // SAFETY: the router and the shared expert tile their inputs alike, so the landed rows have one
+    // physical layout; the shared gate and up read the same landed rows as the router.
+    let landed: FInRowsSplit<Hidden, KeyValue> = unsafe { landed.reshape() };
+    let gup_slab: FWeightSplit<Hidden, KeyValue> =
+        pair_slab_split(device, (shared_gate, shared_up));
+    let mut gate_up: Panel<KeyValue, SplitKeptOutputs<Hidden, KeyValue>> = HbmTensor::new();
+    contract_landed_split(device, &gup_slab, &landed, &mut gate_up);
+    let a = panel_first(&gate_up);
+    let b = panel_second(&gate_up);
+    let a = Silu.forward(device, &a);
+    let hh = Multiply.forward(device, (&a, &b));
+    let y = project_panel_split(device, shared_down, &hh);
+    store_panel_rows(device, &y, shared.view_mut());
+    mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
+}
+
+/// [`gdn_front_rows16_x`] with the split-cluster layout: `wz` loads its weight once (one half per
+/// cluster) over all 16 rows; `wab` keeps the old row split.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_front_rows16_x_split(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wz, wab): (&Dense<Hidden, Half>, &Dense<Hidden, Experts>),
+    input: &StreamRows,
+    (x, gates): (&mut Rows<Hidden>, &mut Rows<Gates>),
+    (z, ab): (&mut Rows<Half>, &mut Rows<Experts>),
+) {
+    let (down, up, inject) = mixer;
+    let normed = hc_norm_rows(device, offsets, input);
+    let landed: FInRowsSplit<Wide, FrontPair<Rank, Gates>> = land_rows_split(device, &normed);
+    let slab: FWeightSplit<Wide, FrontPair<Rank, Gates>> =
+        pair_slab_split(device, (down, inject));
+    let mut pair: Panel<
+        FrontPair<Rank, Gates>,
+        SplitKeptOutputs<Wide, FrontPair<Rank, Gates>>,
+    > = HbmTensor::new();
+    contract_landed_split(device, &slab, &landed, &mut pair);
+    let low = panel_first(&pair);
+    let injected = panel_second(&pair);
+    let low = Silu.forward(device, &low);
+    let weights = project_panel_rows_split(device, up, &low);
+    let mixed = mix_tail_rows(device, &weights, &normed);
+    let g = Sigmoid.forward(device, &injected);
+    // SAFETY: `Rank` and `Gates` are the same width; the second half is relabelled to the gate.
+    let gates_rank: HbmTensorViewMut<'_, bf16, Chip, m![Chunk, Rank]> =
+        unsafe { gates.view_mut().reshape() };
+    store_panel_rows(device, &g, gates_rank);
+    // `wz` reads the split-cluster landed rows (its weight loads once); `wab` keeps the old row
+    // split and lands the rows a second time in its own layout.
+    let landed_wz: FInRowsSplit<Hidden, Half> = land_hidden_split(device, &mixed);
+    project_landed_split(device, wz, &landed_wz, z);
+    let landed_ab: FInRows<Hidden, Experts> = land_hidden(device, &mixed);
+    let mut o: Panel<Experts, FrontKeptOutputs<Hidden, Experts>> = HbmTensor::new();
+    project_landed_into(device, wab, &landed_ab, &mut o);
+    store_panel_rows(device, &o, ab.view_mut());
+    mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
+}
+
 /// The first cells of a tensor's buffer as a smaller tensor: a chunk's first 16 rows of its 128.
 pub(crate) fn first<A: M, B: M>(
     tensor: &HbmTensor<bf16, Chip, A>,
@@ -653,6 +1034,13 @@ pub(crate) fn first<A: M, B: M>(
 pub(crate) fn front16() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("QWEN4_FRONT16").map_or(true, |v| v != "0"))
+}
+
+/// Whether the 16-row fronts load each weight once, its outputs split between the clusters (default), or into both
+/// clusters with the rows split (`QWEN4_FRONT16_SPLIT=0`).
+pub(crate) fn front16_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_FRONT16_SPLIT").map_or(true, |v| v != "0"))
 }
 
 /// Both 16-row fronts against the 128-row ones, on the first 16 rows of random chunks: values whose bits
@@ -705,7 +1093,7 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
             (x, gates, logits, shared, sgl, z)
         }};
     }
-    let (mut old, new) = (outputs!(), outputs!());
+    let (mut old, new, split) = (outputs!(), outputs!(), outputs!());
     let (offsets16, input16): (Rows<Wide>, StreamRows) = (first(&offsets)?, first(&input)?);
     let mut part: (Rows<Hidden>, Rows<Gates>, Rows<Experts>, Rows<Hidden>, Rows<G16>, Rows<Half>) = (
         first(&new.0)?,
@@ -715,6 +1103,15 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
         first(&new.4)?,
         first(&new.5)?,
     );
+    let mut part_split: (Rows<Hidden>, Rows<Gates>, Rows<Experts>, Rows<Hidden>, Rows<G16>, Rows<Half>) =
+        (
+            first(&split.0)?,
+            first(&split.1)?,
+            first(&split.2)?,
+            first(&split.3)?,
+            first(&split.4)?,
+            first(&split.5)?,
+        );
     macro_rules! moe {
         ($kernel:expr, $offsets:expr, $input:expr, $o:expr) => {
             launch(
@@ -763,20 +1160,48 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
             report.push((format!("{} largest", $name), f64::from(largest)));
         }};
     }
+    macro_rules! differ_split {
+        ($name:literal, $field:tt, $e:ty) => {{
+            let mut a = old.$field.to_host::<$e>(&mut device.pdma).await.map_err(other)?.into_vec();
+            let mut b = split.$field.to_host::<$e>(&mut device.pdma).await.map_err(other)?.into_vec();
+            let kept = a.len() / 8;
+            a.truncate(kept);
+            b.truncate(kept);
+            let count = a.iter().zip(&b).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            let bad = a.iter().chain(&b).filter(|v| !v.to_f32().is_finite()).count();
+            let largest = a.iter().fold(0f32, |m, v| m.max(v.to_f32().abs()));
+            report.push((format!("{} differ of {kept}", $name), count as f64));
+            report.push((format!("{} non-finite", $name), bad as f64));
+            report.push((format!("{} largest", $name), f64::from(largest)));
+        }};
+    }
     for _ in 0..2 {
         moe!(p::moe_front_rows2, &offsets, &input, old).await.map_err(other)?;
         moe!(moe_front_rows16, &offsets16, &input16, part).await.map_err(other)?;
+        moe!(moe_front_rows16_split, &offsets16, &input16, part_split).await.map_err(other)?;
         differ!("moe x", 0, m![Chunk128, Hidden]);
         differ!("moe gates", 1, m![Chunk128, Gates]);
         differ!("moe logits", 2, m![Chunk128, Experts]);
         differ!("moe shared", 3, m![Chunk128, Hidden]);
         differ!("moe sgl", 4, m![Chunk128, G16]);
+        differ_split!("moe x split", 0, m![Chunk128, Hidden]);
+        differ_split!("moe gates split", 1, m![Chunk128, Gates]);
+        differ_split!("moe logits split", 2, m![Chunk128, Experts]);
+        differ_split!("moe shared split", 3, m![Chunk128, Hidden]);
+        differ_split!("moe sgl split", 4, m![Chunk128, G16]);
         gdn!(p::gdn_front_rows_x, &offsets, &input, old).await.map_err(other)?;
         gdn!(gdn_front_rows16_x, &offsets16, &input16, part).await.map_err(other)?;
+        gdn!(gdn_front_rows16_x_split, &offsets16, &input16, part_split)
+            .await
+            .map_err(other)?;
         differ!("gdn x", 0, m![Chunk128, Hidden]);
         differ!("gdn gates", 1, m![Chunk128, Gates]);
         differ!("gdn ab", 2, m![Chunk128, Experts]);
         differ!("gdn z", 5, m![Chunk128, Half]);
+        differ_split!("gdn x split", 0, m![Chunk128, Hidden]);
+        differ_split!("gdn gates split", 1, m![Chunk128, Gates]);
+        differ_split!("gdn ab split", 2, m![Chunk128, Experts]);
+        differ_split!("gdn z split", 5, m![Chunk128, Half]);
     }
     macro_rules! time {
         ($name:literal, $run:expr) => {{
@@ -793,7 +1218,9 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
     }
     time!("moe 128 us", moe!(p::moe_front_rows2, &offsets, &input, old));
     time!("moe 16 us", moe!(moe_front_rows16, &offsets16, &input16, part));
+    time!("moe 16 split us", moe!(moe_front_rows16_split, &offsets16, &input16, part_split));
     time!("gdn 128 us", gdn!(p::gdn_front_rows_x, &offsets, &input, old));
     time!("gdn 16 us", gdn!(gdn_front_rows16_x, &offsets16, &input16, part));
+    time!("gdn 16 split us", gdn!(gdn_front_rows16_x_split, &offsets16, &input16, part_split));
     Ok(report)
 }
