@@ -28,7 +28,10 @@ pub(crate) fn back16() -> bool {
 }
 
 /// [`super::qwen4_prefill::rows_panel`] over 16 rows: a relayout through DM, no arithmetic.
-fn rows_panel16<W: AxisName, H: AxisName>(device: &mut Device, rows: &Rows<W>) -> Panel<W, H> {
+pub(crate) fn rows_panel16<W: AxisName, H: AxisName>(
+    device: &mut Device,
+    rows: &Rows<W>,
+) -> Panel<W, H> {
     let rows: RowDm<W> = rows.to_dm(&mut device.tdma);
     rows.to_hbm(&mut device.tdma)
 }
