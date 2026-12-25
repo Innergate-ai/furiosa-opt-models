@@ -52,6 +52,20 @@ macro_rules! activate {
     }};
 }
 
+/// The recurrence's gate pairs from the landed rows into their panel. A slice's result is 8 rows of 16 bytes, half a
+/// block of HBM, whose writes are read, changed and written back (6.2k cycles): 16 rows meet in a slice first.
+fn store_ab(
+    device: &mut Device,
+    weight: &FWeight<Hidden, Experts>,
+    landed: &FInRows<Hidden, Experts>,
+    output: &mut AbPanel,
+) {
+    let kept = contract_landed_dm(device, weight, landed);
+    let blocks: DmTensor<bf16, Chip, FCl, m![Experts / 8, Chunk % 64 / 16, 1 # 2], m![Chunk % 16, Experts % 8]> =
+        kept.to_dm(&mut device.tdma);
+    blocks.view().to_hbm_view(&mut device.tdma, output.view_mut());
+}
+
 /// The low rows after their Silu, written once a value for [`front_mixed_dm`]'s switch.
 type LowOnce = DmTensor<bf16, Chip, FCl, m![Chunk % 64 / 2, Rank / 32], m![Chunk % 2, Rank % 32]>;
 
@@ -280,10 +294,10 @@ pub fn gdn_front_rows_dm_x4(
     let l1: FInRows<Hidden, Experts> = unsafe { l1.reshape() };
     let l2: FInRows<Hidden, Experts> = unsafe { l2.reshape() };
     let l3: FInRows<Hidden, Experts> = unsafe { l3.reshape() };
-    contract_landed_into(device, &wab, &l0, ab.0);
-    contract_landed_into(device, &wab, &l1, ab.1);
-    contract_landed_into(device, &wab, &l2, ab.2);
-    contract_landed_into(device, &wab, &l3, ab.3);
+    store_ab(device, &wab, &l0, ab.0);
+    store_ab(device, &wab, &l1, ab.1);
+    store_ab(device, &wab, &l2, ab.2);
+    store_ab(device, &wab, &l3, ab.3);
 }
 
 /// The fronts of this module against the ones through HBM, on random rows and weights: values that differ in each
