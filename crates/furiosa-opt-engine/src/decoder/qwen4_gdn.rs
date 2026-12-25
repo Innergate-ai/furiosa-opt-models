@@ -1513,12 +1513,35 @@ impl GdnUsers {
     }
 }
 
+/// `QWEN4_TOKENS4P=0`: [`gdn_tokens4`] instead of [`gdn_tokens4_p`]. Read once.
+fn tokens4_p() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_TOKENS4P").map_or(true, |v| v != "0"))
+}
+
 /// One decode step's tokens of 1 to 16 users: [`gdn_tokens4`] per group of four (row `4 g + u` of
 /// `qkv` and `ab` is user `4 g + u`'s, padding rows included), the outputs landing as rows
 /// `4 g..4 g + 4` of `out`, the whole [`OutputChunkT`]. A group the batch does not fill takes
 /// distinct spares; every sequence used, spares included, advances its `seen`.
 #[allow(clippy::too_many_arguments)]
 pub fn submit_tokens4(
+    device: &mut Device,
+    weights: &GdnWeights,
+    users: &mut GdnUsers,
+    sequences: &mut [&mut GdnSequence],
+    qkv: &furiosa_opt_std::runtime::HbmBuffer,
+    ab: &furiosa_opt_std::runtime::HbmBuffer,
+    out: &furiosa_opt_std::runtime::HbmBuffer,
+    work: &mut Vec<super::qwen4_arena::Pending>,
+) -> io::Result<()> {
+    submit_tokens4_with(tokens4_p(), device, weights, users, sequences, qkv, ab, out, work)
+}
+
+/// [`submit_tokens4`] with the kernel chosen: `overlapped` runs [`gdn_tokens4_p`], which puts the
+/// next user's loads under the current user's passes; otherwise [`gdn_tokens4`].
+#[allow(clippy::too_many_arguments)]
+fn submit_tokens4_with(
+    overlapped: bool,
     device: &mut Device,
     weights: &GdnWeights,
     users: &mut GdnUsers,
@@ -1588,41 +1611,42 @@ pub fn submit_tokens4(
         let (q3_next, q3_hist) = split(&mut s3.q, at3, order3);
         let (k3_next, k3_hist) = split(&mut s3.k, at3, order3);
         let (v3_next, v3_hist) = split(&mut s3.v, at3, order3);
+        let args = (
+            &mut *device,
+            &users.groups[g],
+            (&mut s0.state, &mut s1.state, &mut s2.state, &mut s3.state),
+            (
+                (q0_hist[0], q0_hist[1], q0_hist[2], &q0),
+                (q1_hist[0], q1_hist[1], q1_hist[2], &q1),
+                (q2_hist[0], q2_hist[1], q2_hist[2], &q2),
+                (q3_hist[0], q3_hist[1], q3_hist[2], &q3),
+            ),
+            (
+                (k0_hist[0], k0_hist[1], k0_hist[2], &k0),
+                (k1_hist[0], k1_hist[1], k1_hist[2], &k1),
+                (k2_hist[0], k2_hist[1], k2_hist[2], &k2),
+                (k3_hist[0], k3_hist[1], k3_hist[2], &k3),
+            ),
+            (
+                (v0_hist[0], v0_hist[1], v0_hist[2], &v0),
+                (v1_hist[0], v1_hist[1], v1_hist[2], &v1),
+                (v2_hist[0], v2_hist[1], v2_hist[2], &v2),
+                (v3_hist[0], v3_hist[1], v3_hist[2], &v3),
+            ),
+            (&ab0, &ab1, &ab2, &ab3),
+            (q0_next, q1_next, q2_next, q3_next),
+            (k0_next, k1_next, k2_next, k3_next),
+            (v0_next, v1_next, v2_next, v3_next),
+            (&weights.q_taps, &weights.k_taps, &weights.v_taps),
+            (&weights.shift, &weights.sign, &weights.factor),
+            &mut o,
+        );
         work.push(super::qwen4_arena::pending(
-            launch(
-                gdn_tokens4,
-                (
-                    &mut *device,
-                    &users.groups[g],
-                    (&mut s0.state, &mut s1.state, &mut s2.state, &mut s3.state),
-                    (
-                        (q0_hist[0], q0_hist[1], q0_hist[2], &q0),
-                        (q1_hist[0], q1_hist[1], q1_hist[2], &q1),
-                        (q2_hist[0], q2_hist[1], q2_hist[2], &q2),
-                        (q3_hist[0], q3_hist[1], q3_hist[2], &q3),
-                    ),
-                    (
-                        (k0_hist[0], k0_hist[1], k0_hist[2], &k0),
-                        (k1_hist[0], k1_hist[1], k1_hist[2], &k1),
-                        (k2_hist[0], k2_hist[1], k2_hist[2], &k2),
-                        (k3_hist[0], k3_hist[1], k3_hist[2], &k3),
-                    ),
-                    (
-                        (v0_hist[0], v0_hist[1], v0_hist[2], &v0),
-                        (v1_hist[0], v1_hist[1], v1_hist[2], &v1),
-                        (v2_hist[0], v2_hist[1], v2_hist[2], &v2),
-                        (v3_hist[0], v3_hist[1], v3_hist[2], &v3),
-                    ),
-                    (&ab0, &ab1, &ab2, &ab3),
-                    (q0_next, q1_next, q2_next, q3_next),
-                    (k0_next, k1_next, k2_next, k3_next),
-                    (v0_next, v1_next, v2_next, v3_next),
-                    (&weights.q_taps, &weights.k_taps, &weights.v_taps),
-                    (&weights.shift, &weights.sign, &weights.factor),
-                    &mut o,
-                ),
-            )
-            .submit(),
+            if overlapped {
+                launch(gdn_tokens4_p, args).submit()
+            } else {
+                launch(gdn_tokens4, args).submit()
+            },
         ));
         for s in [s0, s1, s2, s3] {
             s.seen += 1;
@@ -4496,4 +4520,335 @@ impl GdnSequence {
         self.seen += ring;
         Ok(())
     }
+}
+
+/// One path's (old or new) buffers for [`tokens4_check`]: the batch's sequences, the group
+/// indices and spares, and the chunk's output.
+struct Tokens4Set {
+    sequences: Vec<GdnSequence>,
+    users: GdnUsers,
+    out: furiosa_opt_std::runtime::HbmBuffer,
+}
+
+/// [`gdn_tokens4`] against [`gdn_tokens4_p`] (innergate): two sets of sequences that start from
+/// the same random state and ring, five tokens in a row with the same `qkv` and `ab` for both
+/// kernels, the output's rows `0..users` of the chunk and, after the fifth, every user's snapshot
+/// compared in bits. Then, for 16 users, microseconds a `submit_tokens4_with` call over `n` calls
+/// queued back to back, the old and the new alternating twice each.
+pub async fn tokens4_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
+    let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+    let mut seed = 0xa447_7c15_9e37_79b9u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let unit = |r: u64| (r >> 40) as f32 / (1u64 << 24) as f32;
+    async fn upload(
+        device: &mut Device,
+        bytes: Vec<u8>,
+    ) -> io::Result<furiosa_opt_std::runtime::HbmBuffer> {
+        let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+        let host = HostBuffer::from_vec(bytes);
+        host.slice(..)
+            .map_err(other)?
+            .to_hbm(&mut device.pdma)
+            .await
+            .map_err(other)
+    }
+    let bf16_bytes = |v: &[bf16]| -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_bits().to_le_bytes()).collect()
+    };
+    let differ_u16 = |a: &[u16], b: &[u16]| a.iter().zip(b).filter(|(x, y)| x != y).count();
+
+    // The weights, random in the host layouts `GdnWeights::new` takes, in join_check's ranges.
+    let n_key_taps = Kh::SIZE * (Kd::SIZE / 16) * Tap::SIZE * 16;
+    let n_val_taps = Kh::SIZE * Vg::SIZE * Vc::SIZE * Tap::SIZE * Vr::SIZE;
+    let q_taps: Vec<f32> = (0..n_key_taps).map(|_| 0.5 * unit(next()) - 0.25).collect();
+    let k_taps: Vec<f32> = (0..n_key_taps).map(|_| 0.5 * unit(next()) - 0.25).collect();
+    let v_taps: Vec<f32> = (0..n_val_taps).map(|_| 0.5 * unit(next()) - 0.25).collect();
+    let (mut shift_v, mut sign_v, mut factor_v) =
+        (vec![0f32; 256], vec![0f32; 256], vec![0f32; 256]);
+    for head in 0..32 {
+        shift_v[head * 8] = 2.0 * unit(next());
+        sign_v[head * 8] = 1.0;
+        sign_v[head * 8 + 1] = -1.0;
+        factor_v[head * 8] = -(4.0 * unit(next())).exp();
+        factor_v[head * 8 + 1] = -1.0;
+    }
+    let weights =
+        GdnWeights::new(device, q_taps, k_taps, v_taps, shift_v, sign_v, factor_v).await?;
+
+    let n_state = Vg::SIZE * Kh::SIZE * Vc::SIZE * Kd::SIZE * Vr::SIZE;
+    let n_key_row = Kh::SIZE * Kd::SIZE;
+    let n_val_row = Kh::SIZE * Vg::SIZE * Vc::SIZE * Vr::SIZE;
+    let n_ab = Kh::SIZE * Vg::SIZE * Gab::SIZE;
+    let ring_bits = |s: &GdnSnapshot| -> Vec<u16> {
+        let mut v = Vec::new();
+        for slot in 0..4 {
+            v.extend(s.q[slot].iter().map(|x| x.to_bits()));
+            v.extend(s.k[slot].iter().map(|x| x.to_bits()));
+            v.extend(s.v[slot].iter().map(|x| x.to_bits()));
+        }
+        v
+    };
+
+    let mut report = Vec::new();
+    let mut sixteen: Option<(Tokens4Set, Tokens4Set)> = None;
+    for users in [16usize, 5] {
+        // The shared random content: every sequence's state and ring rows, `seen` the user's
+        // index so that one group of four sees all four ring phases.
+        let snaps: Vec<GdnSnapshot> = (0..users)
+            .map(|u| GdnSnapshot {
+                state: (0..n_state).map(|_| 0.2 * unit(next()) - 0.1).collect(),
+                q: (0..4)
+                    .map(|_| {
+                        (0..n_key_row)
+                            .map(|_| bf16::from_f32(2.0 * unit(next()) - 1.0))
+                            .collect()
+                    })
+                    .collect(),
+                k: (0..4)
+                    .map(|_| {
+                        (0..n_key_row)
+                            .map(|_| bf16::from_f32(2.0 * unit(next()) - 1.0))
+                            .collect()
+                    })
+                    .collect(),
+                v: (0..4)
+                    .map(|_| {
+                        (0..n_val_row)
+                            .map(|_| bf16::from_f32(2.0 * unit(next()) - 1.0))
+                            .collect()
+                    })
+                    .collect(),
+                seen: u,
+            })
+            .collect();
+        // The two sets, from the same content; the outputs start filled so a row a kernel does
+        // not write shows.
+        let mut sets = Vec::new();
+        for fill in [0x7fu8, 0xffu8] {
+            let mut sequences = Vec::new();
+            for snap in &snaps {
+                let mut sequence = GdnSequence::new(device).await?;
+                sequence.restore(device, snap).await?;
+                sequences.push(sequence);
+            }
+            sets.push(Tokens4Set {
+                sequences,
+                users: GdnUsers::new(device).await?,
+                out: upload(device, vec![fill; OutputChunkT::size()]).await?,
+            });
+        }
+        let mut set_o = sets.remove(0);
+        let mut set_n = sets.remove(0);
+        // A kernel image's first launch in a process may miscompute: one uncounted token each, then the content again.
+        {
+            let zeros = upload(device, vec![0u8; 16 * QKV_ROW]).await?;
+            let scratch = upload(device, vec![0u8; OutputChunkT::size()]).await?;
+            let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
+            for (overlapped, set) in [(false, &mut set_o), (true, &mut set_n)] {
+                let mut seqs: Vec<&mut GdnSequence> = set.sequences.iter_mut().collect();
+                submit_tokens4_with(overlapped, device, &weights, &mut set.users, &mut seqs, &zeros, &zeros, &scratch, &mut work)?;
+            }
+            for w in work {
+                w.await?;
+            }
+            for set in [&mut set_o, &mut set_n] {
+                for (sequence, snap) in set.sequences.iter_mut().zip(&snaps) {
+                    sequence.restore(device, snap).await?;
+                }
+            }
+        }
+
+        // Five tokens in a row, the same `qkv` and `ab` for both kernels.
+        for t in 0..5 {
+            let qkv_vals: Vec<bf16> = (0..16 * QKV_ROW / 2)
+                .map(|_| bf16::from_f32(2.0 * unit(next()) - 1.0))
+                .collect();
+            let ab_vals: Vec<bf16> = (0..16 * n_ab)
+                .map(|_| bf16::from_f32(2.0 * unit(next()) - 1.0))
+                .collect();
+            let qkv = upload(device, bf16_bytes(&qkv_vals)).await?;
+            let ab = upload(device, bf16_bytes(&ab_vals)).await?;
+            let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
+            {
+                let mut seqs: Vec<&mut GdnSequence> = set_o.sequences.iter_mut().collect();
+                submit_tokens4_with(
+                    false,
+                    device,
+                    &weights,
+                    &mut set_o.users,
+                    &mut seqs,
+                    &qkv,
+                    &ab,
+                    &set_o.out,
+                    &mut work,
+                )?;
+            }
+            {
+                let mut seqs: Vec<&mut GdnSequence> = set_n.sequences.iter_mut().collect();
+                submit_tokens4_with(
+                    true,
+                    device,
+                    &weights,
+                    &mut set_n.users,
+                    &mut seqs,
+                    &qkv,
+                    &ab,
+                    &set_n.out,
+                    &mut work,
+                )?;
+            }
+            for w in work {
+                w.await?;
+            }
+            // The written output rows of the batch's users, in bits. The `Chunk` axis is the row;
+            // `Vr` is the fastest axis, so the row of flat index `i` is `(i / Vr) % Chunk`.
+            let out_o: OutputChunkT = super::qwen4_arena::tensor(&set_o.out)?;
+            let out_n: OutputChunkT = super::qwen4_arena::tensor(&set_n.out)?;
+            let vals_o = out_o
+                .to_host::<m![Kh, Vg, Vc, Chunk, Vr]>(&mut device.pdma)
+                .await
+                .map_err(other)?
+                .into_vec();
+            let vals_n = out_n
+                .to_host::<m![Kh, Vg, Vc, Chunk, Vr]>(&mut device.pdma)
+                .await
+                .map_err(other)?
+                .into_vec();
+            let in_rows = |i: usize| (i / Vr::SIZE) % Chunk::SIZE < users;
+            let out_o_bits: Vec<u16> = vals_o
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| in_rows(*i))
+                .map(|(_, x)| x.to_bits())
+                .collect();
+            let out_n_bits: Vec<u16> = vals_n
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| in_rows(*i))
+                .map(|(_, x)| x.to_bits())
+                .collect();
+            report.push((
+                format!("tokens4p {users} token {t} out differ of {}", out_o_bits.len()),
+                differ_u16(&out_o_bits, &out_n_bits) as f64,
+            ));
+            if t == 4 {
+                // After the fifth: every user's snapshot, state bits and all four ring slots.
+                let mut nonfinite = 0usize;
+                let mut largest = 0f32;
+                for (i, x) in vals_n.iter().enumerate() {
+                    if in_rows(i) {
+                        let f = x.to_f32();
+                        if !f.is_finite() {
+                            nonfinite += 1;
+                        }
+                        largest = largest.max(f.abs());
+                    }
+                }
+                let mut state_differ = 0usize;
+                let mut state_total = 0usize;
+                let mut ring_differ = 0usize;
+                let mut ring_total = 0usize;
+                for u in 0..users {
+                    let snap_o = set_o.sequences[u].snapshot(device).await?;
+                    let snap_n = set_n.sequences[u].snapshot(device).await?;
+                    let st_o = snap_o.state_bits();
+                    let st_n = snap_n.state_bits();
+                    state_total += st_o.len();
+                    state_differ += st_o.iter().zip(&st_n).filter(|(a, b)| a != b).count();
+                    nonfinite += snap_n.state().iter().filter(|x| !x.is_finite()).count();
+                    let ro = ring_bits(&snap_o);
+                    let rn = ring_bits(&snap_n);
+                    ring_total += ro.len();
+                    ring_differ += differ_u16(&ro, &rn);
+                }
+                report.push((
+                    format!("tokens4p {users} state differ of {state_total}"),
+                    state_differ as f64,
+                ));
+                report.push((
+                    format!("tokens4p {users} ring differ of {ring_total}"),
+                    ring_differ as f64,
+                ));
+                report.push((format!("tokens4p {users} non-finite"), nonfinite as f64));
+                report.push((
+                    format!("tokens4p {users} largest output"),
+                    f64::from(largest),
+                ));
+            }
+        }
+        if users == 16 {
+            sixteen = Some((set_o, set_n));
+        }
+    }
+
+    // The timing, for 16 users: n calls queued back to back, the clock before the first submit
+    // and after the last await, the old and the new alternating twice each.
+    if let Some((mut set_o, mut set_n)) = sixteen {
+        let qkv_t = upload(
+            device,
+            bf16_bytes(
+                &(0..16 * QKV_ROW / 2)
+                    .map(|_| bf16::from_f32(2.0 * unit(next()) - 1.0))
+                    .collect::<Vec<bf16>>(),
+            ),
+        )
+        .await?;
+        let ab_t = upload(
+            device,
+            bf16_bytes(
+                &(0..16 * n_ab)
+                    .map(|_| bf16::from_f32(2.0 * unit(next()) - 1.0))
+                    .collect::<Vec<bf16>>(),
+            ),
+        )
+        .await?;
+        for _ in 0..2 {
+            let t0 = std::time::Instant::now();
+            let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
+            for _ in 0..n {
+                let mut seqs: Vec<&mut GdnSequence> = set_o.sequences.iter_mut().collect();
+                submit_tokens4_with(
+                    false,
+                    device,
+                    &weights,
+                    &mut set_o.users,
+                    &mut seqs,
+                    &qkv_t,
+                    &ab_t,
+                    &set_o.out,
+                    &mut work,
+                )?;
+            }
+            for w in work {
+                w.await?;
+            }
+            report.push(("old us".into(), t0.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64));
+            let t0 = std::time::Instant::now();
+            let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
+            for _ in 0..n {
+                let mut seqs: Vec<&mut GdnSequence> = set_n.sequences.iter_mut().collect();
+                submit_tokens4_with(
+                    true,
+                    device,
+                    &weights,
+                    &mut set_n.users,
+                    &mut seqs,
+                    &qkv_t,
+                    &ab_t,
+                    &set_n.out,
+                    &mut work,
+                )?;
+            }
+            for w in work {
+                w.await?;
+            }
+            report.push(("new us".into(), t0.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64));
+        }
+    }
+    Ok(report)
 }
