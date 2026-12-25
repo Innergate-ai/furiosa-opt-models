@@ -36,9 +36,9 @@ pub type BlockMasks = HbmTensor<f32, Chip, m![Masks, GRows, J]>;
 /// A chunk's factors, by 32-row block and value head: rows 0..32 `w`, 32..64 the outputs' `t (q . k)`, then
 /// `p`, `b` and `t[31]`.
 pub type BlockCoefs = HbmTensor<f32, Chip, m![PGroup4, Vg, Kh, CRows, J]>;
-const P_ROW: usize = 64;
-const B_ROW: usize = 65;
-const E_ROW: usize = 66;
+pub(crate) const P_ROW: usize = 64;
+pub(crate) const B_ROW: usize = 65;
+pub(crate) const E_ROW: usize = 66;
 
 /// The host's [`BlockMasks`].
 pub fn block_masks() -> Vec<f32> {
@@ -418,7 +418,7 @@ fn copy_row(
         .commit_view(coefs.view_mut().tile::<m![CRows], 1, m![1 #{!} 68, J]>(row));
 }
 
-type Rows8 = T<Sl, m![GRows, Vr]>;
+pub(crate) type Rows8 = T<Sl, m![GRows, Vr]>;
 
 /// `S^T x` of a block's 32 rows, 16 at a time (8 KB of operands).
 pub(crate) fn project_state(device: &mut Device, s: &T<Sl, m![Kd, Vr]>, x: &T<Sl, m![GRows, Kd]>) -> Rows8 {
@@ -451,7 +451,7 @@ pub(crate) fn project_state(device: &mut Device, s: &T<Sl, m![Kd, Vr]>, x: &T<Sl
 }
 
 /// `m x` for a block's 32 x 32 factors at rows `at..at + 32` of `coefs`.
-fn mix_rows(device: &mut Device, coefs: &T<Sl, m![CRows, J]>, at: usize, x: &T<Sl, m![J, Vr]>) -> Rows8 {
+pub(crate) fn mix_rows(device: &mut Device, coefs: &T<Sl, m![CRows, J]>, at: usize, x: &T<Sl, m![J, Vr]>) -> Rows8 {
     let rows = coefs.view().tile::<m![CRows], 32, m![CRows = 32 # 68, J]>(at);
     // SAFETY: the tile's 32 rows by another name.
     let rows: DmTensorView<'_, f32, Chip, Cl, Sl, m![GRows # 68, J]> = unsafe { rows.reshape() };
@@ -477,7 +477,7 @@ fn mix_rows(device: &mut Device, coefs: &T<Sl, m![CRows, J]>, at: usize, x: &T<S
         .commit()
 }
 
-fn coef_row(device: &mut Device, coefs: &T<Sl, m![CRows, J]>, row: usize) -> V<Sl, m![GRows]> {
+pub(crate) fn coef_row(device: &mut Device, coefs: &T<Sl, m![CRows, J]>, row: usize) -> V<Sl, m![GRows]> {
     let x = coefs.view().tile::<m![CRows], 1, m![1 # 68, J]>(row);
     // SAFETY: 32 values by another name.
     let x: DmTensorView<'_, f32, Chip, Cl, Sl, m![1 # 68, GRows]> = unsafe { x.reshape() };
@@ -489,7 +489,7 @@ fn coef_row(device: &mut Device, coefs: &T<Sl, m![CRows, J]>, row: usize) -> V<S
         .to_vrf()
 }
 
-fn values_vrf(device: &mut Device, x: &Rows8) -> V<Sl, m![GRows, Vr]> {
+pub(crate) fn values_vrf(device: &mut Device, x: &Rows8) -> V<Sl, m![GRows, Vr]> {
     device
         .sub
         .begin(x.view())

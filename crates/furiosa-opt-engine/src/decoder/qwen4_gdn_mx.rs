@@ -15,9 +15,16 @@
 //! outputs (`Vr = 8`) fill the lanes whole and the rows ride the time axes, so the product lands
 //! in the layout the elementwise passes already fetch.
 
-use super::qwen4_gdn::{GRows, Kd, Kh, Vc, Vg, Vr};
-use super::qwen4_gdn_block::project_state;
+use super::qwen4_gdn::{
+    Chunk, Gab, GRows, Kd, Kh, OutputChunkT, PGroup4, PreparedGateChunk, PreparedKeyChunk, PreparedValueChunk,
+    State, Vc, Vg, Vr, output_chunk_group,
+};
+use super::qwen4_gdn_block::{
+    BlockCoefs, BlockMasks, B_ROW, CRows, E_ROW, J, Masks, P_ROW, Side, coef_row, mix_rows, project_state,
+    values_vrf,
+};
 use furiosa_opt_std::prelude::*;
+use std::io;
 
 axes![MxSide = 2];
 type Chip = m![1];
@@ -251,4 +258,748 @@ pub fn gdn_mx_probe_old(device: &mut Device, x: &MxKeys, s: &MxState, out: &mut 
     let sf: Tf<Sl, m![Kd, Vr]> = s.to_dm(&mut device.tdma);
     let r = project_state(device, &sf, &xf);
     r.view().to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The whole block recurrence on the contraction engine (innergate, 2026-12-27).
+//
+// Keys and queries arrive as one BF16 part already in HBM ([`KeyChunk16`]), so a product of key or
+// query rows with the state is two terms (`x s_hi + x s_lo`). The state is split once a block and
+// held in the TRF for both `sk` and `sq`; `scaled` is split for the state update's `rank`, whose
+// stream carries the keys transposed to `[Kd, GRows]`.
+// ---------------------------------------------------------------------------------------------
+
+/// A chunk's keys or queries as one BF16 part, already in HBM.
+pub type KeyChunk16 = HbmTensor<bf16, Chip, m![PGroup4, Vg, Kh, GRows, Kd]>;
+/// The keys transposed to `[Kd, GRows]`, the alternative to transposing them on the device.
+pub type KeyChunk16T = HbmTensor<bf16, Chip, m![PGroup4, Vg, Kh, Kd, GRows]>;
+
+/// `scaled`'s two BF16 parts as `[Vr, GRows]` — [`split_state`] with the row axis `GRows`.
+fn split_scaled(device: &mut Device, s: &Tf<Sl, m![GRows, Vr]>) -> (Tb<Sl, m![Vr, GRows]>, Tb<Sl, m![Vr, GRows]>) {
+    let hi0: Tb<Sl, m![GRows, Vr]> = device
+        .main
+        .begin(s.view())
+        .fetch::<m![GRows, Vr / 8], m![Vr % 8]>()
+        .collect::<m![GRows, Vr / 8], m![Vr % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![GRows, Vr / 4], m![Vr % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 1.0f32)
+        .vector_widen_concat::<m![GRows, Vr / 8], m![Vr % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Vr % 8 # 16]>()
+        .commit_trim::<m![Vr % 8]>()
+        .commit();
+    let hf0: Tf<Sl, m![GRows, Vr]> = device
+        .main
+        .begin(hi0.view())
+        .fetch::<m![GRows / 2], m![GRows % 2, Vr]>()
+        .fetch_cast::<f32>()
+        .collect::<m![GRows], m![Vr]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![GRows, Vr / 4], m![Vr % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 1.0f32)
+        .vector_widen_concat::<m![GRows, Vr / 8], m![Vr % 8]>()
+        .vector_final()
+        .commit_trim::<m![Vr % 8]>()
+        .commit();
+    let mut lo: Tb<Sl, m![Vr, GRows]> = DmTensor::new();
+    device
+        .main
+        .begin_interleaved::<MxSide, _, _, _, _, _>(s.view(), hf0.view())
+        .fetch::<m![GRows, MxSide], m![Vr]>()
+        .collect::<m![GRows, MxSide], m![Vr]>()
+        .vector_init()
+        .vector_intra_slice_unzip::<MxSide, m![GRows]>()
+        .vector_narrow_split::<m![GRows, Vr / 4], m![Vr % 4]>()
+        .vector_fp_zip(FpBinaryOp::SubF)
+        .vector_widen_concat::<m![GRows], m![Vr]>()
+        .vector_final()
+        .cast::<bf16, m![Vr % 8 # 16]>()
+        .transpose::<m![GRows / 4, Vr], m![GRows % 4 # 16]>()
+        .commit_trim::<m![GRows % 4]>()
+        .commit_view(lo.view_mut());
+    let mut hi: Tb<Sl, m![Vr, GRows]> = DmTensor::new();
+    device
+        .main
+        .begin(hi0.view())
+        .fetch::<m![GRows / 2], m![GRows % 2, Vr]>()
+        .fetch_cast::<f32>()
+        .collect::<m![GRows], m![Vr]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![GRows, Vr / 4], m![Vr % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 1.0f32)
+        .vector_widen_concat::<m![GRows, Vr / 8], m![Vr % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Vr % 8 # 16]>()
+        .transpose::<m![GRows / 4, Vr], m![GRows % 4 # 16]>()
+        .commit_trim::<m![GRows % 4]>()
+        .commit_view(hi.view_mut());
+    (hi, lo)
+}
+
+/// One part of `scaled` in the TRF: [`state_trf`] with the input axis `GRows`.
+fn scaled_trf(
+    device: &mut Device,
+    s: &Tb<Sl, m![Vr, GRows]>,
+) -> TrfTensor<bf16, Chip, Cl, Sl, m![Vr % 8], m![GRows / 16, GRows % 16]> {
+    device
+        .sub
+        .begin(s.view())
+        .fetch::<m![Vr % 8, GRows / 16], m![GRows % 16]>()
+        .collect::<m![Vr % 8, GRows / 16], m![GRows % 16]>()
+        .to_trf()
+}
+
+/// `x s` for one BF16 part `x` and the state's two parts, as two terms: `x s_hi + x s_lo`.
+fn product_bf16(
+    device: &mut Device,
+    x: &Tb<Sl, m![GRows, Kd]>,
+    sh: &TrfTensor<bf16, Chip, Cl, Sl, m![Vr % 8], m![Kd / 16, Kd % 16]>,
+    sl: &TrfTensor<bf16, Chip, Cl, Sl, m![Vr % 8], m![Kd / 16, Kd % 16]>,
+) -> Tf<Sl, m![GRows, Vr]> {
+    let mut acc: Tf<Sl, m![GRows, Vr]> = DmTensor::new();
+    contract_term(device, x, sh, None, &mut acc);
+    let prev = acc_vrf(device, &acc);
+    contract_term(device, x, sl, Some(&prev), &mut acc);
+    acc
+}
+
+/// [`contract_term`] for the state update's `rank`: the stream is the keys transposed
+/// `[Kd, GRows]`, the TRF a part of `scaled` `[Vr, GRows]`, the result `[Kd, Vr]`.
+fn contract_rank_term(
+    device: &mut Device,
+    x: &Tb<Sl, m![Kd, GRows]>,
+    s: &TrfTensor<bf16, Chip, Cl, Sl, m![Vr % 8], m![GRows / 16, GRows % 16]>,
+    prev: Option<&VrfTensor<f32, Chip, Cl, Sl, m![Kd / 2, Vr / 8, Kd % 2, Vr % 8]>>,
+    out: &mut Tf<Sl, m![Kd, Vr]>,
+) {
+    let stream = device
+        .main
+        .begin(x.view())
+        .fetch::<m![Kd / 2, GRows / 16], m![Kd % 2, GRows % 16]>()
+        .collect::<m![Kd / 2, GRows / 16, Kd % 2], m![GRows % 16]>()
+        .contract_outer::<m![Kd / 2, GRows / 16, Vr / 8], m![Kd % 2, GRows % 16], _, _, _>(s)
+        .contract_packet::<m![Kd % 2]>()
+        .contract_time::<m![Kd / 2, Vr / 8]>()
+        .contract_lane::<m![Kd / 2, Vr / 8, Kd % 2], m![Vr % 8]>(LaneMode::Interleaved);
+    match prev {
+        None => {
+            stream.commit_trim::<m![Vr % 8]>().commit_view(out.view_mut());
+        }
+        Some(prev) => {
+            stream
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Kd / 2, Vr / 8, Kd % 2, Vr % 8 / 4], m![Vr % 8 % 4]>()
+                .vector_fp_binary(FpBinaryOp::AddF, prev)
+                .vector_widen_concat::<m![Kd / 2, Vr / 8, Kd % 2], m![Vr % 8]>()
+                .vector_final()
+                .commit_trim::<m![Vr % 8]>()
+                .commit_view(out.view_mut());
+        }
+    }
+}
+
+/// [`acc_vrf`] for a `[Kd, Vr]` accumulator.
+fn rank_acc_vrf(
+    device: &mut Device,
+    acc: &Tf<Sl, m![Kd, Vr]>,
+) -> VrfTensor<f32, Chip, Cl, Sl, m![Kd / 2, Vr / 8, Kd % 2, Vr % 8]> {
+    device
+        .sub
+        .begin(acc.view())
+        .fetch::<m![Kd / 2, Vr / 8, Kd % 2], m![Vr % 8]>()
+        .collect::<m![Kd / 2, Vr / 8, Kd % 2], m![Vr % 8]>()
+        .to_vrf()
+}
+
+/// `rank = k^T scaled` for the keys transposed `[Kd, GRows]` and `scaled`'s two parts, two terms.
+fn rank_product(
+    device: &mut Device,
+    kt: &Tb<Sl, m![Kd, GRows]>,
+    sch: &TrfTensor<bf16, Chip, Cl, Sl, m![Vr % 8], m![GRows / 16, GRows % 16]>,
+    scl: &TrfTensor<bf16, Chip, Cl, Sl, m![Vr % 8], m![GRows / 16, GRows % 16]>,
+) -> Tf<Sl, m![Kd, Vr]> {
+    let mut acc: Tf<Sl, m![Kd, Vr]> = DmTensor::new();
+    contract_rank_term(device, kt, sch, None, &mut acc);
+    let prev = rank_acc_vrf(device, &acc);
+    contract_rank_term(device, kt, scl, Some(&prev), &mut acc);
+    acc
+}
+
+/// The keys transposed `[GRows, Kd] -> [Kd, GRows]`: a pure BF16 relayout on the transpose engine
+/// (`flash_values` in `qwen4_chunk_attn`), no vector stage.
+fn transpose_keys(device: &mut Device, k: &Tb<Sl, m![GRows, Kd]>) -> Tb<Sl, m![Kd, GRows]> {
+    let mut kt: Tb<Sl, m![Kd, GRows]> = DmTensor::new();
+    device
+        .sub
+        .begin(k.view())
+        .fetch::<m![Kd / 16, GRows], m![Kd % 16]>()
+        .collect::<m![Kd / 16, GRows], m![Kd % 16]>()
+        .transpose::<m![Kd / 16, GRows / 4, Kd % 16], m![GRows % 4 # 16]>()
+        .commit_trim::<m![GRows % 4]>()
+        .commit_view(kt.view_mut());
+    kt
+}
+
+/// One block's inputs: the keys and queries as one BF16 part, the values and coefficients as FP32.
+struct Block_mx {
+    q: Tb<Sl, m![GRows, Kd]>,
+    k: Tb<Sl, m![GRows, Kd]>,
+    v: Tf<Sl, m![GRows, Vr]>,
+    coefs: Tf<Sl, m![CRows, J]>,
+}
+
+type Inputs_mx<'a> = (&'a KeyChunk16, &'a KeyChunk16, &'a PreparedValueChunk, &'a BlockCoefs);
+
+impl Block_mx {
+    fn new() -> Self {
+        Self { q: DmTensor::new(), k: DmTensor::new(), v: DmTensor::new(), coefs: DmTensor::new() }
+    }
+
+    /// Issues load `piece` of 4 of a block, one at a time ahead of the long passes.
+    fn load(&mut self, device: &mut Device, (query, key, value, coefs): Inputs_mx<'_>, block: usize, piece: usize) {
+        match piece {
+            0 => query
+                .view()
+                .tile::<m![PGroup4], 1, m![1 # 4, Vg, Kh, GRows, Kd]>(block)
+                .to_dm_view(&mut device.tdma, self.q.view_mut()),
+            1 => key
+                .view()
+                .tile::<m![PGroup4], 1, m![1 # 4, Vg, Kh, GRows, Kd]>(block)
+                .to_dm_view(&mut device.tdma, self.k.view_mut()),
+            2 => coefs
+                .view()
+                .tile::<m![PGroup4], 1, m![1 # 4, Vg, Kh, CRows, J]>(block)
+                .to_dm_view(&mut device.tdma, self.coefs.view_mut()),
+            _ => value
+                .view()
+                .tile::<m![PGroup4], 1, m![1 # 4, Kh, Vg, Vc, GRows, Vr]>(block)
+                .to_dm_view(&mut device.tdma, self.v.view_mut()),
+        }
+    }
+}
+
+/// A block's outputs and the state after it, the products on the contraction engine.
+fn run_block_mx(
+    device: &mut Device,
+    s: Tf<Sl, m![Kd, Vr]>,
+    block: &Block_mx,
+    mut prefetch: impl FnMut(&mut Device, usize),
+) -> (Tf<Sl, m![Kd, Vr]>, DmTensor<bf16, Chip, Cl, Sl, m![GRows, Vr]>) {
+    let Block_mx { q, k, v, coefs } = block;
+    prefetch(device, 0);
+    // The state is split once and held in the TRF; `sk` and `sq` each take two terms from it.
+    let (sh, sl) = split_state(device, &s);
+    let sh_trf = state_trf(device, &sh);
+    let sl_trf = state_trf(device, &sl);
+    let sk = product_bf16(device, k, &sh_trf, &sl_trf);
+    prefetch(device, 1);
+    let sq = product_bf16(device, q, &sh_trf, &sl_trf);
+    let p = coef_row(device, coefs, P_ROW);
+    let b = coef_row(device, coefs, B_ROW);
+    let vv = values_vrf(device, v);
+    let rhs: Tf<Sl, m![GRows, Vr]> = device
+        .main
+        .begin(sk.view())
+        .fetch::<m![GRows], m![Vr]>()
+        .collect::<m![GRows], m![Vr]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![GRows, Vr / 4], m![Vr % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &p)
+        .vector_fp_binary_with_mode(FpBinaryOp::SubF, BinaryArgMode::Mode10, &vv)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &b)
+        .vector_widen_concat::<m![GRows], m![Vr]>()
+        .vector_final()
+        .commit_trim::<m![Vr]>()
+        .commit();
+    drop(vv);
+    drop(b);
+    // SAFETY: rows by another name.
+    let rhs: Tf<Sl, m![J, Vr]> = unsafe { rhs.reshape() };
+    prefetch(device, 2);
+    let delta = mix_rows(device, coefs, 0, &rhs);
+    let e = coef_row(device, coefs, E_ROW);
+    let scaled: Tf<Sl, m![GRows, Vr]> = device
+        .main
+        .begin(delta.view())
+        .fetch::<m![GRows], m![Vr]>()
+        .collect::<m![GRows], m![Vr]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![GRows, Vr / 4], m![Vr % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &e)
+        .vector_widen_concat::<m![GRows], m![Vr]>()
+        .vector_final()
+        .commit_trim::<m![Vr]>()
+        .commit();
+    drop(e);
+    // SAFETY: as above.
+    let delta: Tf<Sl, m![J, Vr]> = unsafe { delta.reshape() };
+    let mixed = mix_rows(device, coefs, 32, &delta);
+    let mixed = values_vrf(device, &mixed);
+    let outs = device
+        .main
+        .begin(sq.view())
+        .fetch::<m![GRows], m![Vr]>()
+        .collect::<m![GRows], m![Vr]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![GRows, Vr / 4], m![Vr % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &p)
+        .vector_fp_binary(FpBinaryOp::AddF, &mixed)
+        .vector_widen_concat::<m![GRows], m![Vr]>()
+        .vector_final()
+        .cast::<bf16, m![Vr # 16]>()
+        .commit_trim::<m![Vr]>()
+        .commit();
+    drop(p);
+    drop(mixed);
+    // The state's new part: the keys transposed once, `scaled` split, two contractions.
+    prefetch(device, 3);
+    let kt = transpose_keys(device, k);
+    let (sch, scl) = split_scaled(device, &scaled);
+    let sch_trf = scaled_trf(device, &sch);
+    let scl_trf = scaled_trf(device, &scl);
+    let rank = rank_product(device, &kt, &sch_trf, &scl_trf);
+    let last: VrfTensor<f32, Chip, Cl, Sl, m![1 # 8]> = device
+        .sub
+        .begin(coefs.view().tile::<m![CRows], 1, m![1 # 68, J]>(P_ROW).tile::<m![J], 1, m![1 # 68, 1 # 32]>(31))
+        .fetch::<m![1], m![1 # 8]>()
+        .collect::<m![1], m![1 # 8]>()
+        .to_vrf();
+    let s = device
+        .main
+        .begin_interleaved::<Side, _, _, _, _, _>(s.view(), rank.view())
+        .fetch::<m![Kd, Side], m![Vr]>()
+        .collect::<m![Kd, Side], m![Vr]>()
+        .vector_init()
+        .vector_intra_slice_unzip::<Side, m![Kd]>()
+        .vector_narrow_split::<m![Kd, Vr / 4], m![Vr % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &last, ())
+        .vector_fp_zip(FpBinaryOp::AddF)
+        .vector_widen_concat::<m![Kd], m![Vr]>()
+        .vector_final()
+        .commit_trim::<m![Vr]>()
+        .commit();
+    (s, outs)
+}
+
+/// The recurrence of a chunk's 128 rows in four blocks, the products on the contraction engine.
+#[device(chip = 1)]
+pub fn gdn_recur_blocks_mx(
+    device: &mut Device,
+    state: &mut State,
+    query: &KeyChunk16,
+    key: &KeyChunk16,
+    value: &PreparedValueChunk,
+    coefs: &BlockCoefs,
+    out: &mut OutputChunkT,
+) {
+    let inputs = (query, key, value, coefs);
+    let mut s: Tf<Sl, m![Kd, Vr]> = state.to_dm(&mut device.tdma);
+    let mut cur = Block_mx::new();
+    cur.load(device, inputs, 0, 3);
+    cur.load(device, inputs, 0, 2);
+    cur.load(device, inputs, 0, 1);
+    cur.load(device, inputs, 0, 0);
+    #[unroll]
+    for block in 0..3 {
+        let mut next = Block_mx::new();
+        let (after, outs) =
+            run_block_mx(device, s, &cur, |device, piece| next.load(device, inputs, block + 1, piece));
+        s = after;
+        outs.view()
+            .to_hbm_view(&mut device.tdma, output_chunk_group(out, block));
+        cur = next;
+    }
+    let (after, outs) = run_block_mx(device, s, &cur, |_, _| {});
+    outs.view()
+        .to_hbm_view(&mut device.tdma, output_chunk_group(out, 3));
+    after.view().to_hbm_view(&mut device.tdma, state.view_mut());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The same recurrence with the keys transposed on the host and uploaded beside the others
+// (`key_t`), the alternative to the on-device transpose pass. Built only to measure the two
+// options against each other.
+// ---------------------------------------------------------------------------------------------
+
+struct Block_mx_bt {
+    q: Tb<Sl, m![GRows, Kd]>,
+    k: Tb<Sl, m![GRows, Kd]>,
+    kt: Tb<Sl, m![Kd, GRows]>,
+    v: Tf<Sl, m![GRows, Vr]>,
+    coefs: Tf<Sl, m![CRows, J]>,
+}
+
+type Inputs_mx_bt<'a> =
+    (&'a KeyChunk16, &'a KeyChunk16, &'a KeyChunk16T, &'a PreparedValueChunk, &'a BlockCoefs);
+
+impl Block_mx_bt {
+    fn new() -> Self {
+        Self {
+            q: DmTensor::new(),
+            k: DmTensor::new(),
+            kt: DmTensor::new(),
+            v: DmTensor::new(),
+            coefs: DmTensor::new(),
+        }
+    }
+
+    fn load(&mut self, device: &mut Device, (query, key, key_t, value, coefs): Inputs_mx_bt<'_>, block: usize, piece: usize) {
+        match piece {
+            0 => query
+                .view()
+                .tile::<m![PGroup4], 1, m![1 # 4, Vg, Kh, GRows, Kd]>(block)
+                .to_dm_view(&mut device.tdma, self.q.view_mut()),
+            1 => key
+                .view()
+                .tile::<m![PGroup4], 1, m![1 # 4, Vg, Kh, GRows, Kd]>(block)
+                .to_dm_view(&mut device.tdma, self.k.view_mut()),
+            2 => coefs
+                .view()
+                .tile::<m![PGroup4], 1, m![1 # 4, Vg, Kh, CRows, J]>(block)
+                .to_dm_view(&mut device.tdma, self.coefs.view_mut()),
+            3 => value
+                .view()
+                .tile::<m![PGroup4], 1, m![1 # 4, Kh, Vg, Vc, GRows, Vr]>(block)
+                .to_dm_view(&mut device.tdma, self.v.view_mut()),
+            _ => key_t
+                .view()
+                .tile::<m![PGroup4], 1, m![1 # 4, Vg, Kh, Kd, GRows]>(block)
+                .to_dm_view(&mut device.tdma, self.kt.view_mut()),
+        }
+    }
+}
+
+/// [`run_block_mx`] with the transposed keys loaded into the block instead of transposed on the device.
+fn run_block_mx_bt(
+    device: &mut Device,
+    s: Tf<Sl, m![Kd, Vr]>,
+    block: &Block_mx_bt,
+    mut prefetch: impl FnMut(&mut Device, usize),
+) -> (Tf<Sl, m![Kd, Vr]>, DmTensor<bf16, Chip, Cl, Sl, m![GRows, Vr]>) {
+    let Block_mx_bt { q, k, v, coefs, kt } = block;
+    prefetch(device, 0);
+    let (sh, sl) = split_state(device, &s);
+    let sh_trf = state_trf(device, &sh);
+    let sl_trf = state_trf(device, &sl);
+    let sk = product_bf16(device, k, &sh_trf, &sl_trf);
+    prefetch(device, 1);
+    let sq = product_bf16(device, q, &sh_trf, &sl_trf);
+    let p = coef_row(device, coefs, P_ROW);
+    let b = coef_row(device, coefs, B_ROW);
+    let vv = values_vrf(device, v);
+    let rhs: Tf<Sl, m![GRows, Vr]> = device
+        .main
+        .begin(sk.view())
+        .fetch::<m![GRows], m![Vr]>()
+        .collect::<m![GRows], m![Vr]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![GRows, Vr / 4], m![Vr % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &p)
+        .vector_fp_binary_with_mode(FpBinaryOp::SubF, BinaryArgMode::Mode10, &vv)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &b)
+        .vector_widen_concat::<m![GRows], m![Vr]>()
+        .vector_final()
+        .commit_trim::<m![Vr]>()
+        .commit();
+    drop(vv);
+    drop(b);
+    // SAFETY: rows by another name.
+    let rhs: Tf<Sl, m![J, Vr]> = unsafe { rhs.reshape() };
+    prefetch(device, 2);
+    let delta = mix_rows(device, coefs, 0, &rhs);
+    let e = coef_row(device, coefs, E_ROW);
+    let scaled: Tf<Sl, m![GRows, Vr]> = device
+        .main
+        .begin(delta.view())
+        .fetch::<m![GRows], m![Vr]>()
+        .collect::<m![GRows], m![Vr]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![GRows, Vr / 4], m![Vr % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &e)
+        .vector_widen_concat::<m![GRows], m![Vr]>()
+        .vector_final()
+        .commit_trim::<m![Vr]>()
+        .commit();
+    drop(e);
+    // SAFETY: as above.
+    let delta: Tf<Sl, m![J, Vr]> = unsafe { delta.reshape() };
+    let mixed = mix_rows(device, coefs, 32, &delta);
+    let mixed = values_vrf(device, &mixed);
+    let outs = device
+        .main
+        .begin(sq.view())
+        .fetch::<m![GRows], m![Vr]>()
+        .collect::<m![GRows], m![Vr]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![GRows, Vr / 4], m![Vr % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &p)
+        .vector_fp_binary(FpBinaryOp::AddF, &mixed)
+        .vector_widen_concat::<m![GRows], m![Vr]>()
+        .vector_final()
+        .cast::<bf16, m![Vr # 16]>()
+        .commit_trim::<m![Vr]>()
+        .commit();
+    drop(p);
+    drop(mixed);
+    prefetch(device, 4);
+    prefetch(device, 3);
+    let (sch, scl) = split_scaled(device, &scaled);
+    let sch_trf = scaled_trf(device, &sch);
+    let scl_trf = scaled_trf(device, &scl);
+    let rank = rank_product(device, kt, &sch_trf, &scl_trf);
+    let last: VrfTensor<f32, Chip, Cl, Sl, m![1 # 8]> = device
+        .sub
+        .begin(coefs.view().tile::<m![CRows], 1, m![1 # 68, J]>(P_ROW).tile::<m![J], 1, m![1 # 68, 1 # 32]>(31))
+        .fetch::<m![1], m![1 # 8]>()
+        .collect::<m![1], m![1 # 8]>()
+        .to_vrf();
+    let s = device
+        .main
+        .begin_interleaved::<Side, _, _, _, _, _>(s.view(), rank.view())
+        .fetch::<m![Kd, Side], m![Vr]>()
+        .collect::<m![Kd, Side], m![Vr]>()
+        .vector_init()
+        .vector_intra_slice_unzip::<Side, m![Kd]>()
+        .vector_narrow_split::<m![Kd, Vr / 4], m![Vr % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &last, ())
+        .vector_fp_zip(FpBinaryOp::AddF)
+        .vector_widen_concat::<m![Kd], m![Vr]>()
+        .vector_final()
+        .commit_trim::<m![Vr]>()
+        .commit();
+    (s, outs)
+}
+
+/// [`gdn_recur_blocks_mx`] with the transposed keys uploaded beside the others.
+#[device(chip = 1)]
+pub fn gdn_recur_blocks_mx_bt(
+    device: &mut Device,
+    state: &mut State,
+    query: &KeyChunk16,
+    key: &KeyChunk16,
+    key_t: &KeyChunk16T,
+    value: &PreparedValueChunk,
+    coefs: &BlockCoefs,
+    out: &mut OutputChunkT,
+) {
+    let inputs = (query, key, key_t, value, coefs);
+    let mut s: Tf<Sl, m![Kd, Vr]> = state.to_dm(&mut device.tdma);
+    let mut cur = Block_mx_bt::new();
+    cur.load(device, inputs, 0, 4);
+    cur.load(device, inputs, 0, 3);
+    cur.load(device, inputs, 0, 2);
+    cur.load(device, inputs, 0, 1);
+    cur.load(device, inputs, 0, 0);
+    #[unroll]
+    for block in 0..3 {
+        let mut next = Block_mx_bt::new();
+        let (after, outs) = run_block_mx_bt(
+            device,
+            s,
+            &cur,
+            |device, piece| next.load(device, inputs, block + 1, piece),
+        );
+        s = after;
+        outs.view()
+            .to_hbm_view(&mut device.tdma, output_chunk_group(out, block));
+        cur = next;
+    }
+    let (after, outs) = run_block_mx_bt(device, s, &cur, |_, _| {});
+    outs.view()
+        .to_hbm_view(&mut device.tdma, output_chunk_group(out, 3));
+    after.view().to_hbm_view(&mut device.tdma, state.view_mut());
+}
+
+/// The block recurrence with the products on the contraction engine, against the vector engine's
+/// (innergate, 2026-12-27). Random state, values, BF16-rounded keys and queries and random gates;
+/// the coefficients from the real [`gdn_block_coefs`]. Each kernel warms up twice on its own state
+/// copy, and the state is uploaded again before every counted run.
+pub async fn mx_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
+    use super::qwen4_arena::{Pending, pending};
+    use super::qwen4_gdn_block::{block_masks, gdn_block_coefs, gdn_recur_blocks};
+    use furiosa_opt_std::runtime::launch;
+    let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = |count: usize, scale: f32| -> Vec<f32> {
+        (0..count)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let v = 2.0 * ((seed >> 40) as f32 / (1u64 << 24) as f32) - 1.0;
+                scale * v
+            })
+            .collect()
+    };
+    let n_state = Vg::SIZE * Kh::SIZE * Vc::SIZE * Kd::SIZE * Vr::SIZE;
+    let n_key = PGroup4::SIZE * Vg::SIZE * Kh::SIZE * GRows::SIZE * Kd::SIZE;
+    let n_val = PGroup4::SIZE * Kh::SIZE * Vg::SIZE * Vc::SIZE * GRows::SIZE * Vr::SIZE;
+    let n_gate = PGroup4::SIZE * Kh::SIZE * Vg::SIZE * GRows::SIZE * Gab::SIZE;
+
+    // The keys and queries rounded to BF16 on the host: the new kernel takes the BF16, the old the
+    // same values widened back to FP32.
+    let unit = |rows: Vec<f32>| -> Vec<bf16> {
+        rows.chunks(Kd::SIZE)
+            .flat_map(|row| {
+                let length = row.iter().map(|v| v * v).sum::<f32>().sqrt();
+                row.iter().map(move |v| bf16::from_f32(v / length)).collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let key_bf16: Vec<bf16> = unit(random(n_key, 1.0));
+    let key_f32: Vec<f32> = key_bf16.iter().map(|b| b.to_f32()).collect();
+    let query_bf16: Vec<bf16> = unit(random(n_key, 1.0));
+    let query_f32: Vec<f32> = query_bf16.iter().map(|b| b.to_f32()).collect();
+    let state_init = random(n_state, 1.0);
+    let value = random(n_val, 1.0);
+    // Decay and write gates between 0 and 1.
+    let gates: Vec<f32> = random(n_gate, 0.5).iter().map(|v| 0.5 + v).collect();
+    let masks = block_masks();
+
+    macro_rules! up {
+        ($t:ty, $s:ty, $e:ty, $values:expr) => {{
+            let t: $t = HostTensor::<$s, $e>::from_vec($values)
+                .to_hbm(&mut device.pdma)
+                .await
+                .map_err(other)?;
+            t
+        }};
+    }
+    let query32 = up!(PreparedKeyChunk, f32, m![PGroup4, Vg, Kh, GRows, Kd], query_f32);
+    let key32 = up!(PreparedKeyChunk, f32, m![PGroup4, Vg, Kh, GRows, Kd], key_f32);
+    let query16 = up!(KeyChunk16, bf16, m![PGroup4, Vg, Kh, GRows, Kd], query_bf16);
+    let key16 = up!(KeyChunk16, bf16, m![PGroup4, Vg, Kh, GRows, Kd], key_bf16);
+    let value_t = up!(PreparedValueChunk, f32, m![PGroup4, Kh, Vg, Vc, GRows, Vr], value);
+    let gates_t = up!(PreparedGateChunk, f32, m![PGroup4, Kh, Vg, GRows, Gab], gates);
+    let masks_t = up!(BlockMasks, f32, m![Masks, GRows, J], masks);
+
+    let mut coefs: BlockCoefs = HbmTensor::alloc(device).map_err(other)?;
+    let mut out_old: OutputChunkT = HbmTensor::alloc(device).map_err(other)?;
+    let mut out_new: OutputChunkT = HbmTensor::alloc(device).map_err(other)?;
+    let mut state_old: State = HbmTensor::alloc(device).map_err(other)?;
+    let mut state_new: State = HbmTensor::alloc(device).map_err(other)?;
+
+    macro_rules! put_state {
+        ($tensor:expr) => {{
+            (HostTensor::<f32, m![Vg, Kh, Vc, Kd, Vr]>::from_vec(state_init.clone())
+                .to_hbm::<Chip, m![Vg, Kh, Vc, Kd, Vr]>(&mut device.pdma))
+                .output($tensor)
+                .await
+                .map_err(other)?;
+        }};
+    }
+
+    launch(gdn_block_coefs, (&mut *device, &query32, &key32, &gates_t, &masks_t, &mut coefs))
+        .await
+        .map_err(other)?;
+    // Each kernel twice before anything counts, each on its own copy of the state.
+    for _ in 0..2 {
+        launch(gdn_recur_blocks, (&mut *device, &mut state_old, &query32, &key32, &value_t, &coefs, &mut out_old))
+            .await
+            .map_err(other)?;
+        launch(gdn_recur_blocks_mx, (&mut *device, &mut state_new, &query16, &key16, &value_t, &coefs, &mut out_new))
+            .await
+            .map_err(other)?;
+    }
+    // The counted run: the state uploaded again, one run of each, then the comparison.
+    put_state!(&mut state_old);
+    launch(gdn_recur_blocks, (&mut *device, &mut state_old, &query32, &key32, &value_t, &coefs, &mut out_old))
+        .await
+        .map_err(other)?;
+    put_state!(&mut state_new);
+    launch(gdn_recur_blocks_mx, (&mut *device, &mut state_new, &query16, &key16, &value_t, &coefs, &mut out_new))
+        .await
+        .map_err(other)?;
+
+    let out_old_f: Vec<f32> = out_old
+        .to_host::<m![Kh, Vg, Vc, Chunk, Vr]>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec()
+        .iter()
+        .map(|v| v.to_f32())
+        .collect();
+    let out_new_f: Vec<f32> = out_new
+        .to_host::<m![Kh, Vg, Vc, Chunk, Vr]>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec()
+        .iter()
+        .map(|v| v.to_f32())
+        .collect();
+    let state_old_f: Vec<f32> = state_old
+        .to_host::<m![Vg, Kh, Vc, Kd, Vr]>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec();
+    let state_new_f: Vec<f32> = state_new
+        .to_host::<m![Vg, Kh, Vc, Kd, Vr]>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec();
+
+    let mut report: Vec<(String, f64)> = Vec::new();
+    let cmp = |old: &[f32], new: &[f32]| {
+        let sq_diff: f64 = old
+            .iter()
+            .zip(new)
+            .map(|(o, nn)| { let d = f64::from(nn - o); d * d })
+            .sum();
+        let sq_old: f64 = old.iter().map(|o| f64::from(*o) * f64::from(*o)).sum();
+        let ratio = if sq_old > 0.0 { (sq_diff / sq_old).sqrt() } else { 0.0 };
+        let nonfinite = new.iter().filter(|v| !v.is_finite()).count();
+        let largest_new = new.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let largest_old = old.iter().fold(0f32, |m, v| m.max(v.abs()));
+        (ratio, nonfinite, largest_new, largest_old)
+    };
+    let (ratio, nonfinite, largest_new, largest_old) = cmp(&out_old_f, &out_new_f);
+    report.push(("outputs rms diff / rms old".into(), ratio));
+    report.push(("outputs non-finite".into(), nonfinite as f64));
+    report.push(("outputs largest new".into(), f64::from(largest_new)));
+    report.push(("outputs largest old".into(), f64::from(largest_old)));
+    let (ratio, nonfinite, largest_new, largest_old) = cmp(&state_old_f, &state_new_f);
+    report.push(("state rms diff / rms old".into(), ratio));
+    report.push(("state non-finite".into(), nonfinite as f64));
+    report.push(("state largest new".into(), f64::from(largest_new)));
+    report.push(("state largest old".into(), f64::from(largest_old)));
+
+    // Microseconds a launch over n launches of each, the state uploaded again before the run.
+    put_state!(&mut state_old);
+    let t = std::time::Instant::now();
+    let mut work: Vec<Pending> = Vec::new();
+    for _ in 0..n {
+        work.push(pending(
+            launch(gdn_recur_blocks, (&mut *device, &mut state_old, &query32, &key32, &value_t, &coefs, &mut out_old))
+                .submit(),
+        ));
+    }
+    for w in work {
+        w.await?;
+    }
+    report.push(("old us".into(), t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64));
+    put_state!(&mut state_new);
+    let t = std::time::Instant::now();
+    let mut work: Vec<Pending> = Vec::new();
+    for _ in 0..n {
+        work.push(pending(
+            launch(gdn_recur_blocks_mx, (&mut *device, &mut state_new, &query16, &key16, &value_t, &coefs, &mut out_new))
+                .submit(),
+        ));
+    }
+    for w in work {
+        w.await?;
+    }
+    report.push(("new us".into(), t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64));
+    Ok(report)
 }
