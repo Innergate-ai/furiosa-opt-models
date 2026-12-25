@@ -38,6 +38,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(gdn_mx_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(back16_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(bank8_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(bank8h_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(prep8_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(quant4_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(hoist_check, module)?)?;
@@ -1071,6 +1072,17 @@ fn bank8_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String,
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_bank8::bank8_check(device, n))
+    })?)
+}
+
+/// The routed experts with all scales gathered once a launch against a transfer each (innergate).
+#[pyo3::pyfunction]
+fn bank8h_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_bank8h::bank8h_check(device, n))
     })?)
 }
 

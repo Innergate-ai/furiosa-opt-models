@@ -35,8 +35,12 @@ type Quad8 = DmTensor<bf16, Chip, DCl, DSl, m![E8x, Hidden % 4]>;
 type Run8 = DmTensor<bf16, Chip, DCl, RSl, m![E8x, Hidden % 128]>;
 type DownSums8 = DmTensor<f32, Chip, DCl, DSl, m![E8x, Hidden % 4, 1 # 8]>;
 
+/// The eight experts' gate/up and down scales, a group's own or a user's part of all users'.
+pub(crate) type GuScales<'a> = DmTensorView<'a, f32, Chip, GCl, GSl, m![E8x, Blk]>;
+pub(crate) type DownScales<'a> = DmTensorView<'a, f32, Chip, DCl, DSl, m![E8x, NBlk]>;
+
 /// One user's eight experts' operands.
-struct OctLoads {
+pub(crate) struct OctLoads {
     xd: XGroups,
     weights: Weights,
     gu: DmTensor<f8e4m3, Chip, GCl, GSl, m![E8x, Blk, Narrow % 2, G128]>,
@@ -46,7 +50,10 @@ struct OctLoads {
 }
 
 impl OctLoads {
-    fn new() -> Self {
+    fn scales(&self) -> (GuScales<'_>, DownScales<'_>) {
+        (self.gu_scales.view(), self.down_scales.view())
+    }
+    pub(crate) fn new() -> Self {
         Self {
             xd: DmTensor::new(),
             weights: DmTensor::new(),
@@ -59,10 +66,10 @@ impl OctLoads {
 }
 
 /// `half_sums4` of the eight experts in one pass: they share the row in the TRF.
-fn half_sums8(device: &mut Device, q: &OctLoads, x: &Quantized, h: usize) -> HalfSums8 {
+fn half_sums8(device: &mut Device, q: &OctLoads, scales: GuScales<'_>, x: &Quantized, h: usize) -> HalfSums8 {
     let scale: VrfTensor<f32, Chip, GCl, GSl, m![E8x, Blk % 8, 1 # 8]> = device
         .sub
-        .begin(q.gu_scales.view().tile::<m![Blk / 8], 1, m![E8x, Blk % 8 # 16]>(h))
+        .begin(scales.tile::<m![Blk / 8], 1, m![E8x, Blk % 8 # 16]>(h))
         .fetch::<m![E8x, Blk % 8], m![1 # 8]>()
         .collect::<m![E8x, Blk % 8], m![1 # 8]>()
         .to_vrf();
@@ -98,12 +105,13 @@ fn half_sums8(device: &mut Device, q: &OctLoads, x: &Quantized, h: usize) -> Hal
 fn gate_up_sums8(
     device: &mut Device,
     q: &OctLoads,
+    scales: GuScales<'_>,
     x: &Quantized,
     between: impl FnOnce(&mut Device),
 ) -> Sums8 {
-    let first = half_sums8(device, q, x, 0);
+    let first = half_sums8(device, q, scales.clone(), x, 0);
     between(device);
-    let second = half_sums8(device, q, x, 1);
+    let second = half_sums8(device, q, scales, x, 1);
     let second: VrfTensor<f32, Chip, GCl, GSl, m![E8x, Narrow % 2, 1 # 8]> = device
         .sub
         .begin(second.view())
@@ -300,7 +308,7 @@ fn quantize_h8(device: &mut Device, g: &Groups8) -> HQuant8 {
 }
 
 /// `down_half4` of the eight experts' rows, half `h` in one pass.
-fn down_half8(device: &mut Device, q: &OctLoads, x: &HQuant8, h: usize) -> DownSums8 {
+fn down_half8(device: &mut Device, q: &OctLoads, scales: DownScales<'_>, x: &HQuant8, h: usize) -> DownSums8 {
     let act: VrfTensor<f32, Chip, DCl, DSl, m![E8x, NBlk % 2, 1 # 8]> = device
         .sub
         .begin(
@@ -314,8 +322,7 @@ fn down_half8(device: &mut Device, q: &OctLoads, x: &HQuant8, h: usize) -> DownS
     let scale: VrfTensor<f32, Chip, DCl, DSl, m![E8x, NBlk % 2, 1 # 8]> = device
         .sub
         .begin(
-            q.down_scales
-                .view()
+            scales
                 .tile::<m![NBlk / 2], 1, m![E8x, NBlk % 2 # 4]>(h),
         )
         .fetch::<m![E8x, NBlk % 2], m![1 # 8]>()
@@ -423,7 +430,7 @@ fn scaled8(device: &mut Device, y: &Run8, weights: &Weights) -> Run8 {
 /// transfer's issue waits for the engine and holds back the compute after it, so the caller puts
 /// compute between stages.
 #[allow(clippy::too_many_arguments)]
-fn load_oct(
+pub(crate) fn load_oct(
     device: &mut Device,
     bank: &HbmBuffer,
     words: (usize, usize),
@@ -494,9 +501,10 @@ fn load_oct(
 /// user's 33 load stages spread between the passes the way `quad_early` spreads its 17, the
 /// copies between the clusters ahead of the queued weight loads, and the eight terms added in
 /// `bank_rows16_early`'s order.
-fn oct_early(
+pub(crate) fn oct_early(
     device: &mut Device,
     q: &OctLoads,
+    (gu_scales, down_scales): (GuScales<'_>, DownScales<'_>),
     mut prefetch: impl FnMut(&mut Device, usize),
 ) -> Run {
     prefetch(device, 0);
@@ -506,7 +514,7 @@ fn oct_early(
     let xq = quantize(device, &q.xd);
     prefetch(device, 4);
     prefetch(device, 5);
-    let first = gate_up_sums8(device, q, &xq, |device: &mut Device| {
+    let first = gate_up_sums8(device, q, gu_scales, &xq, |device: &mut Device| {
         prefetch(device, 6);
         prefetch(device, 7);
     });
@@ -532,12 +540,12 @@ fn oct_early(
     prefetch(device, 21);
     prefetch(device, 22);
     prefetch(device, 23);
-    let first = down_half8(device, q, &hq, 0);
+    let first = down_half8(device, q, down_scales.clone(), &hq, 0);
     prefetch(device, 24);
     prefetch(device, 25);
     prefetch(device, 26);
     prefetch(device, 27);
-    let second = down_half8(device, q, &hq, 1);
+    let second = down_half8(device, q, down_scales, &hq, 1);
     let y = down_sum8(device, &first, &second);
     let r = runs8(device, &y);
     prefetch(device, 28);
@@ -611,7 +619,7 @@ macro_rules! bank_rows_e8 {
                     rows_word(device, picked, 2 * u + 1, 0),
                     rows_word(device, picked, 2 * u + 1, 1),
                 );
-                let first = oct_early(device, &a, |device: &mut Device, stage| {
+                let first = oct_early(device, &a, a.scales(), |device: &mut Device, stage| {
                     load_oct(device, bank, (n0, n1), weights, x, 2 * u + 1, &mut b, stage)
                 });
                 let mut c = OctLoads::new();
@@ -619,7 +627,7 @@ macro_rules! bank_rows_e8 {
                     rows_word(device, picked, 2 * u + 2, 0),
                     rows_word(device, picked, 2 * u + 2, 1),
                 );
-                let second = oct_early(device, &b, |device: &mut Device, stage| {
+                let second = oct_early(device, &b, b.scales(), |device: &mut Device, stage| {
                     load_oct(device, bank, (m0, m1), weights, x, 2 * u + 2, &mut c, stage)
                 });
                 store_row(device, &first, out, 2 * u);
@@ -631,11 +639,11 @@ macro_rules! bank_rows_e8 {
                 rows_word(device, picked, $rows - 1, 0),
                 rows_word(device, picked, $rows - 1, 1),
             );
-            let first = oct_early(device, &a, |device: &mut Device, stage| {
+            let first = oct_early(device, &a, a.scales(), |device: &mut Device, stage| {
                 load_oct(device, bank, (n0, n1), weights, x, $rows - 1, &mut b, stage)
             });
             store_row(device, &first, out, $rows - 2);
-            let second = oct_early(device, &b, |_: &mut Device, _| {});
+            let second = oct_early(device, &b, b.scales(), |_: &mut Device, _| {});
             store_row(device, &second, out, $rows - 1);
         }
     };
