@@ -28,13 +28,13 @@ use furiosa_opt_std::prelude::*;
 use std::io;
 
 axes![MxSide = 2];
-type Chip = m![1];
-type Cl = m![Vg];
-type Sl = m![Kh, Vc];
-/// A slice's FP32 tensor.
-type Tf<S, E> = DmTensor<f32, Chip, Cl, S, E>;
-/// A slice's BF16 tensor.
-type Tb<S, E> = DmTensor<bf16, Chip, Cl, S, E>;
+pub(crate) type Chip = m![1];
+pub(crate) type Cl = m![Vg];
+pub(crate) type Sl = m![Kh, Vc];
+/// A slice's FP32 tensor. `pub(crate)` for [`super::qwen4_gdn_join`]'s joined recurrence.
+pub(crate) type Tf<S, E> = DmTensor<f32, Chip, Cl, S, E>;
+/// A slice's BF16 tensor. `pub(crate)` for [`super::qwen4_gdn_join`].
+pub(crate) type Tb<S, E> = DmTensor<bf16, Chip, Cl, S, E>;
 
 /// The probe's inputs and outputs: a chunk's keys, a state, and the projected rows.
 pub type MxKeys = HbmTensor<f32, Chip, m![Vg, Kh, Vc, GRows, Kd]>;
@@ -453,22 +453,23 @@ fn transpose_keys(device: &mut Device, k: &Tb<Sl, m![GRows, Kd]>) -> Tb<Sl, m![K
 }
 
 /// One block's inputs: the keys and queries as one BF16 part, the values and coefficients as FP32.
-struct Block_mx {
+/// `pub(crate)` for [`super::qwen4_gdn_join`]'s joined recurrence.
+pub(crate) struct Block_mx {
     q: Tb<Sl, m![GRows, Kd]>,
     k: Tb<Sl, m![GRows, Kd]>,
     v: Tf<Sl, m![GRows, Vr]>,
     coefs: Tf<Sl, m![CRows, J]>,
 }
 
-type Inputs_mx<'a> = (&'a KeyChunk16, &'a KeyChunk16, &'a PreparedValueChunk, &'a BlockCoefs);
+pub(crate) type Inputs_mx<'a> = (&'a KeyChunk16, &'a KeyChunk16, &'a PreparedValueChunk, &'a BlockCoefs);
 
 impl Block_mx {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { q: DmTensor::new(), k: DmTensor::new(), v: DmTensor::new(), coefs: DmTensor::new() }
     }
 
     /// Issues load `piece` of 4 of a block, one at a time ahead of the long passes.
-    fn load(&mut self, device: &mut Device, (query, key, value, coefs): Inputs_mx<'_>, block: usize, piece: usize) {
+    pub(crate) fn load(&mut self, device: &mut Device, (query, key, value, coefs): Inputs_mx<'_>, block: usize, piece: usize) {
         match piece {
             0 => query
                 .view()
@@ -491,7 +492,9 @@ impl Block_mx {
 }
 
 /// A block's outputs and the state after it, the products on the contraction engine.
-fn run_block_mx(
+/// `pub(crate)` so [`super::qwen4_gdn_join::gdn_recur_joined`] runs the four-block loop itself
+/// (the `#[unroll]` only works inside a `#[device]` function, so the loop is copied, not shared).
+pub(crate) fn run_block_mx(
     device: &mut Device,
     s: Tf<Sl, m![Kd, Vr]>,
     block: &Block_mx,
@@ -873,8 +876,10 @@ fn gram_b16(
 
 /// [`super::qwen4_gdn_block::gdn_block_coefs`] with the keys and queries as one BF16 part
 /// ([`KeyChunk16`]): the two `gram`s become [`gram_b16`] contractions, everything else is unchanged.
-#[device(chip = 1)]
-pub fn gdn_block_coefs_b16(
+/// [`gdn_block_coefs_b16`]'s body, `pub(crate)` so [`super::qwen4_gdn_join::gdn_recur_joined`]
+/// runs it before the recurrence and the last copy. Same operations, same order, same bits.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gdn_block_coefs_b16_body(
     device: &mut Device,
     query: &KeyChunk16,
     key: &KeyChunk16,
@@ -1076,6 +1081,20 @@ pub fn gdn_block_coefs_b16(
         .commit_trim::<m![J % 8]>()
         .commit_view(coefs.view_mut().tile::<m![CRows], 1, m![1 #{!} 68, J]>(E_ROW));
     coefs.view().to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
+/// [`gdn_block_coefs_b16`] keeps its name, arguments and passes; its body moved to
+/// [`gdn_block_coefs_b16_body`] so [`super::qwen4_gdn_join::gdn_recur_joined`] shares it.
+#[device(chip = 1)]
+pub fn gdn_block_coefs_b16(
+    device: &mut Device,
+    query: &KeyChunk16,
+    key: &KeyChunk16,
+    gates: &PreparedGateChunk,
+    masks: &BlockMasks,
+    out: &mut BlockCoefs,
+) {
+    gdn_block_coefs_b16_body(device, query, key, gates, masks, out);
 }
 
 /// The block recurrence with the products on the contraction engine, against the vector engine's
