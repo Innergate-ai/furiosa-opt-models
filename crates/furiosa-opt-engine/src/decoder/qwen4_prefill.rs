@@ -1393,6 +1393,15 @@ type SLine = DmTensor<bf16, Chip, SCl, SSl, m![Hidden]>;
 
 /// `h_s = bf16(h_s + bf16(y 2 g_s))` of every row, as `qwen4_hc::inject_core`.
 pub fn inject_rows(device: &mut Device, h: &mut StreamRows, y: &Rows<Hidden>, gates: &Rows<Gates>) {
+    let hs = load_quarters(device, h);
+    let y: CDm = y.to_dm(&mut device.tdma);
+    let gates = load_gate_rows(device, gates);
+    inject_quarters(device, h, &hs, &y, &gates);
+}
+
+/// [`inject_rows`] with a stream a slice, the first version, kept as the checks' reference: its gates are copied
+/// within HBM on the way to their slices.
+pub fn inject_rows_lines(device: &mut Device, h: &mut StreamRows, y: &Rows<Hidden>, gates: &Rows<Gates>) {
     let hs = load_streams(device, h);
     let ys: SLine = y.to_dm(&mut device.tdma);
     let gd = load_stream_gates(device, gates);
@@ -1467,7 +1476,7 @@ pub fn inject_rows_kernel(
     y: &Rows<Hidden>,
     gates: &Rows<Gates>,
 ) {
-    inject_rows(device, h, y, gates)
+    inject_rows_lines(device, h, y, gates)
 }
 
 /// A gated norm's layout: a slice holds 8 heads (128 values each) of one row.
@@ -7192,7 +7201,7 @@ fn combine_tail(
     drop(sgv);
     let y = combine_op(device, &acc, &s, FpBinaryOp::AddF);
     let y: Rows<Hidden> = y.to_hbm(&mut device.tdma);
-    inject_rows(device, h, &y, gates);
+    inject_rows_lines(device, h, &y, gates);
 }
 
 /// `moe_combine_rows` on rows whose routed sums `qwen4_bank::bank_rows16` finished.
@@ -7307,11 +7316,105 @@ pub fn moe_combine_wide(
     combine_tail(device, acc, shared, sgl, gates, h);
 }
 
+type CDm32<E> = DmTensor<f32, Chip, CCl, CSl2, E>;
+/// A row's four streams in [`CDm`]'s slices: a slice holds a quarter of every stream.
+type QLine = CDm<m![Streams, Hidden % 512]>;
+
+/// The streams in quarters.
+fn load_quarters(device: &mut Device, h: &StreamRows) -> QLine {
+    // SAFETY: the 512 lines are [Chunk, Streams] in order.
+    let v: HbmTensorView<'_, bf16, Chip, m![Chunk, Streams, Hidden]> = unsafe { h.view().reshape() };
+    v.to_dm(&mut device.tdma)
+}
+
+/// The gate rows whole, as every slice of a row needs all four stream gates here.
+fn load_gate_rows(device: &mut Device, gates: &Rows<Gates>) -> CDm<m![G64, Streams]> {
+    // SAFETY: 256 gates are 64 groups of 4 in order; the first group are the stream gates.
+    let v: HbmTensorView<'_, bf16, Chip, m![Chunk, G64, Streams]> = unsafe { gates.view().reshape() };
+    v.to_dm(&mut device.tdma)
+}
+
+/// [`inject_loaded`] with the streams in quarters: the same passes on the same values. A stream's gate is a step in
+/// time instead of a slice's own, so the gates need no copy within HBM (6.4k cycles and two syncs), and `y` is used
+/// where it lies.
+fn inject_quarters(device: &mut Device, h: &mut StreamRows, hs: &QLine, y: &CDm, gates: &CDm<m![G64, Streams]>) {
+    type T8 = m![Streams, Hidden % 512 / 8];
+    type T4 = m![Streams, Hidden % 512 / 4];
+    // As FP32 first: a fetch takes one FP32 value a step, not one BF16.
+    let g2: CDm32<m![Streams]> = device
+        .main
+        .begin(gates.view().tile::<m![G64], 1, m![1 # 64, Streams]>(0))
+        .fetch::<m![1], m![Streams]>()
+        .fetch_cast::<f32>()
+        .collect::<m![1], m![Streams # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![Streams]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 2.0f32)
+        .vector_widen_pad::<m![Streams # 8]>()
+        .vector_final()
+        .commit_trim::<m![Streams]>()
+        .commit();
+    let g2: VrfTensor<f32, Chip, CCl, CSl2, m![Streams, 1 # 8]> = device
+        .sub
+        .begin(g2.view())
+        .fetch::<m![Streams], m![1 # 8]>()
+        .collect::<m![Streams], m![1 # 8]>()
+        .to_vrf();
+    let t: QLine = device
+        .main
+        .begin(y.view())
+        .fetch::<T8, m![Hidden % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<T8, m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<T4, m![Hidden % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &g2)
+        .vector_widen_concat::<T8, m![Hidden % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Hidden % 8 # 16]>()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit();
+    let mut sum: QLine = DmTensor::new();
+    // Two streams a pass: the VRF holds half a slice's values.
+    for half in 0..2 {
+        type H8 = m![Streams % 2, Hidden % 512 / 8];
+        type H4 = m![Streams % 2, Hidden % 512 / 4];
+        type Half = m![Streams / 2 = 1 # 2, Streams % 2, Hidden % 512];
+        let tv: VrfTensor<f32, Chip, CCl, CSl2, m![Streams % 2, Hidden % 512]> = device
+            .sub
+            .begin(t.view().tile::<m![Streams / 2], 1, Half>(half))
+            .fetch::<H8, m![Hidden % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<H8, m![Hidden % 8]>()
+            .to_vrf();
+        device
+            .main
+            .begin(hs.view().tile::<m![Streams / 2], 1, Half>(half))
+            .fetch::<H8, m![Hidden % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<H8, m![Hidden % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<H4, m![Hidden % 4]>()
+            .vector_fp_binary(FpBinaryOp::AddF, &tv)
+            .vector_widen_concat::<H8, m![Hidden % 8]>()
+            .vector_final()
+            .cast::<bf16, m![Hidden % 8 # 16]>()
+            .commit_trim::<m![Hidden % 8]>()
+            .commit_view(sum.view_mut().tile::<m![Streams / 2], 1, m![Streams / 2 = 1 #{!} 2, Streams % 2, Hidden % 512]>(half));
+    }
+    // SAFETY: as above.
+    let out: HbmTensorViewMut<'_, bf16, Chip, m![Chunk, Streams, Hidden]> = unsafe { h.view_mut().reshape() };
+    sum.view().to_hbm_view(&mut device.tdma, out);
+}
+
 /// [`combine_tail`] without copies within HBM: the same passes on the same values.
 fn combine_tail_g(
     device: &mut Device,
     acc: CDm,
-    (rows, sh, gd, hs): (CDm<m![G16 / 8, G8]>, CDm, SGate, SLine),
+    (rows, sh, gates, hs): (CDm<m![G16 / 8, G8]>, CDm, CDm<m![G64, Streams]>, QLine),
     h: &mut StreamRows,
 ) {
     // The shared gate: bf16(sigmoid(logit)), the logit in lane 0 of each row's 16.
@@ -7357,9 +7460,7 @@ fn combine_tail_g(
         .commit();
     drop(sgv);
     let y = combine_op(device, &acc, &s, FpBinaryOp::AddF);
-    let y: Rows<Hidden> = y.to_hbm(&mut device.tdma);
-    let ys: SLine = y.to_dm(&mut device.tdma);
-    inject_loaded(device, h, hs, ys, gd);
+    inject_quarters(device, h, &hs, &y, &gates);
 }
 
 /// [`combine_op`] with `b` one of the gathered terms.
@@ -7410,10 +7511,10 @@ pub fn moe_combine_wide_g(
         terms.gather::<m![TermRowsW], m![Hidden]>().by_byte_offsets(picks).to_dm(&mut device.tdma);
     let term = |k: usize| all.view().tile::<m![Picks], 1, m![1 # 8, Hidden % 512]>(k);
     // The other loads run beside the sums, one between two passes.
-    let gd = load_stream_gates(device, gates);
+    let gates = load_gate_rows(device, gates);
     let acc = add_term(device, term(0).unpad::<m![Hidden % 512]>(), term(1));
     let acc = add_term(device, acc.view(), term(2));
-    let hs = load_streams(device, h);
+    let hs = load_quarters(device, h);
     let acc = add_term(device, acc.view(), term(3));
     let acc = add_term(device, acc.view(), term(4));
     // The gate rows whole: taking 8 lanes of each first copied them within HBM, 15.1k cycles of the kernel's 76k.
@@ -7426,7 +7527,7 @@ pub fn moe_combine_wide_g(
     let sh: CDm = shared.to_dm(&mut device.tdma);
     let acc = add_term(device, acc.view(), term(6));
     let acc = add_term(device, acc.view(), term(7));
-    combine_tail_g(device, acc, (rows, sh, gd, hs), h);
+    combine_tail_g(device, acc, (rows, sh, gates, hs), h);
 }
 
 /// [`moe_combine_wide_g`] against [`moe_combine_wide`] on random rows, twice, the streams uploaded again before every
