@@ -6,7 +6,7 @@
 
 use super::qwen4_bank::{Blk, Chip, DCl, DSl, GCl, GSl, NBlk, PickHalf, Proj, RowsPicked, RowsWeights, RowsX, U16};
 use super::qwen4_bank::{rows_word, store_row};
-use super::qwen4_bank8::{DownScales, E8x, GuScales, OctLoads, load_oct, oct_early};
+use super::qwen4_bank8::{DownScales, E8x, GuScales, OctLoads, load_oct, oct_early, oct_one_sum};
 use super::qwen4_project::{EXPERT_STRIDE, Hidden, Narrow, PART_STRIDE, SCALES_AT};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, HostBuffer, launch};
@@ -15,6 +15,12 @@ use furiosa_opt_std::runtime::{HbmBuffer, HostBuffer, launch};
 pub(crate) fn bank8h() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("QWEN4_BANK8H").map_or(true, |v| v != "0"))
+}
+
+/// `QWEN4_SUM8=0`: the experts' rows added one at a time.
+fn sum8() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_SUM8").map_or(true, |v| v != "0"))
 }
 
 // A packed word's four picks; the bank of 256 experts in steps of one part's 8 KB of scales.
@@ -103,7 +109,7 @@ fn load_codes(
 }
 
 macro_rules! bank_rows_h {
-    ($(#[$doc:meta])* $name:ident, $rows:literal) => {
+    ($(#[$doc:meta])* $name:ident, $rows:literal, $oct:ident) => {
         $(#[$doc])*
         #[device(chip = 1)]
         pub fn $name(
@@ -138,12 +144,12 @@ macro_rules! bank_rows_h {
             for u in 0..$rows / 2 - 1 {
                 let mut b = OctLoads::new();
                 let n = (rows_word(device, picked, 2 * u + 1, 0), rows_word(device, picked, 2 * u + 1, 1));
-                let first = oct_early(device, &a, of_user(&scales, 2 * u), |device: &mut Device, stage| {
+                let first = $oct(device, &a, of_user(&scales, 2 * u), |device: &mut Device, stage| {
                     load_codes(device, bank, n, weights, x, 2 * u + 1, &mut b, stage)
                 });
                 let mut c = OctLoads::new();
                 let m = (rows_word(device, picked, 2 * u + 2, 0), rows_word(device, picked, 2 * u + 2, 1));
-                let second = oct_early(device, &b, of_user(&scales, 2 * u + 1), |device: &mut Device, stage| {
+                let second = $oct(device, &b, of_user(&scales, 2 * u + 1), |device: &mut Device, stage| {
                     load_codes(device, bank, m, weights, x, 2 * u + 2, &mut c, stage)
                 });
                 store_row(device, &first, out, 2 * u);
@@ -152,11 +158,11 @@ macro_rules! bank_rows_h {
             }
             let mut b = OctLoads::new();
             let n = (rows_word(device, picked, $rows - 1, 0), rows_word(device, picked, $rows - 1, 1));
-            let first = oct_early(device, &a, of_user(&scales, $rows - 2), |device: &mut Device, stage| {
+            let first = $oct(device, &a, of_user(&scales, $rows - 2), |device: &mut Device, stage| {
                 load_codes(device, bank, n, weights, x, $rows - 1, &mut b, stage)
             });
             store_row(device, &first, out, $rows - 2);
-            let second = oct_early(device, &b, of_user(&scales, $rows - 1), |_: &mut Device, _| {});
+            let second = $oct(device, &b, of_user(&scales, $rows - 1), |_: &mut Device, _| {});
             store_row(device, &second, out, $rows - 1);
         }
     };
@@ -165,37 +171,86 @@ macro_rules! bank_rows_h {
 bank_rows_h!(
     /// `bank_rows16_e8` with all scales gathered first.
     bank_rows16_h,
-    16
+    16,
+    oct_early
 );
 bank_rows_h!(
     /// [`bank_rows16_h`] over the first 14 rows.
     bank_rows14_h,
-    14
+    14,
+    oct_early
 );
 bank_rows_h!(
     /// [`bank_rows16_h`] over the first 12 rows.
     bank_rows12_h,
-    12
+    12,
+    oct_early
 );
 bank_rows_h!(
     /// [`bank_rows16_h`] over the first 10 rows.
     bank_rows10_h,
-    10
+    10,
+    oct_early
 );
 bank_rows_h!(
     /// [`bank_rows16_h`] over the first 8 rows.
     bank_rows8_h,
-    8
+    8,
+    oct_early
 );
 bank_rows_h!(
     /// [`bank_rows16_h`] over the first 6 rows.
     bank_rows6_h,
-    6
+    6,
+    oct_early
 );
 bank_rows_h!(
     /// [`bank_rows16_h`] over the first 4 rows.
     bank_rows4_h,
-    4
+    4,
+    oct_early
+);
+bank_rows_h!(
+    /// [`bank_rows16_h`] with the experts' rows weighted and added in one pass.
+    bank_rows16_s,
+    16,
+    oct_one_sum
+);
+bank_rows_h!(
+    /// [`bank_rows14_h`] with the experts' rows weighted and added in one pass.
+    bank_rows14_s,
+    14,
+    oct_one_sum
+);
+bank_rows_h!(
+    /// [`bank_rows12_h`] with the experts' rows weighted and added in one pass.
+    bank_rows12_s,
+    12,
+    oct_one_sum
+);
+bank_rows_h!(
+    /// [`bank_rows10_h`] with the experts' rows weighted and added in one pass.
+    bank_rows10_s,
+    10,
+    oct_one_sum
+);
+bank_rows_h!(
+    /// [`bank_rows8_h`] with the experts' rows weighted and added in one pass.
+    bank_rows8_s,
+    8,
+    oct_one_sum
+);
+bank_rows_h!(
+    /// [`bank_rows6_h`] with the experts' rows weighted and added in one pass.
+    bank_rows6_s,
+    6,
+    oct_one_sum
+);
+bank_rows_h!(
+    /// [`bank_rows4_h`] with the experts' rows weighted and added in one pass.
+    bank_rows4_s,
+    4,
+    oct_one_sum
 );
 
 /// `qwen4_bank8::submit` of these kernels: the smallest even count that covers `users`.
@@ -209,8 +264,34 @@ pub(crate) fn submit(
     x: &RowsX,
     out: &mut RowsX,
 ) -> super::qwen4_arena::Pending {
+    submit_with(sum8(), device, users, bank, picked, weights, x, out)
+}
+
+/// [`submit`] with the experts' rows added in one pass, or one at a time.
+#[allow(clippy::too_many_arguments)]
+fn submit_with(
+    one_sum: bool,
+    device: &mut Device,
+    users: usize,
+    bank: &HbmBuffer,
+    picked: &RowsPicked,
+    weights: &RowsWeights,
+    x: &RowsX,
+    out: &mut RowsX,
+) -> super::qwen4_arena::Pending {
     use super::qwen4_arena::pending;
     let args = (device, bank, picked, weights, x, out);
+    if one_sum && users > 2 {
+        return match users.div_ceil(2) * 2 {
+            4 => pending(launch(bank_rows4_s, args).submit()),
+            6 => pending(launch(bank_rows6_s, args).submit()),
+            8 => pending(launch(bank_rows8_s, args).submit()),
+            10 => pending(launch(bank_rows10_s, args).submit()),
+            12 => pending(launch(bank_rows12_s, args).submit()),
+            14 => pending(launch(bank_rows14_s, args).submit()),
+            _ => pending(launch(bank_rows16_s, args).submit()),
+        };
+    }
     match users.div_ceil(2) * 2 {
         // The scales of 16 users for two cost more than theirs alone: 152 us against 137.
         0..=2 => pending(launch(super::qwen4_bank8::bank_rows2_e8, args).submit()),
@@ -225,7 +306,9 @@ pub(crate) fn submit(
 }
 
 /// The kernels here against `qwen4_bank8`'s on a random bank of 256 experts, 16, 6 and 4 users, every output prefilled,
-/// twice: values whose bits differ, non-finite values, the largest magnitude, then microseconds a launch.
+/// twice: values whose bits differ, non-finite values, the largest magnitude, then microseconds a launch. The kernels with
+/// one sum ("sum8") round less often: their values off, and the difference's rms over the values' rms, of all rows and of
+/// the worst.
 pub async fn bank8h_check(
     device: &mut Device,
     n: usize,
@@ -324,17 +407,32 @@ pub async fn bank8h_check(
     let all_picked: RowsPicked = tensor(&upload(device, words).await?)?;
     let all_weights: RowsWeights = tensor(&upload(device, lanes(&weights)).await?)?;
     let all_x: RowsX = tensor(&upload(device, bf16s(&x)).await?)?;
+    #[allow(clippy::too_many_arguments)]
+    fn launch_of(
+        kernel: u8,
+        device: &mut Device,
+        users: usize,
+        bank: &HbmBuffer,
+        picked: &RowsPicked,
+        weights: &RowsWeights,
+        x: &RowsX,
+        out: &mut RowsX,
+    ) -> super::qwen4_arena::Pending {
+        match kernel {
+            0 => super::qwen4_bank8::submit(device, users, bank, picked, weights, x, out),
+            k => submit_with(k == 2, device, users, bank, picked, weights, x, out),
+        }
+    }
     let mut report = Vec::new();
     for users in [16usize, 6, 4] {
         // Twice: a launch that differs from its repeat is a race, not a formula.
         for _ in 0..2 {
             let mut outs = Vec::new();
-            for new in [false, true] {
+            for new in 0..3u8 {
                 // Different fill, so rows neither kernel wrote would differ.
-                let fill = vec![if new { 0xff } else { 0x7f }; rows * Hidden::SIZE * 2];
+                let fill = vec![if new > 0 { 0xff } else { 0x7f }; rows * Hidden::SIZE * 2];
                 let mut out: RowsX = tensor(&upload(device, fill).await?)?;
-                let run = if new { submit } else { super::qwen4_bank8::submit };
-                run(device, users, &bank, &all_picked, &all_weights, &all_x, &mut out).await?;
+                launch_of(new, device, users, &bank, &all_picked, &all_weights, &all_x, &mut out).await?;
                 outs.push(out.to_host::<m![U16, Hidden]>(&mut device.pdma).await.map_err(other)?.into_vec());
             }
             let kept = users * Hidden::SIZE;
@@ -343,20 +441,35 @@ pub async fn bank8h_check(
             report.push((format!("bank8h {users} differ of {kept}"), differ as f64));
             report.push((format!("bank8h {users} non-finite"), new.iter().filter(|v| !v.to_f32().is_finite()).count() as f64));
             report.push((format!("bank8h {users} largest"), f64::from(new.iter().fold(0f32, |m, v| m.max(v.to_f32().abs())))));
+            let one = &outs[2][..kept];
+            let off = old.iter().zip(one).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            report.push((format!("sum8 {users} values off of {kept}"), off as f64));
+            report.push((format!("sum8 {users} non-finite"), one.iter().filter(|v| !v.to_f32().is_finite()).count() as f64));
+            let distance = |a: &[bf16], b: &[bf16]| {
+                let (mut error, mut size) = (0f64, 0f64);
+                for (a, b) in a.iter().zip(b) {
+                    let (a, b) = (f64::from(a.to_f32()), f64::from(b.to_f32()));
+                    error += (a - b) * (a - b);
+                    size += a * a;
+                }
+                (error / size).sqrt()
+            };
+            report.push((format!("sum8 {users} relative rms"), distance(old, one)));
+            let worst = old.chunks(Hidden::SIZE).zip(one.chunks(Hidden::SIZE)).map(|(a, b)| distance(a, b)).fold(0f64, f64::max);
+            report.push((format!("sum8 {users} worst row"), worst));
         }
-        for new in [false, true] {
+        for new in 0..3u8 {
             let mut out: RowsX = HbmTensor::alloc(device).map_err(other)?;
-            let run = if new { submit } else { super::qwen4_bank8::submit };
             let t = Instant::now();
             let mut work = Vec::new();
             for _ in 0..n {
-                work.push(run(device, users, &bank, &all_picked, &all_weights, &all_x, &mut out));
+                work.push(launch_of(new, device, users, &bank, &all_picked, &all_weights, &all_x, &mut out));
             }
             for w in work {
                 w.await?;
             }
             let us = t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64;
-            report.push((format!("{} us {users}", if new { "new" } else { "old" }), us));
+            report.push((format!("{} us {users}", ["old", "new", "sum8"][usize::from(new)]), us));
         }
     }
     Ok(report)
