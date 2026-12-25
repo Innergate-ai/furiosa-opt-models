@@ -24,11 +24,11 @@ axes![
     Gab = 8
 ];
 
-type Chip = m![1];
-type Cl = m![Vg];
-type Sl = m![Kh, Vc];
-type Dm<E> = DmTensor<f32, Chip, Cl, Sl, E>;
-type Vrf<E> = VrfTensor<f32, Chip, Cl, Sl, E>;
+pub(crate) type Chip = m![1];
+pub(crate) type Cl = m![Vg];
+pub(crate) type Sl = m![Kh, Vc];
+pub(crate) type Dm<E> = DmTensor<f32, Chip, Cl, Sl, E>;
+pub(crate) type Vrf<E> = VrfTensor<f32, Chip, Cl, Sl, E>;
 /// The state, every slice's [Kd, Vr] in turn.
 pub type State = HbmTensor<f32, Chip, m![Vg, Kh, Vc, Kd, Vr]>;
 /// A key-length vector per slice.
@@ -192,8 +192,8 @@ pub type GateConstants = HbmTensor<f32, Chip, m![Kh, Vg, Gab]>;
 /// The gated delta-net output, value-head major: o before the gated norm.
 pub type Output = HbmTensor<bf16, Chip, m![Kh, Vg, Vc, Vr]>;
 
-type One = m![1 # 8];
-type KeyWindow = m![Kd / 16, Tap, Kd % 16];
+pub(crate) type One = m![1 # 8];
+pub(crate) type KeyWindow = m![Kd / 16, Tap, Kd % 16];
 /// A window of projected rows, a row after the other: each lands as one 256-byte piece a slice
 /// (tap-interleaved rows went in 32-byte pieces). The conv reads it in [`KeyWindow`]'s order.
 type RowWindow = m![Tap, Kd];
@@ -401,7 +401,7 @@ fn l2_normalized(device: &mut Device, x: &Dm<m![Kd]>, scale: f32) -> Dm<m![Kd]> 
     key_scale(device, x, &inverse)
 }
 
-fn vrf_pair(device: &mut Device, x: &Dm<m![Gab]>) -> Vrf<m![Gab]> {
+pub(crate) fn vrf_pair(device: &mut Device, x: &Dm<m![Gab]>) -> Vrf<m![Gab]> {
     device
         .sub
         .begin(x.view())
@@ -1494,7 +1494,7 @@ pub(super) fn output_chunk_group(
 }
 
 /// The gates of 32 rows at once (`gates` with the rows in time).
-fn gates_rows<R: AxisName>(
+pub(crate) fn gates_rows<R: AxisName>(
     device: &mut Device,
     inputs: &DmTensor<bf16, Chip, Cl, Sl, m![R, Gab]>,
     c: &Vrf<m![Gab]>,
@@ -1881,7 +1881,7 @@ pub fn gdn_cap_rows(device: &mut Device, ab: &mut GateInputChunk, cap: &GateCaps
     }
 }
 
-fn key_conv_rows<R: AxisName, S: M>(
+pub(crate) fn key_conv_rows<R: AxisName, S: M>(
     device: &mut Device,
     window: &DmTensor<bf16, Chip, Cl, S, m![R, Tap, Kd]>,
     taps: &VrfTensor<f32, Chip, Cl, S, m![Tap, Kd]>,
@@ -1927,7 +1927,7 @@ fn value_conv_rows<R: AxisName>(
         .commit()
 }
 
-fn key_silu_rows<R: AxisName, S: M>(
+pub(crate) fn key_silu_rows<R: AxisName, S: M>(
     device: &mut Device,
     x: &DmTensor<f32, Chip, Cl, S, m![R, Kd]>,
 ) -> DmTensor<f32, Chip, Cl, S, m![R, Kd]> {
@@ -1974,7 +1974,7 @@ fn value_silu_rows<R: AxisName>(device: &mut Device, x: &Dm<m![R, Vr]>) -> Dm<m!
         .commit()
 }
 
-fn vrf_key_rows<R: AxisName, S: M>(
+pub(crate) fn vrf_key_rows<R: AxisName, S: M>(
     device: &mut Device,
     x: &DmTensor<f32, Chip, Cl, S, m![R, Kd]>,
 ) -> VrfTensor<f32, Chip, Cl, S, m![R, Kd]> {
@@ -1986,7 +1986,7 @@ fn vrf_key_rows<R: AxisName, S: M>(
         .to_vrf()
 }
 
-fn key_dot_rows<R: AxisName, S: M>(
+pub(crate) fn key_dot_rows<R: AxisName, S: M>(
     device: &mut Device,
     x: &DmTensor<f32, Chip, Cl, S, m![R, Kd]>,
     y: &VrfTensor<f32, Chip, Cl, S, m![R, Kd]>,
@@ -2007,7 +2007,7 @@ fn key_dot_rows<R: AxisName, S: M>(
         .commit()
 }
 
-fn inverse_norm_rows<R: AxisName, S: M>(
+pub(crate) fn inverse_norm_rows<R: AxisName, S: M>(
     device: &mut Device,
     x: &DmTensor<f32, Chip, Cl, S, m![R, { One }]>,
     scale: f32,
@@ -2029,7 +2029,7 @@ fn inverse_norm_rows<R: AxisName, S: M>(
         .commit()
 }
 
-fn vrf_one_rows<R: AxisName, S: M>(
+pub(crate) fn vrf_one_rows<R: AxisName, S: M>(
     device: &mut Device,
     x: &DmTensor<f32, Chip, Cl, S, m![R, { One }]>,
 ) -> VrfTensor<f32, Chip, Cl, S, m![R, { One }]> {
@@ -2041,7 +2041,7 @@ fn vrf_one_rows<R: AxisName, S: M>(
         .to_vrf()
 }
 
-fn key_scale_rows<R: AxisName, S: M>(
+pub(crate) fn key_scale_rows<R: AxisName, S: M>(
     device: &mut Device,
     x: &DmTensor<f32, Chip, Cl, S, m![R, Kd]>,
     s: &VrfTensor<f32, Chip, Cl, S, m![R, { One }]>,
@@ -2167,7 +2167,7 @@ fn prep_value_phase(
 }
 
 /// The 128 rows of a prepared output in DM, by 64-row half, batch row and phase: row order.
-type PrepDm<S, E> = DmTensor<f32, Chip, Cl, S, m![PHalf, BRows, PPhase, { E }]>;
+pub(crate) type PrepDm<S, E> = DmTensor<f32, Chip, Cl, S, m![PHalf, BRows, PPhase, { E }]>;
 /// [`PrepDm`] with the rows rounded to BF16, as [`gdn_prep_rows_b16`] commits q and k.
 type PrepDm16<S, E> = DmTensor<bf16, Chip, Cl, S, m![PHalf, BRows, PPhase, { E }]>;
 
@@ -2322,7 +2322,7 @@ fn prepared_dots_into(
 }
 
 /// [`value_silu_rows`] of 16 rows into `out`.
-fn value_silu_into(
+pub(crate) fn value_silu_into(
     device: &mut Device,
     x: &Dm<m![BRows, Vr]>,
     out: &mut PrepDm<Sl, m![Vr]>,
@@ -2649,10 +2649,10 @@ fn gdn_prep_body(
 
 /// The key path's slices: one per key head (value channel 0's), not all 16 value channels' (innergate
 /// 2026-12-17). The window loads were a 16-way broadcast: 4.2k cycles a load against 1.4k.
-type KeySl = m![Kh, 1 # Vc];
-type KeyDm<E> = DmTensor<f32, Chip, Cl, KeySl, E>;
+pub(crate) type KeySl = m![Kh, 1 # Vc];
+pub(crate) type KeyDm<E> = DmTensor<f32, Chip, Cl, KeySl, E>;
 /// [`KeyDm`] in BF16, as [`gdn_prep_rows_b16`] stores its q and k.
-type KeyDm16<E> = DmTensor<bf16, Chip, Cl, KeySl, E>;
+pub(crate) type KeyDm16<E> = DmTensor<bf16, Chip, Cl, KeySl, E>;
 
 /// [`gdn_prep_body`] with the direct window loads and the q/k path on [`KeySl`]: the same values.
 #[allow(clippy::too_many_arguments)]
@@ -2794,7 +2794,7 @@ fn values_by_switch() -> bool {
 }
 
 /// A group's value windows in FP32: 16 rows of a phase, 4 taps each.
-type ValueWindow = DmTensor<f32, Chip, Cl, Sl, m![BRows, Tap, Vr]>;
+pub(crate) type ValueWindow = DmTensor<f32, Chip, Cl, Sl, m![BRows, Tap, Vr]>;
 
 /// `value_rows4` / `value_rows3`: all, or the last three (a view from 4 rows on would end one row past `ext`), of
 /// every 4 of the 64 value rows from ext row `first` on, tap slot by tap slot. The DMA writes long pieces
@@ -2802,7 +2802,7 @@ type ValueWindow = DmTensor<f32, Chip, Cl, Sl, m![BRows, Tap, Vr]>;
 /// (`prep_value_window` writes 16 bytes a piece). By qwen4, 2026-12-24.
 macro_rules! value_rows {
     ($name:ident, $n:tt, $at:tt) => {
-        fn $name(
+        pub(crate) fn $name(
             device: &mut Device,
             ext: &furiosa_opt_std::runtime::HbmBuffer,
             first: usize,
@@ -2829,7 +2829,7 @@ value_rows!(value_rows4, 4, 0);
 value_rows!(value_rows3, 3, 1);
 
 /// Slot `slot` of `from` into `window`, in the slice (a DMA of 32-byte pieces costs ~2.5k cycles).
-fn value_slot(device: &mut Device, from: &ValueWindow, window: &mut ValueWindow, slot: usize) {
+pub(crate) fn value_slot(device: &mut Device, from: &ValueWindow, window: &mut ValueWindow, slot: usize) {
     device
         .main
         .begin(from.view().tile::<m![Tap], 1, m![BRows, 1 # Tap, Vr]>(slot))
@@ -2840,7 +2840,7 @@ fn value_slot(device: &mut Device, from: &ValueWindow, window: &mut ValueWindow,
 }
 
 /// [`value_conv_rows`] over windows already in FP32.
-fn value_conv_wide(device: &mut Device, window: &ValueWindow, taps: &Vrf<m![Tap, Vr]>) -> Dm<m![BRows, Vr]> {
+pub(crate) fn value_conv_wide(device: &mut Device, window: &ValueWindow, taps: &Vrf<m![Tap, Vr]>) -> Dm<m![BRows, Vr]> {
     device
         .main
         .begin(window.view())
@@ -3896,23 +3896,28 @@ impl GdnSequence {
         if b16 {
             let mut q16_rows: KeyChunk16 = tensor(&q_b.alias(..KeyChunk16::size())?)?;
             let mut k16_rows: KeyChunk16 = tensor(&k_b.alias(..KeyChunk16::size())?)?;
+            let args = (
+                &mut *device,
+                ext,
+                &ab_rows,
+                &weights.q_taps,
+                &weights.k_taps,
+                &weights.v_taps,
+                &weights.shift,
+                &weights.sign,
+                &weights.factor,
+                &mut q16_rows,
+                &mut k16_rows,
+                &mut v_rows,
+                &mut gate_rows,
+            );
+            // Each `#[device]` kernel is its own type, so the choice branches the launch, not the fn.
             work.push(pending(
-                launch(gdn_prep_rows_b16, (
-                    &mut *device,
-                    ext,
-                    &ab_rows,
-                    &weights.q_taps,
-                    &weights.k_taps,
-                    &weights.v_taps,
-                    &weights.shift,
-                    &weights.sign,
-                    &weights.factor,
-                    &mut q16_rows,
-                    &mut k16_rows,
-                    &mut v_rows,
-                    &mut gate_rows,
-                ))
-                .submit(),
+                if super::qwen4_prep8::prep8() {
+                    launch(super::qwen4_prep8::gdn_prep_rows_b16_s8, args).submit()
+                } else {
+                    launch(gdn_prep_rows_b16, args).submit()
+                },
             ));
         } else {
             let mut q_rows: PreparedKeyChunk = tensor(&q_b)?;

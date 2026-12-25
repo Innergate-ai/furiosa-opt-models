@@ -38,6 +38,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(gdn_mx_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(back16_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(bank8_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(prep8_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(pair_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(ple16_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(gdn_backs_check, module)?)?;
@@ -1066,6 +1067,18 @@ fn bank8_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String,
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_bank8::bank8_check(device, n))
+    })?)
+}
+
+/// The GDN prep with the eight 16-row batches side by side in the key slices against the old
+/// per-batch one (innergate).
+#[pyo3::pyfunction]
+fn prep8_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_prep8::prep8_check(device, n))
     })?)
 }
 
