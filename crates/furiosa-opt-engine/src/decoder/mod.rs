@@ -50,6 +50,7 @@ pub mod qwen4_mix;
 pub mod qwen4_moe;
 pub mod qwen4_ple;
 pub mod qwen4_prefill;
+pub mod qwen4_front16;
 pub mod qwen4_profile;
 pub mod qwen4_project;
 pub mod qwen4_rope;

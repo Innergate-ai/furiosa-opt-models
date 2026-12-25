@@ -3153,22 +3153,43 @@ fn gdn_front_rows_launch(
 ) -> io::Result<()> {
     let (wqkv, wz, wab) = parts.inputs;
     if let Some((codes, scales)) = &parts.wide16 {
-        let mut x: Rows<Hidden> = tensor(x_b)?;
-        work.push(super::qwen4_arena::pending(
-            launch(
-                gdn_front_rows_x,
-                (
-                    &mut *device,
-                    offsets,
-                    parts.mixer,
-                    (wz, wab),
-                    input,
-                    (&mut x, gates),
-                    (z, ab),
-                ),
-            )
-            .submit(),
-        ));
+        // `wide16` below projects 16 rows, so the front needs no more of them either.
+        if super::qwen4_front16::front16() {
+            use super::qwen4_front16::{first, gdn_front_rows16_x};
+            let x: Rows<Hidden> = tensor(x_b)?;
+            work.push(super::qwen4_arena::pending(
+                launch(
+                    gdn_front_rows16_x,
+                    (
+                        &mut *device,
+                        &first(offsets)?,
+                        parts.mixer,
+                        (wz, wab),
+                        &first(input)?,
+                        (&mut first(&x)?, &mut first(gates)?),
+                        (&mut first(z)?, &mut first(ab)?),
+                    ),
+                )
+                .submit(),
+            ));
+        } else {
+            let mut x: Rows<Hidden> = tensor(x_b)?;
+            work.push(super::qwen4_arena::pending(
+                launch(
+                    gdn_front_rows_x,
+                    (
+                        &mut *device,
+                        offsets,
+                        parts.mixer,
+                        (wz, wab),
+                        input,
+                        (&mut x, gates),
+                        (z, ab),
+                    ),
+                )
+                .submit(),
+            ));
+        }
         use super::qwen4_head16::{HeadRows, WideRows, wide16};
         let x: HeadRows = tensor(&x_b.alias(..HeadRows::size()).map_err(other)?)?;
         let mut qkv: WideRows = tensor(&qkv_b.alias(..WideRows::size()).map_err(other)?)?;
@@ -7240,22 +7261,48 @@ pub fn moe_half_users(
     let mut logits: Rows<Experts> = tensor(&scratch.logits)?;
     let mut shared: Rows<Hidden> = tensor(&scratch.shared)?;
     let mut sgl: Rows<G16> = tensor(&scratch.sgl)?;
-    work.push(super::qwen4_arena::pending(
-        launch(
-            moe_front_rows2,
-            (
-                &mut *device,
-                offsets,
-                parts.mixer,
-                parts.router,
-                parts.gate16,
-                parts.shared,
-                &*h,
-                (&mut x, &mut gates, &mut logits, &mut shared, &mut sgl),
-            ),
-        )
-        .submit(),
-    ));
+    if super::qwen4_front16::front16() {
+        use super::qwen4_front16::{first, moe_front_rows16};
+        work.push(super::qwen4_arena::pending(
+            launch(
+                moe_front_rows16,
+                (
+                    &mut *device,
+                    &first(offsets)?,
+                    parts.mixer,
+                    parts.router,
+                    parts.gate16,
+                    parts.shared,
+                    &first(&*h)?,
+                    (
+                        &mut first(&x)?,
+                        &mut first(&gates)?,
+                        &mut first(&logits)?,
+                        &mut first(&shared)?,
+                        &mut first(&sgl)?,
+                    ),
+                ),
+            )
+            .submit(),
+        ));
+    } else {
+        work.push(super::qwen4_arena::pending(
+            launch(
+                moe_front_rows2,
+                (
+                    &mut *device,
+                    offsets,
+                    parts.mixer,
+                    parts.router,
+                    parts.gate16,
+                    parts.shared,
+                    &*h,
+                    (&mut x, &mut gates, &mut logits, &mut shared, &mut sgl),
+                ),
+            )
+            .submit(),
+        ));
+    }
     let (ranks, shifts) = tables;
     let mut picked: RowsPicked = tensor(&scratch.picked)?;
     let mut weights: RowsWeights = tensor(&scratch.weights)?;
