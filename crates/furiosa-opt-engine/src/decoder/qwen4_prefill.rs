@@ -9,6 +9,7 @@
 
 use super::qwen4_arena::tensor;
 use super::qwen4_dense8::{Dense8, Dense8Scales, ScalesLayout};
+use super::qwen4_front_dm::{front_low_dm, front_mixed_dm};
 use super::qwen4_gdn::{GdnSequence, GdnWeights, OutputChunkT, Vc, Vr};
 use super::qwen4_hc::{Gates, Norm, Rank, Streams};
 use super::qwen4_kvcommit::KvPool;
@@ -3699,9 +3700,10 @@ pub fn attn_front_rows8_sw(
     );
 }
 
-/// [`attn_front_rows8_sw`] over four chunks (innergate, the `gdn_front_rows_t8x4_sw` pattern): each
-/// weight loads once for the 512 rows, each chunk's mixed rows land once for the projections. Same
-/// arithmetic a chunk.
+/// [`attn_front_rows8_sw`] over four chunks (innergate, the `gdn_front_rows_dm_x4` pattern): each
+/// weight loads once for the 512 rows, the front half's rows stay on the chip ([`front_low_dm`],
+/// [`front_mixed_dm`]), and each chunk's mixed rows land once for the projections. Same arithmetic a
+/// chunk.
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
 pub fn attn_front_rows8_sw_x4(
@@ -3745,15 +3747,15 @@ pub fn attn_front_rows8_sw_x4(
     let (down, up, inject) = mixer;
     let down: FWeight<Wide, Rank> = down.to_dm(&mut device.tdma);
     let inject: FWeight<Wide, Gates> = inject.to_dm(&mut device.tdma);
-    let (n0, low0) = front_low(device, offsets, (&down, &inject), inputs.0, gates.0);
-    let (n1, low1) = front_low(device, offsets, (&down, &inject), inputs.1, gates.1);
-    let (n2, low2) = front_low(device, offsets, (&down, &inject), inputs.2, gates.2);
-    let (n3, low3) = front_low(device, offsets, (&down, &inject), inputs.3, gates.3);
+    let (n0, low0) = front_low_dm(device, offsets, (&down, &inject), inputs.0, gates.0);
+    let (n1, low1) = front_low_dm(device, offsets, (&down, &inject), inputs.1, gates.1);
+    let (n2, low2) = front_low_dm(device, offsets, (&down, &inject), inputs.2, gates.2);
+    let (n3, low3) = front_low_dm(device, offsets, (&down, &inject), inputs.3, gates.3);
     let up: FWeight<Rank, Wide> = up.to_dm(&mut device.tdma);
-    let l0 = front_mixed_sw(device, &up, &n0, &low0);
-    let l1 = front_mixed_sw(device, &up, &n1, &low1);
-    let l2 = front_mixed_sw(device, &up, &n2, &low2);
-    let l3 = front_mixed_sw(device, &up, &n3, &low3);
+    let l0 = front_mixed_dm::<Wide>(device, &up, n0, &low0, None);
+    let l1 = front_mixed_dm::<Wide>(device, &up, n1, &low1, None);
+    let l2 = front_mixed_dm::<Wide>(device, &up, n2, &low2, None);
+    let l3 = front_mixed_dm::<Wide>(device, &up, n3, &low3, None);
     let slab = dense8_slab(device, wq_c, wq_s);
     contract_landed_into(device, &slab, &l0, q.0);
     contract_landed_into(device, &slab, &l1, q.1);
@@ -3787,10 +3789,18 @@ pub fn attn_front_rows8_sw_x4(
     let l1: FInRows<Hidden, IndexPadded> = unsafe { l1.reshape() };
     let l2: FInRows<Hidden, IndexPadded> = unsafe { l2.reshape() };
     let l3: FInRows<Hidden, IndexPadded> = unsafe { l3.reshape() };
-    contract_landed_into(device, &windex, &l0, index.0);
-    contract_landed_into(device, &windex, &l1, index.1);
-    contract_landed_into(device, &windex, &l2, index.2);
-    contract_landed_into(device, &windex, &l3, index.3);
+    let mut idx0: Panel<IndexPadded, FrontKeptOutputs<Hidden, IndexPadded>> = HbmTensor::new();
+    contract_landed_into(device, &windex, &l0, &mut idx0);
+    store_panel_rows(device, &idx0, index.0.view_mut());
+    let mut idx1: Panel<IndexPadded, FrontKeptOutputs<Hidden, IndexPadded>> = HbmTensor::new();
+    contract_landed_into(device, &windex, &l1, &mut idx1);
+    store_panel_rows(device, &idx1, index.1.view_mut());
+    let mut idx2: Panel<IndexPadded, FrontKeptOutputs<Hidden, IndexPadded>> = HbmTensor::new();
+    contract_landed_into(device, &windex, &l2, &mut idx2);
+    store_panel_rows(device, &idx2, index.2.view_mut());
+    let mut idx3: Panel<IndexPadded, FrontKeptOutputs<Hidden, IndexPadded>> = HbmTensor::new();
+    contract_landed_into(device, &windex, &l3, &mut idx3);
+    store_panel_rows(device, &idx3, index.3.view_mut());
 }
 
 /// [`attn_front_rows8`] that also saves the exact attention-input rows for `QWEN4_INDEX_CHECK`.

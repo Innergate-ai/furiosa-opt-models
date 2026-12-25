@@ -26,7 +26,7 @@ pub(crate) fn front_dm() -> bool {
 }
 
 /// A chunk's `[Chunk, Wide]` rows, a stream of a row a slice.
-type WLine = DmTensor<bf16, Chip, FCl, m![Chunk % 64, Wide / 2048], m![Wide % 2048]>;
+pub(crate) type WLine = DmTensor<bf16, Chip, FCl, m![Chunk % 64, Wide / 2048], m![Wide % 2048]>;
 
 /// An activation of a projection's rounded result where it lies, rounded again, as the models' `Silu` and `Sigmoid`
 /// do on a tensor in HBM.
@@ -53,10 +53,10 @@ macro_rules! activate {
 }
 
 /// The low rows after their Silu, written once a value for [`front_mixed_dm`]'s switch.
-type LowOnce = DmTensor<bf16, Chip, FCl, m![Chunk % 64 / 2, Rank / 32], m![Chunk % 2, Rank % 32]>;
+pub(crate) type LowOnce = DmTensor<bf16, Chip, FCl, m![Chunk % 64 / 2, Rank / 32], m![Chunk % 2, Rank % 32]>;
 
 /// `front_low` with the normed rows left in DM for the mix, and landed for the projections from there.
-fn front_low_dm(
+pub(crate) fn front_low_dm(
     device: &mut Device,
     offsets: &Rows<Wide>,
     (down, inject): (&FWeight<Wide, Rank>, &FWeight<Wide, Gates>),
@@ -136,7 +136,7 @@ fn mix_tail_dm(
 }
 
 /// `front_mixed_sw` with every intermediate in DM; the mixed rows also go to `x`, when given.
-fn front_mixed_dm<O: AxisName>(
+pub(crate) fn front_mixed_dm<O: AxisName>(
     device: &mut Device,
     up: &FWeight<Rank, Wide>,
     normed: WLine,
