@@ -19,17 +19,17 @@ use super::qwen4_gdn::{
 use furiosa_opt_std::prelude::*;
 
 axes![J = 32, CRows = 68, Masks = 4, Side = 2, By8 = 4, Eq8 = 8, Ln8 = 8, Low8 = 4];
-type Chip = m![1];
-type Cl = m![Vg];
+pub(crate) type Chip = m![1];
+pub(crate) type Cl = m![Vg];
 type Sl = m![Kh, Vc];
 /// Coefficient slices: (key head, block, 8 rows of the block).
-type GSl = m![Kh, PGroup4, GRows / 8];
+pub(crate) type GSl = m![Kh, PGroup4, GRows / 8];
 /// A block's coefficients in one slice.
-type BSl = m![Kh, PGroup4, 1 # 4];
-type One = m![1 # 8];
-type T<S, E> = DmTensor<f32, Chip, Cl, S, E>;
-type V<S, E> = VrfTensor<f32, Chip, Cl, S, E>;
-type Square = m![GRows, J];
+pub(crate) type BSl = m![Kh, PGroup4, 1 # 4];
+pub(crate) type One = m![1 # 8];
+pub(crate) type T<S, E> = DmTensor<f32, Chip, Cl, S, E>;
+pub(crate) type V<S, E> = VrfTensor<f32, Chip, Cl, S, E>;
+pub(crate) type Square = m![GRows, J];
 
 /// Four 32 x 32 tables: `j < r`, `j >= r`, `j <= r`, `j == r`, as 0 and 1.
 pub type BlockMasks = HbmTensor<f32, Chip, m![Masks, GRows, J]>;
@@ -50,7 +50,7 @@ pub fn block_masks() -> Vec<f32> {
         .collect()
 }
 
-fn square_vrf(device: &mut Device, x: &T<BSl, Square>) -> V<BSl, Square> {
+pub(crate) fn square_vrf(device: &mut Device, x: &T<BSl, Square>) -> V<BSl, Square> {
     device
         .sub
         .begin(x.view())
@@ -59,7 +59,7 @@ fn square_vrf(device: &mut Device, x: &T<BSl, Square>) -> V<BSl, Square> {
         .to_vrf()
 }
 
-fn mask(device: &mut Device, masks: &T<BSl, m![Masks, GRows, J]>, which: usize) -> V<BSl, Square> {
+pub(crate) fn mask(device: &mut Device, masks: &T<BSl, m![Masks, GRows, J]>, which: usize) -> V<BSl, Square> {
     device
         .sub
         .begin(masks.view().tile::<m![Masks], 1, m![1 # 4, GRows, J]>(which))
@@ -69,7 +69,7 @@ fn mask(device: &mut Device, masks: &T<BSl, m![Masks, GRows, J]>, which: usize) 
 }
 
 /// The 8 x 8 unit table of [`BlockMasks`].
-fn unit8<S: M>(device: &mut Device, masks: &BlockMasks) -> T<S, m![Eq8, Ln8]> {
+pub(crate) fn unit8<S: M>(device: &mut Device, masks: &BlockMasks) -> T<S, m![Eq8, Ln8]> {
     // SAFETY: 32 rows and columns split into eights.
     let m: HbmTensorView<'_, f32, Chip, m![Masks, By8, Eq8, Low8, Ln8]> = unsafe { masks.view().reshape() };
     m.tile::<m![Masks], 1, m![1 # 4, By8, Eq8, Low8, Ln8]>(3)
@@ -80,7 +80,7 @@ fn unit8<S: M>(device: &mut Device, masks: &BlockMasks) -> T<S, m![Eq8, Ln8]> {
 
 /// 32 scalars, each in lane 0 of a flit, packed into 4 flits: every scalar weighs its row of the
 /// unit table (the transpose engine packs only two FP32 values).
-fn pack<S: M>(
+pub(crate) fn pack<S: M>(
     device: &mut Device,
     unit: &T<S, m![Eq8, Ln8]>,
     x: &V<S, m![By8, Eq8, { One }]>,
@@ -104,7 +104,7 @@ fn pack<S: M>(
 }
 
 /// Lane `which` of every row's gate pair, packed.
-fn gate_lane(
+pub(crate) fn gate_lane(
     device: &mut Device,
     unit: &T<BSl, m![Eq8, Ln8]>,
     pairs: &T<BSl, m![GRows, Gab]>,
@@ -121,7 +121,7 @@ fn gate_lane(
     pack(device, unit, &x)
 }
 
-fn rows_vrf<S: M>(device: &mut Device, x: &T<S, m![GRows]>) -> V<S, m![GRows]> {
+pub(crate) fn rows_vrf<S: M>(device: &mut Device, x: &T<S, m![GRows]>) -> V<S, m![GRows]> {
     device
         .sub
         .begin(x.view())
@@ -389,19 +389,19 @@ pub fn gdn_block_coefs(
     coefs.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
 
-fn square(coefs: &T<BSl, m![CRows, J]>, at: usize) -> DmTensorView<'_, f32, Chip, Cl, BSl, m![GRows # 68, J]> {
+pub(crate) fn square(coefs: &T<BSl, m![CRows, J]>, at: usize) -> DmTensorView<'_, f32, Chip, Cl, BSl, m![GRows # 68, J]> {
     let rows = coefs.view().tile::<m![CRows], 32, m![CRows = 32 # 68, J]>(at);
     // SAFETY: the tile's 32 rows by another name.
     unsafe { rows.reshape() }
 }
 
-fn square_mut(coefs: &mut T<BSl, m![CRows, J]>, at: usize) -> DmTensorViewMut<'_, f32, Chip, Cl, BSl, m![GRows #{!} 68, J]> {
+pub(crate) fn square_mut(coefs: &mut T<BSl, m![CRows, J]>, at: usize) -> DmTensorViewMut<'_, f32, Chip, Cl, BSl, m![GRows #{!} 68, J]> {
     let rows = coefs.view_mut().tile::<m![CRows], 32, m![CRows = 32 #{!} 68, J]>(at);
     // SAFETY: as above.
     unsafe { rows.reshape() }
 }
 
-fn copy_row(
+pub(crate) fn copy_row(
     device: &mut Device,
     x: DmTensorView<'_, f32, Chip, Cl, BSl, m![GRows]>,
     coefs: &mut T<BSl, m![CRows, J]>,

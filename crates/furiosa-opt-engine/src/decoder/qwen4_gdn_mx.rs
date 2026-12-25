@@ -20,8 +20,9 @@ use super::qwen4_gdn::{
     State, Vc, Vg, Vr, output_chunk_group,
 };
 use super::qwen4_gdn_block::{
-    BlockCoefs, BlockMasks, B_ROW, CRows, E_ROW, J, Masks, P_ROW, Side, coef_row, mix_rows, project_state,
-    values_vrf,
+    BSl, By8, CRows, Eq8, GSl, J, Ln8, Masks, One, P_ROW, B_ROW, E_ROW, Side, Square, T, V, BlockCoefs, BlockMasks,
+    coef_row, copy_row, gate_lane, mask, mix_rows, pack, project_state, rows_vrf, square, square_mut, square_vrf,
+    unit8, values_vrf,
 };
 use furiosa_opt_std::prelude::*;
 use std::io;
@@ -273,6 +274,12 @@ pub fn gdn_mx_probe_old(device: &mut Device, x: &MxKeys, s: &MxState, out: &mut 
 pub type KeyChunk16 = HbmTensor<bf16, Chip, m![PGroup4, Vg, Kh, GRows, Kd]>;
 /// The keys transposed to `[Kd, GRows]`, the alternative to transposing them on the device.
 pub type KeyChunk16T = HbmTensor<bf16, Chip, m![PGroup4, Vg, Kh, Kd, GRows]>;
+
+/// Whether the BF16 matrix-product path is on (`QWEN4_GDN_MX=0`: off), read once.
+pub fn gdn_mx() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_GDN_MX").map_or(true, |v| v != "0"))
+}
 
 /// `scaled`'s two BF16 parts as `[Vr, GRows]` — [`split_state`] with the row axis `GRows`.
 fn split_scaled(device: &mut Device, s: &Tf<Sl, m![GRows, Vr]>) -> (Tb<Sl, m![Vr, GRows]>, Tb<Sl, m![Vr, GRows]>) {
@@ -821,6 +828,256 @@ pub fn gdn_recur_blocks_mx_bt(
     after.view().to_hbm_view(&mut device.tdma, state.view_mut());
 }
 
+/// The 8 rows of a [`GSl`] slice in the TRF as the contraction's lanes (`state_trf` with the row
+/// axis `GRows % 8`).
+fn rows_trf(
+    device: &mut Device,
+    rows: &Tb<GSl, m![GRows % 8, Kd]>,
+) -> TrfTensor<bf16, Chip, Cl, GSl, m![GRows % 8], m![Kd / 16, Kd % 16]> {
+    device
+        .sub
+        .begin(rows.view())
+        .fetch::<m![GRows % 8, Kd / 16], m![Kd % 16]>()
+        .collect::<m![GRows % 8, Kd / 16], m![Kd % 16]>()
+        .to_trf()
+}
+
+/// [`super::qwen4_gdn_block::gram`] with BF16 rows and keys: one contraction (the lanes are the
+/// slice's 8 rows, the stream the block's 32 keys) gives each dot exactly, summed in FP32, so the
+/// vector engine's multiply-reduce and the `unit` packing pass fall away. The contraction's result
+/// is `[J, GRows % 8]` (the lanes are the rows); the transpose engine turns it on the way out.
+fn gram_b16(
+    device: &mut Device,
+    rows: &Tb<GSl, m![GRows % 8, Kd]>,
+    keys: &Tb<GSl, m![J, Kd]>,
+) -> T<BSl, Square> {
+    let rows_trf = rows_trf(device, rows);
+    let stream = device
+        .main
+        .begin(keys.view())
+        .fetch::<m![J / 2, Kd / 16], m![J % 2, Kd % 16]>()
+        .collect::<m![J / 2, Kd / 16, J % 2], m![Kd % 16]>()
+        .contract_outer::<m![J / 2, Kd / 16, (GRows % 8) / 8], m![J % 2, Kd % 16], _, _, _>(&rows_trf)
+        .contract_packet::<m![J % 2]>()
+        .contract_time::<m![J / 2, (GRows % 8) / 8]>()
+        .contract_lane::<m![J / 2, (GRows % 8) / 8, J % 2], m![GRows % 8]>(LaneMode::Interleaved);
+    let mut part: Tf<GSl, m![GRows % 8, J]> = DmTensor::new();
+    stream
+        .transpose::<m![J / 2, GRows % 8], m![J % 2 # 8]>()
+        .commit_trim::<m![J % 2]>()
+        .commit_view(part.view_mut());
+    let mut out: T<BSl, Square> = DmTensor::new();
+    part.view().to_dm_view(&mut device.tdma, out.view_mut());
+    out
+}
+
+/// [`super::qwen4_gdn_block::gdn_block_coefs`] with the keys and queries as one BF16 part
+/// ([`KeyChunk16`]): the two `gram`s become [`gram_b16`] contractions, everything else is unchanged.
+#[device(chip = 1)]
+pub fn gdn_block_coefs_b16(
+    device: &mut Device,
+    query: &KeyChunk16,
+    key: &KeyChunk16,
+    gates: &PreparedGateChunk,
+    masks: &BlockMasks,
+    out: &mut BlockCoefs,
+) {
+    let pairs: T<BSl, m![GRows, Gab]> = gates.to_dm(&mut device.tdma);
+    let unit_b: T<BSl, m![Eq8, Ln8]> = unit8(device, masks);
+    let masks: T<BSl, m![Masks, GRows, J]> = masks.to_dm(&mut device.tdma);
+    let k8: Tb<GSl, m![GRows % 8, Kd]> = key.to_dm(&mut device.tdma);
+    let q8: Tb<GSl, m![GRows % 8, Kd]> = query.to_dm(&mut device.tdma);
+    // SAFETY: only the row axis's name changes.
+    let keys: HbmTensorView<'_, bf16, Chip, m![PGroup4, Vg, Kh, J, Kd]> = unsafe { key.view().reshape() };
+    let keys: Tb<GSl, m![J, Kd]> = keys.to_dm(&mut device.tdma);
+
+    let g = gate_lane(device, &unit_b, &pairs, 0);
+    let b = gate_lane(device, &unit_b, &pairs, 1);
+    // `step[r, j]`: `g_r` below the diagonal, 1 elsewhere.
+    let gv = rows_vrf(device, &g);
+    let above = mask(device, &masks, 1);
+    let step: T<BSl, Square> = device
+        .main
+        .begin(masks.view().tile::<m![Masks], 1, m![1 # 4, GRows, J]>(0))
+        .fetch::<m![GRows, J / 8], m![J % 8]>()
+        .collect::<m![GRows, J / 8], m![J % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![GRows, J / 4], m![J % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &gv)
+        .vector_fp_binary(FpBinaryOp::AddF, &above)
+        .vector_widen_concat::<m![GRows, J / 8], m![J % 8]>()
+        .vector_final()
+        .commit_trim::<m![J % 8]>()
+        .commit();
+    drop(gv);
+    drop(above);
+    let mut coefs: T<BSl, m![CRows, J]> = DmTensor::new();
+    // `t[r] = t[r - 1] step[r]`: row 0 is all ones.
+    let mut t: T<BSl, Square> = DmTensor::new();
+    device
+        .main
+        .begin(step.view().tile::<m![GRows], 1, m![1 # 32, J]>(0))
+        .fetch::<m![J / 8], m![J % 8]>()
+        .collect::<m![J / 8], m![J % 8]>()
+        .commit_trim::<m![J % 8]>()
+        .commit_view(t.view_mut().tile::<m![GRows], 1, m![1 #{!} 32, J]>(0));
+    for r in 1..32 {
+        let before: V<BSl, m![J]> = device
+            .sub
+            .begin(t.view().tile::<m![GRows], 1, m![1 # 32, J]>(r - 1))
+            .fetch::<m![J / 8], m![J % 8]>()
+            .collect::<m![J / 8], m![J % 8]>()
+            .to_vrf();
+        device
+            .main
+            .begin(step.view().tile::<m![GRows], 1, m![1 # 32, J]>(r))
+            .fetch::<m![J / 8], m![J % 8]>()
+            .collect::<m![J / 8], m![J % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![J / 4], m![J % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &before)
+            .vector_widen_concat::<m![J / 8], m![J % 8]>()
+            .vector_final()
+            .commit_trim::<m![J % 8]>()
+            .commit_view(t.view_mut().tile::<m![GRows], 1, m![1 #{!} 32, J]>(r));
+    }
+    let kk = gram_b16(device, &k8, &keys);
+    let qk = gram_b16(device, &q8, &keys);
+    let tv = square_vrf(device, &t);
+    // The outputs' factors.
+    let upto = mask(device, &masks, 2);
+    device
+        .main
+        .begin(qk.view())
+        .fetch::<m![GRows, J / 8], m![J % 8]>()
+        .collect::<m![GRows, J / 8], m![J % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![GRows, J / 4], m![J % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &tv)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &upto)
+        .vector_widen_concat::<m![GRows, J / 8], m![J % 8]>()
+        .vector_final()
+        .commit_trim::<m![J % 8]>()
+        .commit_view(square_mut(&mut coefs, 32));
+    drop(upto);
+    // The triangular matrix: `-b_r t[r, j] (k_r . k_j)` below the diagonal, ones on it.
+    let bv = rows_vrf(device, &b);
+    let scaled: T<BSl, Square> = device
+        .main
+        .begin(kk.view())
+        .fetch::<m![GRows, J / 8], m![J % 8]>()
+        .collect::<m![GRows, J / 8], m![J % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![GRows, J / 4], m![J % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &tv)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &bv)
+        .vector_widen_concat::<m![GRows, J / 8], m![J % 8]>()
+        .vector_final()
+        .commit_trim::<m![J % 8]>()
+        .commit();
+    drop(tv);
+    drop(bv);
+    let below = mask(device, &masks, 0);
+    let unit = mask(device, &masks, 3);
+    let lower: T<BSl, Square> = device
+        .main
+        .begin(scaled.view())
+        .fetch::<m![GRows, J / 8], m![J % 8]>()
+        .collect::<m![GRows, J / 8], m![J % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![GRows, J / 4], m![J % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &below)
+        .vector_fp_binary_with_mode(FpBinaryOp::SubF, BinaryArgMode::Mode10, &unit)
+        .vector_widen_concat::<m![GRows, J / 8], m![J % 8]>()
+        .vector_final()
+        .commit_trim::<m![J % 8]>()
+        .commit();
+    drop(below);
+    drop(unit);
+    // Its inverse by rows: row r starts as the unit row, which the diagonal's one picks up.
+    device
+        .main
+        .begin(masks.view().tile::<m![Masks], 1, m![1 # 4, GRows, J]>(3))
+        .fetch::<m![GRows, J / 8], m![J % 8]>()
+        .collect::<m![GRows, J / 8], m![J % 8]>()
+        .commit_trim::<m![J % 8]>()
+        .commit_view(square_mut(&mut coefs, 0));
+    for r in 1..32 {
+        let row: V<BSl, m![GRows]> = device
+            .sub
+            // SAFETY: a row's 32 columns, named as the rows they weigh.
+            .begin(unsafe { lower.view().reshape::<Chip, Cl, BSl, m![J, GRows]>() }.tile::<m![J], 1, m![1 # 32, GRows]>(r))
+            .fetch::<m![GRows / 8], m![GRows % 8]>()
+            .collect::<m![GRows / 8], m![GRows % 8]>()
+            .to_vrf();
+        let inverse: T<BSl, m![J]> = device
+            .main
+            .begin(square(&coefs, 0))
+            .fetch::<m![GRows, J / 8], m![J % 8]>()
+            .collect::<m![GRows, J / 8], m![J % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![GRows, J / 4], m![J % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &row)
+            .vector_intra_slice_reduce::<GRows, m![J / 4], m![J % 4]>(IntraSliceReduceOpF32::Add)
+            .vector_widen_concat::<m![J / 8], m![J % 8]>()
+            .vector_final()
+            .commit_trim::<m![J % 8]>()
+            .commit();
+        device
+            .main
+            .begin(inverse.view())
+            .fetch::<m![J / 8], m![J % 8]>()
+            .collect::<m![J / 8], m![J % 8]>()
+            .commit_trim::<m![J % 8]>()
+            .commit_view(coefs.view_mut().tile::<m![CRows], 1, m![1 #{!} 68, J]>(r));
+    }
+    // `p_r = g_0 t[r, 0]`.
+    let g0: V<BSl, One> = device
+        .sub
+        .begin(g.view().tile::<m![GRows], 1, m![1 # 32]>(0))
+        .fetch::<m![1], One>()
+        .collect::<m![1], One>()
+        .to_vrf();
+    // SAFETY: rows by another name.
+    let firsts: DmTensorView<'_, f32, Chip, Cl, BSl, m![By8, Eq8, J]> = unsafe { t.view().reshape() };
+    let firsts: V<BSl, m![By8, Eq8, { One }]> = device
+        .sub
+        .begin(firsts.tile::<m![J], 1, m![By8, Eq8, 1 # 32]>(0))
+        .fetch::<m![By8, Eq8], One>()
+        .collect::<m![By8, Eq8], One>()
+        .to_vrf();
+    let firsts = pack(device, &unit_b, &firsts);
+    let p: T<BSl, m![GRows]> = device
+        .main
+        .begin(firsts.view())
+        .fetch::<m![GRows / 8], m![GRows % 8]>()
+        .collect::<m![GRows / 8], m![GRows % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![GRows / 4], m![GRows % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &g0)
+        .vector_widen_concat::<m![GRows / 8], m![GRows % 8]>()
+        .vector_final()
+        .commit_trim::<m![GRows % 8]>()
+        .commit();
+    copy_row(device, p.view(), &mut coefs, P_ROW);
+    copy_row(device, b.view(), &mut coefs, B_ROW);
+    device
+        .main
+        .begin(t.view().tile::<m![GRows], 1, m![1 # 32, J]>(31))
+        .fetch::<m![J / 8], m![J % 8]>()
+        .collect::<m![J / 8], m![J % 8]>()
+        .commit_trim::<m![J % 8]>()
+        .commit_view(coefs.view_mut().tile::<m![CRows], 1, m![1 #{!} 68, J]>(E_ROW));
+    coefs.view().to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
 /// The block recurrence with the products on the contraction engine, against the vector engine's
 /// (innergate, 2026-12-27). Random state, values, BF16-rounded keys and queries and random gates;
 /// the coefficients from the real [`gdn_block_coefs`]. Each kernel warms up twice on its own state
@@ -885,6 +1142,7 @@ pub async fn mx_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, 
     let masks_t = up!(BlockMasks, f32, m![Masks, GRows, J], masks);
 
     let mut coefs: BlockCoefs = HbmTensor::alloc(device).map_err(other)?;
+    let mut coefs_b16: BlockCoefs = HbmTensor::alloc(device).map_err(other)?;
     let mut out_old: OutputChunkT = HbmTensor::alloc(device).map_err(other)?;
     let mut out_new: OutputChunkT = HbmTensor::alloc(device).map_err(other)?;
     let mut state_old: State = HbmTensor::alloc(device).map_err(other)?;
@@ -901,6 +1159,9 @@ pub async fn mx_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, 
     }
 
     launch(gdn_block_coefs, (&mut *device, &query32, &key32, &gates_t, &masks_t, &mut coefs))
+        .await
+        .map_err(other)?;
+    launch(gdn_block_coefs_b16, (&mut *device, &query16, &key16, &gates_t, &masks_t, &mut coefs_b16))
         .await
         .map_err(other)?;
     // Each kernel twice before anything counts, each on its own copy of the state.
@@ -974,6 +1235,27 @@ pub async fn mx_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, 
     report.push(("state largest new".into(), f64::from(largest_new)));
     report.push(("state largest old".into(), f64::from(largest_old)));
 
+    // The coefficients: BF16 keys and queries against the same values in FP32.
+    let coefs_old_f: Vec<f32> = coefs
+        .to_host::<m![PGroup4, Vg, Kh, CRows, J]>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec();
+    let coefs_new_f: Vec<f32> = coefs_b16
+        .to_host::<m![PGroup4, Vg, Kh, CRows, J]>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec();
+    let (ratio, nonfinite, _, _) = cmp(&coefs_old_f, &coefs_new_f);
+    let largest_diff: f64 = coefs_old_f
+        .iter()
+        .zip(&coefs_new_f)
+        .map(|(o, nn)| f64::from((nn - o).abs()))
+        .fold(0.0, f64::max);
+    report.push(("coefs rms diff / rms old".into(), ratio));
+    report.push(("coefs largest diff".into(), largest_diff));
+    report.push(("coefs non-finite".into(), nonfinite as f64));
+
     // Microseconds a launch over n launches of each, the state uploaded again before the run.
     put_state!(&mut state_old);
     let t = std::time::Instant::now();
@@ -1001,5 +1283,29 @@ pub async fn mx_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, 
         w.await?;
     }
     report.push(("new us".into(), t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64));
+
+    // The two coefficient kernels, each twice before it counts.
+    for _ in 0..2 {
+        launch(gdn_block_coefs, (&mut *device, &query32, &key32, &gates_t, &masks_t, &mut coefs))
+            .await
+            .map_err(other)?;
+        launch(gdn_block_coefs_b16, (&mut *device, &query16, &key16, &gates_t, &masks_t, &mut coefs_b16))
+            .await
+            .map_err(other)?;
+    }
+    let t = std::time::Instant::now();
+    for _ in 0..n {
+        launch(gdn_block_coefs, (&mut *device, &query32, &key32, &gates_t, &masks_t, &mut coefs))
+            .await
+            .map_err(other)?;
+    }
+    report.push(("coefs old us".into(), t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64));
+    let t = std::time::Instant::now();
+    for _ in 0..n {
+        launch(gdn_block_coefs_b16, (&mut *device, &query16, &key16, &gates_t, &masks_t, &mut coefs_b16))
+            .await
+            .map_err(other)?;
+    }
+    report.push(("coefs new us".into(), t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64));
     Ok(report)
 }

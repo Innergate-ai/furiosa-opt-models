@@ -2168,6 +2168,8 @@ fn prep_value_phase(
 
 /// The 128 rows of a prepared output in DM, by 64-row half, batch row and phase: row order.
 type PrepDm<S, E> = DmTensor<f32, Chip, Cl, S, m![PHalf, BRows, PPhase, { E }]>;
+/// [`PrepDm`] with the rows rounded to BF16, as [`gdn_prep_rows_b16`] commits q and k.
+type PrepDm16<S, E> = DmTensor<bf16, Chip, Cl, S, m![PHalf, BRows, PPhase, { E }]>;
 
 /// A phase's 16 rows of `rows`' half `group`, to write.
 macro_rules! prep_rows_mut {
@@ -2214,6 +2216,25 @@ fn store_prepared(
     kq.view().to_hbm_view(&mut device.tdma, kq_out.view_mut());
 }
 
+/// [`store_prepared`] with the q and k rows already BF16 and no dots.
+fn store_prepared_b16(
+    device: &mut Device,
+    q: PrepDm16<KeySl, m![Kd]>,
+    k: PrepDm16<KeySl, m![Kd]>,
+    v: PrepDm<Sl, m![Vr]>,
+    q_out: &mut super::qwen4_gdn_mx::KeyChunk16,
+    k_out: &mut super::qwen4_gdn_mx::KeyChunk16,
+    v_out: &mut PreparedValueChunk,
+) {
+    // SAFETY: 2 halves of 16 batch rows of 4 phases are 4 groups of 32 rows in order.
+    let q: KeyDm16<m![PGroup4, GRows, Kd]> = unsafe { q.reshape() };
+    let k: KeyDm16<m![PGroup4, GRows, Kd]> = unsafe { k.reshape() };
+    let v: Dm<m![PGroup4, GRows, Vr]> = unsafe { v.reshape() };
+    q.view().to_hbm_view(&mut device.tdma, q_out.view_mut());
+    k.view().to_hbm_view(&mut device.tdma, k_out.view_mut());
+    v.view().to_hbm_view(&mut device.tdma, v_out.view_mut());
+}
+
 /// [`l2_normalized_rows`] of 16 rows into phase `phase` of half `group` of `out`.
 fn l2_normalized_into(
     device: &mut Device,
@@ -2237,6 +2258,35 @@ fn l2_normalized_into(
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inverse)
         .vector_widen_concat::<m![BRows, Kd / 8], m![Kd % 8]>()
         .vector_final()
+        .commit_trim::<m![Kd % 8]>()
+        .commit_view(prep_rows_mut!(out, phase, group, m![Kd]));
+}
+
+/// [`l2_normalized_into`] with the rows rounded to BF16 as they commit: the normalized rows are
+/// computed in FP32 exactly as before, and only `q_all` / `k_all` hold BF16.
+fn l2_normalized_into_b16(
+    device: &mut Device,
+    x: &KeyDm<m![BRows, Kd]>,
+    scale: f32,
+    out: &mut PrepDm16<KeySl, m![Kd]>,
+    (phase, group): (usize, usize),
+) {
+    let xv = vrf_key_rows(device, x);
+    let squares = key_dot_rows(device, x, &xv);
+    let inverse = inverse_norm_rows(device, &squares, scale);
+    let inverse = vrf_one_rows(device, &inverse);
+    device
+        .main
+        .begin(x.view())
+        .fetch::<m![BRows, Kd / 8], m![Kd % 8]>()
+        .collect::<m![BRows, Kd / 8], m![Kd % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![BRows, Kd / 4], m![Kd % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inverse)
+        .vector_widen_concat::<m![BRows, Kd / 8], m![Kd % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Kd % 8 # 16]>()
         .commit_trim::<m![Kd % 8]>()
         .commit_view(prep_rows_mut!(out, phase, group, m![Kd]));
 }
@@ -2351,6 +2401,30 @@ pub fn gdn_prep_rows_vt(
     gdn_prep_body_vt(
         device, ext, ab, q_taps, k_taps, v_taps, shift, sign, factor, q_out, k_out, v_out, kq_out,
         gates_out,
+    );
+}
+
+/// [`gdn_prep_rows_vt`] with the q and k rows committed as one BF16 part ([`KeyChunk16`]) and no
+/// dots: nothing on the [`super::qwen4_gdn_mx`] path reads them, and the copies to HBM are half.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_prep_rows_b16(
+    device: &mut Device,
+    ext: &furiosa_opt_std::runtime::HbmBuffer,
+    ab: &GateInputChunk,
+    q_taps: &KeyTaps,
+    k_taps: &KeyTaps,
+    v_taps: &ValueTaps,
+    shift: &GateConstants,
+    sign: &GateConstants,
+    factor: &GateConstants,
+    q_out: &mut super::qwen4_gdn_mx::KeyChunk16,
+    k_out: &mut super::qwen4_gdn_mx::KeyChunk16,
+    v_out: &mut PreparedValueChunk,
+    gates_out: &mut PreparedGateChunk,
+) {
+    gdn_prep_body_b16(
+        device, ext, ab, q_taps, k_taps, v_taps, shift, sign, factor, q_out, k_out, v_out, gates_out,
     );
 }
 
@@ -2577,6 +2651,8 @@ fn gdn_prep_body(
 /// 2026-12-17). The window loads were a 16-way broadcast: 4.2k cycles a load against 1.4k.
 type KeySl = m![Kh, 1 # Vc];
 type KeyDm<E> = DmTensor<f32, Chip, Cl, KeySl, E>;
+/// [`KeyDm`] in BF16, as [`gdn_prep_rows_b16`] stores its q and k.
+type KeyDm16<E> = DmTensor<bf16, Chip, Cl, KeySl, E>;
 
 /// [`gdn_prep_body`] with the direct window loads and the q/k path on [`KeySl`]: the same values.
 #[allow(clippy::too_many_arguments)]
@@ -2917,6 +2993,144 @@ fn gdn_prep_body_vt(
         prep_phase!(3, group, [2], (qw, kw, vw), q3, k3, v3);
     }
     store_prepared(device, q_all, k_all, v_all, kq_all, q_out, k_out, v_out, kq_out);
+}
+
+/// [`gdn_prep_body_vt`] with the q and k rows committed as BF16 and no dots. The value path, the
+/// gates and every convolution are unchanged; only `q_all` / `k_all` hold BF16 and the store drops
+/// the dots.
+#[allow(clippy::too_many_arguments)]
+fn gdn_prep_body_b16(
+    device: &mut Device,
+    ext: &furiosa_opt_std::runtime::HbmBuffer,
+    ab: &GateInputChunk,
+    q_taps: &KeyTaps,
+    k_taps: &KeyTaps,
+    v_taps: &ValueTaps,
+    shift: &GateConstants,
+    sign: &GateConstants,
+    factor: &GateConstants,
+    q_out: &mut super::qwen4_gdn_mx::KeyChunk16,
+    k_out: &mut super::qwen4_gdn_mx::KeyChunk16,
+    v_out: &mut PreparedValueChunk,
+    gates_out: &mut PreparedGateChunk,
+) {
+    let qbase: KeyDm<m![Tap, Kd]> = q_taps.to_dm(&mut device.tdma);
+    let kbase: KeyDm<m![Tap, Kd]> = k_taps.to_dm(&mut device.tdma);
+    let vbase: Dm<m![Tap, Vr]> = v_taps.to_dm(&mut device.tdma);
+    macro_rules! phase_taps {
+        ($p:expr) => {{
+            let mut q: KeyDm<m![Tap, Kd]> = DmTensor::new();
+            let mut k: KeyDm<m![Tap, Kd]> = DmTensor::new();
+            let mut v: Dm<m![Tap, Vr]> = DmTensor::new();
+            for slot in 0..4 {
+                let tap = (slot + 4 - $p) % 4;
+                qbase.view().tile::<m![Tap], 1, m![1 # Tap, Kd]>(tap).to_dm_view(
+                    &mut device.tdma,
+                    q.view_mut().tile::<m![Tap], 1, m![1 #{!} Tap, Kd]>(slot),
+                );
+                kbase.view().tile::<m![Tap], 1, m![1 # Tap, Kd]>(tap).to_dm_view(
+                    &mut device.tdma,
+                    k.view_mut().tile::<m![Tap], 1, m![1 #{!} Tap, Kd]>(slot),
+                );
+                vbase.view().tile::<m![Tap], 1, m![1 # Tap, Vr]>(tap).to_dm_view(
+                    &mut device.tdma,
+                    v.view_mut().tile::<m![Tap], 1, m![1 #{!} Tap, Vr]>(slot),
+                );
+            }
+            (q, k, v)
+        }};
+    }
+    let (q0, k0, v0) = phase_taps!(0);
+    let (q1, k1, v1) = phase_taps!(1);
+    let (q2, k2, v2) = phase_taps!(2);
+    let (q3, k3, v3) = phase_taps!(3);
+    let shift: Dm<m![Gab]> = shift.to_dm(&mut device.tdma);
+    let sign: Dm<m![Gab]> = sign.to_dm(&mut device.tdma);
+    let factor: Dm<m![Gab]> = factor.to_dm(&mut device.tdma);
+    let shift = vrf_pair(device, &shift);
+    let sign = vrf_pair(device, &sign);
+    let factor = vrf_pair(device, &factor);
+    for group in 0..4 {
+        let first = group * GRows::SIZE;
+        let inputs: DmTensor<bf16, Chip, Cl, Sl, m![PRows = 32, Gab]> = ab
+            .view()
+            .tile::<m![PRows], 32, m![Kh, Vg, PRows = 32 # PRows, Gab]>(first)
+            .to_dm(&mut device.tdma);
+        // SAFETY: the tile's 32 rows are in order.
+        let inputs: DmTensor<bf16, Chip, Cl, Sl, m![GRows, Gab]> = unsafe { inputs.reshape() };
+        let pairs = gates_rows(device, &inputs, &shift, &sign, &factor);
+        pairs
+            .view()
+            .slice_tile::<m![Vc], 1, m![Kh, 1 # Vc]>(0)
+            .to_hbm_view(
+                &mut device.tdma,
+                gates_out
+                    .view_mut()
+                    .tile::<m![PGroup4], 1, m![PGroup4 = 1 #{!} 4, Kh, Vg, GRows, Gab]>(group),
+            );
+    }
+    let mut q_all: PrepDm16<KeySl, m![Kd]> = DmTensor::new();
+    let mut k_all: PrepDm16<KeySl, m![Kd]> = DmTensor::new();
+    let mut v_all: PrepDm<Sl, m![Vr]> = DmTensor::new();
+    macro_rules! prep_phase {
+        ($phase:expr, $group:ident, [$($slot:expr),*], ($qw:ident, $kw:ident, $vw:ident), $qr:ident, $kr:ident, $vr:ident) => {{
+            let phase = $phase;
+            // Phase 0 fills all four slots; phase p >= 1 re-loads only slot p - 1, the one whose
+            // row stepped forward while the other slots still hold phase p - 1's rows.
+            $({
+                let shift = ($slot + 4 - phase) % 4;
+                prep_key_window(device, ext, (shift, phase, $group, 0), &mut $qw, $slot);
+                prep_key_window(device, ext, (shift, phase, $group, 1), &mut $kw, $slot);
+            })*
+                let qt = device
+                    .sub
+                    .begin($qr.view())
+                    .fetch::<m![Tap, Kd / 8], m![Kd % 8]>()
+                    .collect::<m![Tap, Kd / 8], m![Kd % 8]>()
+                    .to_vrf();
+                let qc = key_conv_rows(device, &$qw, &qt);
+                drop(qt);
+                let kt = device
+                    .sub
+                    .begin($kr.view())
+                    .fetch::<m![Tap, Kd / 8], m![Kd % 8]>()
+                    .collect::<m![Tap, Kd / 8], m![Kd % 8]>()
+                    .to_vrf();
+                let kc = key_conv_rows(device, &$kw, &kt);
+                drop(kt);
+                let vt = device
+                    .sub
+                    .begin($vr.view())
+                    .fetch::<m![Tap], m![Vr]>()
+                    .collect::<m![Tap], m![Vr]>()
+                    .to_vrf();
+                let vc = value_conv_wide(device, &$vw, &vt);
+                drop(vt);
+                let qa = key_silu_rows(device, &qc);
+                let ka = key_silu_rows(device, &kc);
+                let at = (phase, $group);
+                value_silu_into(device, &vc, &mut v_all, at);
+                l2_normalized_into_b16(device, &qa, 0.088_388_35, &mut q_all, at);
+                l2_normalized_into_b16(device, &ka, 1.0, &mut k_all, at);
+        }};
+    }
+    for group in 0..2 {
+        let mut qw: DmTensor<bf16, Chip, Cl, KeySl, m![BRows, Tap, Kd]> = DmTensor::new();
+        let mut kw: DmTensor<bf16, Chip, Cl, KeySl, m![BRows, Tap, Kd]> = DmTensor::new();
+        // Phase 0's windows are the group's 64 rows in order; phase p moves slot p - 1 four rows on.
+        let mut vw: ValueWindow = DmTensor::new();
+        value_rows4(device, ext, group * 64, &mut vw);
+        let mut ahead: ValueWindow = DmTensor::new();
+        value_rows3(device, ext, group * 64 + 3, &mut ahead);
+        prep_phase!(0, group, [0, 1, 2, 3], (qw, kw, vw), q0, k0, v0);
+        value_slot(device, &ahead, &mut vw, 0);
+        prep_phase!(1, group, [0], (qw, kw, vw), q1, k1, v1);
+        value_slot(device, &ahead, &mut vw, 1);
+        prep_phase!(2, group, [1], (qw, kw, vw), q2, k2, v2);
+        value_slot(device, &ahead, &mut vw, 2);
+        prep_phase!(3, group, [2], (qw, kw, vw), q3, k3, v3);
+    }
+    store_prepared_b16(device, q_all, k_all, v_all, q_out, k_out, v_out);
 }
 
 /// The state recurrence of 32 prepared rows. All prepared inputs and outputs make one DMA each;
@@ -3665,55 +3879,104 @@ impl GdnSequence {
                 launch(gdn_cap_rows, (&mut *device, &mut ab_rows, &caps_rows)).submit(),
             ));
         }
-        let mut q_rows: PreparedKeyChunk = tensor(&q_b)?;
-        let mut k_rows: PreparedKeyChunk = tensor(&k_b)?;
-        let mut v_rows: PreparedValueChunk = tensor(&v_b)?;
-        let mut kq_rows: PreparedDotChunk = tensor(&kq_b)?;
-        let mut gate_rows: PreparedGateChunk = tensor(&gates_b)?;
-        let args = (
-            &mut *device,
-            ext,
-            &ab_rows,
-            &weights.q_taps,
-            &weights.k_taps,
-            &weights.v_taps,
-            &weights.shift,
-            &weights.sign,
-            &weights.factor,
-            &mut q_rows,
-            &mut k_rows,
-            &mut v_rows,
-            &mut kq_rows,
-            &mut gate_rows,
-        );
-        work.push(pending(
-            if std::env::var_os("QWEN4_GDN_PREP_REF").is_some() {
-                launch(gdn_prep_rows_ref, args).submit()
-            } else if std::env::var_os("QWEN4_GDN_PREP_BCAST").is_some() {
-                launch(gdn_prep_rows_bcast, args).submit()
-            } else {
-                if values_by_switch() { launch(gdn_prep_rows_vt, args).submit() } else { launch(gdn_prep_rows, args).submit() }
-            },
-        ));
+        use super::qwen4_gdn_mx::KeyChunk16;
         let one_launch = transposed && std::env::var_os("QWEN4_GDN_RECUR_GROUPS").is_none();
         // 32 tokens at a time (innergate 2026-12-23; rounds in another order); QWEN4_GDN_BLOCKS=0: token by token.
         let blocks = one_launch
             && std::env::var_os("QWEN4_GDN_BLOCKS").as_deref() != Some(std::ffi::OsStr::new("0"));
+        // The BF16 matrix-product path (QWEN4_GDN_MX): blocks, the switch on, no PREP_REF/PREP_BCAST,
+        // values by the switch. The BF16 keys and queries live in the first half of prep.q / prep.k.
+        let b16 = blocks
+            && super::qwen4_gdn_mx::gdn_mx()
+            && values_by_switch()
+            && std::env::var_os("QWEN4_GDN_PREP_REF").is_none()
+            && std::env::var_os("QWEN4_GDN_PREP_BCAST").is_none();
+        let mut v_rows: PreparedValueChunk = tensor(&v_b)?;
+        let mut gate_rows: PreparedGateChunk = tensor(&gates_b)?;
+        if b16 {
+            let mut q16_rows: KeyChunk16 = tensor(&q_b.alias(..KeyChunk16::size())?)?;
+            let mut k16_rows: KeyChunk16 = tensor(&k_b.alias(..KeyChunk16::size())?)?;
+            work.push(pending(
+                launch(gdn_prep_rows_b16, (
+                    &mut *device,
+                    ext,
+                    &ab_rows,
+                    &weights.q_taps,
+                    &weights.k_taps,
+                    &weights.v_taps,
+                    &weights.shift,
+                    &weights.sign,
+                    &weights.factor,
+                    &mut q16_rows,
+                    &mut k16_rows,
+                    &mut v_rows,
+                    &mut gate_rows,
+                ))
+                .submit(),
+            ));
+        } else {
+            let mut q_rows: PreparedKeyChunk = tensor(&q_b)?;
+            let mut k_rows: PreparedKeyChunk = tensor(&k_b)?;
+            let mut kq_rows: PreparedDotChunk = tensor(&kq_b)?;
+            let args = (
+                &mut *device,
+                ext,
+                &ab_rows,
+                &weights.q_taps,
+                &weights.k_taps,
+                &weights.v_taps,
+                &weights.shift,
+                &weights.sign,
+                &weights.factor,
+                &mut q_rows,
+                &mut k_rows,
+                &mut v_rows,
+                &mut kq_rows,
+                &mut gate_rows,
+            );
+            work.push(pending(
+                if std::env::var_os("QWEN4_GDN_PREP_REF").is_some() {
+                    launch(gdn_prep_rows_ref, args).submit()
+                } else if std::env::var_os("QWEN4_GDN_PREP_BCAST").is_some() {
+                    launch(gdn_prep_rows_bcast, args).submit()
+                } else {
+                    if values_by_switch() { launch(gdn_prep_rows_vt, args).submit() } else { launch(gdn_prep_rows, args).submit() }
+                },
+            ));
+        }
         if blocks {
-            use super::qwen4_gdn_block::{BlockCoefs, gdn_block_coefs, gdn_recur_blocks};
-            let q: PreparedKeyChunk = tensor(&q_b)?;
-            let k: PreparedKeyChunk = tensor(&k_b)?;
-            let v: PreparedValueChunk = tensor(&v_b)?;
-            let gates: PreparedGateChunk = tensor(&gates_b)?;
-            let coefs_b = whole(&prep.coefs)?;
-            let mut coefs: BlockCoefs = tensor(&coefs_b)?;
-            let mut o: OutputChunkT = tensor(out)?;
-            work.push(pending(
-                launch(gdn_block_coefs, (&mut *device, &q, &k, &gates, &weights.masks, &mut coefs)).submit(),
-            ));
-            work.push(pending(
-                launch(gdn_recur_blocks, (&mut *device, &mut self.state, &q, &k, &v, &coefs, &mut o)).submit(),
-            ));
+            use super::qwen4_gdn_block::BlockCoefs;
+            if b16 {
+                use super::qwen4_gdn_mx::{gdn_block_coefs_b16, gdn_recur_blocks_mx};
+                let q16: KeyChunk16 = tensor(&q_b.alias(..KeyChunk16::size())?)?;
+                let k16: KeyChunk16 = tensor(&k_b.alias(..KeyChunk16::size())?)?;
+                let v: PreparedValueChunk = tensor(&v_b)?;
+                let gates: PreparedGateChunk = tensor(&gates_b)?;
+                let coefs_b = whole(&prep.coefs)?;
+                let mut coefs: BlockCoefs = tensor(&coefs_b)?;
+                let mut o: OutputChunkT = tensor(out)?;
+                work.push(pending(
+                    launch(gdn_block_coefs_b16, (&mut *device, &q16, &k16, &gates, &weights.masks, &mut coefs)).submit(),
+                ));
+                work.push(pending(
+                    launch(gdn_recur_blocks_mx, (&mut *device, &mut self.state, &q16, &k16, &v, &coefs, &mut o)).submit(),
+                ));
+            } else {
+                use super::qwen4_gdn_block::{gdn_block_coefs, gdn_recur_blocks};
+                let q: PreparedKeyChunk = tensor(&q_b)?;
+                let k: PreparedKeyChunk = tensor(&k_b)?;
+                let v: PreparedValueChunk = tensor(&v_b)?;
+                let gates: PreparedGateChunk = tensor(&gates_b)?;
+                let coefs_b = whole(&prep.coefs)?;
+                let mut coefs: BlockCoefs = tensor(&coefs_b)?;
+                let mut o: OutputChunkT = tensor(out)?;
+                work.push(pending(
+                    launch(gdn_block_coefs, (&mut *device, &q, &k, &gates, &weights.masks, &mut coefs)).submit(),
+                ));
+                work.push(pending(
+                    launch(gdn_recur_blocks, (&mut *device, &mut self.state, &q, &k, &v, &coefs, &mut o)).submit(),
+                ));
+            }
         } else if one_launch {
             let q: PreparedKeyChunk = tensor(&q_b)?;
             let k: PreparedKeyChunk = tensor(&k_b)?;
