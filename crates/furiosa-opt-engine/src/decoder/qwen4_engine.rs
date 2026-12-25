@@ -1693,15 +1693,18 @@ impl Qwen4 {
                     self.step_batch(device, pool, &mut users).await,
                 )?;
             }
-            // At most 8 users take `bank_rows8`: its first launch in a process can miscompute too.
-            for _ in 0..2 {
-                let mut users: Vec<(usize, &mut Slot, i64)> = (slots.iter_mut().take(8).enumerate())
-                    .map(|(at, slot)| (at, slot, at as i64))
-                    .collect();
-                sparse_context(
-                    "warm batched decode 8 users",
-                    self.step_batch(device, pool, &mut users).await,
-                )?;
+            // The experts' kernel depends on the number of users (`qwen4_bank8::submit`; `bank_rows8` without it): the
+            // first launch of each in a process can miscompute too.
+            for count in [2, 4, 6, 8, 10, 12, 14] {
+                for _ in 0..2 {
+                    let mut users: Vec<(usize, &mut Slot, i64)> = (slots.iter_mut().take(count).enumerate())
+                        .map(|(at, slot)| (at, slot, at as i64))
+                        .collect();
+                    sparse_context(
+                        "warm batched decode of fewer users",
+                        self.step_batch(device, pool, &mut users).await,
+                    )?;
+                }
             }
             for (at, slot) in slots.iter_mut().enumerate() {
                 self.clear(device, pool, at, slot).await?;

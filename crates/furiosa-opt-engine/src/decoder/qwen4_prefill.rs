@@ -7396,7 +7396,17 @@ launch(
     let x16: RowsX = tensor(&x16_b)?;
     let mut routed16: RowsX = tensor(&routed16_b)?;
     // Each `#[device]` kernel is its own type, so the choice branches the launch, not the fn.
-    if users <= 8 && std::env::var("QWEN4_BANK_ROWS8").as_deref() != Ok("0") {
+    if super::qwen4_bank8::bank8() {
+        work.push(super::qwen4_bank8::submit(
+            &mut *device,
+            users,
+            parts.bank,
+            &picked,
+            &weights,
+            &x16,
+            &mut routed16,
+        ));
+    } else if users <= 8 && std::env::var("QWEN4_BANK_ROWS8").as_deref() != Ok("0") {
         work.push(super::qwen4_arena::pending(
             if bank_early() {
                 launch(
@@ -7414,13 +7424,7 @@ launch(
         ));
     } else {
         work.push(super::qwen4_arena::pending(
-            if super::qwen4_bank8::bank8() {
-                launch(
-                    super::qwen4_bank8::bank_rows16_e8,
-                    (&mut *device, parts.bank, &picked, &weights, &x16, &mut routed16),
-                )
-                .submit()
-            } else if bank_early() {
+            if bank_early() {
                 launch(
                     super::qwen4_bank::bank_rows16_early,
                     (&mut *device, parts.bank, &picked, &weights, &x16, &mut routed16),
