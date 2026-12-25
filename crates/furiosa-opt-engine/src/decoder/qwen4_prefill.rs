@@ -1393,21 +1393,33 @@ type SLine = DmTensor<bf16, Chip, SCl, SSl, m![Hidden]>;
 
 /// `h_s = bf16(h_s + bf16(y 2 g_s))` of every row, as `qwen4_hc::inject_core`.
 pub fn inject_rows(device: &mut Device, h: &mut StreamRows, y: &Rows<Hidden>, gates: &Rows<Gates>) {
-    let hs: SLine = {
+    let hs = load_streams(device, h);
+    let ys: SLine = y.to_dm(&mut device.tdma);
+    let gd = load_stream_gates(device, gates);
+    inject_loaded(device, h, hs, ys, gd);
+}
+
+fn load_streams(device: &mut Device, h: &StreamRows) -> SLine {
+    {
         // SAFETY: the 512 lines are [Chunk, Streams] in order.
         let v: HbmTensorView<'_, bf16, Chip, m![Chunk, Streams, Hidden]> =
             unsafe { h.view().reshape() };
         v.to_dm(&mut device.tdma)
-    };
-    let ys: SLine = y.to_dm(&mut device.tdma);
+    }
+}
+
+/// A row's gate of each stream, in the stream's slice.
+type SGate = DmTensor<bf16, Chip, SCl, SSl, m![1 # 8]>;
+
+fn load_stream_gates(device: &mut Device, gates: &Rows<Gates>) -> SGate {
     // SAFETY: 256 gates are 64 groups of 4 in order; the first group are the stream gates.
     let gv: HbmTensorView<'_, bf16, Chip, m![Chunk, G64, Streams]> =
         unsafe { gates.view().reshape() };
     // The stream gates straight into their lines (an HBM-to-HBM copy first was 41.8k cycles at ~0 util).
-    let gd: DmTensor<bf16, Chip, SCl, SSl, m![1 # 8]> = {
-        gv.tile::<m![G64], 1, m![Chunk, G64 = 1 # 64, Streams]>(0)
-            .to_dm(&mut device.tdma)
-    };
+    gv.tile::<m![G64], 1, m![Chunk, G64 = 1 # 64, Streams]>(0).to_dm(&mut device.tdma)
+}
+
+fn inject_loaded(device: &mut Device, h: &mut StreamRows, hs: SLine, ys: SLine, gd: SGate) {
     let g2: VrfTensor<f32, Chip, SCl, SSl, m![1 # 8]> = device
         .sub
         .begin(gd.view())
@@ -7295,6 +7307,188 @@ pub fn moe_combine_wide(
     combine_tail(device, acc, shared, sgl, gates, h);
 }
 
+/// [`combine_tail`] without copies within HBM: the same passes on the same values.
+fn combine_tail_g(
+    device: &mut Device,
+    acc: CDm,
+    (rows, sh, gd, hs): (CDm<m![G16 / 8, G8]>, CDm, SGate, SLine),
+    h: &mut StreamRows,
+) {
+    // The shared gate: bf16(sigmoid(logit)), the logit in lane 0 of each row's 16.
+    let ld = rows.view().tile::<m![G16 / 8], 1, m![1 # 32, G8]>(0);
+    let sg: CDm<m![G8]> = device
+        .main
+        .begin(ld)
+        .fetch::<m![1], m![G8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![1], m![G8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![G8 / 4], m![G8 % 4]>()
+        .vector_fp_unary(FpUnaryOp::Sigmoid)
+        .vector_widen_concat::<m![1], m![G8]>()
+        .vector_final()
+        .cast::<bf16, m![G8 # 16]>()
+        .commit_trim::<m![G8]>()
+        .commit();
+    // SAFETY: lane 0 holds the gate; `[1 # 8]` reads it as the row's scalar.
+    let sg: CDm<m![1 # 8]> = unsafe { sg.reshape() };
+    let sgv: VrfTensor<f32, Chip, CCl, CSl2, m![1 # 8]> = device
+        .sub
+        .begin(sg.view())
+        .fetch::<m![1], m![1 # 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![1], m![1 # 8]>()
+        .to_vrf();
+    let s: CDm = device
+        .main
+        .begin(sh.view())
+        .fetch::<m![Hidden % 512 / 8], m![Hidden % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hidden % 512 / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hidden % 512 / 4], m![Hidden % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &sgv)
+        .vector_widen_concat::<m![Hidden % 512 / 8], m![Hidden % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Hidden % 8 # 16]>()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit();
+    drop(sgv);
+    let y = combine_op(device, &acc, &s, FpBinaryOp::AddF);
+    let y: Rows<Hidden> = y.to_hbm(&mut device.tdma);
+    let ys: SLine = y.to_dm(&mut device.tdma);
+    inject_loaded(device, h, hs, ys, gd);
+}
+
+/// [`combine_op`] with `b` one of the gathered terms.
+fn add_term(device: &mut Device, a: DmTensorView<'_, bf16, Chip, CCl, CSl2, m![Hidden % 512]>, b: DmTensorView<'_, bf16, Chip, CCl, CSl2, m![1 # 8, Hidden % 512]>) -> CDm {
+    let bv: VrfTensor<f32, Chip, CCl, CSl2, m![Hidden % 512]> = device
+        .sub
+        .begin(b)
+        .fetch::<m![Hidden % 512 / 8], m![Hidden % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hidden % 512 / 8], m![Hidden % 8]>()
+        .to_vrf();
+    device
+        .main
+        .begin(a)
+        .fetch::<m![Hidden % 512 / 8], m![Hidden % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hidden % 512 / 8], m![Hidden % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Hidden % 512 / 4], m![Hidden % 4]>()
+        .vector_fp_binary(FpBinaryOp::AddF, &bv)
+        .vector_widen_concat::<m![Hidden % 512 / 8], m![Hidden % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Hidden % 8 # 16]>()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit()
+}
+
+/// `QWEN4_COMBINE_G=0`: [`moe_combine_wide`], a copied offset table and a gather for each of the 8 picks.
+fn combine_g() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_COMBINE_G").map_or(true, |v| v != "0"))
+}
+
+/// [`moe_combine_wide`] with the 8 terms of every row in one gather by the picks as the host wrote them, and no
+/// copies within HBM.
+#[device(chip = 1)]
+pub fn moe_combine_wide_g(
+    device: &mut Device,
+    terms: &WTerms,
+    picks: &PickOffsets,
+    shared: &Rows<Hidden>,
+    sgl: &Rows<G16>,
+    gates: &Rows<Gates>,
+    h: &mut StreamRows,
+) {
+    let all: CDm<m![Picks, Hidden % 512]> =
+        terms.gather::<m![TermRowsW], m![Hidden]>().by_byte_offsets(picks).to_dm(&mut device.tdma);
+    let term = |k: usize| all.view().tile::<m![Picks], 1, m![1 # 8, Hidden % 512]>(k);
+    // The other loads run beside the sums, one between two passes.
+    let gd = load_stream_gates(device, gates);
+    let acc = add_term(device, term(0).unpad::<m![Hidden % 512]>(), term(1));
+    let acc = add_term(device, acc.view(), term(2));
+    let hs = load_streams(device, h);
+    let acc = add_term(device, acc.view(), term(3));
+    let acc = add_term(device, acc.view(), term(4));
+    // The gate rows whole: taking 8 lanes of each first copied them within HBM, 15.1k cycles of the kernel's 76k.
+    let rows: CDm<m![G16 / 8, G8]> = {
+        // SAFETY: 256 lanes are 32 groups of 8 in order.
+        let v: HbmTensorView<'_, bf16, Chip, m![Chunk, G16 / 8, G8]> = unsafe { sgl.view().reshape() };
+        v.to_dm(&mut device.tdma)
+    };
+    let acc = add_term(device, acc.view(), term(5));
+    let sh: CDm = shared.to_dm(&mut device.tdma);
+    let acc = add_term(device, acc.view(), term(6));
+    let acc = add_term(device, acc.view(), term(7));
+    combine_tail_g(device, acc, (rows, sh, gd, hs), h);
+}
+
+/// [`moe_combine_wide_g`] against [`moe_combine_wide`] on random rows, twice, the streams uploaded again before every
+/// run: values whose bits differ, non-finite ones, the largest, then microseconds a launch.
+pub async fn combine_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut random = |count: usize, scale: f32| -> Vec<bf16> {
+        (0..count).map(|_| bf16::from_f32(scale * (2.0 * ((next() >> 40) as f32 / (1u64 << 24) as f32) - 1.0))).collect()
+    };
+    const ROW: usize = 2048 * 2;
+    // The whole table's bytes, as the kernels declare them; random rows where the picks point.
+    let mut rows = vec![bf16::from_f32(0.0); TermRowsW::SIZE * Hidden::SIZE];
+    let at = |i: usize| (i * 7919 + 13) % TermRowsW::SIZE;
+    for i in 0..1024 {
+        let from = at(i) * Hidden::SIZE;
+        rows[from..from + Hidden::SIZE].copy_from_slice(&random(Hidden::SIZE, 1.0));
+    }
+    let terms: WTerms = HostTensor::<bf16, m![TermRowsW, Hidden]>::from_vec(rows).to_hbm(&mut device.pdma).await.map_err(other)?;
+    let picks: Vec<i32> = (0..1024).map(|i| (at(i) * ROW) as i32).collect();
+    let picks: PickOffsets = HostTensor::<i32, m![Picks, Chunk]>::from_vec(picks).to_hbm(&mut device.pdma).await.map_err(other)?;
+    let shared: Rows<Hidden> = upload::<m![Chunk, Hidden]>(device, random(Chunk::SIZE * Hidden::SIZE, 1.0)).await?;
+    let sgl: Rows<G16> = upload::<m![Chunk, G16]>(device, random(Chunk::SIZE * G16::SIZE, 4.0)).await?;
+    let gates: Rows<Gates> = upload::<m![Chunk, Gates]>(device, random(Chunk::SIZE * Gates::SIZE, 1.0)).await?;
+    let base = random(Lines::SIZE * Hidden::SIZE, 1.0);
+    let mut report = Vec::new();
+    for _ in 0..2 {
+        let mut old: StreamRows = upload::<m![Lines, Hidden]>(device, base.clone()).await?;
+        let mut new: StreamRows = upload::<m![Lines, Hidden]>(device, base.clone()).await?;
+        launch(moe_combine_wide, (&mut *device, &terms, &picks, &shared, &sgl, &gates, &mut old)).await.map_err(other)?;
+        launch(moe_combine_wide_g, (&mut *device, &terms, &picks, &shared, &sgl, &gates, &mut new)).await.map_err(other)?;
+        let (a, b) = (fetch(device, old).await?, fetch(device, new).await?);
+        report.push((format!("combine differ of {}", a.len()), a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count() as f64));
+        report.push(("combine non-finite".into(), b.iter().filter(|v| !v.to_f32().is_finite()).count() as f64));
+        report.push(("combine largest".into(), f64::from(b.iter().fold(0f32, |m, v| m.max(v.to_f32().abs())))));
+        report.push(("combine changed".into(), b.iter().zip(&base).filter(|(x, y)| x.to_bits() != y.to_bits()).count() as f64));
+    }
+    macro_rules! time {
+        ($name:literal, $kernel:expr) => {{
+            let mut h: StreamRows = upload::<m![Lines, Hidden]>(device, base.clone()).await?;
+            let t = std::time::Instant::now();
+            let mut work = Vec::new();
+            for _ in 0..n {
+                let args = (&mut *device, &terms, &picks, &shared, &sgl, &gates, &mut h);
+                work.push(super::qwen4_arena::pending(launch($kernel, args).submit()));
+            }
+            for w in work {
+                w.await?;
+            }
+            report.push(($name.into(), t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64));
+        }};
+    }
+    time!("combine old us", moe_combine_wide);
+    time!("combine new us", moe_combine_wide_g);
+    Ok(report)
+}
+
 /// One chunk MoE half's buffers, sized for the maximum routing table.
 pub struct MoeScratch {
     x: HbmBuffer,
@@ -9669,11 +9863,8 @@ pub async fn moe_half_batch(
     for (c, ((gates, shared, sgl), pc)) in fronts.iter().zip(&pick_offsets).enumerate() {
         work.push(super::qwen4_arena::pending(if wide.is_some() {
             let terms: WTerms = tensor(terms_b)?;
-            launch(
-                moe_combine_wide,
-                (&mut *device, &terms, pc, shared, sgl, gates, &mut rows[c]),
-            )
-            .submit()
+            let args = (&mut *device, &terms, pc, shared, sgl, gates, &mut rows[c]);
+            if combine_g() { launch(moe_combine_wide_g, args).submit() } else { launch(moe_combine_wide, args).submit() }
         } else {
             let terms: BTerms = tensor(terms_b)?;
             launch(
