@@ -421,7 +421,7 @@ fn copy_row(
 type Rows8 = T<Sl, m![GRows, Vr]>;
 
 /// `S^T x` of a block's 32 rows, 16 at a time (8 KB of operands).
-fn project_state(device: &mut Device, s: &T<Sl, m![Kd, Vr]>, x: &T<Sl, m![GRows, Kd]>) -> Rows8 {
+pub(crate) fn project_state(device: &mut Device, s: &T<Sl, m![Kd, Vr]>, x: &T<Sl, m![GRows, Kd]>) -> Rows8 {
     let mut out: Rows8 = DmTensor::new();
     let mut one = |half: usize| {
         let v: V<Sl, m![GRows % 16, Kd]> = device
