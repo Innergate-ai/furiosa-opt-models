@@ -2711,7 +2711,7 @@ pub async fn gdn_half_rows(
     let offsets = row_offsets(device, parts.offset).await?;
     let mut input: StreamRows = upload::<m![Lines, Hidden]>(device, h).await?;
     let scratch = GdnScratch::new(device)?;
-    gdn_half(device, parts, seq, &offsets, &mut input, &scratch, None, false, None).await?;
+    gdn_half(device, parts, seq, &offsets, &mut input, &scratch, None, false, None, None).await?;
     fetch(device, input).await
 }
 
@@ -2808,6 +2808,12 @@ fn prep_shared() -> bool {
     *ON.get_or_init(|| std::env::var_os("QWEN4_GDN_PREP_ALLOC").is_none())
 }
 
+/// `QWEN4_GDN_CHAIN=0`: every chunk's conv history goes through the ring.
+pub fn gdn_chain_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_GDN_CHAIN").map_or(true, |v| v != "0"))
+}
+
 /// Whether the backs of four chunks whose fronts ran together run together too (`QWEN4_GDN_BACK4=0` = off).
 pub fn gdn_backs4_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2847,7 +2853,8 @@ pub fn gdn_backs4(
 
 /// `gdn_half_rows` with the streams in place on the device.
 /// With `defer`, the default path's submitted work goes there instead of being awaited (the caller awaits it
-/// before reading anything on the host; buffers live as long as the pending work).
+/// before reading anything on the host; buffers live as long as the pending work). `next` is the scratch the
+/// sequence's next chunk will take, if that chunk follows with nothing reading the conv ring in between.
 pub async fn gdn_half(
     device: &mut Device,
     parts: &GdnParts<'_>,
@@ -2858,6 +2865,7 @@ pub async fn gdn_half(
     defer: Option<&mut Vec<super::qwen4_arena::Pending>>,
     front_queued: bool,
     tail: Option<(usize, &HbmBuffer)>,
+    next: Option<&GdnScratch>,
 ) -> io::Result<()> {
     let t0 = std::time::Instant::now();
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
@@ -3102,7 +3110,7 @@ pub async fn gdn_half(
         );
     } else if split {
         if transposed {
-            seq.submit_rows_split_tail_t(device, parts.conv, &ext, &abt_b, &o_b, &mut work, tail, prep_shared().then_some(&scratch.prep))?;
+            seq.submit_rows_split_tail_t(device, parts.conv, &ext, &abt_b, &o_b, &mut work, tail, prep_shared().then_some(&scratch.prep), next.map(|n| &n.ext))?;
         } else {
             seq.submit_rows_split(device, parts.conv, &ext, &abt_b, &o_b, &mut work)?;
         }

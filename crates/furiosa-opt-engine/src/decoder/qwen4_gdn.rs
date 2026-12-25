@@ -861,6 +861,9 @@ pub struct GdnSequence {
     /// Tokens seen; the next token's rows go to slot `seen % 4`.
     pub seen: usize,
     groups: [HbmScalar<usize>; 4],
+    /// The last chunk wrote its last three rows ahead of the next chunk's rows instead of into the ring, which is
+    /// stale until a chunk without a next one: the next chunk must be the one it was told of.
+    history_ahead: bool,
 }
 
 /// A copy of a [`GdnSequence`]'s device state on the host (checks only).
@@ -941,6 +944,7 @@ impl GdnSequence {
             self.v[slot] = put_as(device, snap.v[slot].clone()).await?;
         }
         self.seen = snap.seen;
+        self.history_ahead = false;
         Ok(())
     }
 }
@@ -1036,6 +1040,7 @@ impl GdnSequence {
             v: as_array(v),
             seen: 0,
             groups: as_array(groups),
+            history_ahead: false,
         })
     }
 
@@ -1139,7 +1144,11 @@ impl GdnSequence {
         device: &mut Device,
         src: &GdnSequence,
     ) -> io::Result<super::qwen4_arena::Pending> {
+        if src.history_ahead {
+            return Err(io::Error::other("the source's conv ring is stale: its last chunk was told of a next one"));
+        }
         self.seen = src.seen;
+        self.history_ahead = false;
         let [q0, q1, q2, q3] = &mut self.q;
         let [k0, k1, k2, k3] = &mut self.k;
         let [v0, v1, v2, v3] = &mut self.v;
@@ -3753,7 +3762,7 @@ impl GdnSequence {
         out: &furiosa_opt_std::runtime::HbmBuffer,
         work: &mut Vec<super::qwen4_arena::Pending>,
     ) -> io::Result<()> {
-        self.submit_rows_split_impl(device, weights, ext, ab, out, work, false, None, None)
+        self.submit_rows_split_impl(device, weights, ext, ab, out, work, false, None, None, None)
     }
 
     /// [`Self::submit_rows_split`] with the chunk's output in slice-major order.
@@ -3766,12 +3775,13 @@ impl GdnSequence {
         out: &furiosa_opt_std::runtime::HbmBuffer,
         work: &mut Vec<super::qwen4_arena::Pending>,
     ) -> io::Result<()> {
-        self.submit_rows_split_impl(device, weights, ext, ab, out, work, true, None, None)
+        self.submit_rows_split_impl(device, weights, ext, ab, out, work, true, None, None, None)
     }
 
     /// [`Self::submit_rows_split_t`] over a padded chunk: the first `valid` rows are real, the rest
     /// padding. The gate inputs are capped so the padding rows leave the state as it is, and the
-    /// recurrence and the conv ring run over the real rows only.
+    /// recurrence and the conv ring run over the real rows only. With `next_ext`, the rows buffer of the sequence's
+    /// next chunk, the last three rows go there where the path allows, and that chunk takes no copy of its own.
     pub fn submit_rows_split_tail_t(
         &mut self,
         device: &mut Device,
@@ -3782,8 +3792,9 @@ impl GdnSequence {
         work: &mut Vec<super::qwen4_arena::Pending>,
         tail: Option<(usize, &furiosa_opt_std::runtime::HbmBuffer)>,
         prep: Option<&PrepScratch>,
+        next_ext: Option<&furiosa_opt_std::runtime::HbmBuffer>,
     ) -> io::Result<()> {
-        self.submit_rows_split_impl(device, weights, ext, ab, out, work, true, tail, prep)
+        self.submit_rows_split_impl(device, weights, ext, ab, out, work, true, tail, prep, next_ext)
     }
 
     fn submit_rows_split_impl(
@@ -3797,6 +3808,7 @@ impl GdnSequence {
         transposed: bool,
         tail: Option<(usize, &furiosa_opt_std::runtime::HbmBuffer)>,
         prep: Option<&PrepScratch>,
+        next_ext: Option<&furiosa_opt_std::runtime::HbmBuffer>,
     ) -> io::Result<()> {
         use super::qwen4_arena::{pending, tensor};
         use furiosa_opt_std::runtime::HbmBuffer;
@@ -3825,7 +3837,9 @@ impl GdnSequence {
         // on the b16 path.
         let join = super::qwen4_gdn_join::join_on()
             && std::env::var_os("QWEN4_GDN_RING_EACH").is_none();
-        if std::env::var_os("QWEN4_GDN_RING_EACH").is_some() {
+        if std::mem::take(&mut self.history_ahead) {
+            // The chunk before wrote the three history rows.
+        } else if std::env::var_os("QWEN4_GDN_RING_EACH").is_some() {
             for (j, &slot) in order.iter().enumerate() {
                 let mut q: KeyRow = tensor(&part(j, 0, 4096)?)?;
                 let mut k: KeyRow = tensor(&part(j, 4096, 4096)?)?;
@@ -4031,9 +4045,26 @@ impl GdnSequence {
                         tensor(&part(ring + 1, 8192, 8192)?)?,
                         tensor(&part(ring + 2, 8192, 8192)?)?,
                     );
-                    let [dq0, dq1, dq2] = self.q.get_disjoint_mut(order).map_err(io::Error::other)?;
-                    let [dk0, dk1, dk2] = self.k.get_disjoint_mut(order).map_err(io::Error::other)?;
-                    let [dv0, dv1, dv2] = self.v.get_disjoint_mut(order).map_err(io::Error::other)?;
+                    // Into the next chunk's rows 0-2, or into the ring.
+                    let next_ext = next_ext.filter(|_| tail.is_none());
+                    let (mut nq, mut nk, mut nv): ([KeyRow; 3], [KeyRow; 3], [ValueRow; 3]);
+                    let ([dq0, dq1, dq2], [dk0, dk1, dk2], [dv0, dv1, dv2]) = if let Some(next) = next_ext {
+                        let at = |row: usize, at: usize, bytes: usize| {
+                            next.alias(row * QKV_ROW + at..row * QKV_ROW + at + bytes)
+                                .map_err(other)
+                        };
+                        nq = [tensor(&at(0, 0, 4096)?)?, tensor(&at(1, 0, 4096)?)?, tensor(&at(2, 0, 4096)?)?];
+                        nk = [tensor(&at(0, 4096, 4096)?)?, tensor(&at(1, 4096, 4096)?)?, tensor(&at(2, 4096, 4096)?)?];
+                        nv = [tensor(&at(0, 8192, 8192)?)?, tensor(&at(1, 8192, 8192)?)?, tensor(&at(2, 8192, 8192)?)?];
+                        self.history_ahead = true;
+                        (nq.each_mut(), nk.each_mut(), nv.each_mut())
+                    } else {
+                        (
+                            self.q.get_disjoint_mut(order).map_err(io::Error::other)?,
+                            self.k.get_disjoint_mut(order).map_err(io::Error::other)?,
+                            self.v.get_disjoint_mut(order).map_err(io::Error::other)?,
+                        )
+                    };
                     work.push(pending(
                         launch(
                             super::qwen4_gdn_join::gdn_recur_joined,
