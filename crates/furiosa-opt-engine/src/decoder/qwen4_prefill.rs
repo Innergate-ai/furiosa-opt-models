@@ -3115,20 +3115,32 @@ fn gdn_half_body(
     };
     if chunked {
         let o: OutputChunkT = tensor(&o_b)?;
-        work.push(super::qwen4_arena::pending(
-            launch(
-                gdn_back_rows_t,
-                (
-                    &mut *device,
-                    parts.tiled,
-                    (&o, &z),
-                    parts.out,
-                    &gates,
-                    &mut *input,
-                ),
-            )
-            .submit(),
-        ));
+        if parts.wide16.is_some() && super::qwen4_back16::back16() {
+            // `wide16` parts are a decode step's: at most 16 rows.
+            use super::qwen4_front16::first;
+            work.push(super::qwen4_arena::pending(
+                launch(
+                    super::qwen4_back16::gdn_back_rows16_t,
+                    (&mut *device, parts.tiled, (&o, &first(&z)?), parts.out, &first(&gates)?, &mut first(&*input)?),
+                )
+                .submit(),
+            ));
+        } else {
+            work.push(super::qwen4_arena::pending(
+                launch(
+                    gdn_back_rows_t,
+                    (
+                        &mut *device,
+                        parts.tiled,
+                        (&o, &z),
+                        parts.out,
+                        &gates,
+                        &mut *input,
+                    ),
+                )
+                .submit(),
+            ));
+        }
     } else {
         let o: Rows<Half> = tensor(&o_b)?;
         if parts.wide16.is_some() && super::qwen4_back16::back16() {

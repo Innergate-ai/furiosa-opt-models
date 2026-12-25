@@ -14,7 +14,8 @@ use super::qwen4_front16::{
     half_op, half_vrf, project_panel_split, store_panel_rows, Chunk, Panel, RowDm, Rows, StreamRows,
 };
 use super::qwen4_hc::{Gates, Rank, Streams};
-use super::qwen4_prefill::{Dim, G8, G16, G64, H32};
+use super::qwen4_gdn::{Kh, OutputChunkT, Vc, Vg, Vr};
+use super::qwen4_prefill::{Chunk as Chunk128, Dim, G8, G16, G64, H32};
 use super::qwen4_project::{Dense, Half, Hidden, Row};
 use furiosa_opt_std::prelude::*;
 use std::io;
@@ -131,16 +132,36 @@ pub fn gated_norm_rows16(
     o: &Rows<Half>,
     z: &Rows<Half>,
 ) -> Rows<Half> {
-    type T = m![H32 % 8, Dim / 8];
-    type P = m![Dim % 8];
-    type Nw = m![H32 % 8, Dim / 4];
-    type Hf = m![Dim % 4];
-    const EPS: f32 = 1e-6;
     // SAFETY: 4096 values are 32 heads of 128 in order.
     let x: NDm16 = {
         let v: HbmTensorView<'_, bf16, Chip, m![Chunk, H32, Dim]> = unsafe { o.view().reshape() };
         v.to_dm(&mut device.tdma)
     };
+    gated_norm_rows16_core(device, weight, x, z)
+}
+
+/// [`gated_norm_rows16`] of the first 16 rows of the recurrence's slice-major output, as
+/// [`super::qwen4_prefill::gated_norm_rows_t`].
+pub fn gated_norm_rows16_t(device: &mut Device, weight: &Row<Half>, o: &OutputChunkT, z: &Rows<Half>) -> Rows<Half> {
+    let x: NDm16 = {
+        // SAFETY: H32 is (Kh, Vg), and Dim is (Vc, Vr); the view retains memory order.
+        let v: HbmTensorView<'_, bf16, Chip, m![H32, Vc, Chunk128, Vr]> = unsafe { o.view().reshape() };
+        let v = v.tile::<m![Chunk128], 16, m![H32, Vc, Chunk128 = 16 # 128, Vr]>(0);
+        // SAFETY: the tile's 16 rows by another name.
+        let v: HbmTensorView<'_, bf16, Chip, m![H32, Vc, Chunk # 128, Vr]> = unsafe { v.reshape() };
+        let x: DmTensor<bf16, Chip, NCl16, NSl16, m![H32 % 8, Vc, Vr]> = v.to_dm(&mut device.tdma);
+        // SAFETY: Vc, Vr are the 128 Dim values in order.
+        unsafe { x.reshape() }
+    };
+    gated_norm_rows16_core(device, weight, x, z)
+}
+
+fn gated_norm_rows16_core(device: &mut Device, weight: &Row<Half>, x: NDm16, z: &Rows<Half>) -> Rows<Half> {
+    type T = m![H32 % 8, Dim / 8];
+    type P = m![Dim % 8];
+    type Nw = m![H32 % 8, Dim / 4];
+    type Hf = m![Dim % 4];
+    const EPS: f32 = 1e-6;
     // SAFETY: as above.
     let zs: NDm16 = {
         let v: HbmTensorView<'_, bf16, Chip, m![Chunk, H32, Dim]> = unsafe { z.view().reshape() };
@@ -292,6 +313,25 @@ pub fn gdn_back_rows16(
     inject_rows16(device, h, &rows, gates);
 }
 
+/// [`gdn_back_rows16`] with the recurrence's slice-major output, as
+/// [`super::qwen4_prefill::gdn_back_rows_t`]: what a decode step runs after `gdn_tokens4`.
+#[device(chip = 1)]
+pub fn gdn_back_rows16_t(
+    device: &mut Device,
+    weight: &Row<Half>,
+    (o, z): (&OutputChunkT, &Rows<Half>),
+    out: &Dense<Half, Hidden>,
+    gates: &Rows<Gates>,
+    h: &mut StreamRows,
+) {
+    let core = gated_norm_rows16_t(device, weight, o, z);
+    let core: Panel<Half, Rank> = rows_panel16(device, &core);
+    let y = project_panel_split(device, out, &core);
+    let mut rows: Rows<Hidden> = HbmTensor::new();
+    store_panel_rows(device, &y, rows.view_mut());
+    inject_rows16(device, h, &rows, gates);
+}
+
 // ---------------------------------------------------------------------------------------------
 // moe_combine_routed16: the routed sums plus the gated shared expert, injected into the streams.
 // The combine layout is the 128-row `qwen4_prefill` one (a slice holds a quarter of one hidden
@@ -415,7 +455,7 @@ pub fn moe_combine_routed16(
 /// is uploaded again before every run, so the two runs of a kernel both start from the same `h`.
 pub async fn back16_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
     use super::qwen4_front16::{first, Lines as Lines16};
-    use super::qwen4_prefill::{self as p, Chunk as Chunk128, Lines as Lines512};
+    use super::qwen4_prefill::{self as p, Lines as Lines512};
     let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
     let mut seed = 0x2545_f491_4f6c_dd1du64;
     let mut random = |count: usize, scale: f32| -> Vec<bf16> {
@@ -452,6 +492,7 @@ pub async fn back16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Stri
     let gnorm_w = up!(Row<Half>, m![Half], Half::SIZE, 0.05);
     let core = up!(p::Rows<Half>, m![Chunk128, Half], 128 * Half::SIZE, 1.0);
     let z = up!(p::Rows<Half>, m![Chunk128, Half], 128 * Half::SIZE, 1.0);
+    let core_t = up!(OutputChunkT, m![Kh, Vg, Vc, Chunk128, Vr], 128 * Half::SIZE, 1.0);
     let gates = up!(p::Rows<Gates>, m![Chunk128, Gates], 128 * Gates::SIZE, 0.1);
     let routed = up!(p::Rows<Hidden>, m![Chunk128, Hidden], 128 * Hidden::SIZE, 1.0);
     let shared = up!(p::Rows<Hidden>, m![Chunk128, Hidden], 128 * Hidden::SIZE, 1.0);
@@ -522,6 +563,15 @@ pub async fn back16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Stri
         differ_h!("gdn_back h", &h_old, &h_new);
         let mut h_old = up_vec!(p::StreamRows, m![Lines512, Hidden], h_base.clone());
         let mut h_new = up_vec!(StreamRows, m![Lines16, Hidden], h_base[..h_new_bytes].to_vec());
+        launch(p::gdn_back_rows_t, (&mut *device, &gnorm_w, (&core_t, &z), &out_w, &gates, &mut h_old))
+            .await
+            .map_err(other)?;
+        launch(gdn_back_rows16_t, (&mut *device, &gnorm_w, (&core_t, &z16), &out_w, &gates16, &mut h_new))
+            .await
+            .map_err(other)?;
+        differ_h!("gdn_back_t h", &h_old, &h_new);
+        let mut h_old = up_vec!(p::StreamRows, m![Lines512, Hidden], h_base.clone());
+        let mut h_new = up_vec!(StreamRows, m![Lines16, Hidden], h_base[..h_new_bytes].to_vec());
         launch(
             p::moe_combine_routed,
             (&mut *device, &routed, &shared, &sgl, &gates, &mut h_old),
@@ -566,6 +616,14 @@ pub async fn back16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Stri
     time!(
         "gdn_back 16 us",
         launch(gdn_back_rows16, (&mut *device, &gnorm_w, (&core16, &z16), &out_w, &gates16, &mut h_new))
+    );
+    time!(
+        "gdn_back_t 128 us",
+        launch(p::gdn_back_rows_t, (&mut *device, &gnorm_w, (&core_t, &z), &out_w, &gates, &mut h_old))
+    );
+    time!(
+        "gdn_back_t 16 us",
+        launch(gdn_back_rows16_t, (&mut *device, &gnorm_w, (&core_t, &z16), &out_w, &gates16, &mut h_new))
     );
     time!(
         "moe_combine 128 us",
