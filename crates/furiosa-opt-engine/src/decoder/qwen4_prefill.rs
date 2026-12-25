@@ -2193,9 +2193,8 @@ pub fn gdn_back_rows_t(
     let core = gated_norm_rows_t(device, &nw, o, z);
     let core: Panel<Half, Rank> = rows_panel(device, &core);
     let y = project_panel(device, out, &core);
-    let mut rows: Rows<Hidden> = HbmTensor::new();
-    store_panel_rows(device, &y, rows.view_mut());
-    inject_rows(device, h, &rows, gates);
+    let input = load_inject(device, h, &y, gates);
+    inject_quarters(device, h, &input.0, &input.1, &input.2);
 }
 
 /// [`gdn_back_rows_t`] over four chunks (innergate, 2026-12-24): the `out_proj` weight loads once for
@@ -2231,22 +2230,19 @@ pub fn gdn_back_rows_t_x4(
     let mut y1: Panel<Hidden, FrontKeptOutputs<Half, Hidden>> = HbmTensor::new();
     let mut y2: Panel<Hidden, FrontKeptOutputs<Half, Hidden>> = HbmTensor::new();
     let mut y3: Panel<Hidden, FrontKeptOutputs<Half, Hidden>> = HbmTensor::new();
+    // A chunk's inject inputs load while the next chunk is contracted.
     contract_landed_into(device, &w, &l0, &mut y0);
+    let in0 = load_inject(device, h.0, &y0, gates.0);
     contract_landed_into(device, &w, &l1, &mut y1);
+    let in1 = load_inject(device, h.1, &y1, gates.1);
+    inject_quarters(device, h.0, &in0.0, &in0.1, &in0.2);
     contract_landed_into(device, &w, &l2, &mut y2);
+    let in2 = load_inject(device, h.2, &y2, gates.2);
+    inject_quarters(device, h.1, &in1.0, &in1.1, &in1.2);
     contract_landed_into(device, &w, &l3, &mut y3);
-    let mut rows0: Rows<Hidden> = HbmTensor::new();
-    let mut rows1: Rows<Hidden> = HbmTensor::new();
-    let mut rows2: Rows<Hidden> = HbmTensor::new();
-    let mut rows3: Rows<Hidden> = HbmTensor::new();
-    store_panel_rows(device, &y0, rows0.view_mut());
-    store_panel_rows(device, &y1, rows1.view_mut());
-    store_panel_rows(device, &y2, rows2.view_mut());
-    store_panel_rows(device, &y3, rows3.view_mut());
-    inject_rows(device, h.0, &rows0, gates.0);
-    inject_rows(device, h.1, &rows1, gates.1);
-    inject_rows(device, h.2, &rows2, gates.2);
-    inject_rows(device, h.3, &rows3, gates.3);
+    let in3 = load_inject(device, h.3, &y3, gates.3);
+    inject_quarters(device, h.2, &in2.0, &in2.1, &in2.2);
+    inject_quarters(device, h.3, &in3.0, &in3.1, &in3.2);
 }
 
 /// The row buffers of a batched decode step's attention layers (row `u` is user `u`'s): a prefill chunk's, whose
@@ -3850,9 +3846,8 @@ pub fn out_inject_rows(
 ) {
     let core: Panel<Half, Rank> = rows_panel(device, core);
     let y = project_panel(device, out, &core);
-    let mut rows: Rows<Hidden> = HbmTensor::new();
-    store_panel_rows(device, &y, rows.view_mut());
-    inject_rows(device, h, &rows, gates);
+    let input = load_inject(device, h, &y, gates);
+    inject_quarters(device, h, &input.0, &input.1, &input.2);
 }
 
 /// One chunk's outputs of [`attn_fronts4`].
@@ -7345,6 +7340,15 @@ fn load_gate_rows(device: &mut Device, gates: &Rows<Gates>) -> CDm<m![G64, Strea
     // SAFETY: 256 gates are 64 groups of 4 in order; the first group are the stream gates.
     let v: HbmTensorView<'_, bf16, Chip, m![Chunk, G64, Streams]> = unsafe { gates.view().reshape() };
     v.to_dm(&mut device.tdma)
+}
+
+/// What a chunk's inject reads: the streams, the projected rows and the gate rows.
+type InjectIn = (QLine, CDm, CDm<m![G64, Streams]>);
+
+/// [`InjectIn`] from a projection's own panel, whose 128-byte pieces fit the quarters as they are.
+fn load_inject<H: AxisName>(device: &mut Device, h: &StreamRows, y: &Panel<Hidden, H>, gates: &Rows<Gates>) -> InjectIn {
+    let y: CDm = y.to_dm(&mut device.tdma);
+    (load_quarters(device, h), y, load_gate_rows(device, gates))
 }
 
 /// [`inject_loaded`] with the streams in quarters: the same passes on the same values. A stream's gate is a step in
