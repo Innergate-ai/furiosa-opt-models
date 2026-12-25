@@ -7414,7 +7414,13 @@ launch(
         ));
     } else {
         work.push(super::qwen4_arena::pending(
-            if bank_early() {
+            if super::qwen4_bank8::bank8() {
+                launch(
+                    super::qwen4_bank8::bank_rows16_e8,
+                    (&mut *device, parts.bank, &picked, &weights, &x16, &mut routed16),
+                )
+                .submit()
+            } else if bank_early() {
                 launch(
                     super::qwen4_bank::bank_rows16_early,
                     (&mut *device, parts.bank, &picked, &weights, &x16, &mut routed16),

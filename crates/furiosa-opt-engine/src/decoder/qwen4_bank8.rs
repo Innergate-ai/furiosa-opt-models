@@ -15,6 +15,12 @@ use super::qwen4_route::Picks;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
 
+/// `QWEN4_BANK8=0`: decode's experts in two groups of four a user.
+pub(crate) fn bank8() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_BANK8").map_or(true, |v| v != "0"))
+}
+
 // The eight experts of one user in a group's passes.
 axes![E8x = 8];
 
@@ -439,8 +445,9 @@ fn load_oct(
         return;
     }
     let (k, part) = ((stage - 1) / 4, (stage - 1) % 4);
-    let (word, k) = if k < 4 { (words.0, k) } else { (words.1, k - 4) };
-    let expert = match k {
+    // `k` stays the expert's place in the group: the loads below go to its tile.
+    let word = if k < 4 { words.0 } else { words.1 };
+    let expert = match k % 4 {
         0 => word % 256,
         1 => word / 256 % 256,
         2 => word / 65536 % 256,
