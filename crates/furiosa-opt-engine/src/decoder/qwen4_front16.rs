@@ -1140,104 +1140,16 @@ pub fn moe_front_rows16_split(
     let landed: FInRowsSplit<Hidden, KeyValue> = unsafe { landed.reshape() };
     let gup_slab: FWeightSplit<Hidden, KeyValue> =
         pair_slab_split(device, (shared_gate, shared_up));
-    // The gate and up results stay on the chip. The product `silu(a) * b` needs both factors in
-    // one slice, and the joint kept result holds them in different clusters: each half goes to
-    // HBM as whole rows and comes back in both clusters, where one Silu pass and one product
-    // pass (each rounded once, as the models' ops do) compute the product in DM.
-    let kept_gu = contract_landed_split_dm(device, &gup_slab, &landed);
-    let gu_rows: SplitRows<KeyValue> = kept_split_rows(device, kept_gu);
-    // The store must name the joint axis the kept result carries, so it goes through views of the
-    // rows under that name; the DM loads read them as `Narrow`.
-    let mut a_hbm: Rows<Narrow> = HbmTensor::new();
-    let mut b_hbm: Rows<Narrow> = HbmTensor::new();
-    // SAFETY: `Rows<Narrow>` is 16 rows of 512 values in order: the joint-named view covers the
-    // same bytes as the joint axis' halves.
-    let a_store: HbmTensorViewMut<
-        '_,
-        bf16,
-        Chip,
-        m![Chunk, { FJoint<Narrow, Narrow> } % ({ FJoint<Narrow, Narrow> } / 2)],
-    > = unsafe { a_hbm.view_mut().reshape() };
-    let b_store: HbmTensorViewMut<
-        '_,
-        bf16,
-        Chip,
-        m![Chunk, { FJoint<Narrow, Narrow> } % ({ FJoint<Narrow, Narrow> } / 2)],
-    > = unsafe { b_hbm.view_mut().reshape() };
-    gu_rows
-        .view()
-        .cluster_tile::<
-            FClSplit<KeyValue>,
-            1,
-            m![{ FClSplit<KeyValue> } = 1 # 2]
-        >(0)
-        .to_hbm_view(&mut device.tdma, a_store);
-    gu_rows
-        .view()
-        .cluster_tile::<
-            FClSplit<KeyValue>,
-            1,
-            m![{ FClSplit<KeyValue> } = 1 # 2]
-        >(1)
-        .to_hbm_view(&mut device.tdma, b_store);
-    let a_dm: RowDm<Narrow> = a_hbm.to_dm(&mut device.tdma);
-    let b_dm: RowDm<Narrow> = b_hbm.to_dm(&mut device.tdma);
-    // bf16(silu(a)), one FP32 pass rounded once, as `Silu.forward` does on a tensor in HBM.
-    let a_silu: RowDm<Narrow> = device
-        .main
-        .begin(a_dm.view())
-        .fetch::<m![Narrow / 8], m![Narrow % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![Narrow / 8], m![Narrow % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Narrow / 4], m![Narrow % 4]>()
-        .vector_stash()
-        .vector_fp_unary(FpUnaryOp::Sigmoid)
-        .vector_fp_binary_with_mode(
-            FpBinaryOp::MulF(FpMulAlu::Mul0),
-            BinaryArgMode::Mode10,
-            Stash,
-        )
-        .vector_widen_concat::<m![Narrow / 8], m![Narrow % 8]>()
-        .vector_final()
-        .cast::<bf16, m![Narrow % 8 # 16]>()
-        .commit_trim::<m![Narrow % 8]>()
-        .commit();
-    // b in the VRF, the product in one FP32 pass rounded once, as `Multiply.forward` does.
-    let b_vrf: VrfTensor<f32, Chip, m![2], m![Chunk, 1 # 16], m![Narrow]> = device
-        .sub
-        .begin(b_dm.view())
-        .fetch::<m![Narrow / 8], m![Narrow % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![Narrow / 8], m![Narrow % 8]>()
-        .to_vrf::<m![Narrow]>();
-    let hh: RowDm<Narrow> = device
-        .main
-        .begin(a_silu.view())
-        .fetch::<m![Narrow / 8], m![Narrow % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![Narrow / 8], m![Narrow % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Narrow / 4], m![Narrow % 4]>()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &b_vrf)
-        .vector_widen_concat::<m![Narrow / 8], m![Narrow % 8]>()
-        .vector_final()
-        .cast::<bf16, m![Narrow % 8 # 16]>()
-        .commit_trim::<m![Narrow % 8]>()
-        .commit();
-    // The product lands for `shared_down` in DM: both clusters hold every row, as the landing
-    // reads them.
-    let landed_hh: FInSplit<
-        Narrow,
-        Hidden,
-        SplitKeptOutputs<Narrow, Hidden>,
-    > = hh.to_dm(&mut device.tdma);
-    let down_slab: FWeightSplit<Narrow, Hidden> = shared_down.to_dm(&mut device.tdma);
-    let kept_shared = contract_landed_split_dm(device, &down_slab, &landed_hh);
-    let shared_rows: SplitRows<Hidden> = kept_split_rows(device, kept_shared);
-    shared_rows.view().to_hbm_view(&mut device.tdma, shared.view_mut());
+    // shortcut: the shared expert goes through HBM between its steps. In DM the product needs both output halves in one
+    // slice, two copies of 1 MB, mostly padding; with them the whole kernel took 110 us on the chip, 109 before.
+    let mut gate_up: Panel<KeyValue, SplitKeptOutputs<Hidden, KeyValue>> = HbmTensor::new();
+    contract_landed_split(device, &gup_slab, &landed, &mut gate_up);
+    let a = panel_first(&gate_up);
+    let b = panel_second(&gate_up);
+    let a = Silu.forward(device, &a);
+    let hh = Multiply.forward(device, (&a, &b));
+    let y = project_panel_split(device, shared_down, &hh);
+    store_panel_rows(device, &y, shared.view_mut());
     mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
 }
 
