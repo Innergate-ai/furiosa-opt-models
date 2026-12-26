@@ -68,6 +68,40 @@ fn offsets(device: &mut Device, words: &Words, at: i32) -> DmTensor<i32, Chip, m
 
 /// The scales of every user's experts.
 fn all_scales(device: &mut Device, bank: &HbmBuffer, picked: &RowsPicked) -> (AllGu, AllDown) {
+    let (gu, down_at) = gate_up_scales(device, bank, picked);
+    let down: AllDown = HbmTensorView::<f32, Chip, m![Steps, Hidden / 4, NBlk]>::new(bank, 0)
+        .gather::<m![Steps], m![Hidden / 4, NBlk]>()
+        .by_byte_offsets(&down_at)
+        .to_dm(&mut device.tdma);
+    (gu, down)
+}
+
+/// [`all_scales`] with the down projections' gathered in runs of 512 bytes, four picks a slice, and turned by one switch
+/// pass: every slice takes 16 bytes of a pick, and gathered so they take 18 us on the chip.
+fn all_scales_turned(device: &mut Device, bank: &HbmBuffer, picked: &RowsPicked) -> (AllGu, AllDown) {
+    let (gu, down_at) = gate_up_scales(device, bank, picked);
+    let runs: DmTensor<f32, Chip, DCl, m![Hidden / 128 % 8, U16 % 4, E8x], m![U16 / 4, Hidden / 4 % 32, NBlk]> =
+        HbmTensorView::<f32, Chip, m![Steps, Hidden / 4, NBlk]>::new(bank, 0)
+            .gather::<m![Steps], m![Hidden / 4, NBlk]>()
+            .by_byte_offsets(&down_at)
+            .to_dm(&mut device.tdma);
+    let down: AllDown = device
+        .main
+        .begin(runs.view())
+        .fetch::<m![U16 / 4, Hidden / 4 % 32], m![NBlk]>()
+        .switch::<DSl, m![U16 / 4, U16 % 4, E8x]>(SwitchConfig::InterTranspose { slice1: 32, slice0: 1, time0: 1 })
+        .collect::<m![U16, E8x], m![NBlk # 8]>()
+        .commit_trim::<m![NBlk]>()
+        .commit();
+    (gu, down)
+}
+
+/// The gate/up scales of every user's experts, and where the down projections' are.
+fn gate_up_scales(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    picked: &RowsPicked,
+) -> (AllGu, HbmTensor<i32, Chip, m![U16, E8x]>) {
     let words: Words = picked.view().to_dm(&mut device.tdma);
     let gate = offsets(device, &words, const { SCALES_AT as i32 });
     let up = offsets(device, &words, const { (PART_STRIDE + SCALES_AT) as i32 });
@@ -88,11 +122,7 @@ fn all_scales(device: &mut Device, bank: &HbmBuffer, picked: &RowsPicked) -> (Al
             .to_dm(&mut device.tdma);
     let mut gu: AllGu = DmTensor::new();
     one.view().to_dm_view(&mut device.tdma, gu.view_mut());
-    let down: AllDown = HbmTensorView::<f32, Chip, m![Steps, Hidden / 4, NBlk]>::new(bank, 0)
-        .gather::<m![Steps], m![Hidden / 4, NBlk]>()
-        .by_byte_offsets(&down_at)
-        .to_dm(&mut device.tdma);
-    (gu, down)
+    (gu, down_at)
 }
 
 /// User `u`'s part of them.
@@ -115,7 +145,7 @@ fn all_operands(
     // SAFETY: 8 picks are the 8 experts in order.
     let w: HbmTensorView<'_, f32, Chip, m![U16, E8x, 1 # 8]> = unsafe { weights.view().reshape() };
     let w: AllWeights = w.to_dm(&mut device.tdma);
-    (all_scales(device, bank, picked), w)
+    (all_scales_turned(device, bank, picked), w)
 }
 
 /// User `u`'s part of them.
