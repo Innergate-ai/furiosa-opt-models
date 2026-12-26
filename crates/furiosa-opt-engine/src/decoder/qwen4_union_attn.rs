@@ -367,13 +367,14 @@ pub fn normalize_windows(
 
 /// Worker threads for the host half of a union chunk-layer (selection and masks), kept alive so a
 /// chunk-layer does not spawn its own.
+/// Half the processors (innergate, 2026-12-26; a quarter before): 131k tokens 65.5 -> 64.2 s, 260k 152.6 -> 149.9.
 pub(super) fn host_pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(
                 (std::env::var("QWEN4_UNION_THREADS").ok().and_then(|v| v.parse().ok()))
-                    .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| (n.get() / 4).clamp(4, 32))),
+                    .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| (n.get() / 2).clamp(4, 32))),
             )
             .thread_name(|i| format!("qwen4-union-{i}"))
             .build()
