@@ -30,13 +30,10 @@ type YSl = m![R / 16, Hidden % 1024 / 32, R % 16 / 8];
 type TSl = m![R / 16, Hidden % 1024 / 256, R % 8, R % 16 / 8];
 
 type R32 = m![Grp, R % 4, R / 4 % 2];
-type HE = m![Grp, R % 4, R / 4 % 2, Narrow % 8];
-/// [`SSl`] with the 16 slices of a block of 128 features reduced: each of them holds the block's maximum.
-type Peak = m![R / 16, Narrow % 256 / 128, 1 # 16, R % 16 / 8];
-/// The same maxima spread, 16 of a slice's 32 rows over the 16 slices.
-type Spread = m![R / 16, Narrow % 256 / 128, Grp, R % 4, R % 16 / 8];
-/// Codes as runs of 32 features: 8 rows a slice.
-type Runs = m![R / 16, Narrow % 256 / 64, Narrow % 64 / 32, Grp, R % 16 / 8];
+/// Packets of 8 features of a slice's two rows of a block.
+type BT = m![R / 4 % 2, Narrow % 128 / 8];
+/// Whole blocks of 128 features: two rows of one block a slice.
+type Blocks = m![R / 16, Narrow % 256 / 128, Grp, R % 4, R % 16 / 8];
 
 /// `down_h` with `h` quantized before the broadcast: once, not in 32 slices.
 fn down_e(
@@ -46,85 +43,71 @@ fn down_e(
     h: &DmTensor<bf16, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, Narrow % 8]>,
     prefetch: &mut impl FnMut(&mut Device, usize),
 ) -> DmTensor<bf16, Chip, OCl, TSl, m![Grp, Hidden % 256]> {
-    let peak: DmTensor<f32, Chip, Cl, Peak, m![Grp, R % 4, R / 4 % 2, 1 # 8]> = device
+    // Whole blocks to a slice, so the maximum needs no other slice.
+    let blocks: DmTensor<bf16, Chip, Cl, Blocks, m![R / 4 % 2, Narrow % 128]> = device
         .main
         .begin(h.view())
         .fetch::<R32, m![Narrow % 8]>()
+        .switch::<Blocks, BT>(SwitchConfig::InterTranspose { slice1: 16, slice0: 2, time0: 2 })
+        .collect::<BT, m![Narrow % 8 # 16]>()
+        .commit_trim::<m![Narrow % 8]>()
+        .commit();
+    prefetch(device, 8);
+    let scale: DmTensor<f32, Chip, Cl, Blocks, m![R / 4 % 2, 1 # 8]> = device
+        .main
+        .begin(blocks.view())
+        .fetch::<BT, m![Narrow % 8]>()
         .fetch_cast::<f32>()
-        .collect::<R32, m![Narrow % 8]>()
+        .collect::<BT, m![Narrow % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_logic(LogicBinaryOpF32::BitAnd, MAGNITUDE)
-        .vector_narrow_split::<m![Grp, R % 4, R / 4 % 2, Narrow % 8 / 4], m![Narrow % 4]>()
+        .vector_narrow_split::<m![R / 4 % 2, Narrow % 128 / 4], m![Narrow % 4]>()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), RECIPROCAL)
-        .vector_intra_slice_reduce::<Narrow, R32, m![1 # 4]>(IntraSliceReduceOpF32::Max)
-        .vector_widen_pad::<m![1 # 8]>()
-        .vector_clip(ClipBinaryOpF32::Max, FLOOR)
-        .vector_inter_slice_reduce::<Peak, R32>(InterSliceReduceOpF32::Max)
-        .vector_final()
-        .commit_trim::<m![1 # 8]>()
-        .commit();
-    // SAFETY: after the reduction each of a block's 16 slices holds the block's maximum.
-    let peak: DmTensor<f32, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, 1 # 8]> = unsafe { peak.reshape() };
-    // Two rows a slice for the broadcast: the 16 equal copies arrive together, their maximum is the value.
-    let spread: DmTensor<f32, Chip, Cl, Spread, m![R / 4 % 2, 1 # 8]> = device
-        .main
-        .begin(peak.view())
-        .fetch::<R32, m![1 # 8]>()
-        .switch::<Spread, m![R / 4 % 2, Narrow % 128 / 8]>(SwitchConfig::InterTranspose {
-            slice1: 16,
-            slice0: 2,
-            time0: 2,
-        })
-        .collect::<m![R / 4 % 2, Narrow % 128 / 8], m![1 # 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_trim::<m![1 # 4]>()
         .vector_intra_slice_reduce::<Narrow, m![R / 4 % 2], m![1 # 4]>(IntraSliceReduceOpF32::Max)
         .vector_widen_pad::<m![1 # 8]>()
+        .vector_clip(ClipBinaryOpF32::Max, FLOOR)
         .vector_final()
         .commit_trim::<m![1 # 8]>()
         .commit();
-    let peak: VrfTensor<f32, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, 1 # 8]> =
-        device.sub.begin(peak.view()).fetch::<R32, m![1 # 8]>().collect::<R32, m![1 # 8]>().to_vrf();
-    let codes: DmTensor<f8e4m3, Chip, Cl, SSl, HE> = device
+    let scale_v: VrfTensor<f32, Chip, Cl, Blocks, m![R / 4 % 2, 1 # 8]> = device
+        .sub
+        .begin(scale.view())
+        .fetch::<m![R / 4 % 2], m![1 # 8]>()
+        .collect::<m![R / 4 % 2], m![1 # 8]>()
+        .to_vrf();
+    let codes: DmTensor<f8e4m3, Chip, Cl, Blocks, m![R / 4 % 2, Narrow % 128]> = device
         .main
-        .begin(h.view())
-        .fetch::<R32, m![Narrow % 8]>()
+        .begin(blocks.view())
+        .fetch::<BT, m![Narrow % 8]>()
         .fetch_cast::<f32>()
-        .collect::<R32, m![Narrow % 8]>()
+        .collect::<BT, m![Narrow % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Grp, R % 4, R / 4 % 2, Narrow % 8 / 4], m![Narrow % 4]>()
-        .vector_fp_div(&peak)
-        .vector_widen_concat::<R32, m![Narrow % 8]>()
+        .vector_narrow_split::<m![R / 4 % 2, Narrow % 128 / 4], m![Narrow % 4]>()
+        .vector_fp_div(&scale_v)
+        .vector_widen_concat::<BT, m![Narrow % 8]>()
         .vector_final()
         .cast::<f8e4m3, m![Narrow % 8 # 32]>()
         .commit_trim::<m![Narrow % 8]>()
         .commit();
-    let runs: DmTensor<f8e4m3, Chip, Cl, Runs, m![R % 4, R / 4 % 2, Narrow % 32]> = device
+    prefetch(device, 10);
+    let codes: DmTensor<f8e4m3, Chip, OCl, Blocks, m![Narrow / 256, R / 4 % 2, Narrow % 128]> =
+        codes.to_dm(&mut device.tdma);
+    let scale: DmTensor<f32, Chip, OCl, Blocks, m![Narrow / 256, R / 4 % 2, 1 # 8]> =
+        scale.to_dm(&mut device.tdma);
+    type Down = m![R / 16, Hidden % 1024 / 32, Narrow % 256 / 128];
+    type CT = m![Narrow / 256, R / 4 % 2, Narrow % 128 / 32, Grp, R % 4, R % 16 / 8];
+    let hcodes: DmTensor<
+        f8e4m3,
+        Chip,
+        OCl,
+        Down,
+        m![Narrow / 256, R / 4 % 2, Narrow % 128 / 32, Grp, R % 4, R % 16 / 8, Narrow % 32],
+    > = device
         .main
         .begin(codes.view())
-        .fetch::<R32, m![Narrow % 8]>()
-        .switch::<Runs, m![R % 4, R / 4 % 2, Narrow % 32 / 8]>(SwitchConfig::InterTranspose {
-            slice1: 4,
-            slice0: 2,
-            time0: 8,
-        })
-        .collect::<m![R % 4, R / 4 % 2, Narrow % 32 / 8], m![Narrow % 8 # 32]>()
-        .commit_trim::<m![Narrow % 8]>()
-        .commit();
-    prefetch(device, 10);
-    let runs: DmTensor<f8e4m3, Chip, OCl, Runs, m![Narrow / 256, R % 4, R / 4 % 2, Narrow % 32]> =
-        runs.to_dm(&mut device.tdma);
-    let spread: DmTensor<f32, Chip, OCl, Spread, m![Narrow / 256, R / 4 % 2, 1 # 8]> =
-        spread.to_dm(&mut device.tdma);
-    type Down = m![R / 16, Hidden % 1024 / 32, Narrow % 256 / 128];
-    type CT = m![Narrow / 256, R % 4, R / 4 % 2, Narrow % 128 / 64, Narrow % 64 / 32, Grp, R % 16 / 8];
-    let hcodes: DmTensor<f8e4m3, Chip, OCl, Down, m![Narrow / 256, R % 4, R / 4 % 2, Narrow % 128 / 64, Narrow % 64 / 32, Grp, R % 16 / 8, Narrow % 32]> = device
-        .main
-        .begin(runs.view())
-        .fetch::<m![Narrow / 256, R % 4, R / 4 % 2], m![Narrow % 32]>()
+        .fetch::<m![Narrow / 256, R / 4 % 2, Narrow % 128 / 32], m![Narrow % 32]>()
         .switch::<Down, CT>(SwitchConfig::TransposedBroadcast1 { slice1: 2, slice0: 32 })
         .collect::<CT, m![Narrow % 32]>()
         .commit_trim::<m![Narrow % 32]>()
@@ -133,7 +116,7 @@ fn down_e(
     type ST = m![Narrow / 256, R / 4 % 2, Grp, R % 4, R % 16 / 8];
     let hscale: DmTensor<f32, Chip, OCl, Down, m![Narrow / 256, R / 4 % 2, Grp, R % 4, R % 16 / 8, 1 # 8]> = device
         .main
-        .begin(spread.view())
+        .begin(scale.view())
         .fetch::<m![Narrow / 256, R / 4 % 2], m![1 # 8]>()
         .switch::<Down, ST>(SwitchConfig::TransposedBroadcast1 { slice1: 2, slice0: 32 })
         .collect::<ST, m![1 # 8]>()
@@ -146,7 +129,7 @@ fn down_e(
         Chip,
         OCl,
         DSl,
-        m![NBlk / 2, R % 4, R / 4 % 2, G128 / 64, G128 % 64 / 32, Grp, R % 16 / 8, G128 % 32],
+        m![NBlk / 2, R / 4 % 2, G128 / 32, Grp, R % 4, R % 16 / 8, G128 % 32],
     > = unsafe { hcodes.reshape() };
     // SAFETY: as above.
     let hscale: DmTensor<f32, Chip, OCl, DSl, m![NBlk / 2, R / 4 % 2, Grp, R % 4, R % 16 / 8, 1 # 8]> =
@@ -373,7 +356,7 @@ macro_rules! rings {
         }
     };
 }
-rings!(experts_rings_e, 5 => 0, 1 => 1, 12 => 2, 13 => 4);
-rings!(experts_rings_e2, 5 => 0, 1 => 1, 11 => 2, 12 => 4);
-rings!(experts_rings_e3, 5 => 0, 1 => 1, 12 => 4, 13 => 2);
-rings!(experts_rings_e4, 5 => 4, 1 => 1, 12 => 0, 13 => 2);
+rings!(experts_rings_e, 5 => 4, 1 => 1, 12 => 0, 13 => 2);
+rings!(experts_rings_e2, 5 => 4, 1 => 1, 11 => 0, 13 => 2);
+rings!(experts_rings_e3, 5 => 4, 1 => 1, 12 => 2, 13 => 0);
+rings!(experts_rings_e4, 5 => 0, 1 => 1, 12 => 2, 13 => 4);
