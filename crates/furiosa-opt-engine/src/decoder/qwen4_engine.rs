@@ -140,6 +140,9 @@ fn sigmoid(x: f32) -> f32 {
 /// scheduler (`between` in the prefill log).
 static BATCH_ENDED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
+/// Bytes of a decode call's token buffer: up to 64 kept rows.
+const TOKEN_BYTES: usize = 256;
+
 fn write_bf16(values: &[bf16], bytes: &mut [u8]) {
     for (value, to) in values.iter().zip(bytes.chunks_exact_mut(2)) {
         to.copy_from_slice(&value.to_bits().to_le_bytes());
@@ -698,6 +701,8 @@ pub struct Qwen4 {
     /// Host staging of `batch_streams` in huge pages, taken for a step's transfers and put back. The
     /// rows past [`SLOTS`] are always zero.
     batch_staging: std::sync::Mutex<Option<super::qwen4_hugebuf::HugeBuf>>,
+    /// The next call's token buffer, allocated while the chip still runs a step.
+    token_spare: std::sync::Mutex<Option<HbmBuffer>>,
     /// The batched step's n-gram history on the chip, made at its first use.
     ple_ring: tokio::sync::Mutex<Option<super::qwen4_ple16::PleRing>>,
     /// The users' row buffers of a batched step's attention layers.
@@ -1491,6 +1496,7 @@ impl Qwen4 {
             scratch,
             batch_streams: tokio::sync::Mutex::new(None),
             batch_staging: std::sync::Mutex::new(None),
+            token_spare: std::sync::Mutex::new(None),
             ple_ring: tokio::sync::Mutex::new(None),
             batch_attn: Default::default(),
             batch_scores: tokio::sync::Mutex::new(None),
@@ -2436,9 +2442,7 @@ impl Qwen4 {
         position: usize,
         place: &Place,
     ) -> io::Result<Vec<(Vec<u8>, HbmBuffer)>> {
-        let floats = |values: &mut dyn Iterator<Item = f32>| {
-            values.flat_map(f32::to_le_bytes).collect::<Vec<u8>>()
-        };
+        let row = |values: &[f32]| super::qwen4_kvattn_decode::le_bytes(values, |v| v.to_le_bytes());
         let listed = (position + 1) / qwen4_kvpool::QSA_BLOCK;
         let (table, bias) = if listed <= qwen4_kvpool::PICKED {
             let entries = qwen4_kvpool::dense_entries(pool.table(slot)?, position);
@@ -2459,7 +2463,7 @@ impl Qwen4 {
             .unzip();
         let mut angles = Vec::with_capacity(2 * 18 * 32 * 4);
         for (table, heads) in [(&cos, 16), (&sin, 16), (&cos, 2), (&sin, 2)] {
-            angles.extend(floats(&mut (0..heads).flat_map(|_| table.iter().copied())));
+            angles.extend_from_slice(&row(table).repeat(heads));
         }
         let block_position = position / qwen4_kvpool::QSA_BLOCK * qwen4_kvpool::QSA_BLOCK;
         let (block_cos, block_sin): (Vec<f32>, Vec<f32>) = (0..32)
@@ -2470,7 +2474,7 @@ impl Qwen4 {
             .unzip();
         let mut index_angles = Vec::with_capacity(2 * 5 * 32 * 4);
         for (table, heads) in [(&cos, 4), (&sin, 4), (&block_cos, 1), (&block_sin, 1)] {
-            index_angles.extend(floats(&mut (0..heads).flat_map(|_| table.iter().copied())));
+            index_angles.extend_from_slice(&row(table).repeat(heads));
         }
         let block_key_offset = if position % qwen4_kvpool::QSA_BLOCK == qwen4_kvpool::QSA_BLOCK - 1
         {
@@ -6016,6 +6020,12 @@ largest difference {largest:e}, relative rms {rms:e}"
         });
         if let Some((codes, scales, fill)) = together {
             let t = Instant::now();
+            // Allocated here, the step's last kernels hide the time it takes.
+            if self.token_spare.lock().unwrap().is_none() {
+                let spare = HbmBuffer::alloc(device, TOKEN_BYTES).map_err(other)?;
+                *self.token_spare.lock().unwrap() = Some(spare);
+            }
+            profile::record("head.spare", t);
             let mut head = self.batch_head.lock().await;
             if head.is_none() {
                 *head = Some(super::qwen4_head16::HeadUsers::new(device).await?);
@@ -7806,11 +7816,16 @@ impl Decoder for Qwen4 {
             // run, so a reused scratch buffer would hand it a later call's tokens.
             profile::lap("gap.2 end of call");
             // Only the kept rows' tokens go out (all 4,096 took 0.7 ms a decode step).
-            let mut bytes = vec![0u8; (kept.len() * 4).next_multiple_of(256).max(256)];
+            let mut bytes = vec![0u8; (kept.len() * 4).next_multiple_of(TOKEN_BYTES).max(TOKEN_BYTES)];
             for (token, to) in tokens_out[..kept.len()].iter().zip(bytes.chunks_exact_mut(4)) {
                 to.copy_from_slice(&token.to_le_bytes());
             }
-            let mut out = HbmBuffer::alloc(device, bytes.len()).map_err(other)?;
+            let spare = self.token_spare.lock().unwrap().take();
+            let mut out = match spare.filter(|spare| spare.size() == bytes.len()) {
+                Some(spare) => spare,
+                None => HbmBuffer::alloc(device, bytes.len()).map_err(other)?,
+            };
+            profile::lap("gap.3 allocation");
             let whole = out.slice_mut(0, ..).map_err(other)?;
             device.pdma.to_hbm(vec![(&bytes[..], whole)]).await.map_err(other)?;
             profile::lap("gap.3 tokens to chip");

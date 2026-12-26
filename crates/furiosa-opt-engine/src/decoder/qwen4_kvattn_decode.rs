@@ -104,7 +104,16 @@ pub fn table_bytes(position: usize, entries: &[i32; ENTRIES]) -> Vec<u8> {
         3 => decode_table3(entries),
         _ => decode_table(entries),
     };
-    table.into_iter().flat_map(i32::to_le_bytes).collect()
+    le_bytes(&table, |v| v.to_le_bytes())
+}
+
+/// `values` as bytes, into one allocation of the right size.
+pub(crate) fn le_bytes<T: Copy>(values: &[T], bytes: impl Fn(T) -> [u8; 4]) -> Vec<u8> {
+    let mut out = vec![0u8; values.len() * 4];
+    for (value, to) in values.iter().zip(out.chunks_exact_mut(4)) {
+        to.copy_from_slice(&bytes(*value));
+    }
+    out
 }
 
 /// A row's 513 x 4 bias at `position` as little-endian bytes for the front of its `decode_bias`
@@ -115,7 +124,7 @@ pub fn bias_bytes(position: usize, bias: &[f32]) -> Vec<u8> {
         3 => decode_bias3(bias),
         _ => decode_bias(bias),
     };
-    bias.into_iter().flat_map(f32::to_le_bytes).collect()
+    le_bytes(&bias, |v| v.to_le_bytes())
 }
 
 fn vrf_one(device: &mut Device, x: &Dm<One>) -> Vrf<One> {
