@@ -2394,6 +2394,7 @@ pub fn attn_users_front(
     };
     if let Some((codes, scales)) = &wide16 {
         use super::qwen4_front16::{attn_front_rows16_x, first};
+        use super::qwen4_front16_lap::attn_front_rows16_lap;
         use super::qwen4_head16::{HeadRows, WideRows, wide16};
         // A step's rows are its users', at most 16.
         let x: HeadRows = tensor(&b.x)?;
@@ -2401,25 +2402,47 @@ pub fn attn_users_front(
             (tensor(&b.gates)?, tensor(&b.k)?, tensor(&b.v)?);
         let index: Rows<IndexPadded> = tensor(&b.index)?;
         work.push(super::qwen4_arena::pending(
-            launch(
-                attn_front_rows16_x,
-                (
-                    &mut *device,
-                    &first(offsets)?,
-                    parts.mixer,
-                    (wk, wv),
-                    parts.index,
-                    &first(input)?,
+            if super::qwen4_front16_lap::front16_lap() {
+                launch(
+                    attn_front_rows16_lap,
                     (
-                        &mut first(&x)?,
-                        &mut first(&gates)?,
-                        &mut first(&k)?,
-                        &mut first(&v)?,
-                        &mut first(&index)?,
+                        &mut *device,
+                        &first(offsets)?,
+                        parts.mixer,
+                        (wk, wv),
+                        parts.index,
+                        &first(input)?,
+                        (
+                            &mut first(&x)?,
+                            &mut first(&gates)?,
+                            &mut first(&k)?,
+                            &mut first(&v)?,
+                            &mut first(&index)?,
+                        ),
                     ),
-                ),
-            )
-            .submit(),
+                )
+                .submit()
+            } else {
+                launch(
+                    attn_front_rows16_x,
+                    (
+                        &mut *device,
+                        &first(offsets)?,
+                        parts.mixer,
+                        (wk, wv),
+                        parts.index,
+                        &first(input)?,
+                        (
+                            &mut first(&x)?,
+                            &mut first(&gates)?,
+                            &mut first(&k)?,
+                            &mut first(&v)?,
+                            &mut first(&index)?,
+                        ),
+                    ),
+                )
+                .submit()
+            },
         ));
         let mut q: WideRows = tensor(&b.q.alias(..WideRows::size()).map_err(other)?)?;
         work.push(super::qwen4_arena::pending(

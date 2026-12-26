@@ -35,7 +35,7 @@ use super::qwen4_front16::{
 };
 use super::qwen4_hc::{Gates, Rank, Streams};
 use super::qwen4_prefill::G16;
-use super::qwen4_project::{Dense, Experts, Half, Hidden, Narrow, Wide};
+use super::qwen4_project::{Dense, Experts, Half, Hidden, IndexPadded, Narrow, Wide};
 use furiosa_opt_models::Op;
 use furiosa_opt_models::ops::pointwise::activation::{Sigmoid, Silu};
 use furiosa_opt_models::ops::pointwise::multiply::Multiply;
@@ -523,5 +523,122 @@ pub fn gdn_front_rows16_lap(
     let mut o: Panel<Experts, FrontKeptOutputs<Hidden, Experts>> = HbmTensor::new();
     contract_landed_into(device, &wab_slab, &landed_ab, &mut o);
     store_panel_rows(device, &o, ab.view_mut());
+    mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
+}
+
+/// [`super::qwen4_front16::attn_front_rows16_x`] with each weight load its own statement before
+/// the contraction that reads it: the same arithmetic and the same order per value. The part up to
+/// the mixed rows and the gates store is [`gdn_front_rows16_lap`]'s; `wk`/`wv`'s pair slab takes
+/// `wz`'s place before [`lap_mix_tail`]'s first pass, and `windex`'s slab loads right after the
+/// statement that lands the mixed rows, before the key/value contraction.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_front_rows16_lap(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wk, wv): (&Dense<Hidden, Narrow>, &Dense<Hidden, Narrow>),
+    windex: &Dense<Hidden, IndexPadded>,
+    input: &StreamRows,
+    (x, gates, k, v, index): (
+        &mut Rows<Hidden>,
+        &mut Rows<Gates>,
+        &mut Rows<Narrow>,
+        &mut Rows<Narrow>,
+        &mut Rows<IndexPadded>,
+    ),
+) {
+    let (down, up, inject) = mixer;
+    let xin: Line = input.to_dm(&mut device.tdma);
+    let off = lines_of(device, offsets);
+    let mixer_slab: FWeightSplit<Wide, FrontPair<Rank, Gates>> =
+        pair_slab_split(device, (down, inject));
+    let sum = lap_norm_passes(device, &xin, &off);
+    let sum_rows: StreamRows = sum.to_hbm(&mut device.tdma);
+    // SAFETY: 64 lines of 2048 are 16 rows of 8192 in order.
+    let normed: Rows<Wide> = unsafe { sum_rows.reshape::<Chip, m![Chunk, Wide]>() };
+    let mixer_landed: FInRowsSplit<Wide, FrontPair<Rank, Gates>> =
+        land_rows_split(device, &normed);
+    let up_rows = load_up_rows(device, up);
+    let kept = contract_landed_split_dm(device, &mixer_slab, &mixer_landed);
+    let low = activate_split_lap!(device, kept, Wide, FrontPair<Rank, Gates>, |x| x
+        .vector_stash()
+        .vector_fp_unary(FpUnaryOp::Sigmoid)
+        .vector_fp_binary_with_mode(
+            FpBinaryOp::MulF(FpMulAlu::Mul0),
+            BinaryArgMode::Mode10,
+            Stash,
+        ));
+    let g = activate_split_lap!(device, kept, Wide, FrontPair<Rank, Gates>, |x| {
+        x.vector_fp_unary(FpUnaryOp::Sigmoid)
+    });
+    let mut low_panel: Panel<Rank, SplitKeptOutputs<Wide, FrontPair<Rank, Gates>>> =
+        HbmTensor::new();
+    // SAFETY: the panel is 32 blocks of 16 rows of 8 values in order; the joint-named view covers
+    // the same 4,096 values in the same order.
+    let low_store: HbmTensorViewMut<
+        '_,
+        bf16,
+        Chip,
+        m![
+            { FJoint<Rank, Gates> } % ({ FJoint<Rank, Gates> } / 2) /
+                ({ FSR<Wide, FrontPair<Rank, Gates>> }),
+            Chunk,
+            { FJoint<Rank, Gates> } % ({ FSR<Wide, FrontPair<Rank, Gates>> })
+        ],
+    > = unsafe { low_panel.view_mut().reshape() };
+    low
+        .view()
+        .cluster_tile::<
+            FClSplit<FrontPair<Rank, Gates>>,
+            1,
+            m![{ FClSplit<FrontPair<Rank, Gates>> } = 1 # 2]
+        >(0)
+        .to_hbm_view(&mut device.tdma, low_store);
+    let landed_up: FInSplit<
+        Rank,
+        Wide,
+        SplitKeptOutputs<Wide, FrontPair<Rank, Gates>>,
+    > = land_panel_split(device, &low_panel);
+    let up_slab = turn_up_rows(device, &up_rows);
+    let mut weights: Rows<Wide> = HbmTensor::new();
+    contract_landed_split(device, &up_slab, &landed_up, &mut weights);
+    let w = lines_of(device, &weights);
+    let n = lines_of(device, &normed);
+    // `wk`/`wv`'s pair slab before the mix's first pass, where the recurrence front loads `wz`.
+    let kv_slab: FWeightSplit<Hidden, KeyValue> = pair_slab_split(device, (wk, wv));
+    let mixed = lap_mix_tail(device, &w, &n);
+    let g_rows = kept_split_rows(device, g);
+    // SAFETY: `Rows<Gates>` is 16 rows of 256 values in order: the same bytes as the joint axis'
+    // second half.
+    let gates_half: HbmTensorViewMut<
+        '_,
+        bf16,
+        Chip,
+        m![Chunk, { FJoint<Rank, Gates> } % ({ FJoint<Rank, Gates> } / 2)],
+    > = unsafe { gates.view_mut().reshape() };
+    g_rows
+        .view()
+        .cluster_tile::<
+            FClSplit<FrontPair<Rank, Gates>>,
+            1,
+            m![{ FClSplit<FrontPair<Rank, Gates>> } = 1 # 2]
+        >(1)
+        .to_hbm_view(&mut device.tdma, gates_half);
+    // The mixed rows land once; the key/value pair and the index projection read them.
+    let landed: FInRowsSplit<Hidden, KeyValue> = land_hidden_split(device, &mixed);
+    // `windex`'s slab, right after the landing and before the key/value contraction.
+    let slab_index: FWeightSplit<Hidden, IndexPadded> = windex.to_dm(&mut device.tdma);
+    // Key and value share one joint contraction over the rows loaded above.
+    let mut kv: Panel<KeyValue, SplitKeptOutputs<Hidden, KeyValue>> = HbmTensor::new();
+    contract_landed_split(device, &kv_slab, &landed, &mut kv);
+    store_panel_rows(device, &panel_first(&kv), k.view_mut());
+    store_panel_rows(device, &panel_second(&kv), v.view_mut());
+    // SAFETY: `KeyValue` and `IndexPadded` are the same width and tile their inputs alike (the same
+    // 8 input blocks), so the landed rows have one physical layout.
+    let landed: FInRowsSplit<Hidden, IndexPadded> = unsafe { landed.reshape() };
+    let kept_index = contract_landed_split_dm(device, &slab_index, &landed);
+    let index_rows = kept_split_rows(device, kept_index);
+    index_rows.view().to_hbm_view(&mut device.tdma, index.view_mut());
     mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
 }

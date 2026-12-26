@@ -1273,7 +1273,7 @@ pub(crate) fn front16_split() -> bool {
 /// Both 16-row fronts against the 128-row ones, on the first 16 rows of random chunks: values whose bits
 /// differ, non-finite values, the largest magnitude, and microseconds a launch over `n`.
 pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
-    use super::qwen4_front16_lap::{gdn_front_rows16_lap, moe_front_rows16_lap};
+    use super::qwen4_front16_lap::{attn_front_rows16_lap, gdn_front_rows16_lap, moe_front_rows16_lap};
     use super::qwen4_prefill::{self as p, Chunk as Chunk128, Lines as Lines512};
     let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
     let mut seed = 0x2545_f491_4f6c_dd1du64;
@@ -1415,6 +1415,28 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
             first(&new_a.3)?,
             first(&new_a.4)?,
         );
+    // The lap attention front's outputs, as the new kernel's: the same shape, the same launch.
+    let lap_a: (
+        p::Rows<Hidden>,
+        p::Rows<Gates>,
+        p::Rows<Narrow>,
+        p::Rows<Narrow>,
+        p::Rows<IndexPadded>,
+    ) = (
+        HbmTensor::alloc(device).map_err(other)?,
+        HbmTensor::alloc(device).map_err(other)?,
+        HbmTensor::alloc(device).map_err(other)?,
+        HbmTensor::alloc(device).map_err(other)?,
+        HbmTensor::alloc(device).map_err(other)?,
+    );
+    let mut part_attn_lap:
+        (Rows<Hidden>, Rows<Gates>, Rows<Narrow>, Rows<Narrow>, Rows<IndexPadded>) = (
+            first(&lap_a.0)?,
+            first(&lap_a.1)?,
+            first(&lap_a.2)?,
+            first(&lap_a.3)?,
+            first(&lap_a.4)?,
+        );
     // `wide16` reads the new kernel's x as the head's 16 rows, and writes q as the head's rows.
     let xhead: HeadRows = {
         let whole: Rows<Hidden> = unsafe { part_attn.0.view().alias() };
@@ -1490,6 +1512,22 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
             )
         };
     }
+    macro_rules! attn_lap {
+        ($offsets:expr, $input:expr, $o:expr) => {
+            launch(
+                attn_front_rows16_lap,
+                (
+                    &mut *device,
+                    $offsets,
+                    (&down, &up_w, &inject),
+                    (&wk, &wv),
+                    &windex,
+                    $input,
+                    (&mut $o.0, &mut $o.1, &mut $o.2, &mut $o.3, &mut $o.4),
+                ),
+            )
+        };
+    }
     macro_rules! differ {
         ($name:literal, $field:tt, $e:ty) => {{
             let mut a = old.$field.to_host::<$e>(&mut device.pdma).await.map_err(other)?.into_vec();
@@ -1539,6 +1577,21 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
         ($name:literal, $of:tt, $nf:tt, $e:ty) => {{
             let mut a = old_a.$of.to_host::<$e>(&mut device.pdma).await.map_err(other)?.into_vec();
             let mut b = new_a.$nf.to_host::<$e>(&mut device.pdma).await.map_err(other)?.into_vec();
+            let kept = a.len() / 8;
+            a.truncate(kept);
+            b.truncate(kept);
+            let count = a.iter().zip(&b).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            let bad = a.iter().chain(&b).filter(|v| !v.to_f32().is_finite()).count();
+            let largest = a.iter().fold(0f32, |m, v| m.max(v.to_f32().abs()));
+            report.push((format!("{} differ of {kept}", $name), count as f64));
+            report.push((format!("{} non-finite", $name), bad as f64));
+            report.push((format!("{} largest", $name), f64::from(largest)));
+        }};
+    }
+    macro_rules! differ_attn_lap {
+        ($name:literal, $of:tt, $nf:tt, $e:ty) => {{
+            let mut a = old_a.$of.to_host::<$e>(&mut device.pdma).await.map_err(other)?.into_vec();
+            let mut b = lap_a.$nf.to_host::<$e>(&mut device.pdma).await.map_err(other)?.into_vec();
             let kept = a.len() / 8;
             a.truncate(kept);
             b.truncate(kept);
@@ -1601,6 +1654,35 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
         differ_attn!("attn k", 2, 2, m![Chunk128, Narrow]);
         differ_attn!("attn v", 3, 3, m![Chunk128, Narrow]);
         differ_attn!("attn index", 4, 4, m![Chunk128, IndexPadded]);
+        attn_lap!(&offsets16, &input16, part_attn_lap)
+            .await
+            .map_err(other)?;
+        differ_attn_lap!("attn gates lap", 0, 1, m![Chunk128, Gates]);
+        differ_attn_lap!("attn k lap", 2, 2, m![Chunk128, Narrow]);
+        differ_attn_lap!("attn v lap", 3, 3, m![Chunk128, Narrow]);
+        differ_attn_lap!("attn index lap", 4, 4, m![Chunk128, IndexPadded]);
+        // The lap kernel's mixed rows, against the x that `attn_front_rows16_x` wrote.
+        {
+            let mut a = new_a.0
+                .to_host::<m![Chunk128, Hidden]>(&mut device.pdma)
+                .await
+                .map_err(other)?
+                .into_vec();
+            let mut b = lap_a.0
+                .to_host::<m![Chunk128, Hidden]>(&mut device.pdma)
+                .await
+                .map_err(other)?
+                .into_vec();
+            let kept = a.len() / 8;
+            a.truncate(kept);
+            b.truncate(kept);
+            let count = a.iter().zip(&b).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            let bad = a.iter().chain(&b).filter(|v| !v.to_f32().is_finite()).count();
+            let largest = a.iter().fold(0f32, |m, v| m.max(v.to_f32().abs()));
+            report.push((format!("attn x lap differ of {kept}"), count as f64));
+            report.push(("attn x lap non-finite".into(), bad as f64));
+            report.push(("attn x lap largest".into(), f64::from(largest)));
+        }
         // `wide16` quantizes the rows to FP8 before the contraction, where the old front keeps them
         // BF16: the bits differ wherever the quantization moves a value.
         {
@@ -1649,6 +1731,7 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
     time!("gdn 16 lap us", gdn!(gdn_front_rows16_lap, &offsets16, &input16, part_lap));
     time!("attn 128 us", attn_old!(&offsets, &input));
     time!("attn 16 us", attn_new!(&offsets16, &input16, part_attn));
+    time!("attn 16 lap us", attn_lap!(&offsets16, &input16, part_attn_lap));
     time!("wide16 us", launch(wide16, (&mut *device, &wc, &ws, &xhead, &mut q16)));
     Ok(report)
 }
