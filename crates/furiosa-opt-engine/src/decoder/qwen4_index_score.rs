@@ -52,6 +52,10 @@ type PageOffsetsMany = HbmTensor<i32, Chip, m![ScoreTiles, TilePages]>;
 pub type Scores<R> = HbmTensor<f32, Chip, m![R, Blocks]>;
 /// Four score tiles in the same tile-major layout as separate launches.
 type ScoresMany = HbmTensor<f32, Chip, m![ScoreTiles, R128, Blocks]>;
+/// 16-bit indexer scores as whole numbers of 1/512, `[R, 1024]`; half the bytes of [`Scores<R>`].
+type Scores16 = HbmTensor<i16, Chip, m![R128, Blocks]>;
+/// Four 16-bit score tiles in the same tile-major layout as separate launches.
+type ScoresMany16 = HbmTensor<i16, Chip, m![ScoreTiles, R128, Blocks]>;
 /// Decode scores in the gather's page and block axes (one flat row of 1,024 values).
 pub type Scores1 = HbmTensor<f32, Chip, m![TilePages, PageBlocks, 1 # 8]>;
 
@@ -523,6 +527,43 @@ fn reduce_rows_into<R: AxisName, O: M>(
     scores.view().to_hbm_view(&mut device.tdma, output);
 }
 
+/// [`reduce_rows_into`], last pass dividing by `BLOCK_SCALE / 512` and committing 16-bit whole
+/// numbers instead of FP32.
+fn reduce_rows_into16<R: AxisName, O: M>(
+    device: &mut Device,
+    dots: HbmTensorView<'_, f32, Chip, m![R, Heads, Blocks]>,
+    output: HbmTensorViewMut<'_, i16, Chip, O>,
+) {
+    let dots: RowDots<m![R # 256]> = dots.to_dm(&mut device.tdma);
+    // Written out: a loop copies the running sum every pass.
+    const { assert!(Heads::SIZE == 4) };
+    let sum = positive_row(device, &dots, 0);
+    let term = positive_row(device, &dots, 1);
+    let sum = add_row(device, &sum, &term);
+    let term = positive_row(device, &dots, 2);
+    let sum = add_row(device, &sum, &term);
+    let term = positive_row(device, &dots, 3);
+    let sum = add_row(device, &sum, &term);
+    // No clip: the engine has none before the conversion. Unit-scale queries and keys keep a score below 46, and a
+    // 131k-token prompt's highest was 21.8; an I16 of 1/512 holds 64.
+    let scores: DmTensor<i16, Chip, Cl, m![R # 256], m![Blocks]> = device
+        .main
+        .begin(sum.view())
+        .fetch::<m![Blocks / 8], m![Blocks % 8]>()
+        .collect::<m![Blocks / 8], m![Blocks % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Blocks / 4], m![Blocks % 4]>()
+        .vector_fp_div(BLOCK_SCALE / 512.0)
+        .vector_widen_concat::<m![Blocks / 8], m![Blocks % 8]>()
+        .vector_fp_to_fxp(31)
+        .vector_final()
+        .cast::<i16, m![Blocks % 8 # 16]>()
+        .commit_trim::<m![Blocks % 8]>()
+        .commit();
+    scores.view().to_hbm_view(&mut device.tdma, output);
+}
+
 fn reduce_rows<R: AxisName>(
     device: &mut Device,
     dots: &HbmTensor<f32, Chip, m![R, Heads, Blocks]>,
@@ -610,6 +651,38 @@ fn project_tile_many(
     reduce_rows_into(device, dots.view(), target);
 }
 
+/// [`project_tile_many`], reducing into 16-bit scores.
+#[allow(clippy::too_many_arguments)]
+fn project_tile_many16(
+    device: &mut Device,
+    pool: &HbmBuffer,
+    tile_offsets: &PageOffsets,
+    bias_offsets: &IOffsets,
+    register: &IRegister,
+    next: &IRegister,
+    kept: &mut IResult,
+    held: &mut IResult,
+    scores: &mut ScoresMany16,
+    tile: usize,
+) {
+    let keys = gather(device, pool, tile_offsets);
+    let slab: IWeight = keys.to_dm(&mut device.tdma);
+    query_block(device, &slab, bias_offsets, register, kept);
+    let mut dots: HbmTensor<f32, Chip, m![QueryRows, Blocks]> = HbmTensor::new();
+    store_block(device, kept, 0, &mut dots);
+    query_block(device, &slab, bias_offsets, next, held);
+    store_block(device, held, 1, &mut dots);
+    // SAFETY: the contraction's 512 rows are 128 query rows of four heads in the same order.
+    let dots: HbmTensor<f32, Chip, m![R128, Heads, Blocks]> =
+        unsafe { dots.reshape::<Chip, m![R128, Heads, Blocks]>() };
+    let target = scores.view_mut().tile::<m![ScoreTiles], 1, m![
+        ScoreTiles = 1 #{!} 4,
+        R128,
+        Blocks
+    ]>(tile);
+    reduce_rows_into16(device, dots.view(), target);
+}
+
 /// Four independent score tiles with one query conversion, register load and launch.
 #[device(chip = 1)]
 pub fn index_scores128x4(
@@ -668,6 +741,78 @@ pub fn index_scores128x4(
         2,
     );
     project_tile_many(
+        device,
+        pool,
+        offsets3,
+        &bias_offsets,
+        &register,
+        &next,
+        &mut kept,
+        &mut held,
+        &mut scores,
+        3,
+    );
+    scores
+}
+
+/// [`index_scores128x4`], committing 16-bit whole numbers of 1/512 so the download is half as large.
+#[device(chip = 1)]
+pub fn index_scores128x4_i16(
+    device: &mut Device,
+    queries: &Queries<R128>,
+    pool: &HbmBuffer,
+    offsets0: &PageOffsets,
+    offsets1: &PageOffsets,
+    offsets2: &PageOffsets,
+    offsets3: &PageOffsets,
+    zeros: &Zeros,
+) -> ScoresMany16 {
+    let runs = query_runs(device, queries);
+    let first = land_queries(device, &runs, 0);
+    let second = land_queries(device, &runs, 1);
+    let bias_offsets = query_offsets(device, zeros);
+    let register = query_register(device, &first);
+    let next = query_register(device, &second);
+    let mut kept: IResult = DmTensor::new();
+    let mut held: IResult = DmTensor::new();
+    let mut scores: ScoresMany16 = HbmTensor::new();
+    project_tile_many16(
+        device,
+        pool,
+        offsets0,
+        &bias_offsets,
+        &register,
+        &next,
+        &mut kept,
+        &mut held,
+        &mut scores,
+        0,
+    );
+    project_tile_many16(
+        device,
+        pool,
+        offsets1,
+        &bias_offsets,
+        &register,
+        &next,
+        &mut kept,
+        &mut held,
+        &mut scores,
+        1,
+    );
+    project_tile_many16(
+        device,
+        pool,
+        offsets2,
+        &bias_offsets,
+        &register,
+        &next,
+        &mut kept,
+        &mut held,
+        &mut scores,
+        2,
+    );
+    project_tile_many16(
         device,
         pool,
         offsets3,
@@ -863,6 +1008,19 @@ fn decode_score_row(bytes: &[u8], row: usize, tiles: usize, scores: &mut [f32]) 
     }
 }
 
+/// [`decode_score_row`], reading the 16-bit whole numbers of 1/512 [`super::qwen4_pick::scores16`]
+/// leaves in `bytes` and giving back the FP32 scores.
+fn decode_score_row16(bytes: &[u8], row: usize, tiles: usize, scores: &mut [f32]) {
+    for tile in 0..tiles {
+        let from = (tile * 128 + row) * TILE_BLOCKS * 2;
+        let input = &bytes[from..from + TILE_BLOCKS * 2];
+        let output = &mut scores[tile * TILE_BLOCKS..(tile + 1) * TILE_BLOCKS];
+        for (score, bytes) in output.iter_mut().zip(input.chunks_exact(2)) {
+            *score = i16::from_le_bytes(bytes.try_into().expect("two score bytes")) as f32 / 512.0;
+        }
+    }
+}
+
 /// `QWEN4_SELECT_DUMP` settings, read once: the dump file path and the first chunk `start` to
 /// dump (`QWEN4_SELECT_DUMP_FROM`, default 0).
 struct SelectDump {
@@ -981,6 +1139,7 @@ fn encode_decode_operands(
     let table_bytes = super::qwen4_kvattn_decode::Table::size();
     let bias_bytes = super::qwen4_kvattn_decode::Bias::size();
     let bytes = &host.bytes128[..];
+    let scores16 = super::qwen4_pick::scores16();
     std::thread::scope(|scope| {
         let picked = host.picked.chunks_mut(16);
         let tables = host.tables.chunks_mut(16 * table_bytes);
@@ -993,7 +1152,11 @@ fn encode_decode_operands(
                     let position = start + row;
                     let row_complete = (position + 1) / super::qwen4_kvpool::QSA_BLOCK;
                     if row_complete > super::qwen4_kvpool::PICKED {
-                        decode_score_row(bytes, row, tiles, &mut row_scores);
+                        if scores16 {
+                            decode_score_row16(bytes, row, tiles, &mut row_scores);
+                        } else {
+                            decode_score_row(bytes, row, tiles, &mut row_scores);
+                        }
                         picked[local] =
                             super::qwen4_kvpool::top_picked(&row_scores[..row_complete]);
                     }
@@ -1207,28 +1370,53 @@ impl ScoreScratch {
             };
             let (offsets0, offsets1, offsets2, offsets3) =
                 (tile_offsets(0)?, tile_offsets(1)?, tile_offsets(2)?, tile_offsets(3)?);
-            let mut scores: ScoresMany = alias(
-                &self.scores128,
-                group * ScoresMany::size()..(group + 1) * ScoresMany::size(),
-                &format!("index_scores128x4 group {group} output view"),
-            )?;
-            work.push(super::qwen4_arena::pending(
-                launch(
-                    index_scores128x4,
-                    (
-                        &mut *device,
-                        &query,
-                        pool.block_key_pool(layer)?,
-                        &offsets0,
-                        &offsets1,
-                        &offsets2,
-                        &offsets3,
-                        &zeros,
-                    ),
-                )
-                .output(&mut scores)
-                .submit(),
-            ));
+            if super::qwen4_pick::scores16() {
+                let mut scores: ScoresMany16 = alias(
+                    &self.scores128,
+                    group * ScoresMany16::size()..(group + 1) * ScoresMany16::size(),
+                    &format!("index_scores128x4_i16 group {group} output view"),
+                )?;
+                work.push(super::qwen4_arena::pending(
+                    launch(
+                        index_scores128x4_i16,
+                        (
+                            &mut *device,
+                            &query,
+                            pool.block_key_pool(layer)?,
+                            &offsets0,
+                            &offsets1,
+                            &offsets2,
+                            &offsets3,
+                            &zeros,
+                        ),
+                    )
+                    .output(&mut scores)
+                    .submit(),
+                ));
+            } else {
+                let mut scores: ScoresMany = alias(
+                    &self.scores128,
+                    group * ScoresMany::size()..(group + 1) * ScoresMany::size(),
+                    &format!("index_scores128x4 group {group} output view"),
+                )?;
+                work.push(super::qwen4_arena::pending(
+                    launch(
+                        index_scores128x4,
+                        (
+                            &mut *device,
+                            &query,
+                            pool.block_key_pool(layer)?,
+                            &offsets0,
+                            &offsets1,
+                            &offsets2,
+                            &offsets3,
+                            &zeros,
+                        ),
+                    )
+                    .output(&mut scores)
+                    .submit(),
+                ));
+            }
         }
         Ok(())
     }
@@ -1257,7 +1445,11 @@ impl ScoreScratch {
         };
         let complete = (start + 128) / super::qwen4_kvpool::QSA_BLOCK;
         let tiles = complete.div_ceil(TILE_BLOCKS);
-        let used = tiles * Scores::<R128>::size();
+        let used = if super::qwen4_pick::scores16() {
+            tiles * Scores16::size()
+        } else {
+            tiles * Scores::<R128>::size()
+        };
         let table = sparse_site("sparse tile page table", pool.table(slot))?;
         let mut host = self.host.lock().await;
         let stage = std::time::Instant::now();
@@ -1281,6 +1473,7 @@ impl ScoreScratch {
         // A new selection invalidates the previous one's encoded operands.
         host.decode_ready = false;
         let bytes = &host.bytes128[..];
+        let scores16 = super::qwen4_pick::scores16();
         // QWEN4_QSA_EAGER_DECODE=1 restores the eager behaviour: encode and upload the 128-row
         // decode tables and biases with the selection.
         let eager = std::env::var_os("QWEN4_QSA_EAGER_DECODE").is_some();
@@ -1296,7 +1489,11 @@ impl ScoreScratch {
                             let row_complete =
                                 (start + row + 1) / super::qwen4_kvpool::QSA_BLOCK;
                             if row_complete > super::qwen4_kvpool::PICKED {
-                                decode_score_row(bytes, row, tiles, &mut row_scores);
+                                if scores16 {
+                                    decode_score_row16(bytes, row, tiles, &mut row_scores);
+                                } else {
+                                    decode_score_row(bytes, row, tiles, &mut row_scores);
+                                }
                                 picked[local] = super::qwen4_kvpool::top_picked(
                                     &row_scores[..row_complete],
                                 );
@@ -1355,7 +1552,11 @@ impl ScoreScratch {
         let picked = host.picked[last];
         let row_complete = (start + 128) / super::qwen4_kvpool::QSA_BLOCK;
         let scores = if check && row_complete > super::qwen4_kvpool::PICKED {
-            decode_score_row(&host.bytes128, last, tiles, &mut host.row_scores);
+            if scores16 {
+                decode_score_row16(&host.bytes128, last, tiles, &mut host.row_scores);
+            } else {
+                decode_score_row(&host.bytes128, last, tiles, &mut host.row_scores);
+            }
             Some(host.row_scores[..row_complete].to_vec())
         } else {
             None
@@ -1377,7 +1578,11 @@ impl ScoreScratch {
         }
         let waited = t.elapsed().as_secs_f64() * 1e3;
         let complete = (start + 128) / super::qwen4_kvpool::QSA_BLOCK;
-        let used = complete.div_ceil(TILE_BLOCKS) * Scores::<R128>::size();
+        let used = if super::qwen4_pick::scores16() {
+            complete.div_ceil(TILE_BLOCKS) * Scores16::size()
+        } else {
+            complete.div_ceil(TILE_BLOCKS) * Scores::<R128>::size()
+        };
         let mut host = self.host.lock().await;
         // A new selection invalidates the previous one's encoded operands.
         host.decode_ready = false;
@@ -1407,6 +1612,7 @@ impl ScoreScratch {
         let host = &mut *host;
         let bytes = &host.bytes128[..];
         let (fast, compare) = super::qwen4_pick::mode();
+        let scores16 = super::qwen4_pick::scores16();
         super::qwen4_union_attn::host_pool().scope(|scope| {
             for (worker, picked) in host.picked.chunks_mut(4).enumerate() {
                 scope.spawn(move |_| {
@@ -1416,12 +1622,20 @@ impl ScoreScratch {
                         let row_complete = (start + row + 1) / super::qwen4_kvpool::QSA_BLOCK;
                         if row_complete > super::qwen4_kvpool::PICKED {
                             if fast {
-                                *picked = super::qwen4_pick::pick_row(bytes, row, row_complete);
+                                *picked = if scores16 {
+                                    super::qwen4_pick::pick_row16(bytes, row, row_complete)
+                                } else {
+                                    super::qwen4_pick::pick_row(bytes, row, row_complete)
+                                };
                                 if !compare {
                                     continue;
                                 }
                             }
-                            decode_score_row(bytes, row, tiles, &mut row_scores);
+                            if scores16 {
+                                decode_score_row16(bytes, row, tiles, &mut row_scores);
+                            } else {
+                                decode_score_row(bytes, row, tiles, &mut row_scores);
+                            }
                             let old = super::qwen4_kvpool::top_picked(&row_scores[..row_complete]);
                             if fast {
                                 super::qwen4_pick::compared(&old, picked, &row_scores);
@@ -1751,4 +1965,132 @@ pub fn qsa_check(context: &str, query: &[f32], block_keys: &[bf16], selected: &S
         "qwen4 qsa check {context}: overlap {overlap}/{} max score error {worst:.6e}",
         super::qwen4_kvpool::PICKED
     );
+}
+
+/// [`index_scores128x4_i16`] against [`index_scores128x4`] on the same random operands (innergate):
+/// both score four tiles of 128 rows, the 16-bit result is within 1/512 of the FP32 one, and the
+/// microseconds a launch of each takes over `n` submitted together.
+pub async fn scores16_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
+    use std::io;
+    let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+    // Random BF16 block keys and FP32 queries, as the indexer's checks build them.
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut random = |count: usize| -> Vec<bf16> {
+        (0..count)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                bf16::from_f32(2.0 * ((seed >> 40) as f32 / (1u64 << 24) as f32) - 1.0)
+            })
+            .collect()
+    };
+    let pages = SCORE_TILE_GROUP * TILE_PAGES;
+    let page_bytes = PageBlocks::SIZE * Dim::SIZE * 2;
+    let block_keys: Vec<u8> = random(pages * PageBlocks::SIZE * Dim::SIZE)
+        .iter()
+        .flat_map(|k| k.to_bits().to_le_bytes())
+        .collect();
+    let q: Vec<f32> = random(128 * Heads::SIZE * Dim::SIZE)
+        .into_iter()
+        .map(|x| x.to_f32())
+        .collect();
+    // Four tiles of 256 page byte offsets into the pool.
+    let mut offsets = Vec::with_capacity(SCORE_TILE_GROUP * TILE_PAGES);
+    for _ in 0..(SCORE_TILE_GROUP * TILE_PAGES) {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        offsets.push(((seed >> 40) as usize % pages) as i32 * page_bytes as i32);
+    }
+    let pool = HbmBuffer::alloc(device, pages * page_bytes).map_err(io::Error::other)?;
+    let mut pool_view = pool.alias(..).map_err(io::Error::other)?;
+    let pool_target = pool_view.slice_mut(0, ..).map_err(io::Error::other)?;
+    device
+        .pdma
+        .to_hbm(vec![(block_keys.as_slice(), pool_target)])
+        .await
+        .map_err(io::Error::other)?;
+    let queries: Queries<R128> = upload(device, q).await?;
+    let zeros: Zeros = upload(device, vec![0.0; Blocks::SIZE]).await?;
+    let off0: PageOffsets = upload(device, offsets[..TILE_PAGES].to_vec()).await?;
+    let off1: PageOffsets = upload(device, offsets[TILE_PAGES..2 * TILE_PAGES].to_vec()).await?;
+    let off2: PageOffsets = upload(device, offsets[2 * TILE_PAGES..3 * TILE_PAGES].to_vec()).await?;
+    let off3: PageOffsets = upload(device, offsets[3 * TILE_PAGES..].to_vec()).await?;
+
+    /// One warm-up launch (kept for the comparison), then `n` submitted together for the time.
+    macro_rules! run {
+        ($kernel:expr) => {{
+            let warm = launch(
+                $kernel,
+                (
+                    &mut *device,
+                    &queries,
+                    &pool,
+                    &off0,
+                    &off1,
+                    &off2,
+                    &off3,
+                    &zeros,
+                ),
+            )
+            .await
+            .map_err(other)?;
+            let t = std::time::Instant::now();
+            let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
+            for _ in 0..n {
+                work.push(super::qwen4_arena::pending(
+                    launch(
+                        $kernel,
+                        (
+                            &mut *device,
+                            &queries,
+                            &pool,
+                            &off0,
+                            &off1,
+                            &off2,
+                            &off3,
+                            &zeros,
+                        ),
+                    )
+                    .submit(),
+                ));
+            }
+            for w in work {
+                w.await?;
+            }
+            let us = t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64;
+            (warm, us)
+        }};
+    }
+    let (old, old_us) = run!(index_scores128x4);
+    let (new, new_us) = run!(index_scores128x4_i16);
+    let old_scores = old
+        .to_host::<m![ScoreTiles, R128, Blocks]>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec();
+    let new_scores = new
+        .to_host::<m![ScoreTiles, R128, Blocks]>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec();
+
+    let mut differ = 0usize;
+    let mut highest = 0f64;
+    for (score, whole) in old_scores.iter().zip(&new_scores) {
+        highest = highest.max(*score as f64);
+        if ((*whole as f32 / 512.0) - *score).abs() > 1.01 / 512.0 {
+            differ += 1;
+        }
+    }
+    let mut report = Vec::new();
+    report.push((
+        format!("scores16 further than 1/512 from FP32 differ of {}", old_scores.len()),
+        differ as f64,
+    ));
+    report.push(("scores16 highest score".to_string(), highest));
+    report.push(("index_scores128x4 old us".to_string(), old_us));
+    report.push(("index_scores128x4_i16 new us".to_string(), new_us));
+    Ok(report)
 }

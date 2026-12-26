@@ -53,6 +53,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(ple16_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(gdn_backs_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(chunk_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(scores16_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(attn_fronts_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(one_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(rings_check, module)?)?;
@@ -1245,6 +1246,17 @@ fn chunk_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String,
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_chunk_attn::chunk_check(device, n))
+    })?)
+}
+
+/// The 16-bit indexer score kernel against the FP32 one on the same operands (innergate).
+#[pyo3::pyfunction]
+fn scores16_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_index_score::scores16_check(device, n))
     })?)
 }
 
