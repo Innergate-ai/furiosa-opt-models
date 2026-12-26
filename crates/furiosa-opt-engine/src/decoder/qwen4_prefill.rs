@@ -234,7 +234,7 @@ pub(crate) type FFolded<I, O> = m![
 
 pub(crate) type Panel<W, H> = HbmTensor<bf16, Chip, m![W / ({ Symbol<H> }), Chunk, W % ({ Symbol<H> })]>;
 
-fn panel_first<A: AxisName, B: AxisName, H: AxisName>(
+pub(crate) fn panel_first<A: AxisName, B: AxisName, H: AxisName>(
     panel: &Panel<FrontPair<A, B>, H>,
 ) -> Panel<A, H> {
     // SAFETY: a joint panel's first output half is a contiguous feature-block range.
@@ -251,7 +251,7 @@ fn panel_first<A: AxisName, B: AxisName, H: AxisName>(
     }
 }
 
-fn panel_second<A: AxisName, B: AxisName, H: AxisName>(
+pub(crate) fn panel_second<A: AxisName, B: AxisName, H: AxisName>(
     panel: &Panel<FrontPair<A, B>, H>,
 ) -> Panel<A, H> {
     // SAFETY: the equal-width second half follows the first in feature-block order.
@@ -445,7 +445,7 @@ fn dequant_half<I: AxisName, O: AxisName>(
 }
 
 /// Lands a chunk's rows (row-major) for a projection.
-fn land_rows<I: AxisName, O: AxisName>(device: &mut Device, input: &Rows<I>) -> FInRows<I, O> {
+pub(crate) fn land_rows<I: AxisName, O: AxisName>(device: &mut Device, input: &Rows<I>) -> FInRows<I, O> {
     let mut landed: FInRows<I, O> = DmTensor::new();
     // SAFETY: the front has exactly one 128-row block.
     let blocked: HbmTensorView<'_, bf16, Chip, m![1, Chunk, I]> = unsafe { input.view().reshape() };
@@ -498,7 +498,7 @@ fn project_landed8_into<I: AxisName, O: AxisName, LE: M, E: M>(
     contract_landed_into(device, &slab, landed, output);
 }
 
-fn land_panel<I: AxisName, O: AxisName, H: AxisName>(
+pub(crate) fn land_panel<I: AxisName, O: AxisName, H: AxisName>(
     device: &mut Device,
     input: &Panel<I, H>,
 ) -> FIn<I, O, H> {
@@ -590,7 +590,7 @@ fn rows_by_switch() -> bool {
 
 /// A chunk's rows landed for a projection to `O`: the DMA writes each value once, two rows' 256 inputs a
 /// slice, and the switch copies them to the 32 slices that share the inputs. Every `O` tiles its slices alike.
-fn land_hidden<O: AxisName>(device: &mut Device, rows: &Rows<Hidden>) -> FInRows<Hidden, O> {
+pub(crate) fn land_hidden<O: AxisName>(device: &mut Device, rows: &Rows<Hidden>) -> FInRows<Hidden, O> {
     const { assert!(front_tile(Hidden::SIZE, O::SIZE).0 == 8) };
     let once: DmTensor<bf16, Chip, FCl, m![Chunk % 64 / 2, Hidden / 256], m![Chunk % 2, Hidden % 256]> =
         rows.to_dm(&mut device.tdma);
@@ -632,7 +632,7 @@ fn project_up<H: AxisName>(device: &mut Device, up: &Dense<Rank, Wide>, low: &Pa
     output
 }
 
-type KeyValue = FrontPair<Narrow, Narrow>;
+pub(crate) type KeyValue = FrontPair<Narrow, Narrow>;
 
 /// [`project_pair`] of the two `Narrow` weights (key and value, or the shared expert's gate and up) over landed
 /// rows, each weight loaded straight into its half of the slab.
@@ -661,7 +661,7 @@ fn project_narrow_pair(
 
 /// [`project_narrow_pair`]'s joint slab on its own: the two `Narrow` weights loaded straight into
 /// their halves once, for the four chunks' contractions.
-fn narrow_pair_slab(
+pub(crate) fn narrow_pair_slab(
     device: &mut Device,
     weights: (&Dense<Hidden, Narrow>, &Dense<Hidden, Narrow>),
 ) -> FWeight<Hidden, KeyValue> {
@@ -1527,10 +1527,10 @@ pub fn inject_rows_kernel(
 }
 
 /// A gated norm's layout: a slice holds 8 heads (128 values each) of one row.
-type NCl = m![Chunk / 64];
-type NSl = m![H32 / 4, Chunk % 64 / 2];
-type NE = m![Chunk % 2, H32 % 4, Dim];
-type NDm<D = bf16> = DmTensor<D, Chip, NCl, NSl, NE>;
+pub(crate) type NCl = m![Chunk / 64];
+pub(crate) type NSl = m![H32 / 4, Chunk % 64 / 2];
+pub(crate) type NE = m![Chunk % 2, H32 % 4, Dim];
+pub(crate) type NDm<D = bf16> = DmTensor<D, Chip, NCl, NSl, NE>;
 
 /// `bf16(sigmoid(z) bf16(bf16(o / rms(o)) w))` per head of every row, as
 /// `qwen4_tail::gated_norm2_body`.
@@ -1576,7 +1576,7 @@ fn gated_norm_rows_t(
 }
 
 /// The gated norm's weights, the same in every row.
-fn load_norm_weight(device: &mut Device, weight: &Row<Half>) -> NDm {
+pub(crate) fn load_norm_weight(device: &mut Device, weight: &Row<Half>) -> NDm {
     // SAFETY: 4096 values are 32 heads of 128 in order.
     let v: HbmTensorView<'_, bf16, Chip, m![H32, Dim]> = unsafe { weight.view().reshape() };
     v.to_dm(&mut device.tdma)
@@ -2849,6 +2849,21 @@ pub fn gdn_backs4(
     let z: [Rows<Half>; 4] = [tensor(&s0.z)?, tensor(&s1.z)?, tensor(&s2.z)?, tensor(&s3.z)?];
     let g: [Rows<Gates>; 4] = [tensor(&s0.gates)?, tensor(&s1.gates)?, tensor(&s2.gates)?, tensor(&s3.gates)?];
     Ok(super::qwen4_arena::pending(
+        if super::qwen4_front_lap::rest_lap() {
+        launch(
+            super::qwen4_back_lap::gdn_back_rows_lap_x4,
+            (
+                &mut *device,
+                parts.tiled,
+                (&o[0], &o[1], &o[2], &o[3]),
+                (&z[0], &z[1], &z[2], &z[3]),
+                parts.out,
+                (&g[0], &g[1], &g[2], &g[3]),
+                (h0, h1, h2, h3),
+            ),
+        )
+        .submit()
+        } else {
         launch(
             gdn_back_rows_t_x4,
             (
@@ -2861,7 +2876,8 @@ pub fn gdn_backs4(
                 (h0, h1, h2, h3),
             ),
         )
-        .submit(),
+        .submit()
+        },
     ))
 }
 
@@ -4093,6 +4109,25 @@ pub fn attn_fronts4(
     let ([k0, k1, k2, k3], [v0, v1, v2, v3]) = (&mut k, &mut v);
     let [x0, x1, x2, x3] = &mut x;
     Ok(super::qwen4_arena::pending(
+        if super::qwen4_front_lap::rest_lap() {
+        launch(
+            super::qwen4_front_lap::attn_front_rows8_lap_x4,
+            (
+                &mut *device,
+                offsets,
+                parts.mixer,
+                (codes, scales, wk, wv),
+                parts.index,
+                (&inputs[0], &inputs[1], &inputs[2], &inputs[3]),
+                (g0, g1, g2, g3),
+                (q0, q1, q2, q3),
+                (k0, k1, k2, k3),
+                (v0, v1, v2, v3),
+                (x0, x1, x2, x3),
+            ),
+        )
+        .submit()
+        } else {
         launch(
             attn_front_rows8_sw_x4,
             (
@@ -4109,7 +4144,8 @@ pub fn attn_fronts4(
                 (x0, x1, x2, x3),
             ),
         )
-        .submit(),
+        .submit()
+        },
     ))
 }
 
@@ -6757,15 +6793,15 @@ pub async fn router_check(device: &mut Device, n: usize) -> io::Result<Vec<(Stri
         };
     }
     macro_rules! shared4 {
-        () => {
+        ($kernel:expr) => {
             launch(
-                moe_shared_rows_sw_x4,
+                $kernel,
                 (&mut *device, (&sg, &su, &sd), (&a.0, &b.0, &c.0, &d.0), (&mut y0, &mut y1, &mut y2, &mut y3)),
             )
         };
     }
     shared1!(&a.0).await.map_err(other)?;
-    shared4!().await.map_err(other)?;
+    shared4!(super::qwen4_shared_lap::moe_shared_rows_lap_x4).await.map_err(other)?;
     macro_rules! spent {
         ($name:literal, $run:expr) => {{
             let t = Instant::now();
@@ -6780,13 +6816,16 @@ pub async fn router_check(device: &mut Device, n: usize) -> io::Result<Vec<(Stri
         }};
     }
     spent!("shared_sw us", shared1!(&a.0));
-    spent!("shared_sw_x4 us", shared4!());
+    spent!("shared_lap_x4 us", shared4!(super::qwen4_shared_lap::moe_shared_rows_lap_x4));
     let mut fours = Vec::new();
     for t in [&y0, &y1, &y2, &y3] {
         // SAFETY: a second reader of rows nothing writes any more.
         let t: Rows<Hidden> = unsafe { t.view().alias() };
         fours.push(fetch(device, t).await?);
     }
+    // The kernel without the overlap, once the other's rows are read.
+    shared4!(moe_shared_rows_sw_x4).await.map_err(other)?;
+    spent!("shared_sw_x4 us", shared4!(moe_shared_rows_sw_x4));
     for (k, x) in [&a.0, &b.0, &c.0, &d.0].into_iter().enumerate() {
         shared1!(x).await.map_err(other)?;
         let one: Rows<Hidden> = unsafe { y.view().alias() };
@@ -6878,10 +6917,13 @@ pub async fn gdn_backs_check(device: &mut Device, n: usize) -> io::Result<Vec<(S
         };
     }
     macro_rules! four {
-        ($h:expr) => {{
+        ($h:expr) => {
+            four!($h, super::qwen4_back_lap::gdn_back_rows_lap_x4)
+        };
+        ($h:expr, $kernel:expr) => {{
             let [h0, h1, h2, h3] = &mut $h[..] else { unreachable!() };
             launch(
-                gdn_back_rows_t_x4,
+                $kernel,
                 (
                     &mut *device,
                     &weight,
@@ -6938,11 +6980,12 @@ pub async fn gdn_backs_check(device: &mut Device, n: usize) -> io::Result<Vec<(S
         }};
     }
     time!("gdn_back us", one!(0, &mut warm));
-    time!("gdn_back_x4 us", four!(spare));
+    time!("gdn_back_lap_x4 us", four!(spare));
+    time!("gdn_back_x4 us", four!(spare, gdn_back_rows_t_x4));
     Ok(report)
 }
 
-/// [`attn_front_rows8_sw_x4`] on four chunks of random rows against a launch of [`attn_front_rows8_sw`] for each:
+/// [`super::qwen4_front_lap::attn_front_rows8_lap_x4`] on four chunks of random rows against a launch of [`attn_front_rows8_sw`] for each:
 /// values that differ in each output, and microseconds a launch over `n` submitted together.
 pub async fn attn_fronts_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
     use std::time::Instant;
@@ -7027,7 +7070,7 @@ pub async fn attn_fronts_check(device: &mut Device, n: usize) -> io::Result<Vec<
     macro_rules! four {
         () => {
             launch(
-                attn_front_rows8_sw_x4,
+                super::qwen4_front_lap::attn_front_rows8_lap_x4,
                 (
                     &mut *device,
                     &offsets,
@@ -7062,7 +7105,7 @@ pub async fn attn_fronts_check(device: &mut Device, n: usize) -> io::Result<Vec<
         }};
     }
     time!("attn_front us", one!(&inputs[0]));
-    time!("attn_front_x4 us", four!());
+    time!("attn_front_lap_x4 us", four!());
     for (k, new) in [a, b, c, d].into_iter().enumerate() {
         one!(&inputs[k]).await.map_err(other)?;
         macro_rules! differ {
@@ -7519,7 +7562,7 @@ fn load_gate_rows(device: &mut Device, gates: &Rows<Gates>) -> CDm<m![G64, Strea
 type InjectIn = (QLine, CDm, CDm<m![G64, Streams]>);
 
 /// [`InjectIn`] from a projection's own panel, whose 128-byte pieces fit the quarters as they are.
-fn load_inject<H: AxisName>(device: &mut Device, h: &StreamRows, y: &Panel<Hidden, H>, gates: &Rows<Gates>) -> InjectIn {
+pub(crate) fn load_inject<H: AxisName>(device: &mut Device, h: &StreamRows, y: &Panel<Hidden, H>, gates: &Rows<Gates>) -> InjectIn {
     let y: CDm = y.to_dm(&mut device.tdma);
     (load_quarters(device, h), y, load_gate_rows(device, gates))
 }
@@ -7527,7 +7570,7 @@ fn load_inject<H: AxisName>(device: &mut Device, h: &StreamRows, y: &Panel<Hidde
 /// [`inject_loaded`] with the streams in quarters: the same passes on the same values. A stream's gate is a step in
 /// time instead of a slice's own, so the gates need no copy within HBM (6.4k cycles and two syncs), and `y` is used
 /// where it lies.
-fn inject_quarters(device: &mut Device, h: &mut StreamRows, hs: &QLine, y: &CDm, gates: &CDm<m![G64, Streams]>) {
+pub(crate) fn inject_quarters(device: &mut Device, h: &mut StreamRows, hs: &QLine, y: &CDm, gates: &CDm<m![G64, Streams]>) {
     type T8 = m![Streams, Hidden % 512 / 8];
     type T4 = m![Streams, Hidden % 512 / 4];
     // As FP32 first: a fetch takes one FP32 value a step, not one BF16.
@@ -10101,11 +10144,19 @@ pub async fn moe_half_batch(
         for (x, front) in xs[..fours].chunks_exact(4).zip(fronts[..fours].chunks_exact_mut(4)) {
             let [(_, s0, _), (_, s1, _), (_, s2, _), (_, s3, _)] = front else { unreachable!() };
             shared_work.push(super::qwen4_arena::pending(
+                if super::qwen4_front_lap::rest_lap() {
+                launch(
+                    super::qwen4_shared_lap::moe_shared_rows_lap_x4,
+                    (&mut *device, parts.shared, (&x[0], &x[1], &x[2], &x[3]), (s0, s1, s2, s3)),
+                )
+                .submit()
+                } else {
                 launch(
                     moe_shared_rows_sw_x4,
                     (&mut *device, parts.shared, (&x[0], &x[1], &x[2], &x[3]), (s0, s1, s2, s3)),
                 )
-                .submit(),
+                .submit()
+                },
             ));
         }
         for c in fours..chunks {
