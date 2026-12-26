@@ -1767,6 +1767,13 @@ impl ScoreScratch {
 /// The batched decode users a [`UserScores`] holds score regions for: the chip's sequence slots.
 const USERS: usize = super::qwen4_engine::SLOTS;
 
+/// Whether [`UserScores::select`] gives every user a task of its own (`QWEN4_PICK_EACH=0`: four
+/// users a task). Read once.
+fn pick_each() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_PICK_EACH").map_or(true, |v| v != "0"))
+}
+
 /// The (user, tile) pairs of [`UserScores::submit_users`] in today's order — each user's tiles in
 /// a row, the users in their order — grouped into launches of four pairs for
 /// [`super::qwen4_scores_users::index_scores1x4`]. Every group holds four pairs but the last,
@@ -2011,6 +2018,7 @@ impl UserScores {
         device: &mut Device,
         users: &[(usize, usize)],
     ) -> io::Result<Vec<[usize; super::qwen4_kvpool::PICKED]>> {
+        let start = std::time::Instant::now();
         let region = self.tiles * Scores1::size();
         let mut picked: Vec<[usize; super::qwen4_kvpool::PICKED]> =
             vec![[0; super::qwen4_kvpool::PICKED]; users.len()];
@@ -2040,14 +2048,23 @@ impl UserScores {
             "user scores download",
             device.pdma.to_host(pairs).await,
         )?;
+        super::qwen4_profile::record("sparse.download", start);
+        let start = std::time::Instant::now();
         let bytes = &host.bytes[..];
         let tiles = self.tiles;
+        // One user a task, its scores in a table of the size it needs (`QWEN4_PICK_EACH=0`: four
+        // users a task, a table for the longest context the server takes).
+        let each = pick_each();
+        let size = if each { 1 } else { 4 };
         super::qwen4_union_attn::host_pool().scope(|scope| {
-            for (worker, chunk) in picked.chunks_mut(4).enumerate() {
+            for (worker, chunk) in picked.chunks_mut(size).enumerate() {
                 scope.spawn(move |_| {
-                    let mut row_scores = vec![0.0; tiles * TILE_BLOCKS];
+                    let mut row_scores = vec![0.0; if each { 0 } else { tiles * TILE_BLOCKS }];
                     for (local, row) in chunk.iter_mut().enumerate() {
-                        let (u, complete) = users[worker * 4 + local];
+                        let (u, complete) = users[worker * size + local];
+                        if each {
+                            row_scores.resize(complete.div_ceil(TILE_BLOCKS) * TILE_BLOCKS, 0.0);
+                        }
                         let at = u * region;
                         for tile in 0..complete.div_ceil(TILE_BLOCKS) {
                             for block in 0..TILE_BLOCKS {
@@ -2066,6 +2083,7 @@ impl UserScores {
                 });
             }
         });
+        super::qwen4_profile::record("sparse.picks", start);
         Ok(picked)
     }
 }
