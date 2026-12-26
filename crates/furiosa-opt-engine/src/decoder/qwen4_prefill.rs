@@ -5148,9 +5148,13 @@ impl<'a> AttnAhead<'a> {
         use rayon::prelude::*;
         let pending = (self.queued.pop_front()).ok_or_else(|| io::Error::other("no queued selection"))?;
         let first = group * AHEAD;
+        let (mut waited, mut read) = (0.0, 0.0);
         for (i, pending) in pending.into_iter().enumerate() {
-            self.scratch[Self::at(first + i)].fetch128(device, pending.start, pending.work).await?;
+            let [w, r] = self.scratch[Self::at(first + i)].fetch128(device, pending.start, pending.work).await?;
+            waited += w;
+            read += r;
         }
+        let t = std::time::Instant::now();
         let end = (first + AHEAD).min(self.chunks.len());
         let max = union_windows_max()?;
         let mut chosen = Vec::with_capacity(end - first);
@@ -5175,6 +5179,15 @@ impl<'a> AttnAhead<'a> {
         for plan in plans {
             self.ready.push_back(plan?);
         }
+        super::qwen4_profile::note(
+            "prefill.select",
+            format!(
+                "start {} chunks {} scores waited {waited:.2} read {read:.2} picks and plans {:.2} ms",
+                self.chunks[first].start,
+                end - first,
+                t.elapsed().as_secs_f64() * 1e3,
+            ),
+        );
         Ok(())
     }
 

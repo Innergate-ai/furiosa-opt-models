@@ -1363,16 +1363,19 @@ impl ScoreScratch {
         Ok((Selected { picked, scores }, timing))
     }
 
-    /// The first half of [`ScoreScratch::select128`]: waits for the score launches and downloads the scores.
+    /// The first half of [`ScoreScratch::select128`]: waits for the score launches and downloads the scores; the
+    /// ms of both.
     pub async fn fetch128(
         &self,
         device: &mut Device,
         start: usize,
         work: Vec<super::qwen4_arena::Pending>,
-    ) -> io::Result<()> {
+    ) -> io::Result<[f64; 2]> {
+        let t = std::time::Instant::now();
         for pending in work {
             sparse_site("index_scores128 kernel", pending.await)?;
         }
+        let waited = t.elapsed().as_secs_f64() * 1e3;
         let complete = (start + 128) / super::qwen4_kvpool::QSA_BLOCK;
         let used = complete.div_ceil(TILE_BLOCKS) * Scores::<R128>::size();
         let mut host = self.host.lock().await;
@@ -1392,7 +1395,7 @@ impl ScoreScratch {
                     .await,
             )?;
         }
-        Ok(())
+        Ok([waited, t.elapsed().as_secs_f64() * 1e3 - waited])
     }
 
     /// The second half, on the host alone: every row's picked blocks from the downloaded scores, as
