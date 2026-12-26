@@ -11,6 +11,7 @@
 //! - Dense attention: below the QSA indexer's 2048 budget the sparse attention attends every key.
 
 use super::qwen4_arena;
+use super::qwen4_attend_users;
 use super::qwen4_attn;
 use super::qwen4_dense8::{self, Dense8Layer};
 use super::qwen4_fused;
@@ -1732,6 +1733,48 @@ impl Qwen4 {
             // Before the serving pool takes the free HBM.
             *self.batch_scores.lock().await =
                 Some(super::qwen4_index_score::UserScores::new(device, self.positions).await?);
+            // attend_users4_e2 loads its image here, as attend_rows_e3 does above: its first
+            // launch inside a request would load it with the serving pool in place. Four rows of
+            // the warm pool's zeroed blocks, one table, bias and query for all four.
+            {
+                let entries: [i32; qwen4_kvpool::ENTRIES] =
+                    std::array::from_fn(|at| ((at % 4) * qwen4_kvpool::BLOCK_BYTES) as i32);
+                let table: qwen4_kvattn_decode::Table2 =
+                    put(device, qwen4_kvattn_decode::decode_table2(&entries)).await?;
+                let bias: qwen4_kvattn_decode::Bias2 = put(
+                    device,
+                    qwen4_kvattn_decode::decode_bias2(&vec![
+                        0.0;
+                        qwen4_kvpool::ENTRIES * qwen4_kvpool::QSA_BLOCK
+                    ]),
+                )
+                .await?;
+                let query: qwen4_attn::Query =
+                    put(device, vec![0.0; qwen4_attn::Query::size() / 4]).await?;
+                let mut out0: qwen4_attn::AttendedRows =
+                    HbmTensor::alloc(device).map_err(io::Error::other)?;
+                let mut out1: qwen4_attn::AttendedRows =
+                    HbmTensor::alloc(device).map_err(io::Error::other)?;
+                let mut out2: qwen4_attn::AttendedRows =
+                    HbmTensor::alloc(device).map_err(io::Error::other)?;
+                let mut out3: qwen4_attn::AttendedRows =
+                    HbmTensor::alloc(device).map_err(io::Error::other)?;
+                launch(
+                    qwen4_attend_users::attend_users4_e2,
+                    (
+                        &mut *device,
+                        pool.key_pool(0)?,
+                        pool.value_pool(0)?,
+                        &table, &query, &bias,
+                        &table, &query, &bias,
+                        &table, &query, &bias,
+                        &table, &query, &bias,
+                        &mut out0, &mut out1, &mut out2, &mut out3,
+                    ),
+                )
+                .await
+                .map_err(io::Error::other)?;
+            }
             // A kernel image's first launch in a process can miscompute: run the row kernels here.
             for (at, slot) in slots.iter_mut().enumerate() {
                 self.clear(device, pool, at, slot).await?;
@@ -2370,6 +2413,58 @@ impl Qwen4 {
                 .submit()
             }
         };
+        work.push(qwen4_arena::pending(submitted));
+        Ok(())
+    }
+
+    /// [`qwen4_attend_users::attend_users4_e2`]: the four users' two-block decode attention in one
+    /// launch. Each user's table and bias are read at the front of its place buffers, its query
+    /// from its staged row and its output into its attended row, as [`Self::submit_attention_row`]
+    /// does for one user.
+    fn submit_attention_users4(
+        &self,
+        device: &mut Device,
+        pool: &KvPool,
+        layer: usize,
+        group: [usize; 4],
+        b: &super::qwen4_prefill::UserRows,
+        work: &mut Vec<qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        let (key_pool, value_pool) = (pool.key_pool(layer)?, pool.value_pool(layer)?);
+        let user = |u: usize| -> io::Result<(
+            qwen4_attn::Query,
+            qwen4_attn::AttendedRows,
+            qwen4_kvattn_decode::Table2,
+            qwen4_kvattn_decode::Bias2,
+        )> {
+            let query: qwen4_attn::Query =
+                qwen4_arena::tensor(&super::qwen4_prefill::UserRows::row(&b.queries, u, 16384)?)?;
+            let mut out: qwen4_attn::AttendedRows =
+                qwen4_arena::tensor(&super::qwen4_prefill::UserRows::row(&b.attended, u, 8192)?)?;
+            let table: qwen4_kvattn_decode::Table2 =
+                qwen4_kvattn_decode::prefix_tensor(&self.scratch.places[u].decode_table)?;
+            let bias: qwen4_kvattn_decode::Bias2 =
+                qwen4_kvattn_decode::prefix_tensor(&self.scratch.places[u].decode_bias)?;
+            Ok((query, out, table, bias))
+        };
+        let (q0, mut o0, t0, b0) = user(group[0])?;
+        let (q1, mut o1, t1, b1) = user(group[1])?;
+        let (q2, mut o2, t2, b2) = user(group[2])?;
+        let (q3, mut o3, t3, b3) = user(group[3])?;
+        let submitted = launch(
+            qwen4_attend_users::attend_users4_e2,
+            (
+                &mut *device,
+                key_pool,
+                value_pool,
+                &t0, &q0, &b0,
+                &t1, &q1, &b1,
+                &t2, &q2, &b2,
+                &t3, &q3, &b3,
+                &mut o0, &mut o1, &mut o2, &mut o3,
+            ),
+        )
+        .submit();
         work.push(qwen4_arena::pending(submitted));
         Ok(())
     }
@@ -6548,7 +6643,40 @@ largest difference {largest:e}, relative rms {rms:e}"
                             device.pdma.to_hbm(pairs).await,
                         )?;
                     }
+                    // Four users whose blocks fit two a slice take one launch
+                    // (`qwen4_attend_users::attend_users`; `QWEN4_ATTEND_USERS=0` keeps one a
+                    // user), the rest and the group's leftovers the one-user launches.
+                    let mut group = [0usize; 4];
+                    let mut count = 0;
                     for (u, (_, slot, _)) in users.iter().enumerate() {
+                        let position = slot.position;
+                        if qwen4_attend_users::attend_users()
+                            && qwen4_kvattn_decode::blocks_a_slice(position) == 2
+                        {
+                            group[count] = u;
+                            count += 1;
+                            if count == 4 {
+                                self.submit_attention_users4(
+                                    device, pool, layer / 4, group, b, &mut work,
+                                )?;
+                                count = 0;
+                            }
+                        } else {
+                            let place = &self.scratch.places[u];
+                            let staged = UserRows::row(&b.queries, u, 16384)?;
+                            let attended = UserRows::row(&b.attended, u, 8192)?;
+                            self.submit_attention_row(
+                                device,
+                                pool,
+                                layer / 4,
+                                place,
+                                position,
+                                (&staged, &attended),
+                                &mut work,
+                            )?;
+                        }
+                    }
+                    for &u in group[..count].iter() {
                         let place = &self.scratch.places[u];
                         let staged = UserRows::row(&b.queries, u, 16384)?;
                         let attended = UserRows::row(&b.attended, u, 8192)?;
@@ -6557,12 +6685,15 @@ largest difference {largest:e}, relative rms {rms:e}"
                             pool,
                             layer / 4,
                             place,
-                            slot.position,
+                            users[u].1.position,
                             (&staged, &attended),
                             &mut work,
                         )?;
                     }
                 } else {
+                    // As in the batched branch: four two-block users a launch, the rest as today.
+                    let mut group = [0usize; 4];
+                    let mut count = 0;
                     for (u, (at, slot, _)) in users.iter_mut().enumerate() {
                         let place = &self.scratch.places[u];
                         let projected = UserRows::row(&b.index, u, 2048)?;
@@ -6573,6 +6704,34 @@ largest difference {largest:e}, relative rms {rms:e}"
                         work.push(pool.submit_commit_row_at(device, layer / 4, &offset, &key, &value)?);
                         self.sparse_position(device, pool, *at, slot, layer, place, &mut work)
                             .await?;
+                        let position = slot.position;
+                        if qwen4_attend_users::attend_users()
+                            && qwen4_kvattn_decode::blocks_a_slice(position) == 2
+                        {
+                            group[count] = u;
+                            count += 1;
+                            if count == 4 {
+                                self.submit_attention_users4(
+                                    device, pool, layer / 4, group, b, &mut work,
+                                )?;
+                                count = 0;
+                            }
+                        } else {
+                            let staged = UserRows::row(&b.queries, u, 16384)?;
+                            let attended = UserRows::row(&b.attended, u, 8192)?;
+                            self.submit_attention_row(
+                                device,
+                                pool,
+                                layer / 4,
+                                place,
+                                position,
+                                (&staged, &attended),
+                                &mut work,
+                            )?;
+                        }
+                    }
+                    for &u in group[..count].iter() {
+                        let place = &self.scratch.places[u];
                         let staged = UserRows::row(&b.queries, u, 16384)?;
                         let attended = UserRows::row(&b.attended, u, 8192)?;
                         self.submit_attention_row(
@@ -6580,7 +6739,7 @@ largest difference {largest:e}, relative rms {rms:e}"
                             pool,
                             layer / 4,
                             place,
-                            slot.position,
+                            users[u].1.position,
                             (&staged, &attended),
                             &mut work,
                         )?;

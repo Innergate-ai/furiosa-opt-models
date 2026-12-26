@@ -59,6 +59,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(rings_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(attend_g8_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(attn23_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(attend_users_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(mix_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(route_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(trace_stop, module)?)?;
@@ -1323,6 +1324,22 @@ fn attn23_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_kvattn_decode::attn23_check(device, n))
+    })?)
+}
+
+/// Four users' two-block decode attention in one launch against four one-user launches
+/// (innergate).
+#[pyo3::pyfunction]
+fn attend_users_check(
+    py: Python<'_>,
+    device: &Device,
+    n: usize,
+) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_attend_users::attend_users_check(device, n))
     })?)
 }
 

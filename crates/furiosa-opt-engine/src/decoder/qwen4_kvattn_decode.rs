@@ -35,7 +35,7 @@ type Reduced<E> = DmTensor<f32, Chip, Cl, m![1 # 256], E>;
 type Positions = m![E4, B4];
 type GatheredKeys<T> = DmTensor<T, Chip, Cl, Sl, m![{ Positions }, D]>;
 type GatheredValues<T> = DmTensor<T, Chip, Cl, Sl, m![D / 32, { Positions }, D % 32]>;
-type BlockPayload = m![B4, Kv, D];
+pub(super) type BlockPayload = m![B4, Kv, D];
 
 /// The kernel's `[256, 4]` table of block byte offsets, built by [`decode_table`].
 pub type Table = HbmTensor<i32, Chip, m![Ps, E4]>;
@@ -593,9 +593,11 @@ macro_rules! attend_blocks {
         pub mod $m {
             use super::*;
 
-            type Positions = m![$E, B4];
-            type Keys<T> = DmTensor<T, Chip, Cl, Sl, m![{ Positions }, D]>;
-            type Values<T> = DmTensor<T, Chip, Cl, Sl, m![D / 32, { Positions }, D % 32]>;
+            pub(in crate::decoder) type Positions = m![$E, B4];
+            pub(in crate::decoder) type Keys<T> =
+                DmTensor<T, Chip, Cl, Sl, m![{ Positions }, D]>;
+            pub(in crate::decoder) type Values<T> =
+                DmTensor<T, Chip, Cl, Sl, m![D / 32, { Positions }, D % 32]>;
 
             /// Four positions a flit: twelve are no whole number of eights.
             fn bias_vrf(device: &mut Device, b: &Dm<m![$P]>) -> Vrf<m![$P / 4, $P % 4 # 8]> {
@@ -747,7 +749,7 @@ macro_rules! attend_blocks {
 
             /// `attend_groups` with `$E` blocks a slice: the same passes in the same order over
             /// the `$P` positions.
-            fn attend_groups(
+            pub(in crate::decoder) fn attend_groups(
                 device: &mut Device,
                 keys: Keys<f8e4m3>,
                 values: Values<f8e4m3>,
