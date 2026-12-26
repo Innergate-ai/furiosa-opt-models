@@ -467,6 +467,16 @@ impl HeadUsers {
         self.x.alias(u * BYTES..(u + 1) * BYTES).map_err(other)
     }
 
+    /// The whole rows buffer as the 16-row fronts' `Rows<Hidden>`, for one launch over every
+    /// user's row.
+    pub fn rows(&self) -> std::io::Result<super::qwen4_front16::Rows<Hidden>> {
+        let whole: HbmTensor<bf16, Chip, m![HU, HR, Hidden]> = tensor(&self.x)?;
+        let buffer = whole.into_buffer();
+        // SAFETY: [2, 8, 2048] is 16 rows of 2048 in order: the same bytes as the fronts'
+        // [16, 2048], users in order, so a `Rows<Hidden>` over it is the head's rows.
+        tensor(&buffer)
+    }
+
     /// The first `users` rows' greedy tokens, after `work`.
     pub async fn tokens(
         &self,

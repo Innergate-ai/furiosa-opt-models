@@ -721,6 +721,9 @@ pub struct Qwen4 {
     >,
     /// The batched step's head buffers, made at its first use.
     batch_head: tokio::sync::Mutex<Option<super::qwen4_head16::HeadUsers>>,
+    /// The final mixer's offsets repeated for the batched head's rows, made at the load as the
+    /// layers' are.
+    final_offsets: super::qwen4_prefill::Rows<Wide>,
     /// The chip that runs the upper layers, if this one runs only the lower ones.
     second: Option<SecondChip>,
     /// The RMS norm (no weight, epsilon `EPS`) the gated norm kernel applies.
@@ -1093,6 +1096,14 @@ impl Qwen4 {
             }
         }
         mixer(device, format!("{P}.hyper_connection_mixer"), false)?;
+        // The final mixer's offsets repeated for the batched head's rows, as the layers' are,
+        // made once.
+        let final_offsets = {
+            let (_, offset, _, _, _) = hyper
+                .parts(&format!("{P}.hyper_connection_mixer"))
+                .map_err(fail)?;
+            block_on(super::qwen4_prefill::row_offsets(device, offset)).map_err(fail)?
+        };
 
         let mut deltas = HashMap::new();
         let mut attentions = HashMap::new();
@@ -1480,6 +1491,7 @@ impl Qwen4 {
             router,
             gate_rows,
             hyper,
+            final_offsets,
             embed: hold(checkpoint, &format!("{P}.embed_tokens.weight"))?,
             deltas,
             attentions,
@@ -6126,14 +6138,37 @@ largest difference {largest:e}, relative rms {rms:e}"
                 *head = Some(super::qwen4_head16::HeadUsers::new(device).await?);
             }
             let head = head.as_ref().unwrap();
-            for u in 0..users {
-                let hc = self.scratch.hc.with_row(row_of(u)?, head.row(u)?)?;
-                self.hyper.submit_resident(
-                    device,
-                    &format!("{P}.hyper_connection_mixer"),
-                    &hc,
-                    &mut work,
-                )?;
+            if super::qwen4_final_mix::final_mix() {
+                // One launch for every user's rows: the final mixer's norm and mix over the
+                // step's 16 rows, into the head's rows buffer (the same bytes as `Rows<Hidden>`,
+                // see `HeadUsers::rows`). Rows without a user hold old stream values: their
+                // mixed rows are computed and not read, and the kernel mixes each row alone, so
+                // no value of one reaches another's row.
+                let (_, _, down, up, _) =
+                    self.hyper.parts(&format!("{P}.hyper_connection_mixer"))?;
+                let rows: super::qwen4_prefill::StreamRows = qwen4_arena::tensor(rows_b)?;
+                let input: super::qwen4_front16::StreamRows =
+                    super::qwen4_front16::first(&rows)?;
+                let offsets: super::qwen4_front16::Rows<Wide> =
+                    super::qwen4_front16::first(&self.final_offsets)?;
+                let mut x: super::qwen4_front16::Rows<Hidden> = head.rows()?;
+                work.push(qwen4_arena::pending(
+                    launch(
+                        super::qwen4_final_mix::final_mix_rows16,
+                        (&mut *device, &offsets, down, up, &input, &mut x),
+                    )
+                    .submit(),
+                ));
+            } else {
+                for u in 0..users {
+                    let hc = self.scratch.hc.with_row(row_of(u)?, head.row(u)?)?;
+                    self.hyper.submit_resident(
+                        device,
+                        &format!("{P}.hyper_connection_mixer"),
+                        &hc,
+                        &mut work,
+                    )?;
+                }
             }
             next = head
                 .tokens(

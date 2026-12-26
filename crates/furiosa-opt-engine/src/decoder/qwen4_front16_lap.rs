@@ -89,7 +89,7 @@ pub(crate) fn front16_lap() -> bool {
 /// The passes of [`super::qwen4_front16::hc_norm_rows_dm`] over the loaded rows `x` and the
 /// offsets `off` (loaded by the caller, before the mixer's slab): `n = u + bf16(u w)`,
 /// `u = bf16(x / rms(x))` per stream, the same operations in the same order.
-fn lap_norm_passes(device: &mut Device, x: &Line, off: &Line) -> Line {
+pub(super) fn lap_norm_passes(device: &mut Device, x: &Line, off: &Line) -> Line {
     const EPS: f32 = 1e-6;
     let variance: DmTensor<f32, Chip, LCl, LSl, m![1 # 8]> = device
         .main
@@ -161,7 +161,7 @@ fn lap_norm_passes(device: &mut Device, x: &Line, off: &Line) -> Line {
 /// The passes of [`super::qwen4_front16::mix_tail_rows`] over the weight and normed lines the
 /// caller loaded (the router pair's slab loads between the two and this call): the same
 /// operations in the same order, ending in the mixed rows in HBM.
-fn lap_mix_tail(device: &mut Device, w: &Line, n: &Line) -> Rows<Hidden> {
+pub(super) fn lap_mix_tail(device: &mut Device, w: &Line, n: &Line) -> Rows<Hidden> {
     let s: Line = device
         .main
         .begin(w.view())
@@ -223,7 +223,7 @@ fn lap_mix_tail(device: &mut Device, w: &Line, n: &Line) -> Rows<Hidden> {
 /// `up` in whole rows of `Rank`, 512-byte runs: a slice holds 16 outputs of all 256 inputs. The direct load into
 /// `FWeightSplit<Rank, Wide>` moves 64-byte pieces and took 13.6 us, twice the mixer's load of as many bytes.
 /// As [`super::qwen4_prefill::load_up_turned`], with an output half a cluster.
-type UpRows = DmTensor<
+pub(super) type UpRows = DmTensor<
     bf16,
     Chip,
     FClSplit<Wide>,
@@ -231,12 +231,12 @@ type UpRows = DmTensor<
     m![Wide % 16, Rank],
 >;
 
-fn load_up_rows(device: &mut Device, up: &Dense<Rank, Wide>) -> UpRows {
+pub(super) fn load_up_rows(device: &mut Device, up: &Dense<Rank, Wide>) -> UpRows {
     up.to_dm(&mut device.tdma)
 }
 
 /// The contraction's layout of [`load_up_rows`]: one InterTranspose pass, no arithmetic and no cast.
-fn turn_up_rows(device: &mut Device, rows: &UpRows) -> FWeightSplit<Rank, Wide> {
+pub(super) fn turn_up_rows(device: &mut Device, rows: &UpRows) -> FWeightSplit<Rank, Wide> {
     device
         .main
         .begin(rows.view())

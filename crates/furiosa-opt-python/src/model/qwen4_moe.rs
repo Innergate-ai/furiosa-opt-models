@@ -60,6 +60,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(attend_g8_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(attn23_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(attend_users_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(final_mix_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(mix_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(route_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(trace_stop, module)?)?;
@@ -1340,6 +1341,22 @@ fn attend_users_check(
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_attend_users::attend_users_check(device, n))
+    })?)
+}
+
+/// The final mixer's 16-row kernel against `hc_norm` + `qwen4_mix::mix` a row at a time
+/// (innergate).
+#[pyo3::pyfunction]
+fn final_mix_check(
+    py: Python<'_>,
+    device: &Device,
+    n: usize,
+) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_final_mix::final_mix_check(device, n))
     })?)
 }
 
