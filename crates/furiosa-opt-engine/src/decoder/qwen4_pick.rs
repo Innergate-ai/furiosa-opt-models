@@ -159,7 +159,7 @@ mod tests {
             x ^= x << 17;
             x
         };
-        for blocks in [513, 1024, 4095, 4096, 4097, 9000, 32768] {
+        for blocks in [513usize, 1024, 4095, 4096, 4097, 9000, 32768] {
             // All different; the third case puts the best scores where the sample does not look.
             for case in 0..3 {
                 let mut bytes = vec![0; blocks.div_ceil(TILE_BLOCKS) * 128 * TILE_BLOCKS * 4];
