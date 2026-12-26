@@ -1406,16 +1406,27 @@ impl ScoreScratch {
         let mut host = (self.host.try_lock()).map_err(|_| invalid("a chunk's scores are in use"))?;
         let host = &mut *host;
         let bytes = &host.bytes128[..];
+        let (fast, compare) = super::qwen4_pick::mode();
         super::qwen4_union_attn::host_pool().scope(|scope| {
             for (worker, picked) in host.picked.chunks_mut(4).enumerate() {
                 scope.spawn(move |_| {
-                    let mut row_scores = vec![0.0; tiles * TILE_BLOCKS];
+                    let mut row_scores = vec![0.0; if fast && !compare { 0 } else { tiles * TILE_BLOCKS }];
                     for (local, picked) in picked.iter_mut().enumerate() {
                         let row = worker * 4 + local;
                         let row_complete = (start + row + 1) / super::qwen4_kvpool::QSA_BLOCK;
                         if row_complete > super::qwen4_kvpool::PICKED {
+                            if fast {
+                                *picked = super::qwen4_pick::pick_row(bytes, row, row_complete);
+                                if !compare {
+                                    continue;
+                                }
+                            }
                             decode_score_row(bytes, row, tiles, &mut row_scores);
-                            *picked = super::qwen4_kvpool::top_picked(&row_scores[..row_complete]);
+                            let old = super::qwen4_kvpool::top_picked(&row_scores[..row_complete]);
+                            if fast {
+                                super::qwen4_pick::compared(&old, picked, &row_scores);
+                            }
+                            *picked = old;
                         }
                     }
                 });

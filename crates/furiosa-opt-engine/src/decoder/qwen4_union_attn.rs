@@ -371,7 +371,10 @@ pub(super) fn host_pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(std::thread::available_parallelism().map_or(8, |n| (n.get() / 4).clamp(4, 32)))
+            .num_threads(
+                (std::env::var("QWEN4_UNION_THREADS").ok().and_then(|v| v.parse().ok()))
+                    .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| (n.get() / 4).clamp(4, 32))),
+            )
             .thread_name(|i| format!("qwen4-union-{i}"))
             .build()
             .expect("union host pool")
