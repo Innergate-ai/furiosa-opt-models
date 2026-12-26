@@ -2,8 +2,8 @@
 //! first part of [`super::qwen4_front16_lap::moe_front_rows16_lap`], up to and including
 //! [`super::qwen4_front16_lap::lap_mix_tail`], without the gates, the router and the shared
 //! expert. The batched head's `users_head` runs it once for every user instead of the per-user
-//! `hc_norm` + `qwen4_mix::mix` pair: the same formula, but summed in other tiles, so last bits can
-//! differ from that pair ([`final_mix_check`] measures by how much). The norm and the mix tail are the
+//! `hc_norm` + `qwen4_mix::mix` pair: the same formula, summed in other tiles; on the chip no
+//! value of 16 random rows differed ([`final_mix_check`]). The norm and the mix tail are the
 //! lap fronts' own helpers ([`super::qwen4_front16_lap::lap_norm_passes`], [`super::qwen4_front16_lap::lap_mix_tail`])
 //! and the two contractions are [`super::qwen4_front16::contract_landed_split_dm`] and
 //! [`super::qwen4_front16::contract_landed_split`] over the same slabs.
