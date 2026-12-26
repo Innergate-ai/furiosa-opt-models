@@ -36,11 +36,11 @@ pub(crate) type RowDm<W> = DmTensor<bf16, Chip, m![2], m![Chunk, 1 # 16], m![W]>
 #[derive(Clone, Debug)]
 pub struct FrontSliceOutputs<I, O>(core::marker::PhantomData<(I, O)>);
 #[derive(Clone, Debug)]
-struct FrontKeptOutputs<I, O>(core::marker::PhantomData<(I, O)>);
+pub(crate) struct FrontKeptOutputs<I, O>(core::marker::PhantomData<(I, O)>);
 #[derive(Clone, Debug)]
 pub struct FrontPassOutputs<I, O>(core::marker::PhantomData<(I, O)>);
 #[derive(Clone, Debug)]
-struct FrontPair<A, B>(core::marker::PhantomData<(A, B)>);
+pub(crate) struct FrontPair<A, B>(core::marker::PhantomData<(A, B)>);
 #[derive(Clone, Debug)]
 pub struct FrontChunk<I, O>(core::marker::PhantomData<(I, O)>);
 
@@ -81,7 +81,7 @@ type FKS<I, O> = m![
     O % ({ FN<I, O> }) / ({ FR<I, O> }),
     1 # 8
 ];
-type FWeight<I, O> =
+pub(crate) type FWeight<I, O> =
     DmTensor<bf16, Chip, FCl, FS<I, O>, m![O % ({ FN<I, O> }), I % ({ FK<I, O> })]>;
 type FIn<I, O, H> = DmTensor<
     bf16,
@@ -90,7 +90,7 @@ type FIn<I, O, H> = DmTensor<
     FS<I, O>,
     m![I % ({ FK<I, O> }) / ({ Symbol<H> }), Chunk % 8, I % ({ Symbol<H> })],
 >;
-type FInRows<I, O> = DmTensor<bf16, Chip, FCl, FS<I, O>, m![Chunk % 8, I % ({ FK<I, O> })]>;
+pub(crate) type FInRows<I, O> = DmTensor<bf16, Chip, FCl, FS<I, O>, m![Chunk % 8, I % ({ FK<I, O> })]>;
 type FRegister<I, O> = TrfTensor<
     bf16,
     Chip,
@@ -108,7 +108,7 @@ type FFolded<I, O> = m![
 
 pub(crate) type Panel<W, H> = HbmTensor<bf16, Chip, m![W / ({ Symbol<H> }), Chunk, W % ({ Symbol<H> })]>;
 
-fn panel_first<A: AxisName, B: AxisName, H: AxisName>(
+pub(crate) fn panel_first<A: AxisName, B: AxisName, H: AxisName>(
     panel: &Panel<FrontPair<A, B>, H>,
 ) -> Panel<A, H> {
     // SAFETY: a joint panel's first output half is a contiguous feature-block range.
@@ -125,7 +125,7 @@ fn panel_first<A: AxisName, B: AxisName, H: AxisName>(
     }
 }
 
-fn panel_second<A: AxisName, B: AxisName, H: AxisName>(
+pub(crate) fn panel_second<A: AxisName, B: AxisName, H: AxisName>(
     panel: &Panel<FrontPair<A, B>, H>,
 ) -> Panel<A, H> {
     // SAFETY: the equal-width second half follows the first in feature-block order.
@@ -144,7 +144,7 @@ fn panel_second<A: AxisName, B: AxisName, H: AxisName>(
 
 /// fom's row projection with the rounded result stored in whole row blocks. The packet shapes,
 /// contraction order, inter-slice FP32 sum and final cast are unchanged.
-fn contract_landed_into<I: AxisName, O: AxisName, LE: M, E: M>(
+pub(crate) fn contract_landed_into<I: AxisName, O: AxisName, LE: M, E: M>(
     device: &mut Device,
     slab: &FWeight<I, O>,
     landed: &DmTensor<bf16, Chip, FCl, FS<I, O>, LE>,
@@ -239,15 +239,15 @@ fn project_panel_into<I: AxisName, O: AxisName, H: AxisName, E: M>(
 }
 
 /// The router's joint outputs: the experts' logits, then the shared gate's.
-type Routes = FrontPair<Experts, G16>;
+pub(crate) type Routes = FrontPair<Experts, G16>;
 /// The shared expert's gate and up, or a key and value: two equal `Narrow` outputs.
-type KeyValue = FrontPair<Narrow, Narrow>;
+pub(crate) type KeyValue = FrontPair<Narrow, Narrow>;
 /// The shared gate's logits weight: 16 lanes of 256, as the 128-row front's.
 pub type GateRows16 = Dense<Hidden, G16>;
 
 /// A chunk's rows landed for a projection to `O`, copied to the slices that share the inputs by the DMA: the switch
 /// copy of the 128-row fronts needs 64 rows a cluster to fill its slices, and 8 rows are little to copy.
-fn land_hidden<O: AxisName>(device: &mut Device, rows: &Rows<Hidden>) -> FInRows<Hidden, O> {
+pub(crate) fn land_hidden<O: AxisName>(device: &mut Device, rows: &Rows<Hidden>) -> FInRows<Hidden, O> {
     let mut landed: FInRows<Hidden, O> = DmTensor::new();
     rows.view().to_dm_view(&mut device.tdma, landed.view_mut());
     landed
@@ -340,13 +340,13 @@ pub(crate) fn store_panel_rows<W: AxisName, H: AxisName>(
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
-struct SplitChunk<I, O>(core::marker::PhantomData<(I, O)>);
+pub(crate) struct SplitChunk<I, O>(core::marker::PhantomData<(I, O)>);
 #[derive(Clone, Debug)]
-struct SplitSliceOutputs<I, O>(core::marker::PhantomData<(I, O)>);
+pub(crate) struct SplitSliceOutputs<I, O>(core::marker::PhantomData<(I, O)>);
 #[derive(Clone, Debug)]
 pub(crate) struct SplitKeptOutputs<I, O>(core::marker::PhantomData<(I, O)>);
 #[derive(Clone, Debug)]
-struct SplitPassOutputs<I, O>(core::marker::PhantomData<(I, O)>);
+pub(crate) struct SplitPassOutputs<I, O>(core::marker::PhantomData<(I, O)>);
 
 impl<I: AxisName, O: AxisName> AxisName for SplitChunk<I, O> {
     const NAME: Ident = Ident::new("Front16SplitChunk");
@@ -367,37 +367,37 @@ impl<I: AxisName, O: AxisName> AxisName for SplitPassOutputs<I, O> {
         * front_tile(I::SIZE, O::SIZE / 2).2;
 }
 
-type FSC<I, O> = Symbol<SplitChunk<I, O>>;
-type FSN<I, O> = Symbol<SplitSliceOutputs<I, O>>;
-type FSR<I, O> = Symbol<SplitKeptOutputs<I, O>>;
-type FSP<I, O> = Symbol<SplitPassOutputs<I, O>>;
+pub(crate) type FSC<I, O> = Symbol<SplitChunk<I, O>>;
+pub(crate) type FSN<I, O> = Symbol<SplitSliceOutputs<I, O>>;
+pub(crate) type FSR<I, O> = Symbol<SplitKeptOutputs<I, O>>;
+pub(crate) type FSP<I, O> = Symbol<SplitPassOutputs<I, O>>;
 /// A joint pair output as the m! macro names it (a concrete generic type needs braces).
-type FJoint<A, B> = Symbol<FrontPair<A, B>>;
+pub(crate) type FJoint<A, B> = Symbol<FrontPair<A, B>>;
 
 /// The cluster: the outermost output factor; cluster 0 computes outputs `[0, O / 2)`, cluster 1
 /// `[O / 2, O)`, each over all 16 rows.
-type FClSplit<O: AxisName> = m![O / (O / 2)];
+pub(crate) type FClSplit<O: AxisName> = m![O / (O / 2)];
 type FSSplit<I, O> = m![O % ({ FSP<I, O> }) / ({ FSN<I, O> }), I / ({ FSC<I, O> })];
 type FKSsSplit<I, O> = m![
     O % ({ FSP<I, O> }) / ({ FSN<I, O> }),
     O % ({ FSN<I, O> }) / ({ FSR<I, O> }),
     Chunk / 8 # 8
 ];
-type FWeightSplit<I, O> = DmTensor<
+pub(crate) type FWeightSplit<I, O> = DmTensor<
     bf16,
     Chip,
     FClSplit<O>,
     FSSplit<I, O>,
     m![O % ({ FSN<I, O> }), I % ({ FSC<I, O> })],
 >;
-type FInSplit<I, O, H> = DmTensor<
+pub(crate) type FInSplit<I, O, H> = DmTensor<
     bf16,
     Chip,
     FClSplit<O>,
     FSSplit<I, O>,
     m![I % ({ FSC<I, O> }) / ({ Symbol<H> }), Chunk, I % ({ Symbol<H> })],
 >;
-type FInRowsSplit<I, O> =
+pub(crate) type FInRowsSplit<I, O> =
     DmTensor<bf16, Chip, FClSplit<O>, FSSplit<I, O>, m![Chunk, I % ({ FSC<I, O> })]>;
 type FRegisterSplit<I, O> = TrfTensor<
     bf16,
@@ -407,7 +407,7 @@ type FRegisterSplit<I, O> = TrfTensor<
     m![Chunk % 8],
     m![I % ({ FSC<I, O> }) / 8, Chunk / 8, I % 8],
 >;
-type FResultSplit<I, O> =
+pub(crate) type FResultSplit<I, O> =
     DmTensor<bf16, Chip, FClSplit<O>, FKSsSplit<I, O>, m![Chunk % 8, O % ({ FSR<I, O> })]>;
 type FFoldedSplit<I, O> = m![
     O % ({ FSN<I, O> }) / ({ FSR<I, O> }),
@@ -419,7 +419,7 @@ type FFoldedSplit<I, O> = m![
 /// [`contract_landed_kept`] over the split-cluster layout: the slab holds one cluster's `O / 2`
 /// outputs, both clusters read all 16 rows as 2 time steps of 8 lanes, and the result stores 16
 /// rows. The packet shapes, contraction order, inter-slice FP32 sum and final cast are unchanged.
-fn contract_landed_split<I: AxisName, O: AxisName, LE: M, E: M>(
+pub(crate) fn contract_landed_split<I: AxisName, O: AxisName, LE: M, E: M>(
     device: &mut Device,
     slab: &FWeightSplit<I, O>,
     landed: &DmTensor<bf16, Chip, FClSplit<O>, FSSplit<I, O>, LE>,
@@ -467,7 +467,7 @@ fn contract_landed_split<I: AxisName, O: AxisName, LE: M, E: M>(
 
 /// [`contract_landed_split`] with the rounded result left in DM. The packet shapes, contraction
 /// order, inter-slice FP32 sum and final cast are unchanged.
-fn contract_landed_split_dm<I: AxisName, O: AxisName, LE: M>(
+pub(crate) fn contract_landed_split_dm<I: AxisName, O: AxisName, LE: M>(
     device: &mut Device,
     slab: &FWeightSplit<I, O>,
     landed: &DmTensor<bf16, Chip, FClSplit<O>, FSSplit<I, O>, LE>,
@@ -556,7 +556,7 @@ macro_rules! activate_split {
 type SplitRows<O> = DmTensor<bf16, Chip, FClSplit<O>, m![Chunk, 1 # 16], m![O % (O / 2)]>;
 
 /// The kept result as [`SplitRows`]: one DM copy, each cluster's half in its own rows.
-fn kept_split_rows<I: AxisName, O: AxisName>(
+pub(crate) fn kept_split_rows<I: AxisName, O: AxisName>(
     device: &mut Device,
     kept: FResultSplit<I, O>,
 ) -> SplitRows<O> {
@@ -576,7 +576,7 @@ fn project_landed_split<I: AxisName, O: AxisName, LE: M, E: M>(
 }
 
 /// [`land_hidden`]'s split-cluster counterpart: all 16 rows land in both clusters.
-fn land_rows_split<I: AxisName, O: AxisName>(
+pub(crate) fn land_rows_split<I: AxisName, O: AxisName>(
     device: &mut Device,
     rows: &Rows<I>,
 ) -> FInRowsSplit<I, O> {
@@ -591,7 +591,7 @@ fn land_rows_split<I: AxisName, O: AxisName>(
 }
 
 /// The mixed rows landed for a split-cluster projection to `O`: all 16 rows in both clusters.
-fn land_hidden_split<O: AxisName>(
+pub(crate) fn land_hidden_split<O: AxisName>(
     device: &mut Device,
     rows: &Rows<Hidden>,
 ) -> FInRowsSplit<Hidden, O> {
@@ -601,7 +601,7 @@ fn land_hidden_split<O: AxisName>(
 }
 
 /// [`land_panel`]'s split-cluster counterpart.
-fn land_panel_split<I: AxisName, O: AxisName, H: AxisName>(
+pub(crate) fn land_panel_split<I: AxisName, O: AxisName, H: AxisName>(
     device: &mut Device,
     input: &Panel<I, H>,
 ) -> FInSplit<I, O, H> {
@@ -633,7 +633,7 @@ pub(crate) fn project_panel_split<I: AxisName, O: AxisName, H: AxisName>(
 
 /// The joint weight of two equal-output projections as one slab, split by cluster: cluster 0 gets
 /// the first weight's outputs, cluster 1 the second's — each weight byte loaded once.
-fn pair_slab_split<I: AxisName, A: AxisName, B: AxisName>(
+pub(crate) fn pair_slab_split<I: AxisName, A: AxisName, B: AxisName>(
     device: &mut Device,
     weights: (&Dense<I, A>, &Dense<I, B>),
 ) -> FWeightSplit<I, FrontPair<A, B>> {
@@ -683,11 +683,11 @@ fn pair_slab_split<I: AxisName, A: AxisName, B: AxisName>(
 /// Line layout: a slice holds one stream of one row (2048 values, 4 KB contiguous), so a
 /// line's norm reduces in its slice and every DMA moves whole lines. 64 lines over 2 clusters:
 /// 32 lines a cluster, the rest of the 256 slices padding.
-type LCl = m![Lines / 32];
-type LSl = m![Lines % 32 # 256];
-type Line<D = bf16> = DmTensor<D, Chip, LCl, LSl, m![Hidden]>;
+pub(crate) type LCl = m![Lines / 32];
+pub(crate) type LSl = m![Lines % 32 # 256];
+pub(crate) type Line<D = bf16> = DmTensor<D, Chip, LCl, LSl, m![Hidden]>;
 
-fn lines_of(device: &mut Device, rows: &Rows<Wide>) -> Line {
+pub(crate) fn lines_of(device: &mut Device, rows: &Rows<Wide>) -> Line {
     // SAFETY: [16, 8192] is 64 lines of 2048 in order.
     let lines: HbmTensorView<'_, bf16, Chip, m![Lines, Hidden]> = unsafe { rows.view().reshape() };
     lines.to_dm(&mut device.tdma)
@@ -1273,6 +1273,7 @@ pub(crate) fn front16_split() -> bool {
 /// Both 16-row fronts against the 128-row ones, on the first 16 rows of random chunks: values whose bits
 /// differ, non-finite values, the largest magnitude, and microseconds a launch over `n`.
 pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
+    use super::qwen4_front16_lap::{gdn_front_rows16_lap, moe_front_rows16_lap};
     use super::qwen4_prefill::{self as p, Chunk as Chunk128, Lines as Lines512};
     let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
     let mut seed = 0x2545_f491_4f6c_dd1du64;
@@ -1351,7 +1352,7 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
             (x, gates, logits, shared, sgl, z)
         }};
     }
-    let (mut old, new, split) = (outputs!(), outputs!(), outputs!());
+    let (mut old, new, split, lap) = (outputs!(), outputs!(), outputs!(), outputs!());
     let (offsets16, input16): (Rows<Wide>, StreamRows) = (first(&offsets)?, first(&input)?);
     let mut part: (Rows<Hidden>, Rows<Gates>, Rows<Experts>, Rows<Hidden>, Rows<G16>, Rows<Half>) = (
         first(&new.0)?,
@@ -1369,6 +1370,15 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
             first(&split.3)?,
             first(&split.4)?,
             first(&split.5)?,
+        );
+    let mut part_lap: (Rows<Hidden>, Rows<Gates>, Rows<Experts>, Rows<Hidden>, Rows<G16>, Rows<Half>) =
+        (
+            first(&lap.0)?,
+            first(&lap.1)?,
+            first(&lap.2)?,
+            first(&lap.3)?,
+            first(&lap.4)?,
+            first(&lap.5)?,
         );
     // The attention front's outputs: the old kernel's 128 rows, and the new kernel's first 16.
     let mut old_a: (
@@ -1510,6 +1520,21 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
             report.push((format!("{} largest", $name), f64::from(largest)));
         }};
     }
+    macro_rules! differ_lap {
+        ($name:literal, $field:tt, $e:ty) => {{
+            let mut a = old.$field.to_host::<$e>(&mut device.pdma).await.map_err(other)?.into_vec();
+            let mut b = lap.$field.to_host::<$e>(&mut device.pdma).await.map_err(other)?.into_vec();
+            let kept = a.len() / 8;
+            a.truncate(kept);
+            b.truncate(kept);
+            let count = a.iter().zip(&b).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            let bad = a.iter().chain(&b).filter(|v| !v.to_f32().is_finite()).count();
+            let largest = a.iter().fold(0f32, |m, v| m.max(v.to_f32().abs()));
+            report.push((format!("{} differ of {kept}", $name), count as f64));
+            report.push((format!("{} non-finite", $name), bad as f64));
+            report.push((format!("{} largest", $name), f64::from(largest)));
+        }};
+    }
     macro_rules! differ_attn {
         ($name:literal, $of:tt, $nf:tt, $e:ty) => {{
             let mut a = old_a.$of.to_host::<$e>(&mut device.pdma).await.map_err(other)?.into_vec();
@@ -1529,6 +1554,9 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
         moe!(p::moe_front_rows2, &offsets, &input, old).await.map_err(other)?;
         moe!(moe_front_rows16, &offsets16, &input16, part).await.map_err(other)?;
         moe!(moe_front_rows16_split, &offsets16, &input16, part_split).await.map_err(other)?;
+        moe!(moe_front_rows16_lap, &offsets16, &input16, part_lap)
+            .await
+            .map_err(other)?;
         differ!("moe x", 0, m![Chunk128, Hidden]);
         differ!("moe gates", 1, m![Chunk128, Gates]);
         differ!("moe logits", 2, m![Chunk128, Experts]);
@@ -1539,9 +1567,17 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
         differ_split!("moe logits split", 2, m![Chunk128, Experts]);
         differ_split!("moe shared split", 3, m![Chunk128, Hidden]);
         differ_split!("moe sgl split", 4, m![Chunk128, G16]);
+        differ_lap!("moe x lap", 0, m![Chunk128, Hidden]);
+        differ_lap!("moe gates lap", 1, m![Chunk128, Gates]);
+        differ_lap!("moe logits lap", 2, m![Chunk128, Experts]);
+        differ_lap!("moe shared lap", 3, m![Chunk128, Hidden]);
+        differ_lap!("moe sgl lap", 4, m![Chunk128, G16]);
         gdn!(p::gdn_front_rows_x, &offsets, &input, old).await.map_err(other)?;
         gdn!(gdn_front_rows16_x, &offsets16, &input16, part).await.map_err(other)?;
         gdn!(gdn_front_rows16_x_split, &offsets16, &input16, part_split)
+            .await
+            .map_err(other)?;
+        gdn!(gdn_front_rows16_lap, &offsets16, &input16, part_lap)
             .await
             .map_err(other)?;
         differ!("gdn x", 0, m![Chunk128, Hidden]);
@@ -1552,6 +1588,10 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
         differ_split!("gdn gates split", 1, m![Chunk128, Gates]);
         differ_split!("gdn ab split", 2, m![Chunk128, Experts]);
         differ_split!("gdn z split", 5, m![Chunk128, Half]);
+        differ_lap!("gdn x lap", 0, m![Chunk128, Hidden]);
+        differ_lap!("gdn gates lap", 1, m![Chunk128, Gates]);
+        differ_lap!("gdn ab lap", 2, m![Chunk128, Experts]);
+        differ_lap!("gdn z lap", 5, m![Chunk128, Half]);
         attn_old!(&offsets, &input).await.map_err(other)?;
         attn_new!(&offsets16, &input16, part_attn).await.map_err(other)?;
         launch(wide16, (&mut *device, &wc, &ws, &xhead, &mut q16))
@@ -1602,9 +1642,11 @@ pub async fn front16_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
     time!("moe 128 us", moe!(p::moe_front_rows2, &offsets, &input, old));
     time!("moe 16 us", moe!(moe_front_rows16, &offsets16, &input16, part));
     time!("moe 16 split us", moe!(moe_front_rows16_split, &offsets16, &input16, part_split));
+    time!("moe 16 lap us", moe!(moe_front_rows16_lap, &offsets16, &input16, part_lap));
     time!("gdn 128 us", gdn!(p::gdn_front_rows_x, &offsets, &input, old));
     time!("gdn 16 us", gdn!(gdn_front_rows16_x, &offsets16, &input16, part));
     time!("gdn 16 split us", gdn!(gdn_front_rows16_x_split, &offsets16, &input16, part_split));
+    time!("gdn 16 lap us", gdn!(gdn_front_rows16_lap, &offsets16, &input16, part_lap));
     time!("attn 128 us", attn_old!(&offsets, &input));
     time!("attn 16 us", attn_new!(&offsets16, &input16, part_attn));
     time!("wide16 us", launch(wide16, (&mut *device, &wc, &ws, &xhead, &mut q16)));

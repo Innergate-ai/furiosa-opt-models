@@ -3452,7 +3452,20 @@ fn gdn_front_rows_launch(
             use super::qwen4_front16::{first, front16_split, gdn_front_rows16_x, gdn_front_rows16_x_split};
             let x: Rows<Hidden> = tensor(x_b)?;
             work.push(super::qwen4_arena::pending(
-                if front16_split() {
+                if front16_split() && super::qwen4_front16_lap::front16_lap() {
+launch(
+                    super::qwen4_front16_lap::gdn_front_rows16_lap,
+                    (
+                        &mut *device,
+                        &first(offsets)?,
+                        parts.mixer,
+                        (wz, wab),
+                        &first(input)?,
+                        (&mut first(&x)?, &mut first(gates)?),
+                        (&mut first(z)?, &mut first(ab)?),
+                    ),
+                ).submit()
+} else if front16_split() {
 launch(
                     gdn_front_rows16_x_split,
                     (
@@ -8185,7 +8198,27 @@ pub fn moe_half_users(
     if super::qwen4_front16::front16() {
         use super::qwen4_front16::{first, front16_split, moe_front_rows16, moe_front_rows16_split};
         work.push(super::qwen4_arena::pending(
-            if front16_split() {
+            if front16_split() && super::qwen4_front16_lap::front16_lap() {
+launch(
+                super::qwen4_front16_lap::moe_front_rows16_lap,
+                (
+                    &mut *device,
+                    &first(offsets)?,
+                    parts.mixer,
+                    parts.router,
+                    parts.gate16,
+                    parts.shared,
+                    &first(&*h)?,
+                    (
+                        &mut first(&x)?,
+                        &mut first(&gates)?,
+                        &mut first(&logits)?,
+                        &mut first(&shared)?,
+                        &mut first(&sgl)?,
+                    ),
+                ),
+            ).submit()
+} else if front16_split() {
 launch(
                 moe_front_rows16_split,
                 (
