@@ -32,15 +32,15 @@ axes![
     QueryBlocks = 2
 ];
 
-type Chip = m![1];
-type Cl = m![1 # 2];
-type GatherSlices = Padding<m![TilePages], Broadcast<256>>;
-type PagePayload = m![PageBlocks, Dim];
-type Gathered = DmTensor<bf16, Chip, Cl, GatherSlices, PagePayload>;
+pub(super) type Chip = m![1];
+pub(super) type Cl = m![1 # 2];
+pub(super) type GatherSlices = Padding<m![TilePages], Broadcast<256>>;
+pub(super) type PagePayload = m![PageBlocks, Dim];
+pub(super) type Gathered = DmTensor<bf16, Chip, Cl, GatherSlices, PagePayload>;
 type One = m![1 # 8];
 type Dots = DmTensor<f32, Chip, Cl, GatherSlices, m![PageBlocks, 1 # 8]>;
-type Keys = HbmTensor<bf16, Chip, m![Blocks, Dim]>;
-type Zeros = HbmTensor<f32, Chip, m![Blocks]>;
+pub(super) type Keys = HbmTensor<bf16, Chip, m![Blocks, Dim]>;
+pub(super) type Zeros = HbmTensor<f32, Chip, m![Blocks]>;
 
 /// Normed and rotated BF16-valued queries in FP32, `[R, 4, 128]`.
 pub type Queries<R> = HbmTensor<f32, Chip, m![R, Heads, Dim]>;
@@ -55,11 +55,11 @@ type ScoresMany = HbmTensor<f32, Chip, m![ScoreTiles, R128, Blocks]>;
 /// 16-bit indexer scores as whole numbers of 1/512, `[R, 1024]`; half the bytes of [`Scores<R>`].
 type Scores16 = HbmTensor<i16, Chip, m![R128, Blocks]>;
 /// Four 16-bit score tiles in the same tile-major layout as separate launches.
-type ScoresMany16 = HbmTensor<i16, Chip, m![ScoreTiles, R128, Blocks]>;
+pub(super) type ScoresMany16 = HbmTensor<i16, Chip, m![ScoreTiles, R128, Blocks]>;
 /// Decode scores in the gather's page and block axes (one flat row of 1,024 values).
 pub type Scores1 = HbmTensor<f32, Chip, m![TilePages, PageBlocks, 1 # 8]>;
 
-const BLOCK_SCALE: f32 = 11.3137085;
+pub(super) const BLOCK_SCALE: f32 = 11.3137085;
 /// Complete QSA blocks one score tile covers.
 pub const TILE_BLOCKS: usize = Blocks::SIZE;
 /// Block-key pages one score tile covers.
@@ -67,7 +67,7 @@ pub const TILE_PAGES: usize = TilePages::SIZE;
 /// Tiles scored by one sparse-prefill launch.
 pub const SCORE_TILE_GROUP: usize = ScoreTiles::SIZE;
 
-fn gather(device: &mut Device, pool: &HbmBuffer, offsets: &PageOffsets) -> Keys {
+pub(super) fn gather(device: &mut Device, pool: &HbmBuffer, offsets: &PageOffsets) -> Keys {
     let gathered: Gathered = HbmTensorView::<bf16, Chip, PagePayload>::gather_buffer(pool)
         .by_byte_offsets(offsets)
         .to_dm(&mut device.tdma);
@@ -80,13 +80,13 @@ fn gather(device: &mut Device, pool: &HbmBuffer, offsets: &PageOffsets) -> Keys 
 axes![BlockRows = 256, HalfRows = 128];
 
 #[derive(Clone, Debug)]
-struct IndexChunk;
+pub(super) struct IndexChunk;
 #[derive(Clone, Debug)]
-struct IndexSliceOutputs;
+pub(super) struct IndexSliceOutputs;
 #[derive(Clone, Debug)]
-struct IndexKeptOutputs;
+pub(super) struct IndexKeptOutputs;
 #[derive(Clone, Debug)]
-struct IndexPassOutputs;
+pub(super) struct IndexPassOutputs;
 
 const fn index_tile(input: usize, output: usize) -> (usize, usize, usize) {
     let mut passes = 1;
@@ -132,17 +132,17 @@ impl AxisName for IndexPassOutputs {
         * index_tile(Dim::SIZE, Blocks::SIZE).2;
 }
 
-type IK = Symbol<IndexChunk>;
-type IN = Symbol<IndexSliceOutputs>;
-type IR = Symbol<IndexKeptOutputs>;
-type IP = Symbol<IndexPassOutputs>;
-type ICluster = m![BlockRows / HalfRows];
+pub(super) type IK = Symbol<IndexChunk>;
+pub(super) type IN = Symbol<IndexSliceOutputs>;
+pub(super) type IR = Symbol<IndexKeptOutputs>;
+pub(super) type IP = Symbol<IndexPassOutputs>;
+pub(super) type ICluster = m![BlockRows / HalfRows];
 type IBlocks = m![QueryRows / BlockRows];
 type IDotBlocks = m![2048 / BlockRows];
-type ISlices = m![Blocks % ({ IP }) / ({ IN }), Dim / ({ IK })];
-type IWeight = DmTensor<bf16, Chip, ICluster, ISlices, m![Blocks % ({ IN }), Dim % ({ IK })]>;
-type IInput = DmTensor<bf16, Chip, ICluster, ISlices, m![BlockRows % HalfRows, Dim % ({ IK })]>;
-type IRegister = TrfTensor<
+pub(super) type ISlices = m![Blocks % ({ IP }) / ({ IN }), Dim / ({ IK })];
+pub(super) type IWeight = DmTensor<bf16, Chip, ICluster, ISlices, m![Blocks % ({ IN }), Dim % ({ IK })]>;
+pub(super) type IInput = DmTensor<bf16, Chip, ICluster, ISlices, m![BlockRows % HalfRows, Dim % ({ IK })]>;
+pub(super) type IRegister = TrfTensor<
     bf16,
     Chip,
     ICluster,
@@ -155,7 +155,7 @@ type IRegister = TrfTensor<
         Dim % 4
     ],
 >;
-type IKept = m![
+pub(super) type IKept = m![
     Blocks % ({ IP }) / ({ IN }),
     Blocks % ({ IN }) / ({ IR }),
     BlockRows % HalfRows / 8
@@ -166,8 +166,8 @@ type IFolded = m![
     BlockRows % HalfRows / 8,
     Blocks % 8
 ];
-type IResult = DmTensor<f32, Chip, ICluster, IKept, m![1, BlockRows % 8, Blocks % ({ IR })]>;
-type IOffsets = VrfTensor<
+pub(super) type IResult = DmTensor<f32, Chip, ICluster, IKept, m![1, BlockRows % 8, Blocks % ({ IR })]>;
+pub(super) type IOffsets = VrfTensor<
     f32,
     Chip,
     ICluster,
@@ -182,9 +182,9 @@ type IOffsets = VrfTensor<
 /// Both 256-row blocks of the queries as BF16, 16 rows a slice, each slice's dimensions in runs of eight for its
 /// 16 rows: [`land_queries`] then loads runs of 256 bytes (innergate 2026-12-23; straight from the FP32 rows
 /// they were 32 bytes, 42k cycles a block).
-type QueryRuns = HbmTensor<bf16, Chip, m![QueryBlocks, BlockRows / 16, Dim / 8, BlockRows % 16, Dim % 8]>;
+pub(super) type QueryRuns = HbmTensor<bf16, Chip, m![QueryBlocks, BlockRows / 16, Dim / 8, BlockRows % 16, Dim % 8]>;
 
-fn query_runs(device: &mut Device, queries: &Queries<R128>) -> QueryRuns {
+pub(super) fn query_runs(device: &mut Device, queries: &Queries<R128>) -> QueryRuns {
     // SAFETY: 128 rows of four heads are two 256-row matrix-input blocks in the same order.
     let blocked: HbmTensorView<'_, f32, Chip, m![QueryBlocks, BlockRows, Dim]> =
         unsafe { queries.view().reshape() };
@@ -213,14 +213,14 @@ fn query_runs(device: &mut Device, queries: &Queries<R128>) -> QueryRuns {
     runs.to_hbm(&mut device.tdma)
 }
 
-fn land_queries(device: &mut Device, runs: &QueryRuns, block: usize) -> IInput {
+pub(super) fn land_queries(device: &mut Device, runs: &QueryRuns, block: usize) -> IInput {
     const { assert!(IK::SIZE == 8) };
     runs.view()
         .tile::<m![QueryBlocks], 1, m![1 # 2, BlockRows / 16, Dim / 8, BlockRows % 16, Dim % 8]>(block)
         .to_dm(&mut device.tdma)
 }
 
-fn query_register(device: &mut Device, landed: &IInput) -> IRegister {
+pub(super) fn query_register(device: &mut Device, landed: &IInput) -> IRegister {
     device
         .sub
         .begin(landed.view())
@@ -237,7 +237,7 @@ fn query_register(device: &mut Device, landed: &IInput) -> IRegister {
         .to_trf()
 }
 
-fn query_offsets(device: &mut Device, bias: &Zeros) -> IOffsets {
+pub(super) fn query_offsets(device: &mut Device, bias: &Zeros) -> IOffsets {
     type Group = m![Blocks % ({ IN }) / ({ IR }), Blocks % ({ IR }) / 8];
     let in_dm: DmTensor<f32, Chip, ICluster, ISlices, m![Blocks % ({ IN })]> =
         bias.to_dm(&mut device.tdma);
@@ -258,7 +258,7 @@ fn query_offsets(device: &mut Device, bias: &Zeros) -> IOffsets {
         .to_vrf(&mut device.sub)
 }
 
-fn query_block(
+pub(super) fn query_block(
     device: &mut Device,
     slab: &IWeight,
     offsets: &IOffsets,
@@ -1376,23 +1376,45 @@ impl ScoreScratch {
                     group * ScoresMany16::size()..(group + 1) * ScoresMany16::size(),
                     &format!("index_scores128x4_i16 group {group} output view"),
                 )?;
-                work.push(super::qwen4_arena::pending(
-                    launch(
-                        index_scores128x4_i16,
-                        (
-                            &mut *device,
-                            &query,
-                            pool.block_key_pool(layer)?,
-                            &offsets0,
-                            &offsets1,
-                            &offsets2,
-                            &offsets3,
-                            &zeros,
-                        ),
-                    )
-                    .output(&mut scores)
-                    .submit(),
-                ));
+                // QWEN4_SCORES_LAP=0 keeps the old kernel; the lap kernel writes the same I16
+                // scores with the dots reduced in DM.
+                if super::qwen4_scores_lap::scores_lap() {
+                    work.push(super::qwen4_arena::pending(
+                        launch(
+                            super::qwen4_scores_lap::index_scores128x4_lap,
+                            (
+                                &mut *device,
+                                &query,
+                                pool.block_key_pool(layer)?,
+                                &offsets0,
+                                &offsets1,
+                                &offsets2,
+                                &offsets3,
+                                &zeros,
+                            ),
+                        )
+                        .output(&mut scores)
+                        .submit(),
+                    ));
+                } else {
+                    work.push(super::qwen4_arena::pending(
+                        launch(
+                            index_scores128x4_i16,
+                            (
+                                &mut *device,
+                                &query,
+                                pool.block_key_pool(layer)?,
+                                &offsets0,
+                                &offsets1,
+                                &offsets2,
+                                &offsets3,
+                                &zeros,
+                            ),
+                        )
+                        .output(&mut scores)
+                        .submit(),
+                    ));
+                }
             } else {
                 let mut scores: ScoresMany = alias(
                     &self.scores128,
@@ -2065,12 +2087,18 @@ pub async fn scores16_check(device: &mut Device, n: usize) -> io::Result<Vec<(St
     }
     let (old, old_us) = run!(index_scores128x4);
     let (new, new_us) = run!(index_scores128x4_i16);
+    let (lap, lap_us) = run!(super::qwen4_scores_lap::index_scores128x4_lap);
     let old_scores = old
         .to_host::<m![ScoreTiles, R128, Blocks]>(&mut device.pdma)
         .await
         .map_err(other)?
         .into_vec();
     let new_scores = new
+        .to_host::<m![ScoreTiles, R128, Blocks]>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec();
+    let lap_scores = lap
         .to_host::<m![ScoreTiles, R128, Blocks]>(&mut device.pdma)
         .await
         .map_err(other)?
@@ -2084,13 +2112,32 @@ pub async fn scores16_check(device: &mut Device, n: usize) -> io::Result<Vec<(St
             differ += 1;
         }
     }
+    let mut lap_differ = 0usize;
+    let mut unequal = 0usize;
+    for ((score, whole), lap_whole) in old_scores.iter().zip(&new_scores).zip(&lap_scores) {
+        if ((*lap_whole as f32 / 512.0) - *score).abs() > 1.01 / 512.0 {
+            lap_differ += 1;
+        }
+        if whole != lap_whole {
+            unequal += 1;
+        }
+    }
     let mut report = Vec::new();
     report.push((
         format!("scores16 further than 1/512 from FP32 differ of {}", old_scores.len()),
         differ as f64,
     ));
+    report.push((
+        format!("lap further than 1/512 from FP32 differ of {}", old_scores.len()),
+        lap_differ as f64,
+    ));
+    report.push((
+        format!("lap and i16 not equal of {}", old_scores.len()),
+        unequal as f64,
+    ));
     report.push(("scores16 highest score".to_string(), highest));
     report.push(("index_scores128x4 old us".to_string(), old_us));
     report.push(("index_scores128x4_i16 new us".to_string(), new_us));
+    report.push(("index_scores128x4_lap new us".to_string(), lap_us));
     Ok(report)
 }
