@@ -45,6 +45,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(tokens4p_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(quant4_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(hoist_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(early_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(index4_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(front_dm_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(pair_check, module)?)?;
@@ -1170,6 +1171,18 @@ fn hoist_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String,
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_experts_hoist::hoist_check(device, n))
+    })?)
+}
+
+/// The prefill experts with `h` quantized before the broadcast, against `experts_rings_h`
+/// (innergate).
+#[pyo3::pyfunction]
+fn early_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_experts_hoist::early_check(device, n))
     })?)
 }
 

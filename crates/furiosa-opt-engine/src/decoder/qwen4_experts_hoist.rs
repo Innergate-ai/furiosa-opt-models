@@ -35,21 +35,21 @@ type YSl = m![R / 16, Hidden % 1024 / 32, R % 16 / 8];
 type TSl = m![R / 16, Hidden % 1024 / 256, R % 8, R % 16 / 8];
 
 /// An item's rows, a copy a cluster.
-type RowsDm = DmTensor<f8e4m3, Chip, Cl, XSl, m![Grp, R % 4, Rec]>;
+pub(crate) type RowsDm = DmTensor<f8e4m3, Chip, Cl, XSl, m![Grp, R % 4, Rec]>;
 /// One expert's gate and up sums of 256 rows.
-type SumsDm = DmTensor<f32, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, Proj, Narrow % 8]>;
+pub(crate) type SumsDm = DmTensor<f32, Chip, Cl, SSl, m![Grp, R % 4, R / 4 % 2, Proj, Narrow % 8]>;
 
 /// An item's operands the hoisting leaves per item: the two projections' codes, the routing weights
 /// and the rows. The scales come from the tensors gathered once for all items.
-struct LoadsH {
-    w: DmTensor<f8e4m3, Chip, Cl, GSl, m![Proj, Narrow % 64, G128]>,
-    dw: DmTensor<f8e4m3, Chip, OCl, DSl, m![NBlk / 2, Hidden % 32, G128]>,
-    wd: DmTensor<f32, Chip, OCl, YSl, m![Grp, R % 8, 1 # 8]>,
-    rows: RowsDm,
+pub(crate) struct LoadsH {
+    pub(crate) w: DmTensor<f8e4m3, Chip, Cl, GSl, m![Proj, Narrow % 64, G128]>,
+    pub(crate) dw: DmTensor<f8e4m3, Chip, OCl, DSl, m![NBlk / 2, Hidden % 32, G128]>,
+    pub(crate) wd: DmTensor<f32, Chip, OCl, YSl, m![Grp, R % 8, 1 # 8]>,
+    pub(crate) rows: RowsDm,
 }
 
 impl LoadsH {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             w: DmTensor::new(),
             dw: DmTensor::new(),
@@ -60,7 +60,7 @@ impl LoadsH {
 }
 
 /// `qwen4_experts_wide::gate_up` with the scales as a view of the tensor gathered for all items.
-fn gate_up_h(
+pub(crate) fn gate_up_h(
     device: &mut Device,
     LoadsH { w, rows, .. }: &LoadsH,
     sw: DmTensorView<f32, Chip, Cl, GSl, m![Proj, 1 # 2]>,
@@ -518,6 +518,16 @@ async fn outputs(device: &mut Device) -> std::io::Result<(HbmBuffer, Vec<HbmBuff
 /// eight — naming 128 of them, item `j`'s ring `q` of launch `l` the expert `(slot * 7 + 3) % 256`,
 /// `slot = l * 32 + j * 4 + q`.
 pub async fn hoist_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(String, f64)>> {
+    rings_compare(device, n, false).await
+}
+
+/// [`hoist_check`]'s inputs for [`experts_rings_h`] against the versions of `qwen4_experts_early`: for each version the
+/// bytes that differ over four launches (the first round, uncounted, warms the kernels up), then microseconds a launch.
+pub async fn early_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(String, f64)>> {
+    rings_compare(device, n, true).await
+}
+
+async fn rings_compare(device: &mut Device, n: usize, early: bool) -> std::io::Result<Vec<(String, f64)>> {
     use super::qwen4_arena::{finish, pending, tensor, Pending};
     use super::qwen4_experts_wide::{self as wide, BatchTerms, BatchW};
     use super::qwen4_project::{EXPERT_STRIDE, PART_STRIDE};
@@ -618,6 +628,67 @@ pub async fn hoist_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(
     let ws: BatchW = tensor(&upload(device, ws).await?)?;
 
     let mut report = Vec::new();
+    if early {
+        use super::qwen4_experts_early as e;
+        macro_rules! go {
+            ($kernel:expr, $l:expr, $out:expr) => {
+                pending(launch($kernel, (&mut *device, &bank, tables, cut[$l].items(), cut[$l].scales(), &records, &ws, $out)).submit())
+            };
+        }
+        for round in 0..3 {
+            let mut parts = Vec::new();
+            let mut work: Vec<Pending> = Vec::new();
+            for version in 0..5 {
+                let (all, part) = outputs(device).await?;
+                for l in 0..4 {
+                    let mut out: BatchTerms = tensor(&part[l])?;
+                    work.push(match version {
+                        0 => go!(experts_rings_h, l, &mut out),
+                        1 => go!(e::experts_rings_e, l, &mut out),
+                        2 => go!(e::experts_rings_e2, l, &mut out),
+                        3 => go!(e::experts_rings_e3, l, &mut out),
+                        _ => go!(e::experts_rings_e4, l, &mut out),
+                    });
+                }
+                parts.push((all, part));
+            }
+            let reads: Vec<&HbmBuffer> = parts.iter().flat_map(|(_, p)| p.iter()).collect();
+            let got = finish(device, work, &reads).await?;
+            if round == 0 {
+                continue;
+            }
+            for version in 1..5 {
+                let pairs = || (0..4).flat_map(|l| got[l].iter().zip(&got[4 * version + l]));
+                let differ = pairs().filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                let non_finite = pairs().filter(|(_, b)| !f32::from(**b).is_finite()).count();
+                let zero = pairs().filter(|(_, b)| f32::from(**b) == 0.0).count();
+                report.push((format!("early {version} out differ of {}", pairs().count()), differ as f64));
+                report.push((format!("early {version} non-finite"), non_finite as f64));
+                report.push((format!("early {version} zeros"), zero as f64));
+            }
+        }
+        let mut out: BatchTerms = HbmTensor::alloc(device).map_err(other)?;
+        for _ in 0..2 {
+            for version in 0..5 {
+                let t = Instant::now();
+                let mut work: Vec<Pending> = Vec::new();
+                for _ in 0..n {
+                    work.push(match version {
+                        0 => go!(experts_rings_h, 0, &mut out),
+                        1 => go!(e::experts_rings_e, 0, &mut out),
+                        2 => go!(e::experts_rings_e2, 0, &mut out),
+                        3 => go!(e::experts_rings_e3, 0, &mut out),
+                        _ => go!(e::experts_rings_e4, 0, &mut out),
+                    });
+                }
+                for w in work {
+                    w.await?;
+                }
+                report.push((format!("version {version} us"), t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64));
+            }
+        }
+        return Ok(report);
+    }
     // Two repeats of the comparison, each on fresh prefilled outputs.
     for _ in 0..2 {
         let (_old_all, old_parts) = outputs(device).await?;
