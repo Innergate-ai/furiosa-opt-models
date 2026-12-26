@@ -445,7 +445,7 @@ fn dequant_half<I: AxisName, O: AxisName>(
 }
 
 /// Lands a chunk's rows (row-major) for a projection.
-fn land_rows<I: AxisName, O: AxisName>(device: &mut Device, input: &Rows<I>) -> FInRows<I, O> {
+pub(crate) fn land_rows<I: AxisName, O: AxisName>(device: &mut Device, input: &Rows<I>) -> FInRows<I, O> {
     let mut landed: FInRows<I, O> = DmTensor::new();
     // SAFETY: the front has exactly one 128-row block.
     let blocked: HbmTensorView<'_, bf16, Chip, m![1, Chunk, I]> = unsafe { input.view().reshape() };
@@ -1527,10 +1527,10 @@ pub fn inject_rows_kernel(
 }
 
 /// A gated norm's layout: a slice holds 8 heads (128 values each) of one row.
-type NCl = m![Chunk / 64];
-type NSl = m![H32 / 4, Chunk % 64 / 2];
-type NE = m![Chunk % 2, H32 % 4, Dim];
-type NDm<D = bf16> = DmTensor<D, Chip, NCl, NSl, NE>;
+pub(crate) type NCl = m![Chunk / 64];
+pub(crate) type NSl = m![H32 / 4, Chunk % 64 / 2];
+pub(crate) type NE = m![Chunk % 2, H32 % 4, Dim];
+pub(crate) type NDm<D = bf16> = DmTensor<D, Chip, NCl, NSl, NE>;
 
 /// `bf16(sigmoid(z) bf16(bf16(o / rms(o)) w))` per head of every row, as
 /// `qwen4_tail::gated_norm2_body`.
@@ -1576,7 +1576,7 @@ fn gated_norm_rows_t(
 }
 
 /// The gated norm's weights, the same in every row.
-fn load_norm_weight(device: &mut Device, weight: &Row<Half>) -> NDm {
+pub(crate) fn load_norm_weight(device: &mut Device, weight: &Row<Half>) -> NDm {
     // SAFETY: 4096 values are 32 heads of 128 in order.
     let v: HbmTensorView<'_, bf16, Chip, m![H32, Dim]> = unsafe { weight.view().reshape() };
     v.to_dm(&mut device.tdma)
@@ -2849,6 +2849,21 @@ pub fn gdn_backs4(
     let z: [Rows<Half>; 4] = [tensor(&s0.z)?, tensor(&s1.z)?, tensor(&s2.z)?, tensor(&s3.z)?];
     let g: [Rows<Gates>; 4] = [tensor(&s0.gates)?, tensor(&s1.gates)?, tensor(&s2.gates)?, tensor(&s3.gates)?];
     Ok(super::qwen4_arena::pending(
+        if super::qwen4_front_lap::rest_lap() {
+        launch(
+            super::qwen4_back_lap::gdn_back_rows_lap_x4,
+            (
+                &mut *device,
+                parts.tiled,
+                (&o[0], &o[1], &o[2], &o[3]),
+                (&z[0], &z[1], &z[2], &z[3]),
+                parts.out,
+                (&g[0], &g[1], &g[2], &g[3]),
+                (h0, h1, h2, h3),
+            ),
+        )
+        .submit()
+        } else {
         launch(
             gdn_back_rows_t_x4,
             (
@@ -2861,7 +2876,8 @@ pub fn gdn_backs4(
                 (h0, h1, h2, h3),
             ),
         )
-        .submit(),
+        .submit()
+        },
     ))
 }
 
@@ -6901,10 +6917,13 @@ pub async fn gdn_backs_check(device: &mut Device, n: usize) -> io::Result<Vec<(S
         };
     }
     macro_rules! four {
-        ($h:expr) => {{
+        ($h:expr) => {
+            four!($h, super::qwen4_back_lap::gdn_back_rows_lap_x4)
+        };
+        ($h:expr, $kernel:expr) => {{
             let [h0, h1, h2, h3] = &mut $h[..] else { unreachable!() };
             launch(
-                gdn_back_rows_t_x4,
+                $kernel,
                 (
                     &mut *device,
                     &weight,
@@ -6961,7 +6980,8 @@ pub async fn gdn_backs_check(device: &mut Device, n: usize) -> io::Result<Vec<(S
         }};
     }
     time!("gdn_back us", one!(0, &mut warm));
-    time!("gdn_back_x4 us", four!(spare));
+    time!("gdn_back_lap_x4 us", four!(spare));
+    time!("gdn_back_x4 us", four!(spare, gdn_back_rows_t_x4));
     Ok(report)
 }
 
@@ -7542,7 +7562,7 @@ fn load_gate_rows(device: &mut Device, gates: &Rows<Gates>) -> CDm<m![G64, Strea
 type InjectIn = (QLine, CDm, CDm<m![G64, Streams]>);
 
 /// [`InjectIn`] from a projection's own panel, whose 128-byte pieces fit the quarters as they are.
-fn load_inject<H: AxisName>(device: &mut Device, h: &StreamRows, y: &Panel<Hidden, H>, gates: &Rows<Gates>) -> InjectIn {
+pub(crate) fn load_inject<H: AxisName>(device: &mut Device, h: &StreamRows, y: &Panel<Hidden, H>, gates: &Rows<Gates>) -> InjectIn {
     let y: CDm = y.to_dm(&mut device.tdma);
     (load_quarters(device, h), y, load_gate_rows(device, gates))
 }
@@ -7550,7 +7570,7 @@ fn load_inject<H: AxisName>(device: &mut Device, h: &StreamRows, y: &Panel<Hidde
 /// [`inject_loaded`] with the streams in quarters: the same passes on the same values. A stream's gate is a step in
 /// time instead of a slice's own, so the gates need no copy within HBM (6.4k cycles and two syncs), and `y` is used
 /// where it lies.
-fn inject_quarters(device: &mut Device, h: &mut StreamRows, hs: &QLine, y: &CDm, gates: &CDm<m![G64, Streams]>) {
+pub(crate) fn inject_quarters(device: &mut Device, h: &mut StreamRows, hs: &QLine, y: &CDm, gates: &CDm<m![G64, Streams]>) {
     type T8 = m![Streams, Hidden % 512 / 8];
     type T4 = m![Streams, Hidden % 512 / 4];
     // As FP32 first: a fetch takes one FP32 value a step, not one BF16.
