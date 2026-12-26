@@ -377,7 +377,7 @@ pub(crate) type FJoint<A, B> = Symbol<FrontPair<A, B>>;
 /// The cluster: the outermost output factor; cluster 0 computes outputs `[0, O / 2)`, cluster 1
 /// `[O / 2, O)`, each over all 16 rows.
 pub(crate) type FClSplit<O: AxisName> = m![O / (O / 2)];
-type FSSplit<I, O> = m![O % ({ FSP<I, O> }) / ({ FSN<I, O> }), I / ({ FSC<I, O> })];
+pub(crate) type FSSplit<I, O> = m![O % ({ FSP<I, O> }) / ({ FSN<I, O> }), I / ({ FSC<I, O> })];
 type FKSsSplit<I, O> = m![
     O % ({ FSP<I, O> }) / ({ FSN<I, O> }),
     O % ({ FSN<I, O> }) / ({ FSR<I, O> }),

@@ -28,7 +28,7 @@
 use super::qwen4_front16::{
     contract_landed_into, contract_landed_split, contract_landed_split_dm, kept_split_rows,
     land_hidden, land_hidden_split, land_panel_split, land_rows_split, lines_of, pair_slab_split,
-    panel_first, panel_second, store_panel_rows, half_op, half_vrf, Chunk, FClSplit, FInRows,
+    panel_first, panel_second, store_panel_rows, half_op, half_vrf, Chunk, FClSplit, FSSplit, FInRows,
     FInRowsSplit, FInSplit, FJoint, FResultSplit, FSR, FWeight, FWeightSplit, FrontKeptOutputs,
     FrontPair, GateRows16, KeyValue, Line, LCl, LSl, Panel, Routes, Rows, SplitKeptOutputs,
     StreamRows,
@@ -220,6 +220,35 @@ fn lap_mix_tail(device: &mut Device, w: &Line, n: &Line) -> Rows<Hidden> {
     mean.to_hbm(&mut device.tdma)
 }
 
+/// `up` in whole rows of `Rank`, 512-byte runs: a slice holds 16 outputs of all 256 inputs. The direct load into
+/// `FWeightSplit<Rank, Wide>` moves 64-byte pieces and took 13.6 us, twice the mixer's load of as many bytes.
+/// As [`super::qwen4_prefill::load_up_turned`], with an output half a cluster.
+type UpRows = DmTensor<
+    bf16,
+    Chip,
+    FClSplit<Wide>,
+    m![Wide % (Wide / 2) / 128, Wide % 128 / 16],
+    m![Wide % 16, Rank],
+>;
+
+fn load_up_rows(device: &mut Device, up: &Dense<Rank, Wide>) -> UpRows {
+    up.to_dm(&mut device.tdma)
+}
+
+/// The contraction's layout of [`load_up_rows`]: one InterTranspose pass, no arithmetic and no cast.
+fn turn_up_rows(device: &mut Device, rows: &UpRows) -> FWeightSplit<Rank, Wide> {
+    device
+        .main
+        .begin(rows.view())
+        .fetch::<m![Wide % 16, Rank / 32, Rank % 32 / 16], m![Rank % 16]>()
+        .switch::<FSSplit<Rank, Wide>, m![Wide % 16, Rank % 32 / 16, Wide % 128 / 16]>(
+            SwitchConfig::InterTranspose { slice1: 8, slice0: 1, time0: 2 },
+        )
+        .collect::<m![Wide % 16, Rank % 32 / 16, Wide % 128 / 16], m![Rank % 16]>()
+        .commit_trim::<m![Rank % 16]>()
+        .commit()
+}
+
 /// The mixer over 16 rows, split-cluster layout, with each weight load its own statement before
 /// the contraction that reads it: the same arithmetic and the same order per value as
 /// [`super::qwen4_front16::moe_front_rows16_split`].
@@ -260,7 +289,7 @@ pub fn moe_front_rows16_lap(
     let mixer_landed: FInRowsSplit<Wide, FrontPair<Rank, Gates>> =
         land_rows_split(device, &normed);
     // The `up` slab, before the mixer's register load and contraction.
-    let up_slab: FWeightSplit<Rank, Wide> = up.to_dm(&mut device.tdma);
+    let up_rows = load_up_rows(device, up);
     let kept = contract_landed_split_dm(device, &mixer_slab, &mixer_landed);
     let low = activate_split_lap!(device, kept, Wide, FrontPair<Rank, Gates>, |x| x
         .vector_stash()
@@ -304,7 +333,8 @@ pub fn moe_front_rows16_lap(
         Wide,
         SplitKeptOutputs<Wide, FrontPair<Rank, Gates>>,
     > = land_panel_split(device, &low_panel);
-    // `up`'s contraction, over the slab loaded above.
+    // `up`'s contraction, over the rows loaded above.
+    let up_slab = turn_up_rows(device, &up_rows);
     let mut weights: Rows<Wide> = HbmTensor::new();
     contract_landed_split(device, &up_slab, &landed_up, &mut weights);
     // The mix's weight and normed lines, then the router pair's slab before the mix's first pass.
@@ -414,7 +444,7 @@ pub fn gdn_front_rows16_lap(
     let normed: Rows<Wide> = unsafe { sum_rows.reshape::<Chip, m![Chunk, Wide]>() };
     let mixer_landed: FInRowsSplit<Wide, FrontPair<Rank, Gates>> =
         land_rows_split(device, &normed);
-    let up_slab: FWeightSplit<Rank, Wide> = up.to_dm(&mut device.tdma);
+    let up_rows = load_up_rows(device, up);
     let kept = contract_landed_split_dm(device, &mixer_slab, &mixer_landed);
     let low = activate_split_lap!(device, kept, Wide, FrontPair<Rank, Gates>, |x| x
         .vector_stash()
@@ -455,6 +485,7 @@ pub fn gdn_front_rows16_lap(
         Wide,
         SplitKeptOutputs<Wide, FrontPair<Rank, Gates>>,
     > = land_panel_split(device, &low_panel);
+    let up_slab = turn_up_rows(device, &up_rows);
     let mut weights: Rows<Wide> = HbmTensor::new();
     contract_landed_split(device, &up_slab, &landed_up, &mut weights);
     let w = lines_of(device, &weights);
