@@ -6241,12 +6241,13 @@ largest difference {largest:e}, relative rms {rms:e}"
         let h: Vec<bf16> = match streams {
             None if staged_start => {
                 let bytes = staging.as_mut().expect("the staging buffer");
-                bytes[..SLOTS * WIDE * 2].fill(0);
+                bytes[users.len() * WIDE * 2..SLOTS * WIDE * 2].fill(0);
                 for (u, (_, _, token)) in users.iter().enumerate() {
-                    let embedding = to_bf16(&bf16_row(&self.embed, *token as usize, HIDDEN));
+                    let at = *token as usize * HIDDEN * 2;
+                    let embedding = &self.embed.bytes()[at..at + HIDDEN * 2];
                     let row = &mut bytes[u * WIDE * 2..(u + 1) * WIDE * 2];
                     for stream in row.chunks_exact_mut(HIDDEN * 2) {
-                        write_bf16(&embedding, stream);
+                        stream.copy_from_slice(embedding);
                     }
                 }
                 Vec::new()
@@ -6305,7 +6306,9 @@ largest difference {largest:e}, relative rms {rms:e}"
             profile::lap("gap.7 positions");
             let mut pairs = Vec::with_capacity(parts.len() + 1);
             if let (true, Some(bytes)) = (staged_start, staging.as_ref()) {
-                pairs.push((&bytes[..], rows_place.slice_mut(0, ..).map_err(other)?));
+                // The step's user rows only; its kernels take no line past them.
+                let used = SLOTS * WIDE * 2;
+                pairs.push((&bytes[..used], rows_place.slice_mut(0, ..used).map_err(other)?));
             }
             for (bytes, buffer) in parts.iter_mut() {
                 pairs.push((bytes.as_slice(), buffer.slice_mut(0, ..).map_err(other)?));
@@ -7802,9 +7805,16 @@ impl Decoder for Qwen4 {
             // A fresh buffer per call: the caller reads the returned rows after later calls have
             // run, so a reused scratch buffer would hand it a later call's tokens.
             profile::lap("gap.2 end of call");
-            let out: HbmTensor<i32, m![1], m![Calls]> = put(device, tokens_out).await?;
+            // Only the kept rows' tokens go out (all 4,096 took 0.7 ms a decode step).
+            let mut bytes = vec![0u8; (kept.len() * 4).next_multiple_of(256).max(256)];
+            for (token, to) in tokens_out[..kept.len()].iter().zip(bytes.chunks_exact_mut(4)) {
+                to.copy_from_slice(&token.to_le_bytes());
+            }
+            let mut out = HbmBuffer::alloc(device, bytes.len()).map_err(other)?;
+            let whole = out.slice_mut(0, ..).map_err(other)?;
+            device.pdma.to_hbm(vec![(&bytes[..], whole)]).await.map_err(other)?;
             profile::lap("gap.3 tokens to chip");
-            Rows::new(&out.into_buffer(), 0..kept.len())
+            Rows::new(&out, 0..kept.len())
         }
     }
 }
