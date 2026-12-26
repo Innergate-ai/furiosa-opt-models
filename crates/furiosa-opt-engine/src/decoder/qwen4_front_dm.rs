@@ -54,7 +54,7 @@ macro_rules! activate {
 
 /// The recurrence's gate pairs from the landed rows into their panel. A slice's result is 8 rows of 16 bytes, half a
 /// block of HBM, whose writes are read, changed and written back (6.2k cycles): 16 rows meet in a slice first.
-fn store_ab(
+pub(crate) fn store_ab(
     device: &mut Device,
     weight: &FWeight<Hidden, Experts>,
     landed: &FInRows<Hidden, Experts>,
@@ -453,9 +453,15 @@ pub async fn front_dm_check(device: &mut Device, n: usize) -> io::Result<Vec<(St
     }
     compare!(router, moe_router_rows_sw_x4, moe_router_rows_dm_x4, router_sizes, "router", ["x", "gates", "logits", "sgl"]);
     compare!(gdn, gdn_front_rows_t8x4_sw, gdn_front_rows_dm_x4, gdn_sizes, "gdn", ["gates", "qkv", "z", "ab"]);
+    // The same fronts with one block's transfers under the next block's passes.
+    use super::qwen4_front_lap::{gdn_front_rows_lap_x4, moe_router_rows_lap_x4};
+    compare!(router, moe_router_rows_dm_x4, moe_router_rows_lap_x4, router_sizes, "lap router", ["x", "gates", "logits", "sgl"]);
+    compare!(gdn, gdn_front_rows_dm_x4, gdn_front_rows_lap_x4, gdn_sizes, "lap gdn", ["gates", "qkv", "z", "ab"]);
     time!(router, moe_router_rows_sw_x4, router_sizes, "router old us");
     time!(router, moe_router_rows_dm_x4, router_sizes, "router new us");
     time!(gdn, gdn_front_rows_t8x4_sw, gdn_sizes, "gdn old us");
     time!(gdn, gdn_front_rows_dm_x4, gdn_sizes, "gdn new us");
+    time!(router, moe_router_rows_lap_x4, router_sizes, "router lap us");
+    time!(gdn, gdn_front_rows_lap_x4, gdn_sizes, "gdn lap us");
     Ok(report)
 }

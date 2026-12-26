@@ -58,6 +58,7 @@ pub mod qwen4_ple;
 pub mod qwen4_pair;
 pub mod qwen4_prefill;
 pub mod qwen4_front_dm;
+pub mod qwen4_front_lap;
 pub mod qwen4_prep8;
 pub mod qwen4_gdn_join;
 pub mod qwen4_front16;
