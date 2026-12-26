@@ -35,6 +35,13 @@ pub(crate) fn front_lap() -> bool {
     *ON.get_or_init(|| std::env::var("QWEN4_FRONT_LAP").map_or(true, |v| v != "0"))
 }
 
+/// `QWEN4_REST_LAP=0`: the four-chunk attention front, shared expert and recurrence output without the overlap.
+/// Read once.
+pub(crate) fn rest_lap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_REST_LAP").map_or(true, |v| v != "0"))
+}
+
 /// An activation of a projection's rounded result where it lies, rounded again, as
 /// [`super::qwen4_front_dm`]'s `activate` does (the same chain, under a new name).
 macro_rules! activate_lap {

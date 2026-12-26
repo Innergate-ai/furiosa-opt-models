@@ -4093,6 +4093,25 @@ pub fn attn_fronts4(
     let ([k0, k1, k2, k3], [v0, v1, v2, v3]) = (&mut k, &mut v);
     let [x0, x1, x2, x3] = &mut x;
     Ok(super::qwen4_arena::pending(
+        if super::qwen4_front_lap::rest_lap() {
+        launch(
+            super::qwen4_front_lap::attn_front_rows8_lap_x4,
+            (
+                &mut *device,
+                offsets,
+                parts.mixer,
+                (codes, scales, wk, wv),
+                parts.index,
+                (&inputs[0], &inputs[1], &inputs[2], &inputs[3]),
+                (g0, g1, g2, g3),
+                (q0, q1, q2, q3),
+                (k0, k1, k2, k3),
+                (v0, v1, v2, v3),
+                (x0, x1, x2, x3),
+            ),
+        )
+        .submit()
+        } else {
         launch(
             attn_front_rows8_sw_x4,
             (
@@ -4109,7 +4128,8 @@ pub fn attn_fronts4(
                 (x0, x1, x2, x3),
             ),
         )
-        .submit(),
+        .submit()
+        },
     ))
 }
 
@@ -6757,15 +6777,15 @@ pub async fn router_check(device: &mut Device, n: usize) -> io::Result<Vec<(Stri
         };
     }
     macro_rules! shared4 {
-        () => {
+        ($kernel:expr) => {
             launch(
-                moe_shared_rows_sw_x4,
+                $kernel,
                 (&mut *device, (&sg, &su, &sd), (&a.0, &b.0, &c.0, &d.0), (&mut y0, &mut y1, &mut y2, &mut y3)),
             )
         };
     }
     shared1!(&a.0).await.map_err(other)?;
-    shared4!().await.map_err(other)?;
+    shared4!(super::qwen4_shared_lap::moe_shared_rows_lap_x4).await.map_err(other)?;
     macro_rules! spent {
         ($name:literal, $run:expr) => {{
             let t = Instant::now();
@@ -6780,13 +6800,16 @@ pub async fn router_check(device: &mut Device, n: usize) -> io::Result<Vec<(Stri
         }};
     }
     spent!("shared_sw us", shared1!(&a.0));
-    spent!("shared_sw_x4 us", shared4!());
+    spent!("shared_lap_x4 us", shared4!(super::qwen4_shared_lap::moe_shared_rows_lap_x4));
     let mut fours = Vec::new();
     for t in [&y0, &y1, &y2, &y3] {
         // SAFETY: a second reader of rows nothing writes any more.
         let t: Rows<Hidden> = unsafe { t.view().alias() };
         fours.push(fetch(device, t).await?);
     }
+    // The kernel without the overlap, once the other's rows are read.
+    shared4!(moe_shared_rows_sw_x4).await.map_err(other)?;
+    spent!("shared_sw_x4 us", shared4!(moe_shared_rows_sw_x4));
     for (k, x) in [&a.0, &b.0, &c.0, &d.0].into_iter().enumerate() {
         shared1!(x).await.map_err(other)?;
         let one: Rows<Hidden> = unsafe { y.view().alias() };
@@ -6942,7 +6965,7 @@ pub async fn gdn_backs_check(device: &mut Device, n: usize) -> io::Result<Vec<(S
     Ok(report)
 }
 
-/// [`attn_front_rows8_sw_x4`] on four chunks of random rows against a launch of [`attn_front_rows8_sw`] for each:
+/// [`super::qwen4_front_lap::attn_front_rows8_lap_x4`] on four chunks of random rows against a launch of [`attn_front_rows8_sw`] for each:
 /// values that differ in each output, and microseconds a launch over `n` submitted together.
 pub async fn attn_fronts_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
     use std::time::Instant;
@@ -7027,7 +7050,7 @@ pub async fn attn_fronts_check(device: &mut Device, n: usize) -> io::Result<Vec<
     macro_rules! four {
         () => {
             launch(
-                attn_front_rows8_sw_x4,
+                super::qwen4_front_lap::attn_front_rows8_lap_x4,
                 (
                     &mut *device,
                     &offsets,
@@ -7062,7 +7085,7 @@ pub async fn attn_fronts_check(device: &mut Device, n: usize) -> io::Result<Vec<
         }};
     }
     time!("attn_front us", one!(&inputs[0]));
-    time!("attn_front_x4 us", four!());
+    time!("attn_front_lap_x4 us", four!());
     for (k, new) in [a, b, c, d].into_iter().enumerate() {
         one!(&inputs[k]).await.map_err(other)?;
         macro_rules! differ {
@@ -10101,11 +10124,19 @@ pub async fn moe_half_batch(
         for (x, front) in xs[..fours].chunks_exact(4).zip(fronts[..fours].chunks_exact_mut(4)) {
             let [(_, s0, _), (_, s1, _), (_, s2, _), (_, s3, _)] = front else { unreachable!() };
             shared_work.push(super::qwen4_arena::pending(
+                if super::qwen4_front_lap::rest_lap() {
+                launch(
+                    super::qwen4_shared_lap::moe_shared_rows_lap_x4,
+                    (&mut *device, parts.shared, (&x[0], &x[1], &x[2], &x[3]), (s0, s1, s2, s3)),
+                )
+                .submit()
+                } else {
                 launch(
                     moe_shared_rows_sw_x4,
                     (&mut *device, parts.shared, (&x[0], &x[1], &x[2], &x[3]), (s0, s1, s2, s3)),
                 )
-                .submit(),
+                .submit()
+                },
             ));
         }
         for c in fours..chunks {
