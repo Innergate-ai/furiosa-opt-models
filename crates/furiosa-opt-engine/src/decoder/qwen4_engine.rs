@@ -1540,6 +1540,13 @@ fn batch_wide16() -> bool {
     std::env::var("QWEN4_GDN_WIDE16").map_or(true, |v| v != "0")
 }
 
+/// Whether the batched step picks its sparse users' blocks in two halves, so the chip works while
+/// the host picks (`QWEN4_PICK_HALVES=0`: all users together, the chip waits). Read once.
+fn pick_halves() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_PICK_HALVES").map_or(true, |v| v != "0"))
+}
+
 /// The batched step's attention grouping, shared by its two batched loops: users whose blocks fit
 /// two (group 0) or three (group 1, [`qwen4_attend_users::attend_users3`]) a slice fill a group of
 /// four; a full group launches whole ([`Qwen4::submit_attention_users4`] and
@@ -2661,6 +2668,32 @@ impl Qwen4 {
         .submit();
         work.push(qwen4_arena::pending(submitted));
         Ok(())
+    }
+
+    /// Puts batched user `u` into its attention group and queues what that completes: a launch of
+    /// its own, a full group's, or nothing yet ([`AttentionGroups::leftovers`] has those).
+    #[allow(clippy::too_many_arguments)]
+    fn submit_attention_joined(
+        &self,
+        device: &mut Device,
+        pool: &KvPool,
+        layer: usize,
+        groups: &mut AttentionGroups,
+        u: usize,
+        position: usize,
+        b: &super::qwen4_prefill::UserRows,
+        work: &mut Vec<qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        match groups.push(u, position) {
+            Joined::Two(group) => self.submit_attention_users4(device, pool, layer, group, b, work),
+            Joined::Three(group) => {
+                self.submit_attention_users4_e3(device, pool, layer, group, b, work)
+            }
+            Joined::Waits => Ok(()),
+            Joined::Alone => {
+                self.submit_attention_row_user(device, pool, layer, u, position, b, work)
+            }
+        }
     }
 
     /// A user's one-user attention launch in the batched step: its place, staged query and
@@ -6786,6 +6819,12 @@ largest difference {largest:e}, relative rms {rms:e}"
                                 .then_some((u, *at, slot.position, complete))
                         })
                         .collect();
+                    // Four users whose blocks fit two (or three, the default;
+                    // `QWEN4_ATTEND_USERS=2` two only, `=0` none) a slice take one launch
+                    // (`qwen4_attend_users::attend_users`), the rest and the groups' leftovers
+                    // the one-user launches. `joined`: every user has joined its group already.
+                    let mut groups = AttentionGroups::new();
+                    let mut joined = false;
                     if !sparse.is_empty() {
                         let batch_scores = self.batch_scores.lock().await;
                         let batch_scores = batch_scores
@@ -6834,79 +6873,94 @@ largest difference {largest:e}, relative rms {rms:e}"
                                 device.pdma.to_hbm(pairs).await,
                             )?;
                         }
+                        // The users in two halves (`QWEN4_PICK_HALVES=0`: all together): every
+                        // score launch is queued, the first half's first, then the dense users'
+                        // attention, which needs no picks. While the host picks the first half's
+                        // blocks the chip scores the second half; while it picks the second
+                        // half's, the chip attends the first.
+                        let halves = pick_halves() && sparse.len() >= 8;
+                        let first = if halves { (sparse.len() / 2).next_multiple_of(4) } else { sparse.len() };
+                        let (first, second) = sparse.split_at(first);
                         // Four (user, tile) pairs in one launch (`qwen4_scores_users`), the rest
                         // one a launch; `QWEN4_SCORES_USERS=0` keeps the one-user launches.
-                        let sparse_users: Vec<(usize, &HbmBuffer, usize)> = sparse
-                            .iter()
-                            .map(|(u, _, _, complete)| {
-                                (*u, &users[*u].1.index[layer / 4].query, *complete)
-                            })
-                            .collect();
-                        batch_scores
-                            .submit_users(device, pool, layer / 4, &sparse_users, &mut work)
-                            .map_err(|error| {
-                                other(format!("batched sparse score submission: {error}"))
-                            })?;
-                        sparse_context(
-                            "batched sparse score wait",
-                            qwen4_arena::finish(device, std::mem::take(&mut work), &[]).await,
-                        )?;
-                        let picked = batch_scores
-                            .select(
-                                device,
-                                &sparse
-                                    .iter()
-                                    .map(|(u, _, _, complete)| (*u, *complete))
-                                    .collect::<Vec<_>>(),
-                            )
-                            .await
-                            .map_err(|error| {
-                                other(format!("batched sparse score selection: {error}"))
-                            })?;
-                        let mut parts = Vec::with_capacity(sparse.len());
-                        for ((u, at, position, _), row) in sparse.iter().zip(&picked) {
-                            let entries =
-                                qwen4_kvpool::sparse_entries(pool.table(*at)?, row, *position);
-                            let table = qwen4_kvattn_decode::table_bytes(*position, &entries);
-                            let target = self.scratch.places[*u]
-                                .decode_table
-                                .alias(..table.len())
-                                .map_err(other)?;
-                            parts.push((table, target));
+                        let mut scoring = Vec::with_capacity(2);
+                        for part in [first, second].into_iter().filter(|part| !part.is_empty()) {
+                            let queries: Vec<(usize, &HbmBuffer, usize)> = part
+                                .iter()
+                                .map(|(u, _, _, complete)| {
+                                    (*u, &users[*u].1.index[layer / 4].query, *complete)
+                                })
+                                .collect();
+                            batch_scores
+                                .submit_users(device, pool, layer / 4, &queries, &mut work)
+                                .map_err(|error| {
+                                    other(format!("batched sparse score submission: {error}"))
+                                })?;
+                            scoring.push((part, std::mem::take(&mut work)));
                         }
-                        let mut pairs = Vec::with_capacity(parts.len());
-                        for (bytes, buffer) in parts.iter_mut() {
-                            pairs.push((bytes.as_slice(), buffer.slice_mut(0, ..).map_err(other)?));
+                        // `work` is empty here and takes the attention launches from now on.
+                        if halves {
+                            for (u, (_, slot, _)) in users.iter().enumerate() {
+                                if !sparse.iter().any(|&(sparse, ..)| sparse == u) {
+                                    self.submit_attention_joined(
+                                        device, pool, layer / 4, &mut groups, u, slot.position, b,
+                                        &mut work,
+                                    )?;
+                                }
+                            }
                         }
-                        sparse_context(
-                            "batched sparse table upload",
-                            device.pdma.to_hbm(pairs).await,
-                        )?;
+                        for (part, launched) in scoring {
+                            sparse_context(
+                                "batched sparse score wait",
+                                qwen4_arena::finish(device, launched, &[]).await,
+                            )?;
+                            let picked = batch_scores
+                                .select(
+                                    device,
+                                    &part
+                                        .iter()
+                                        .map(|(u, _, _, complete)| (*u, *complete))
+                                        .collect::<Vec<_>>(),
+                                )
+                                .await
+                                .map_err(|error| {
+                                    other(format!("batched sparse score selection: {error}"))
+                                })?;
+                            let mut parts = Vec::with_capacity(part.len());
+                            for ((u, at, position, _), row) in part.iter().zip(&picked) {
+                                let entries =
+                                    qwen4_kvpool::sparse_entries(pool.table(*at)?, row, *position);
+                                let table = qwen4_kvattn_decode::table_bytes(*position, &entries);
+                                let target = self.scratch.places[*u]
+                                    .decode_table
+                                    .alias(..table.len())
+                                    .map_err(other)?;
+                                parts.push((table, target));
+                            }
+                            let mut pairs = Vec::with_capacity(parts.len());
+                            for (bytes, buffer) in parts.iter_mut() {
+                                pairs.push((bytes.as_slice(), buffer.slice_mut(0, ..).map_err(other)?));
+                            }
+                            sparse_context(
+                                "batched sparse table upload",
+                                device.pdma.to_hbm(pairs).await,
+                            )?;
+                            if halves {
+                                for (u, _, position, _) in part {
+                                    self.submit_attention_joined(
+                                        device, pool, layer / 4, &mut groups, *u, *position, b,
+                                        &mut work,
+                                    )?;
+                                }
+                            }
+                        }
+                        joined = halves;
                     }
-                    // Four users whose blocks fit two (or three, the default;
-                    // `QWEN4_ATTEND_USERS=2` two only, `=0` none) a slice take one launch
-                    // (`qwen4_attend_users::attend_users`), the rest and the groups' leftovers
-                    // the one-user launches.
-                    let mut groups = AttentionGroups::new();
-                    for (u, (_, slot, _)) in users.iter().enumerate() {
-                        let position = slot.position;
-                        match groups.push(u, position) {
-                            Joined::Two(group) => {
-                                self.submit_attention_users4(
-                                    device, pool, layer / 4, group, b, &mut work,
-                                )?;
-                            }
-                            Joined::Three(group) => {
-                                self.submit_attention_users4_e3(
-                                    device, pool, layer / 4, group, b, &mut work,
-                                )?;
-                            }
-                            Joined::Waits => {}
-                            Joined::Alone => {
-                                self.submit_attention_row_user(
-                                    device, pool, layer / 4, u, position, b, &mut work,
-                                )?;
-                            }
+                    if !joined {
+                        for (u, (_, slot, _)) in users.iter().enumerate() {
+                            self.submit_attention_joined(
+                                device, pool, layer / 4, &mut groups, u, slot.position, b, &mut work,
+                            )?;
                         }
                     }
                     for u in groups.leftovers() {
