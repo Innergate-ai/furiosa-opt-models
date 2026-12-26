@@ -72,3 +72,16 @@ pub fn note(what: &str, line: String) {
         eprintln!("qwen4 {what}: {line}");
     }
 }
+
+/// The last hand-over between two decode steps, for [`lap`].
+static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// Records the time since the previous call as `name` and starts the next stretch: the parts of the wait between two
+/// decode steps, one after the other. A first call, or one more than 20 ms after the last (a step ran), only starts.
+pub fn lap(name: &'static str) {
+    let mut last = LAST.lock().unwrap();
+    if let Some(start) = last.filter(|start| start.elapsed().as_millis() < 20) {
+        record(name, start);
+    }
+    *last = Some(Instant::now());
+}

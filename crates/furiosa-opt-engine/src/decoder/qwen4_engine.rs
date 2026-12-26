@@ -6275,6 +6275,7 @@ largest difference {largest:e}, relative rms {rms:e}"
         };
         // The streams and every user's position in one transfer: the device idles through each.
         profile::record("step.embed", t0);
+        profile::lap("gap.6 embeddings");
         {
             let mut parts = Vec::new();
             if !staged_start {
@@ -6301,6 +6302,7 @@ largest difference {largest:e}, relative rms {rms:e}"
                 }
             }
             profile::record("step.parts", t0);
+            profile::lap("gap.7 positions");
             let mut pairs = Vec::with_capacity(parts.len() + 1);
             if let (true, Some(bytes)) = (staged_start, staging.as_ref()) {
                 pairs.push((&bytes[..], rows_place.slice_mut(0, ..).map_err(other)?));
@@ -6311,6 +6313,7 @@ largest difference {largest:e}, relative rms {rms:e}"
             device.pdma.to_hbm(pairs).await.map_err(other)?;
         }
         profile::record("step.positions", t0);
+        profile::lap("gap.8 upload");
         // The residual streams stay on the chip; the host waits only where it computes.
         let mut work: Vec<qwen4_arena::Pending> = Vec::new();
         let row_of = |u: usize| -> io::Result<HbmBuffer> {
@@ -6993,6 +6996,7 @@ impl Decoder for Qwen4 {
                         Vec::with_capacity(candidates.len());
                     // Every token in one transfer: the device idles through each.
                     let t = Instant::now();
+                    profile::lap("gap.4 caller");
                     let mut read = vec![[0u8; 4]; candidates.len()];
                     {
                         let mut pairs = Vec::with_capacity(read.len());
@@ -7003,6 +7007,7 @@ impl Decoder for Qwen4 {
                         device.pdma.to_host(pairs).await.map_err(other)?;
                     }
                     profile::record("step.tokens", t);
+                    profile::lap("gap.5 tokens to host");
                     for (&(si, at), bytes) in candidates.iter().zip(read) {
                         let token = i32::from_le_bytes(bytes) as i64;
                         slots.clock += 1;
@@ -7796,7 +7801,9 @@ impl Decoder for Qwen4 {
             drop(slots);
             // A fresh buffer per call: the caller reads the returned rows after later calls have
             // run, so a reused scratch buffer would hand it a later call's tokens.
+            profile::lap("gap.2 end of call");
             let out: HbmTensor<i32, m![1], m![Calls]> = put(device, tokens_out).await?;
+            profile::lap("gap.3 tokens to chip");
             Rows::new(&out.into_buffer(), 0..kept.len())
         }
     }
