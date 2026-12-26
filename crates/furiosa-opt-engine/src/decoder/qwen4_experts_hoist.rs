@@ -521,7 +521,7 @@ pub async fn hoist_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(
     rings_compare(device, n, false).await
 }
 
-/// [`hoist_check`]'s inputs for [`experts_rings_h`] against the versions of `qwen4_experts_early`: for each version the
+/// [`hoist_check`]'s inputs for [`experts_rings_h`] against `experts_rings_e`: the
 /// bytes that differ over four launches (the first round, uncounted, warms the kernels up), then microseconds a launch.
 pub async fn early_check(device: &mut Device, n: usize) -> std::io::Result<Vec<(String, f64)>> {
     rings_compare(device, n, true).await
@@ -638,16 +638,13 @@ async fn rings_compare(device: &mut Device, n: usize, early: bool) -> std::io::R
         for round in 0..3 {
             let mut parts = Vec::new();
             let mut work: Vec<Pending> = Vec::new();
-            for version in 0..5 {
+            for version in 0..2 {
                 let (all, part) = outputs(device).await?;
                 for l in 0..4 {
                     let mut out: BatchTerms = tensor(&part[l])?;
                     work.push(match version {
                         0 => go!(experts_rings_h, l, &mut out),
-                        1 => go!(e::experts_rings_e, l, &mut out),
-                        2 => go!(e::experts_rings_e2, l, &mut out),
-                        3 => go!(e::experts_rings_e3, l, &mut out),
-                        _ => go!(e::experts_rings_e4, l, &mut out),
+                        _ => go!(e::experts_rings_e, l, &mut out),
                     });
                 }
                 parts.push((all, part));
@@ -657,7 +654,7 @@ async fn rings_compare(device: &mut Device, n: usize, early: bool) -> std::io::R
             if round == 0 {
                 continue;
             }
-            for version in 1..5 {
+            for version in 1..2 {
                 let pairs = || (0..4).flat_map(|l| got[l].iter().zip(&got[4 * version + l]));
                 let differ = pairs().filter(|(a, b)| a.to_bits() != b.to_bits()).count();
                 let non_finite = pairs().filter(|(_, b)| !f32::from(**b).is_finite()).count();
@@ -669,16 +666,13 @@ async fn rings_compare(device: &mut Device, n: usize, early: bool) -> std::io::R
         }
         let mut out: BatchTerms = HbmTensor::alloc(device).map_err(other)?;
         for _ in 0..2 {
-            for version in 0..5 {
+            for version in 0..2 {
                 let t = Instant::now();
                 let mut work: Vec<Pending> = Vec::new();
                 for _ in 0..n {
                     work.push(match version {
                         0 => go!(experts_rings_h, 0, &mut out),
-                        1 => go!(e::experts_rings_e, 0, &mut out),
-                        2 => go!(e::experts_rings_e2, 0, &mut out),
-                        3 => go!(e::experts_rings_e3, 0, &mut out),
-                        _ => go!(e::experts_rings_e4, 0, &mut out),
+                        _ => go!(e::experts_rings_e, 0, &mut out),
                     });
                 }
                 for w in work {

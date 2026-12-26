@@ -235,128 +235,130 @@ fn down_e(
         .commit()
 }
 
-/// [`experts_rings_h`](super::qwen4_experts_hoist::experts_rings_h) with [`down_e`], and which of the next item's loads
-/// (0 gate/up codes, 1 routing weights, 2 down codes, 4 rows) is issued at which of the current item's hooks.
-macro_rules! rings {
-    ($name:ident, $($hook:literal => $piece:literal),+) => {
-        #[device(chip = 1)]
-        #[allow(clippy::too_many_arguments)]
-        pub fn $name(
-            device: &mut Device,
-            bank: &HbmBuffer,
-            tables: (&HbmBuffer, &HbmBuffer),
-            items: (Of8<'_, ItemGu>, Of8<'_, ItemDown>, Of8<'_, Src>),
-            at: (&RingOne, &RingOne),
-            records: &Records,
-            ws: &BatchW,
-            out: &mut BatchTerms,
-        ) {
-            let (g, d, r) = items;
-            let gu_at = [g.0, g.1, g.2, g.3, g.4, g.5, g.6, g.7];
-            let down_at = [d.0, d.1, d.2, d.3, d.4, d.5, d.6, d.7];
-            let src = [r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7];
-            let load = |device: &mut Device, i: usize, piece: usize, l: &mut LoadsH| {
-                // A gather takes its offsets from a whole tensor.
-                match piece {
-                    0 => {
-                        l.w = HbmTensorView::<f8e4m3, Chip, m![Parts, Narrow / 2, Blk, Narrow % 2, G128]>::new(bank, 0)
-                            .gather::<m![Parts], m![Narrow / 2, Blk, Narrow % 2, G128]>()
-                            .by_byte_offsets(gu_at[i])
-                            .to_dm(&mut device.tdma);
-                    }
-                    1 => ws
-                        .view()
-                        .tile::<m![Items8], 1, m![Items8 = 1 # 8, Grp, R, 1 # 8]>(i)
-                        .to_dm_view(&mut device.tdma, l.wd.view_mut()),
-                    2 => {
-                        l.dw = HbmTensorView::<f8e4m3, Chip, m![Parts, Hidden / 2, NBlk, Hidden % 2, G128]>::new(bank, 0)
-                            .gather::<m![Parts], m![Hidden / 2, NBlk, Hidden % 2, G128]>()
-                            .by_byte_offsets(down_at[i])
-                            .to_dm(&mut device.tdma);
-                    }
-                    // The scales are gathered once for all items above; there is no piece 3 to prefetch.
-                    3 => {}
-                    4 => {
-                        // A gather fills one cluster; the copy gives the other its rows.
-                        let one: DmTensor<f8e4m3, Chip, m![1 # 2], XSl, m![Grp, R % 4, Rec]> = records
-                            .gather::<m![Tok], m![Blk, Rec]>()
-                            .by_byte_offsets(src[i])
-                            .to_dm(&mut device.tdma);
-                        one.view().to_dm_view(&mut device.tdma, l.rows.view_mut());
-                    }
-                    _ => {}
-                }
-            };
-            // The scales of all eight items, once: the whole offset tables as the gathers' indices, an
-            // extra Items8 axis in the elements. The second word of each pair is padding, unread.
-            // SAFETY: the same words, the second one unread, as `experts_rings` reshapes them.
-            let sw_all: DmTensor<f32, Chip, Cl, GSl, m![Items8, Proj, 1 # 2]> = unsafe {
-                HbmTensorView::<f32, Chip, m![Exps, Narrow / 256, Narrow % 256 / 64, Blk, Proj, Words2]>::new(tables.0, 0)
-                    .gather::<m![Exps], m![Narrow / 256, Narrow % 256 / 64, Blk, Proj, Words2]>()
-                    .by_byte_offsets(at.0)
-                    .to_dm::<Cl, GSl, m![Items8, Proj, Words2]>(&mut device.tdma)
-                    .reshape()
-            };
-            let dsd_all: DmTensor<f32, Chip, OCl, DSl, m![Items8, NBlk / 2, 1 # 2]> = unsafe {
-                HbmTensorView::<
-                    f32,
-                    Chip,
-                    m![Exps, Hidden / 1024, Hidden % 1024 / 32, NBlk % 2, NBlk / 2, Words2],
-                >::new(tables.1, 0)
-                .gather::<m![Exps], m![Hidden / 1024, Hidden % 1024 / 32, NBlk % 2, NBlk / 2, Words2]>()
-                .by_byte_offsets(at.1)
-                .to_dm::<OCl, DSl, m![Items8, NBlk / 2, Words2]>(&mut device.tdma)
-                .reshape()
-            };
-            let scale = |i: usize| {
-                sw_all
-                    .view()
-                    .tile::<m![Items8], 1, m![1 # Items8, Proj, 1 # 2]>(i)
-                    .unpad::<m![Proj, 1 # 2]>()
-            };
-            let dscale = |i: usize| {
-                dsd_all
-                    .view()
-                    .tile::<m![Items8], 1, m![1 # Items8, NBlk / 2, 1 # 2]>(i)
-                    .unpad::<m![NBlk / 2, 1 # 2]>()
-            };
-            let mut cur = LoadsH::new();
-            load(device, 0, 0, &mut cur);
-            load(device, 0, 1, &mut cur);
-            load(device, 0, 2, &mut cur);
-            load(device, 0, 4, &mut cur);
-            #[unroll]
-            for i in 0..7 {
-                let mut next = LoadsH::new();
-                let mut prefetch = |device: &mut Device, hook: usize| {
-                    let piece = match hook {
-                        $($hook => $piece,)+
-                        _ => return,
-                    };
-                    load(device, i + 1, piece, &mut next)
-                };
-                let sums = gate_up_h(device, &cur, scale(i), &mut prefetch);
-                prefetch(device, 1);
-                let h = swiglu(device, &sums);
-                let t = down_e(device, &cur, dscale(i), &h, &mut prefetch);
-                prefetch(device, 4);
-                t.view().to_hbm_view(
-                    &mut device.tdma,
-                    out.view_mut().tile::<m![Items8], 1, m![Items8 = 1 #{!} 8, Grp, R, Hidden]>(i),
-                );
-                cur = next;
+/// Whether the prefill takes [`experts_rings_e`] (`QWEN4_EXPERTS_EARLY=0`: `experts_rings_h`).
+pub fn early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_EXPERTS_EARLY").map_or(true, |v| v != "0"))
+}
+
+/// [`experts_rings_h`](super::qwen4_experts_hoist::experts_rings_h) with [`down_e`]. The next item's rows load under the
+/// gate/up contraction, its gate/up codes after the broadcasts, its down codes after the down contraction: of six
+/// orders timed on the chip the fastest (230 us a launch; codes first, rows last 250; `experts_rings_h` 302).
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn experts_rings_e(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    tables: (&HbmBuffer, &HbmBuffer),
+    items: (Of8<'_, ItemGu>, Of8<'_, ItemDown>, Of8<'_, Src>),
+    at: (&RingOne, &RingOne),
+    records: &Records,
+    ws: &BatchW,
+    out: &mut BatchTerms,
+) {
+    let (g, d, r) = items;
+    let gu_at = [g.0, g.1, g.2, g.3, g.4, g.5, g.6, g.7];
+    let down_at = [d.0, d.1, d.2, d.3, d.4, d.5, d.6, d.7];
+    let src = [r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7];
+    let load = |device: &mut Device, i: usize, piece: usize, l: &mut LoadsH| {
+        // A gather takes its offsets from a whole tensor.
+        match piece {
+            0 => {
+                l.w = HbmTensorView::<f8e4m3, Chip, m![Parts, Narrow / 2, Blk, Narrow % 2, G128]>::new(bank, 0)
+                    .gather::<m![Parts], m![Narrow / 2, Blk, Narrow % 2, G128]>()
+                    .by_byte_offsets(gu_at[i])
+                    .to_dm(&mut device.tdma);
             }
-            let sums = gate_up_h(device, &cur, scale(7), &mut |_, _| {});
-            let h = swiglu(device, &sums);
-            let t = down_e(device, &cur, dscale(7), &h, &mut |_, _| {});
-            t.view().to_hbm_view(
-                &mut device.tdma,
-                out.view_mut().tile::<m![Items8], 1, m![Items8 = 1 #{!} 8, Grp, R, Hidden]>(7),
-            );
+            1 => ws
+                .view()
+                .tile::<m![Items8], 1, m![Items8 = 1 # 8, Grp, R, 1 # 8]>(i)
+                .to_dm_view(&mut device.tdma, l.wd.view_mut()),
+            2 => {
+                l.dw = HbmTensorView::<f8e4m3, Chip, m![Parts, Hidden / 2, NBlk, Hidden % 2, G128]>::new(bank, 0)
+                    .gather::<m![Parts], m![Hidden / 2, NBlk, Hidden % 2, G128]>()
+                    .by_byte_offsets(down_at[i])
+                    .to_dm(&mut device.tdma);
+            }
+            // The scales are gathered once for all items above; there is no piece 3 to prefetch.
+            3 => {}
+            4 => {
+                // A gather fills one cluster; the copy gives the other its rows.
+                let one: DmTensor<f8e4m3, Chip, m![1 # 2], XSl, m![Grp, R % 4, Rec]> = records
+                    .gather::<m![Tok], m![Blk, Rec]>()
+                    .by_byte_offsets(src[i])
+                    .to_dm(&mut device.tdma);
+                one.view().to_dm_view(&mut device.tdma, l.rows.view_mut());
+            }
+            _ => {}
         }
     };
+    // The scales of all eight items, once: the whole offset tables as the gathers' indices, an
+    // extra Items8 axis in the elements. The second word of each pair is padding, unread.
+    // SAFETY: the same words, the second one unread, as `experts_rings` reshapes them.
+    let sw_all: DmTensor<f32, Chip, Cl, GSl, m![Items8, Proj, 1 # 2]> = unsafe {
+        HbmTensorView::<f32, Chip, m![Exps, Narrow / 256, Narrow % 256 / 64, Blk, Proj, Words2]>::new(tables.0, 0)
+            .gather::<m![Exps], m![Narrow / 256, Narrow % 256 / 64, Blk, Proj, Words2]>()
+            .by_byte_offsets(at.0)
+            .to_dm::<Cl, GSl, m![Items8, Proj, Words2]>(&mut device.tdma)
+            .reshape()
+    };
+    let dsd_all: DmTensor<f32, Chip, OCl, DSl, m![Items8, NBlk / 2, 1 # 2]> = unsafe {
+        HbmTensorView::<
+            f32,
+            Chip,
+            m![Exps, Hidden / 1024, Hidden % 1024 / 32, NBlk % 2, NBlk / 2, Words2],
+        >::new(tables.1, 0)
+        .gather::<m![Exps], m![Hidden / 1024, Hidden % 1024 / 32, NBlk % 2, NBlk / 2, Words2]>()
+        .by_byte_offsets(at.1)
+        .to_dm::<OCl, DSl, m![Items8, NBlk / 2, Words2]>(&mut device.tdma)
+        .reshape()
+    };
+    let scale = |i: usize| {
+        sw_all
+            .view()
+            .tile::<m![Items8], 1, m![1 # Items8, Proj, 1 # 2]>(i)
+            .unpad::<m![Proj, 1 # 2]>()
+    };
+    let dscale = |i: usize| {
+        dsd_all
+            .view()
+            .tile::<m![Items8], 1, m![1 # Items8, NBlk / 2, 1 # 2]>(i)
+            .unpad::<m![NBlk / 2, 1 # 2]>()
+    };
+    let mut cur = LoadsH::new();
+    load(device, 0, 0, &mut cur);
+    load(device, 0, 1, &mut cur);
+    load(device, 0, 2, &mut cur);
+    load(device, 0, 4, &mut cur);
+    #[unroll]
+    for i in 0..7 {
+        let mut next = LoadsH::new();
+        let mut prefetch = |device: &mut Device, hook: usize| {
+            let piece = match hook {
+                5 => 4,
+                1 => 1,
+                12 => 0,
+                13 => 2,
+                _ => return,
+            };
+            load(device, i + 1, piece, &mut next)
+        };
+        let sums = gate_up_h(device, &cur, scale(i), &mut prefetch);
+        prefetch(device, 1);
+        let h = swiglu(device, &sums);
+        let t = down_e(device, &cur, dscale(i), &h, &mut prefetch);
+        prefetch(device, 4);
+        t.view().to_hbm_view(
+            &mut device.tdma,
+            out.view_mut().tile::<m![Items8], 1, m![Items8 = 1 #{!} 8, Grp, R, Hidden]>(i),
+        );
+        cur = next;
+    }
+    let sums = gate_up_h(device, &cur, scale(7), &mut |_, _| {});
+    let h = swiglu(device, &sums);
+    let t = down_e(device, &cur, dscale(7), &h, &mut |_, _| {});
+    t.view().to_hbm_view(
+        &mut device.tdma,
+        out.view_mut().tile::<m![Items8], 1, m![Items8 = 1 #{!} 8, Grp, R, Hidden]>(7),
+    );
 }
-rings!(experts_rings_e, 5 => 4, 1 => 1, 12 => 0, 13 => 2);
-rings!(experts_rings_e2, 5 => 4, 1 => 1, 11 => 0, 13 => 2);
-rings!(experts_rings_e3, 5 => 4, 1 => 1, 12 => 2, 13 => 0);
-rings!(experts_rings_e4, 5 => 0, 1 => 1, 12 => 2, 13 => 4);

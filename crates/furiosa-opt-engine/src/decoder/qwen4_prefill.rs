@@ -10362,7 +10362,11 @@ pub async fn moe_half_batch(
                     use super::qwen4_experts_hoist::{ItemTables, experts_rings_h};
                     let cut = ItemTables::new(&part(0, RING_TABLE)?, &al(src_b, per * 4)?)?;
                     let args = (&mut *device, parts.bank, tables, cut.items(), cut.scales(), &records, &weights, &mut out);
-                    super::qwen4_arena::pending(launch(experts_rings_h, args).submit())
+                    if super::qwen4_experts_early::early() {
+                        super::qwen4_arena::pending(launch(super::qwen4_experts_early::experts_rings_e, args).submit())
+                    } else {
+                        super::qwen4_arena::pending(launch(experts_rings_h, args).submit())
+                    }
                 } else {
                     let args = (&mut *device, parts.bank, tables, at, &records, &src, &weights, &mut out);
                     super::qwen4_arena::pending(launch(qw::experts_rings, args).submit())
