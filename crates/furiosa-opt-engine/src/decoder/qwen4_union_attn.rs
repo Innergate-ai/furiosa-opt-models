@@ -716,17 +716,20 @@ fn alloc<D: MaterializableScalar, A: M>(device: &mut Device) -> io::Result<HbmTe
     HbmTensor::alloc(device).map_err(io::Error::other)
 }
 
+/// The default of QWEN4_UNION_WINDOWS_MAX.
+pub(crate) const WINDOWS_MAX: usize = 64;
+
 impl UnionScratch {
     pub fn new(device: &mut Device) -> io::Result<Self> {
         // One offsets/bias slot per possible window so attend_overlapped can queue
-        // every window before awaiting any. QWEN4_UNION_WINDOWS_MAX (default 24)
+        // every window before awaiting any. QWEN4_UNION_WINDOWS_MAX (default 64)
         // bounds a plan's windows; the floor also covers the differential-check
         // path, which allows 24 windows regardless of that variable. Allocated
         // once with the scratch, not per call.
         let slots = std::env::var("QWEN4_UNION_WINDOWS_MAX")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(0)
+            .unwrap_or(WINDOWS_MAX)
             .max(24);
         let mut offsets = Vec::with_capacity(slots);
         let mut bias = Vec::with_capacity(slots);

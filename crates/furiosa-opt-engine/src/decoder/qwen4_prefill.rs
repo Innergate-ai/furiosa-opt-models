@@ -4834,6 +4834,8 @@ struct PreparedSelection {
 }
 
 /// The most windows a chunk's union attention takes (QWEN4_UNION_WINDOWS_MAX); none with QWEN4_UNION_ATTN=0.
+/// 64 since 2026-12-26 (24 before): a window costs ~0.17 ms, the fallback `attend_rows128` 17 ms; a 131k
+/// prompt went over 24 in 66 of 10,080 steps, the first at token 76,672.
 fn union_windows_max() -> io::Result<Option<usize>> {
     if std::env::var_os("QWEN4_UNION_ATTN").as_deref() == Some(std::ffi::OsStr::new("0")) {
         return Ok(None);
@@ -4849,7 +4851,7 @@ fn union_windows_max() -> io::Result<Option<usize>> {
             })
         })
         .transpose()?
-        .unwrap_or(24);
+        .unwrap_or(super::qwen4_union_attn::WINDOWS_MAX);
     Ok(Some(max))
 }
 
