@@ -8474,27 +8474,71 @@ pub struct PleScratch {
     keys: Vec<HbmBuffer>,
     values: Vec<HbmBuffer>,
     gated: Vec<HbmBuffer>,
+    /// Nine history rows for every run of a batch, then the batch's chunk rows.
     history: HbmBuffer,
+    /// The launches' tensors, made once and kept across batches: a fresh alias uploads its
+    /// address table at its first launch, which costs up to ~125 us.
+    e_tensors: Vec<Rows<Hidden>>,
+    key_tensors: Vec<Rows<Wide>>,
+    value_tensors: Vec<Rows<super::qwen4_project::Square>>,
+    gated_tensors: Vec<Rows<Wide>>,
+    /// The kept huge-page host staging of `ple_device_runs`' upload, as `BatchScratch`'s.
+    host: std::sync::Mutex<Option<super::qwen4_hugebuf::HugeBuf>>,
 }
+
+/// The host staging `ple_device_runs` keeps: every chunk's embeddings and every run's history.
+const PLE_HOST: usize =
+    BATCH_CHUNKS * (Chunk::SIZE * Hidden::SIZE * 2 + 9 * Wide::SIZE * 2);
 
 impl PleScratch {
     fn new(device: &mut Device) -> io::Result<Self> {
         let mut make = |bytes| buffer(device, bytes);
+        let embeddings: Vec<HbmBuffer> = (0..BATCH_CHUNKS)
+            .map(|_| make(Chunk::SIZE * Hidden::SIZE * 2))
+            .collect::<io::Result<_>>()?;
+        let keys: Vec<HbmBuffer> = (0..BATCH_CHUNKS)
+            .map(|_| make(Chunk::SIZE * Wide::SIZE * 2))
+            .collect::<io::Result<_>>()?;
+        let values: Vec<HbmBuffer> = (0..BATCH_CHUNKS)
+            .map(|_| make(Chunk::SIZE * super::qwen4_project::Square::SIZE * 2))
+            .collect::<io::Result<_>>()?;
+        let gated: Vec<HbmBuffer> = (0..BATCH_CHUNKS)
+            .map(|_| make(Chunk::SIZE * Wide::SIZE * 2))
+            .collect::<io::Result<_>>()?;
+        let history = make((9 * BATCH_CHUNKS + BATCH_CHUNKS * Chunk::SIZE) * Wide::SIZE * 2)?;
+        let e_tensors: Vec<Rows<Hidden>> =
+            embeddings.iter().map(|b| tensor(b)).collect::<io::Result<_>>()?;
+        let key_tensors: Vec<Rows<Wide>> =
+            keys.iter().map(|b| tensor(b)).collect::<io::Result<_>>()?;
+        let value_tensors: Vec<Rows<super::qwen4_project::Square>> =
+            values.iter().map(|b| tensor(b)).collect::<io::Result<_>>()?;
+        let gated_tensors: Vec<Rows<Wide>> =
+            gated.iter().map(|b| tensor(b)).collect::<io::Result<_>>()?;
         Ok(Self {
-            embeddings: (0..BATCH_CHUNKS)
-                .map(|_| make(Chunk::SIZE * Hidden::SIZE * 2))
-                .collect::<io::Result<_>>()?,
-            keys: (0..BATCH_CHUNKS)
-                .map(|_| make(Chunk::SIZE * Wide::SIZE * 2))
-                .collect::<io::Result<_>>()?,
-            values: (0..BATCH_CHUNKS)
-                .map(|_| make(Chunk::SIZE * super::qwen4_project::Square::SIZE * 2))
-                .collect::<io::Result<_>>()?,
-            gated: (0..BATCH_CHUNKS)
-                .map(|_| make(Chunk::SIZE * Wide::SIZE * 2))
-                .collect::<io::Result<_>>()?,
-            history: make((9 + BATCH_CHUNKS * Chunk::SIZE) * Wide::SIZE * 2)?,
+            embeddings,
+            keys,
+            values,
+            gated,
+            history,
+            e_tensors,
+            key_tensors,
+            value_tensors,
+            gated_tensors,
+            host: Default::default(),
         })
+    }
+
+    /// The kept staging buffer, or a new one; as `BatchScratch::host_buffer`.
+    fn host_buffer(&self) -> super::qwen4_hugebuf::HugeBuf {
+        self.host
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| super::qwen4_hugebuf::HugeBuf::new(PLE_HOST))
+    }
+
+    fn keep_host_buffer(&self, buffer: super::qwen4_hugebuf::HugeBuf) {
+        *self.host.lock().unwrap() = Some(buffer);
     }
 }
 
@@ -8834,6 +8878,262 @@ pub async fn ple_device(
         convert(&got[0]),
         got[1..].iter().map(|values| convert(values)).collect(),
     ))
+}
+
+/// `values` as their little-endian bytes, for a byte copy into a staging buffer.
+fn le_bytes(values: &[bf16]) -> &[u8] {
+    // SAFETY: `bf16` is a two-byte scalar wrapping `half::bf16`, which is `repr(transparent)`
+    // over `u16`; a one-field struct takes its field's layout, and this host is little-endian,
+    // so the slice's memory image is exactly its values' LE bytes.
+    unsafe {
+        std::slice::from_raw_parts(
+            values.as_ptr().cast::<u8>(),
+            values.len() * std::mem::size_of::<bf16>(),
+        )
+    }
+}
+
+/// All of a batch's runs' PLE in one upload, one round of launches and one read-back
+/// (`ple_device_runs`), unless `QWEN4_PLE_RUNS=0` keeps the per-run calls.
+pub fn ple_runs_together() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_PLE_RUNS").map_or(true, |v| v != "0"))
+}
+
+/// One run's PLE work: [`ple_device`]'s arguments for one user's chunks.
+pub struct PleRun<'a> {
+    /// The run's chunks' n-gram embedding rows, [`Chunk::SIZE`] a chunk.
+    pub embeddings: &'a [Vec<bf16>],
+    /// The run's real rows, within `embeddings.len() * Chunk::SIZE`.
+    pub valid: usize,
+    /// The saves' counts in `1..=valid`, as [`ple_device`]'s `mids`.
+    pub mids: &'a [usize],
+    /// The run's chunks' stream rows, consumed and restored as [`ple_device`] restores them.
+    pub rows: &'a mut [StreamRows],
+    /// The nine normalized rows ending at the run's first row.
+    pub history_init: &'a [Vec<f32>],
+}
+
+/// [`ple_device`] for every run of a batch at once: one upload for all runs' embeddings and
+/// histories, all runs' launches submitted in order, then one read-back for every run's tail and
+/// mids. Returns, per run, (tail rows, mid rows) as [`ple_device`] returns them.
+#[allow(clippy::too_many_arguments)]
+pub async fn ple_device_runs(
+    device: &mut Device,
+    weights: &super::qwen4_ple::PleWeights,
+    key_w: &Dense<Hidden, Wide>,
+    value_w: &Dense<Hidden, super::qwen4_project::Square>,
+    runs: &mut [PleRun<'_>],
+    scratch: &mut PleScratch,
+) -> io::Result<Vec<(Vec<Vec<f32>>, Vec<Vec<Vec<f32>>>)>> {
+    let row_bytes = Wide::SIZE * 2;
+    let mut total = 0;
+    for run in runs.iter() {
+        let n = run.embeddings.len();
+        if n == 0
+            || run.rows.len() != n
+            || run.history_init.len() != 9
+            || run.valid == 0
+            || run.valid > n * Chunk::SIZE
+            || run.mids.iter().any(|&m| m < 1 || m > run.valid)
+            || run.history_init.iter().any(|row| row.len() != Wide::SIZE)
+            || run
+                .embeddings
+                .iter()
+                .any(|e| e.len() != Chunk::SIZE * Hidden::SIZE)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "PLE device runs expects 1 to {BATCH_CHUNKS} chunks over the runs, a valid count within them, a mid count within the valid rows when given, and nine history rows per run"
+                ),
+            ));
+        }
+        total += n;
+    }
+    if runs.is_empty() || total > BATCH_CHUNKS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PLE device runs expects the batch's chunks within BATCH_CHUNKS",
+        ));
+    }
+    // The runs' chunk slots in order, and each run's history region: nine rows, then the run's
+    // chunks' rows. Nine history rows per run fit the scratch's history for BATCH_CHUNKS runs.
+    let mut places: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+    let (mut slot, mut region) = (0, 0);
+    for run in runs.iter() {
+        places.push((slot, region));
+        slot += run.embeddings.len();
+        region += 9 + run.embeddings.len() * Chunk::SIZE;
+    }
+    {
+        // One upload for every run: the embeddings' bytes and the nine-row histories, into the
+        // kept huge-page staging, in one transfer. The targets are aliases kept until the
+        // transfer finishes, as ple_device's upload keeps them.
+        let mut host = scratch.host_buffer();
+        let mut lens: Vec<usize> = Vec::with_capacity(total + runs.len());
+        let mut placed: Vec<HbmBuffer> = Vec::with_capacity(total + runs.len());
+        let mut at = 0;
+        let mut slot = 0;
+        for (run, &(_, region)) in runs.iter().zip(&places) {
+            for e in run.embeddings.iter() {
+                let bytes = le_bytes(e);
+                host[at..at + bytes.len()].copy_from_slice(bytes);
+                lens.push(bytes.len());
+                placed.push(scratch.embeddings[slot].alias(..).map_err(other)?);
+                slot += 1;
+                at += bytes.len();
+            }
+            // The run's nine history rows, converted to BF16 as ple_device converts them.
+            let history: Vec<u8> = run
+                .history_init
+                .iter()
+                .flatten()
+                .flat_map(|v| bf16::from_f32(*v).to_bits().to_le_bytes())
+                .collect();
+            host[at..at + history.len()].copy_from_slice(&history);
+            lens.push(history.len());
+            placed.push(
+                scratch
+                    .history
+                    .alias(region * row_bytes..(region + 9) * row_bytes)
+                    .map_err(other)?,
+            );
+            at += history.len();
+        }
+        let pairs = lens
+            .iter()
+            .zip(placed.iter_mut())
+            .scan(0, |at, (&len, target)| {
+                let source = &(*host)[*at..*at + len];
+                *at += len;
+                Some((source, target.slice_mut(0, ..)))
+            })
+            .map(|(source, target)| Ok((source, target.map_err(other)?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        device.pdma.to_hbm(pairs).await.map_err(other)?;
+        scratch.keep_host_buffer(host);
+    }
+    let mut work = Vec::with_capacity(3 * total);
+    let mut owned: Vec<Vec<HbmBuffer>> = Vec::with_capacity(runs.len());
+    for (run, &(slot, region)) in runs.iter_mut().zip(&places) {
+        // The run's rows as buffers the kernels write, as ple_device takes them.
+        let run_owned: Vec<HbmBuffer> = run
+            .rows
+            .iter()
+            .map(|row| -> io::Result<HbmBuffer> {
+                // SAFETY: the alias retains the row mapping and shares its existing allocation.
+                Ok(unsafe { row.view().alias::<Chip, m![Lines, Hidden]>() }.into_buffer())
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        for (j, h_b) in run_owned.iter().enumerate() {
+            let c = slot + j;
+            let e: &Rows<Hidden> = &scratch.e_tensors[c];
+            let key: &mut Rows<Wide> = &mut scratch.key_tensors[c];
+            let value: &mut Rows<super::qwen4_project::Square> = &mut scratch.value_tensors[c];
+            work.push(super::qwen4_arena::pending(
+                launch(
+                    ple_proj_rows,
+                    (&mut *device, key_w, value_w, e, &mut *key, &mut *value),
+                )
+                .submit(),
+            ));
+            let h: StreamRows = tensor(h_b)?;
+            let gated: &mut Rows<Wide> = &mut scratch.gated_tensors[c];
+            // The chunk's normalized rows, in the run's own history region.
+            let mut history_out = scratch
+                .history
+                .alias(
+                    (region + 9 + j * Chunk::SIZE) * row_bytes
+                        ..(region + 9 + (j + 1) * Chunk::SIZE) * row_bytes,
+                )
+                .map_err(other)?;
+            work.push(super::qwen4_arena::pending(
+                launch(
+                    super::qwen4_ple::ple_gate_rows,
+                    (
+                        &mut *device,
+                        &weights.norm_key,
+                        &weights.norm_query,
+                        &weights.norm_conv,
+                        &*key,
+                        &*value,
+                        &h,
+                        &mut history_out,
+                        gated,
+                    ),
+                )
+                .submit(),
+            ));
+            // The nine rows before the chunk's own: the run's history when it is the run's first,
+            // the previous chunk's last nine within the run's region otherwise, as in ple_device.
+            let history_in = scratch
+                .history
+                .alias(
+                    (region + j * Chunk::SIZE) * row_bytes
+                        ..(region + 9 + (j + 1) * Chunk::SIZE) * row_bytes,
+                )
+                .map_err(other)?;
+            let gated: &Rows<Wide> = &scratch.gated_tensors[c];
+            let mut h: StreamRows = tensor(h_b)?;
+            work.push(super::qwen4_arena::pending(
+                launch(
+                    super::qwen4_ple::ple_conv_rows,
+                    (&mut *device, &weights.conv, &history_in, gated, &mut h),
+                )
+                .submit(),
+            ));
+        }
+        owned.push(run_owned);
+    }
+    // One read-back for every run: its tail's nine rows and one nine-row view per mid, relative
+    // to the run's own history region, as ple_device reads them.
+    let mut views: Vec<HbmBuffer> = Vec::with_capacity(runs.len());
+    let mut per_run: Vec<usize> = Vec::with_capacity(runs.len());
+    for (run, &(_, region)) in runs.iter().zip(&places) {
+        views.push(
+            scratch
+                .history
+                .alias(
+                    (region + run.valid) * row_bytes..(region + run.valid + 9) * row_bytes,
+                )
+                .map_err(other)?,
+        );
+        for &mid in run.mids {
+            views.push(
+                scratch
+                    .history
+                    .alias((region + mid) * row_bytes..(region + mid + 9) * row_bytes)
+                    .map_err(other)?,
+            );
+        }
+        per_run.push(1 + run.mids.len());
+    }
+    let reads: Vec<&HbmBuffer> = views.iter().collect();
+    let got = super::qwen4_arena::finish(device, work, &reads).await?;
+    for (run, owned_run) in runs.iter_mut().zip(owned) {
+        for (row, buffer) in run.rows.iter_mut().zip(owned_run) {
+            *row = tensor(&buffer)?;
+        }
+    }
+    let convert = |values: &[bf16]| -> Vec<Vec<f32>> {
+        values
+            .chunks_exact(Wide::SIZE)
+            .map(|row| row.iter().map(|v| v.to_f32()).collect())
+            .collect()
+    };
+    let mut got = got.into_iter();
+    let mut results = Vec::with_capacity(runs.len());
+    for &count in &per_run {
+        let tail = convert(&got.next().expect("the read-back holds every view"));
+        let mids = got
+            .by_ref()
+            .take(count - 1)
+            .map(|values| convert(&values))
+            .collect();
+        results.push((tail, mids));
+    }
+    Ok(results)
 }
 
 /// A chunk's embedding rows copied into all four residual streams (innergate 2026-12-17).
