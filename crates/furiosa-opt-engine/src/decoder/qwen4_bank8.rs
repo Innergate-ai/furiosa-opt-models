@@ -6,8 +6,8 @@
 //! terms added in the same order, so the bits.
 
 use super::qwen4_bank::{
-    plus_v, quantize, rows_word, store_row, Blk, Chip, CSl, DCl, DownCodes, DSl, FLOOR, G128,
-    GCl, GSl, GuCodes, MAGNITUDE, NBlk, Proj, Quantized, RSl, RECIPROCAL, Run, RowsPicked,
+    plus_v, quantize, rows_word, runs, store_row, Blk, Chip, CSl, DCl, DownCodes, DSl, FLOOR, G128,
+    GCl, GSl, GuCodes, MAGNITUDE, NBlk, Proj, Quad, Quantized, RSl, RECIPROCAL, Run, RowsPicked,
     RowsWeights, RowsX, U16, Weights, XGroups,
 };
 use super::qwen4_project::{EXPERT_STRIDE, Hidden, Narrow, PART_STRIDE, SCALES_AT};
@@ -38,6 +38,8 @@ type DownSums8 = DmTensor<f32, Chip, DCl, DSl, m![E8x, Hidden % 4, 1 # 8]>;
 /// The eight experts' gate/up and down scales, a group's own or a user's part of all users'.
 pub(crate) type GuScales<'a> = DmTensorView<'a, f32, Chip, GCl, GSl, m![E8x, Blk]>;
 pub(crate) type DownScales<'a> = DmTensorView<'a, f32, Chip, DCl, DSl, m![E8x, NBlk]>;
+/// A user's weights in every slice of the down projection.
+pub(crate) type QuadWeights<'a> = DmTensorView<'a, f32, Chip, DCl, DSl, m![E8x, 1 # 8]>;
 
 /// One user's eight experts' operands.
 pub(crate) struct OctLoads {
@@ -425,6 +427,14 @@ fn scaled8(device: &mut Device, y: &Run8, weights: &Weights) -> Run8 {
         .commit()
 }
 
+/// Stage 0 of [`load_oct`] without the weights.
+pub(crate) fn load_x(device: &mut Device, x: &RowsX, u: usize, q: &mut OctLoads) {
+    // SAFETY: 2048 inputs are 16 blocks of 128 in order.
+    let xv: HbmTensorView<'_, bf16, Chip, m![U16, Blk, G128]> = unsafe { x.view().reshape() };
+    xv.tile::<m![U16], 1, m![U16 = 1 # 16, Blk, G128]>(u)
+        .to_dm_view(&mut device.tdma, q.xd.view_mut());
+}
+
 /// DMA `stage` of loading user `u`'s eight experts `words`: the row and weights, then each
 /// expert's gate/up codes and scales, down codes and scales. One transfer a stage: the next
 /// transfer's issue waits for the engine and holds back the compute after it, so the caller puts
@@ -441,10 +451,7 @@ pub(crate) fn load_oct(
     stage: usize,
 ) {
     if stage == 0 {
-        // SAFETY: 2048 inputs are 16 blocks of 128 in order.
-        let xv: HbmTensorView<'_, bf16, Chip, m![U16, Blk, G128]> = unsafe { x.view().reshape() };
-        xv.tile::<m![U16], 1, m![U16 = 1 # 16, Blk, G128]>(u)
-            .to_dm_view(&mut device.tdma, q.xd.view_mut());
+        load_x(device, x, u, q);
         weights
             .view()
             .tile::<m![U16], 1, m![U16 = 1 # 16, Picks, 1 # 8]>(u)
@@ -497,13 +504,13 @@ pub(crate) fn load_oct(
     }
 }
 
-/// A user's eight experts up to their rows, before the weights.
-fn oct_runs(
+/// A user's eight experts up to their rows, before the weights, as the down projection leaves them.
+fn oct_quads(
     device: &mut Device,
     q: &OctLoads,
     (gu_scales, down_scales): (GuScales<'_>, DownScales<'_>),
     prefetch: &mut impl FnMut(&mut Device, usize),
-) -> Run8 {
+) -> Quad8 {
     prefetch(device, 0);
     prefetch(device, 1);
     prefetch(device, 2);
@@ -543,13 +550,69 @@ fn oct_runs(
     prefetch(device, 26);
     prefetch(device, 27);
     let second = down_half8(device, q, down_scales, &hq, 1);
-    let y = down_sum8(device, &first, &second);
+    down_sum8(device, &first, &second)
+}
+
+/// [`oct_quads`] in runs of 128 values.
+fn oct_runs(
+    device: &mut Device,
+    q: &OctLoads,
+    scales: (GuScales<'_>, DownScales<'_>),
+    prefetch: &mut impl FnMut(&mut Device, usize),
+) -> Run8 {
+    let y = oct_quads(device, q, scales, prefetch);
     let r = runs8(device, &y);
     prefetch(device, 28);
     prefetch(device, 29);
     prefetch(device, 30);
     prefetch(device, 31);
     r
+}
+
+/// [`oct_one_sum`] with the rows weighted and added where the down projection leaves them, and only their sum copied
+/// into runs: that copy moves 8-byte pieces, 4.3 us on the chip for eight rows (the count says 2.0). The same products
+/// added in the same order, so the bits.
+pub(crate) fn oct_in_place(
+    device: &mut Device,
+    q: &OctLoads,
+    (scales, weights): ((GuScales<'_>, DownScales<'_>), QuadWeights<'_>),
+    mut prefetch: impl FnMut(&mut Device, usize),
+) -> Run {
+    let y = oct_quads(device, q, scales, &mut prefetch);
+    let y = weighted_quad(device, &y, weights);
+    let r = runs(device, &y);
+    prefetch(device, 28);
+    prefetch(device, 29);
+    prefetch(device, 30);
+    prefetch(device, 31);
+    prefetch(device, 32);
+    r
+}
+
+/// `sum_k w[k] y[k, :]` over the user's eight experts, four outputs a slice.
+fn weighted_quad(device: &mut Device, y: &Quad8, weights: QuadWeights<'_>) -> Quad {
+    let w: VrfTensor<f32, Chip, DCl, DSl, m![E8x, 1 # 8]> = device
+        .sub
+        .begin(weights)
+        .fetch::<m![E8x], m![1 # 8]>()
+        .collect::<m![E8x], m![1 # 8]>()
+        .to_vrf();
+    device
+        .main
+        .begin(y.view())
+        .fetch::<m![E8x], m![Hidden % 4]>()
+        .fetch_cast::<f32>()
+        .collect::<m![E8x], m![Hidden % 4 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![Hidden % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &w)
+        .vector_intra_slice_reduce::<E8x, m![1], m![Hidden % 4]>(IntraSliceReduceOpF32::Add)
+        .vector_widen_pad::<m![Hidden % 4 # 8]>()
+        .vector_final()
+        .cast::<bf16, m![Hidden % 4 # 16]>()
+        .commit_trim::<m![Hidden % 4]>()
+        .commit()
 }
 
 /// [`super::qwen4_bank::quad_early`] with the eight experts of a user in one group: the next

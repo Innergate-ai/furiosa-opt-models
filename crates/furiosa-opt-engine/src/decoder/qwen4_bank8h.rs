@@ -6,7 +6,7 @@
 
 use super::qwen4_bank::{Blk, Chip, DCl, DSl, GCl, GSl, NBlk, PickHalf, Proj, RowsPicked, RowsWeights, RowsX, U16};
 use super::qwen4_bank::{rows_word, store_row};
-use super::qwen4_bank8::{DownScales, E8x, GuScales, OctLoads, load_oct, oct_early, oct_one_sum};
+use super::qwen4_bank8::{DownScales, E8x, GuScales, OctLoads, QuadWeights, load_oct, load_x, oct_early, oct_in_place, oct_one_sum};
 use super::qwen4_project::{EXPERT_STRIDE, Hidden, Narrow, PART_STRIDE, SCALES_AT};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, HostBuffer, launch};
@@ -27,6 +27,12 @@ fn sum8() -> bool {
 fn sum8_always() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("QWEN4_SUM8").is_ok_and(|v| v == "all"))
+}
+
+/// `QWEN4_BANK_INPLACE=0`: the experts' rows copied into runs before they are weighted and added.
+fn in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_BANK_INPLACE").map_or(true, |v| v != "0"))
 }
 
 // A packed word's four picks; the bank of 256 experts in steps of one part's 8 KB of scales.
@@ -97,6 +103,50 @@ fn of_user((gu, down): &(AllGu, AllDown), u: usize) -> (GuScales<'_>, DownScales
     )
 }
 
+type AllWeights = DmTensor<f32, Chip, DCl, DSl, m![U16, E8x, 1 # 8]>;
+
+/// [`all_scales`] and every user's weights.
+fn all_operands(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    picked: &RowsPicked,
+    weights: &RowsWeights,
+) -> ((AllGu, AllDown), AllWeights) {
+    // SAFETY: 8 picks are the 8 experts in order.
+    let w: HbmTensorView<'_, f32, Chip, m![U16, E8x, 1 # 8]> = unsafe { weights.view().reshape() };
+    let w: AllWeights = w.to_dm(&mut device.tdma);
+    (all_scales(device, bank, picked), w)
+}
+
+/// User `u`'s part of them.
+fn operands_of((scales, weights): &((AllGu, AllDown), AllWeights), u: usize) -> ((GuScales<'_>, DownScales<'_>), QuadWeights<'_>) {
+    let w = weights.view().tile::<m![U16], 1, m![1 # U16, E8x, 1 # 8]>(u).unpad::<m![E8x, 1 # 8]>();
+    (of_user(scales, u), w)
+}
+
+/// [`load_codes`] without the weights.
+#[allow(clippy::too_many_arguments)]
+fn load_codes_x(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    words: (usize, usize),
+    weights: &RowsWeights,
+    x: &RowsX,
+    u: usize,
+    q: &mut OctLoads,
+    stage: usize,
+) {
+    if stage == 0 {
+        load_x(device, x, u, q);
+    } else if stage % 2 == 1 {
+        load_oct(device, bank, words, weights, x, u, q, stage);
+    }
+}
+
+fn scales_only(device: &mut Device, bank: &HbmBuffer, picked: &RowsPicked, _: &RowsWeights) -> (AllGu, AllDown) {
+    all_scales(device, bank, picked)
+}
+
 /// `load_oct` without the scales' stages.
 #[allow(clippy::too_many_arguments)]
 fn load_codes(
@@ -116,6 +166,9 @@ fn load_codes(
 
 macro_rules! bank_rows_h {
     ($(#[$doc:meta])* $name:ident, $rows:literal, $oct:ident) => {
+        bank_rows_h!($(#[$doc])* $name, $rows, $oct, scales_only, of_user, load_codes);
+    };
+    ($(#[$doc:meta])* $name:ident, $rows:literal, $oct:ident, $all:ident, $of:ident, $load:ident) => {
         $(#[$doc])*
         #[device(chip = 1)]
         pub fn $name(
@@ -126,37 +179,37 @@ macro_rules! bank_rows_h {
             x: &RowsX,
             out: &mut RowsX,
         ) {
-            let scales = all_scales(device, bank, picked);
+            let scales = $all(device, bank, picked, weights);
             let mut a = OctLoads::new();
             let w = (rows_word(device, picked, 0, 0), rows_word(device, picked, 0, 1));
             // Written out: in a macro `#[unroll]` leaves a loop with a branch for every stage.
-            load_oct(device, bank, w, weights, x, 0, &mut a, 0);
-            load_oct(device, bank, w, weights, x, 0, &mut a, 1);
-            load_oct(device, bank, w, weights, x, 0, &mut a, 3);
-            load_oct(device, bank, w, weights, x, 0, &mut a, 5);
-            load_oct(device, bank, w, weights, x, 0, &mut a, 7);
-            load_oct(device, bank, w, weights, x, 0, &mut a, 9);
-            load_oct(device, bank, w, weights, x, 0, &mut a, 11);
-            load_oct(device, bank, w, weights, x, 0, &mut a, 13);
-            load_oct(device, bank, w, weights, x, 0, &mut a, 15);
-            load_oct(device, bank, w, weights, x, 0, &mut a, 17);
-            load_oct(device, bank, w, weights, x, 0, &mut a, 19);
-            load_oct(device, bank, w, weights, x, 0, &mut a, 21);
-            load_oct(device, bank, w, weights, x, 0, &mut a, 23);
-            load_oct(device, bank, w, weights, x, 0, &mut a, 25);
-            load_oct(device, bank, w, weights, x, 0, &mut a, 27);
-            load_oct(device, bank, w, weights, x, 0, &mut a, 29);
-            load_oct(device, bank, w, weights, x, 0, &mut a, 31);
+            $load(device, bank, w, weights, x, 0, &mut a, 0);
+            $load(device, bank, w, weights, x, 0, &mut a, 1);
+            $load(device, bank, w, weights, x, 0, &mut a, 3);
+            $load(device, bank, w, weights, x, 0, &mut a, 5);
+            $load(device, bank, w, weights, x, 0, &mut a, 7);
+            $load(device, bank, w, weights, x, 0, &mut a, 9);
+            $load(device, bank, w, weights, x, 0, &mut a, 11);
+            $load(device, bank, w, weights, x, 0, &mut a, 13);
+            $load(device, bank, w, weights, x, 0, &mut a, 15);
+            $load(device, bank, w, weights, x, 0, &mut a, 17);
+            $load(device, bank, w, weights, x, 0, &mut a, 19);
+            $load(device, bank, w, weights, x, 0, &mut a, 21);
+            $load(device, bank, w, weights, x, 0, &mut a, 23);
+            $load(device, bank, w, weights, x, 0, &mut a, 25);
+            $load(device, bank, w, weights, x, 0, &mut a, 27);
+            $load(device, bank, w, weights, x, 0, &mut a, 29);
+            $load(device, bank, w, weights, x, 0, &mut a, 31);
             for u in 0..$rows / 2 - 1 {
                 let mut b = OctLoads::new();
                 let n = (rows_word(device, picked, 2 * u + 1, 0), rows_word(device, picked, 2 * u + 1, 1));
-                let first = $oct(device, &a, of_user(&scales, 2 * u), |device: &mut Device, stage| {
-                    load_codes(device, bank, n, weights, x, 2 * u + 1, &mut b, stage)
+                let first = $oct(device, &a, $of(&scales, 2 * u), |device: &mut Device, stage| {
+                    $load(device, bank, n, weights, x, 2 * u + 1, &mut b, stage)
                 });
                 let mut c = OctLoads::new();
                 let m = (rows_word(device, picked, 2 * u + 2, 0), rows_word(device, picked, 2 * u + 2, 1));
-                let second = $oct(device, &b, of_user(&scales, 2 * u + 1), |device: &mut Device, stage| {
-                    load_codes(device, bank, m, weights, x, 2 * u + 2, &mut c, stage)
+                let second = $oct(device, &b, $of(&scales, 2 * u + 1), |device: &mut Device, stage| {
+                    $load(device, bank, m, weights, x, 2 * u + 2, &mut c, stage)
                 });
                 store_row(device, &first, out, 2 * u);
                 store_row(device, &second, out, 2 * u + 1);
@@ -164,11 +217,11 @@ macro_rules! bank_rows_h {
             }
             let mut b = OctLoads::new();
             let n = (rows_word(device, picked, $rows - 1, 0), rows_word(device, picked, $rows - 1, 1));
-            let first = $oct(device, &a, of_user(&scales, $rows - 2), |device: &mut Device, stage| {
-                load_codes(device, bank, n, weights, x, $rows - 1, &mut b, stage)
+            let first = $oct(device, &a, $of(&scales, $rows - 2), |device: &mut Device, stage| {
+                $load(device, bank, n, weights, x, $rows - 1, &mut b, stage)
             });
             store_row(device, &first, out, $rows - 2);
-            let second = $oct(device, &b, of_user(&scales, $rows - 1), |_: &mut Device, _| {});
+            let second = $oct(device, &b, $of(&scales, $rows - 1), |_: &mut Device, _| {});
             store_row(device, &second, out, $rows - 1);
         }
     };
@@ -259,6 +312,70 @@ bank_rows_h!(
     oct_one_sum
 );
 
+bank_rows_h!(
+    /// [`bank_rows16_s`] with the rows added before their copy into runs, and all users' weights loaded at once.
+    bank_rows16_w,
+    16,
+    oct_in_place,
+    all_operands,
+    operands_of,
+    load_codes_x
+);
+bank_rows_h!(
+    /// [`bank_rows14_s`] with the rows added before their copy into runs, and all users' weights loaded at once.
+    bank_rows14_w,
+    14,
+    oct_in_place,
+    all_operands,
+    operands_of,
+    load_codes_x
+);
+bank_rows_h!(
+    /// [`bank_rows12_s`] with the rows added before their copy into runs, and all users' weights loaded at once.
+    bank_rows12_w,
+    12,
+    oct_in_place,
+    all_operands,
+    operands_of,
+    load_codes_x
+);
+bank_rows_h!(
+    /// [`bank_rows10_s`] with the rows added before their copy into runs, and all users' weights loaded at once.
+    bank_rows10_w,
+    10,
+    oct_in_place,
+    all_operands,
+    operands_of,
+    load_codes_x
+);
+bank_rows_h!(
+    /// [`bank_rows8_s`] with the rows added before their copy into runs, and all users' weights loaded at once.
+    bank_rows8_w,
+    8,
+    oct_in_place,
+    all_operands,
+    operands_of,
+    load_codes_x
+);
+bank_rows_h!(
+    /// [`bank_rows6_s`] with the rows added before their copy into runs, and all users' weights loaded at once.
+    bank_rows6_w,
+    6,
+    oct_in_place,
+    all_operands,
+    operands_of,
+    load_codes_x
+);
+bank_rows_h!(
+    /// [`bank_rows4_s`] with the rows added before their copy into runs, and all users' weights loaded at once.
+    bank_rows4_w,
+    4,
+    oct_in_place,
+    all_operands,
+    operands_of,
+    load_codes_x
+);
+
 /// `qwen4_bank8::submit` of these kernels: the smallest even count that covers `users`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn submit(
@@ -272,13 +389,13 @@ pub(crate) fn submit(
 ) -> super::qwen4_arena::Pending {
     // The sums cover 4 users and up; for a test that feeds one at a time, 4 rows of which it reads its own.
     let users = if sum8() && sum8_always() { users.max(4) } else { users };
-    submit_with(sum8(), device, users, bank, picked, weights, x, out)
+    submit_with(if !sum8() { 0 } else if in_place() { 2 } else { 1 }, device, users, bank, picked, weights, x, out)
 }
 
-/// [`submit`] with the experts' rows added in one pass, or one at a time.
+/// [`submit`] with the experts' rows added one at a time (0), in one pass (1), or in one pass before the copy (2).
 #[allow(clippy::too_many_arguments)]
 fn submit_with(
-    one_sum: bool,
+    kind: u8,
     device: &mut Device,
     users: usize,
     bank: &HbmBuffer,
@@ -289,7 +406,18 @@ fn submit_with(
 ) -> super::qwen4_arena::Pending {
     use super::qwen4_arena::pending;
     let args = (device, bank, picked, weights, x, out);
-    if one_sum && users > 2 {
+    if kind == 2 && users > 2 {
+        return match users.div_ceil(2) * 2 {
+            4 => pending(launch(bank_rows4_w, args).submit()),
+            6 => pending(launch(bank_rows6_w, args).submit()),
+            8 => pending(launch(bank_rows8_w, args).submit()),
+            10 => pending(launch(bank_rows10_w, args).submit()),
+            12 => pending(launch(bank_rows12_w, args).submit()),
+            14 => pending(launch(bank_rows14_w, args).submit()),
+            _ => pending(launch(bank_rows16_w, args).submit()),
+        };
+    }
+    if kind == 1 && users > 2 {
         return match users.div_ceil(2) * 2 {
             4 => pending(launch(bank_rows4_s, args).submit()),
             6 => pending(launch(bank_rows6_s, args).submit()),
@@ -428,15 +556,15 @@ pub async fn bank8h_check(
     ) -> super::qwen4_arena::Pending {
         match kernel {
             0 => super::qwen4_bank8::submit(device, users, bank, picked, weights, x, out),
-            k => submit_with(k == 2, device, users, bank, picked, weights, x, out),
+            k => submit_with(k - 1, device, users, bank, picked, weights, x, out),
         }
     }
     let mut report = Vec::new();
-    for users in [16usize, 6, 4] {
+    for users in [16usize, 14, 12, 10, 8, 6, 4] {
         // Twice: a launch that differs from its repeat is a race, not a formula.
         for _ in 0..2 {
             let mut outs = Vec::new();
-            for new in 0..3u8 {
+            for new in 0..4u8 {
                 // Different fill, so rows neither kernel wrote would differ.
                 let fill = vec![if new > 0 { 0xff } else { 0x7f }; rows * Hidden::SIZE * 2];
                 let mut out: RowsX = tensor(&upload(device, fill).await?)?;
@@ -450,6 +578,8 @@ pub async fn bank8h_check(
             report.push((format!("bank8h {users} non-finite"), new.iter().filter(|v| !v.to_f32().is_finite()).count() as f64));
             report.push((format!("bank8h {users} largest"), f64::from(new.iter().fold(0f32, |m, v| m.max(v.to_f32().abs())))));
             let one = &outs[2][..kept];
+            let moved = one.iter().zip(&outs[3][..kept]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            report.push((format!("in place {users} differ of {kept}"), moved as f64));
             let off = old.iter().zip(one).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
             report.push((format!("sum8 {users} values off of {kept}"), off as f64));
             report.push((format!("sum8 {users} non-finite"), one.iter().filter(|v| !v.to_f32().is_finite()).count() as f64));
@@ -466,7 +596,7 @@ pub async fn bank8h_check(
             let worst = old.chunks(Hidden::SIZE).zip(one.chunks(Hidden::SIZE)).map(|(a, b)| distance(a, b)).fold(0f64, f64::max);
             report.push((format!("sum8 {users} worst row"), worst));
         }
-        for new in 0..3u8 {
+        for new in 0..4u8 {
             let mut out: RowsX = HbmTensor::alloc(device).map_err(other)?;
             let t = Instant::now();
             let mut work = Vec::new();
@@ -477,7 +607,7 @@ pub async fn bank8h_check(
                 w.await?;
             }
             let us = t.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64;
-            report.push((format!("{} us {users}", ["old", "new", "sum8"][usize::from(new)]), us));
+            report.push((format!("{} us {users}", ["old", "new", "sum8", "in place"][usize::from(new)]), us));
         }
     }
     Ok(report)
