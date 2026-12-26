@@ -68,7 +68,15 @@ fn offsets(device: &mut Device, words: &Words, at: i32) -> DmTensor<i32, Chip, m
 
 /// The scales of every user's experts.
 fn all_scales(device: &mut Device, bank: &HbmBuffer, picked: &RowsPicked) -> (AllGu, AllDown) {
-    let (gu, down_at) = gate_up_scales(device, bank, picked);
+    let (gu_at, down_at) = scales_at(device, picked);
+    // A gather fills one slice of each pair with the same scales; the copy gives the other its own.
+    let one: DmTensor<f32, Chip, GCl, m![Narrow / 4, 1 # 2], m![U16, E8x, Blk]> =
+        HbmTensorView::<f32, Chip, m![Steps, Narrow / 4, Blk]>::new(bank, 0)
+            .gather::<m![Steps], m![Narrow / 4, Blk]>()
+            .by_byte_offsets(&gu_at)
+            .to_dm(&mut device.tdma);
+    let mut gu: AllGu = DmTensor::new();
+    one.view().to_dm_view(&mut device.tdma, gu.view_mut());
     let down: AllDown = HbmTensorView::<f32, Chip, m![Steps, Hidden / 4, NBlk]>::new(bank, 0)
         .gather::<m![Steps], m![Hidden / 4, NBlk]>()
         .by_byte_offsets(&down_at)
@@ -76,10 +84,27 @@ fn all_scales(device: &mut Device, bank: &HbmBuffer, picked: &RowsPicked) -> (Al
     (gu, down)
 }
 
-/// [`all_scales`] with the down projections' gathered in runs of 512 bytes, four picks a slice, and turned by one switch
-/// pass: every slice takes 16 bytes of a pick, and gathered so they take 18 us on the chip.
+/// [`all_scales`] gathered in runs of 512 bytes, four picks (down) or 16 (gate/up) a slice, each turned by one switch
+/// pass: every slice takes 16 and 64 bytes of a pick, and gathered so they take 18 and 13 us on the chip.
 fn all_scales_turned(device: &mut Device, bank: &HbmBuffer, picked: &RowsPicked) -> (AllGu, AllDown) {
-    let (gu, down_at) = gate_up_scales(device, bank, picked);
+    let (gu_at, down_at) = scales_at(device, picked);
+    let one: DmTensor<f32, Chip, GCl, m![Narrow / 32, E8x, 1 # 2], m![U16, Narrow / 4 % 8, Blk]> =
+        HbmTensorView::<f32, Chip, m![Steps, Narrow / 4, Blk]>::new(bank, 0)
+            .gather::<m![Steps], m![Narrow / 4, Blk]>()
+            .by_byte_offsets(&gu_at)
+            .to_dm(&mut device.tdma);
+    // The two slices of a pair, two rows of codes each, take the same scales.
+    let mut both: DmTensor<f32, Chip, GCl, m![Narrow / 32, E8x, Narrow / 2 % 2], m![U16, Narrow / 4 % 8, Blk]> =
+        DmTensor::new();
+    one.view().to_dm_view(&mut device.tdma, both.view_mut());
+    let gu: AllGu = device
+        .main
+        .begin(both.view())
+        .fetch::<m![U16, Narrow / 4 % 8, Blk / 8], m![Blk % 8]>()
+        .switch::<GSl, m![U16, Blk / 8, E8x]>(SwitchConfig::InterTranspose { slice1: 8, slice0: 2, time0: 2 })
+        .collect::<m![U16, Blk / 8, E8x], m![Blk % 8]>()
+        .commit_trim::<m![Blk % 8]>()
+        .commit();
     let runs: DmTensor<f32, Chip, DCl, m![Hidden / 128 % 8, U16 % 4, E8x], m![U16 / 4, Hidden / 4 % 32, NBlk]> =
         HbmTensorView::<f32, Chip, m![Steps, Hidden / 4, NBlk]>::new(bank, 0)
             .gather::<m![Steps], m![Hidden / 4, NBlk]>()
@@ -96,12 +121,12 @@ fn all_scales_turned(device: &mut Device, bank: &HbmBuffer, picked: &RowsPicked)
     (gu, down)
 }
 
-/// The gate/up scales of every user's experts, and where the down projections' are.
-fn gate_up_scales(
+/// Where every user's experts' scales are in the bank: gate/up, down.
+#[allow(clippy::type_complexity)]
+fn scales_at(
     device: &mut Device,
-    bank: &HbmBuffer,
     picked: &RowsPicked,
-) -> (AllGu, HbmTensor<i32, Chip, m![U16, E8x]>) {
+) -> (HbmTensor<i32, Chip, m![Proj, U16, E8x]>, HbmTensor<i32, Chip, m![U16, E8x]>) {
     let words: Words = picked.view().to_dm(&mut device.tdma);
     let gate = offsets(device, &words, const { SCALES_AT as i32 });
     let up = offsets(device, &words, const { (PART_STRIDE + SCALES_AT) as i32 });
@@ -113,16 +138,7 @@ fn gate_up_scales(
         .to_hbm_view(&mut device.tdma, gu_at.view_mut().tile::<m![Proj], 1, m![Proj = 1 #{!} 2, U16, E8x]>(1));
     let mut down_at: HbmTensor<i32, Chip, m![U16, E8x]> = HbmTensor::new();
     down.view().to_hbm_view(&mut device.tdma, down_at.view_mut());
-
-    // A gather fills one slice of each pair with the same scales; the copy gives the other its own.
-    let one: DmTensor<f32, Chip, GCl, m![Narrow / 4, 1 # 2], m![U16, E8x, Blk]> =
-        HbmTensorView::<f32, Chip, m![Steps, Narrow / 4, Blk]>::new(bank, 0)
-            .gather::<m![Steps], m![Narrow / 4, Blk]>()
-            .by_byte_offsets(&gu_at)
-            .to_dm(&mut device.tdma);
-    let mut gu: AllGu = DmTensor::new();
-    one.view().to_dm_view(&mut device.tdma, gu.view_mut());
-    (gu, down_at)
+    (gu_at, down_at)
 }
 
 /// User `u`'s part of them.
@@ -133,7 +149,7 @@ fn of_user((gu, down): &(AllGu, AllDown), u: usize) -> (GuScales<'_>, DownScales
     )
 }
 
-type AllWeights = DmTensor<f32, Chip, DCl, DSl, m![U16, E8x, 1 # 8]>;
+type AllWeights = DmTensor<f32, Chip, DCl, DSl, m![U16, E8x, 1 # 2]>;
 
 /// [`all_scales`] and every user's weights.
 fn all_operands(
@@ -144,13 +160,29 @@ fn all_operands(
 ) -> ((AllGu, AllDown), AllWeights) {
     // SAFETY: 8 picks are the 8 experts in order.
     let w: HbmTensorView<'_, f32, Chip, m![U16, E8x, 1 # 8]> = unsafe { weights.view().reshape() };
-    let w: AllWeights = w.to_dm(&mut device.tdma);
+    // In 8 bytes each, the least a fetch reads, instead of 32 before every slice takes a copy: 12 us on the chip with 32.
+    let one: DmTensor<f32, Chip, m![1 # 2], m![1 # 256], m![U16, E8x, 1 # 8]> = w.to_dm(&mut device.tdma);
+    let one: DmTensor<f32, Chip, m![1 # 2], m![1 # 256], m![U16, E8x, 1 # 2]> = device
+        .main
+        .begin(one.view())
+        .fetch::<m![U16, E8x], m![1 # 8]>()
+        .collect::<m![U16, E8x], m![1 # 8]>()
+        .commit_trim::<m![1 # 2]>()
+        .commit();
+    // Through HBM: 512 copies out of one slice wait for that slice.
+    // SAFETY: the pass wrote all 8 bytes; as padding the store would leave out 4 of each.
+    let one: DmTensor<f32, Chip, m![1 # 2], m![1 # 256], m![U16, E8x, PickHalf]> = unsafe { one.reshape() };
+    let mut packed: HbmTensor<f32, Chip, m![U16, E8x, PickHalf]> = HbmTensor::new();
+    one.view().to_hbm_view(&mut device.tdma, packed.view_mut());
+    let w: DmTensor<f32, Chip, DCl, DSl, m![U16, E8x, PickHalf]> = packed.to_dm(&mut device.tdma);
+    // SAFETY: the same bytes, the second value of each pair not read.
+    let w: AllWeights = unsafe { w.reshape() };
     (all_scales_turned(device, bank, picked), w)
 }
 
 /// User `u`'s part of them.
 fn operands_of((scales, weights): &((AllGu, AllDown), AllWeights), u: usize) -> ((GuScales<'_>, DownScales<'_>), QuadWeights<'_>) {
-    let w = weights.view().tile::<m![U16], 1, m![1 # U16, E8x, 1 # 8]>(u).unpad::<m![E8x, 1 # 8]>();
+    let w = weights.view().tile::<m![U16], 1, m![1 # U16, E8x, 1 # 2]>(u).unpad::<m![E8x, 1 # 2]>();
     (of_user(scales, u), w)
 }
 

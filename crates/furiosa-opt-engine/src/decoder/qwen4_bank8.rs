@@ -39,7 +39,7 @@ type DownSums8 = DmTensor<f32, Chip, DCl, DSl, m![E8x, Hidden % 4, 1 # 8]>;
 pub(crate) type GuScales<'a> = DmTensorView<'a, f32, Chip, GCl, GSl, m![E8x, Blk]>;
 pub(crate) type DownScales<'a> = DmTensorView<'a, f32, Chip, DCl, DSl, m![E8x, NBlk]>;
 /// A user's weights in every slice of the down projection.
-pub(crate) type QuadWeights<'a> = DmTensorView<'a, f32, Chip, DCl, DSl, m![E8x, 1 # 8]>;
+pub(crate) type QuadWeights<'a> = DmTensorView<'a, f32, Chip, DCl, DSl, m![E8x, 1 # 2]>;
 
 /// One user's eight experts' operands.
 pub(crate) struct OctLoads {
@@ -594,7 +594,7 @@ fn weighted_quad(device: &mut Device, y: &Quad8, weights: QuadWeights<'_>) -> Qu
     let w: VrfTensor<f32, Chip, DCl, DSl, m![E8x, 1 # 8]> = device
         .sub
         .begin(weights)
-        .fetch::<m![E8x], m![1 # 8]>()
+        .fetch::<m![E8x], m![1 # 2]>()
         .collect::<m![E8x], m![1 # 8]>()
         .to_vrf();
     device
