@@ -1767,11 +1767,26 @@ impl ScoreScratch {
 /// The batched decode users a [`UserScores`] holds score regions for: the chip's sequence slots.
 const USERS: usize = super::qwen4_engine::SLOTS;
 
-/// Whether [`UserScores::select`] gives every user a task of its own (`QWEN4_PICK_EACH=0`: four
-/// users a task). Read once.
-fn pick_each() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("QWEN4_PICK_EACH").map_or(true, |v| v != "0"))
+/// The blocks of all users up to which [`UserScores::select`] picks on the calling thread: 8 users of
+/// 750 blocks take 54 us there and ~113 us through the pool, whose wake-up costs more than the work.
+/// `QWEN4_PICK_INLINE=0` always takes the pool. Read once.
+fn pick_inline() -> usize {
+    static BLOCKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BLOCKS.get_or_init(|| {
+        let value = std::env::var("QWEN4_PICK_INLINE").ok();
+        value.and_then(|v| v.parse().ok()).unwrap_or(16_384)
+    })
+}
+
+/// A user's best blocks from its downloaded score tiles, as [`ScoreScratch::select1`] decodes them.
+fn pick_user(tiles: &[u8], complete: usize) -> [usize; super::qwen4_kvpool::PICKED] {
+    let scores: Vec<f32> = tiles
+        .chunks_exact(8 * 4)
+        .take(complete)
+        .map(|block| f32::from_le_bytes([block[0], block[1], block[2], block[3]]))
+        .collect();
+    assert_eq!(scores.len(), complete);
+    super::qwen4_kvpool::top_picked(&scores)
 }
 
 /// The (user, tile) pairs of [`UserScores::submit_users`] in today's order — each user's tiles in
@@ -2051,38 +2066,26 @@ impl UserScores {
         super::qwen4_profile::record("sparse.download", start);
         let start = std::time::Instant::now();
         let bytes = &host.bytes[..];
-        let tiles = self.tiles;
-        // One user a task, its scores in a table of the size it needs (`QWEN4_PICK_EACH=0`: four
-        // users a task, a table for the longest context the server takes).
-        let each = pick_each();
-        let size = if each { 1 } else { 4 };
-        super::qwen4_union_attn::host_pool().scope(|scope| {
-            for (worker, chunk) in picked.chunks_mut(size).enumerate() {
-                scope.spawn(move |_| {
-                    let mut row_scores = vec![0.0; if each { 0 } else { tiles * TILE_BLOCKS }];
-                    for (local, row) in chunk.iter_mut().enumerate() {
-                        let (u, complete) = users[worker * size + local];
-                        if each {
-                            row_scores.resize(complete.div_ceil(TILE_BLOCKS) * TILE_BLOCKS, 0.0);
-                        }
-                        let at = u * region;
-                        for tile in 0..complete.div_ceil(TILE_BLOCKS) {
-                            for block in 0..TILE_BLOCKS {
-                                let b = at + tile * Scores1::size() + block * 8 * 4;
-                                row_scores[tile * TILE_BLOCKS + block] =
-                                    f32::from_le_bytes([
-                                        bytes[b],
-                                        bytes[b + 1],
-                                        bytes[b + 2],
-                                        bytes[b + 3],
-                                    ]);
-                            }
-                        }
-                        *row = super::qwen4_kvpool::top_picked(&row_scores[..complete]);
-                    }
-                });
+        let pick = |&(u, complete): &(usize, usize)| {
+            let used = complete.div_ceil(TILE_BLOCKS) * Scores1::size();
+            pick_user(&bytes[u * region..u * region + used], complete)
+        };
+        if users.iter().map(|&(_, complete)| complete).sum::<usize>() <= pick_inline() {
+            for (row, user) in picked.iter_mut().zip(users) {
+                *row = pick(user);
             }
-        });
+        } else {
+            let pick = &pick;
+            super::qwen4_union_attn::host_pool().scope(|scope| {
+                for (rows, users) in picked.chunks_mut(4).zip(users.chunks(4)) {
+                    scope.spawn(move |_| {
+                        for (row, user) in rows.iter_mut().zip(users) {
+                            *row = pick(user);
+                        }
+                    });
+                }
+            });
+        }
         super::qwen4_profile::record("sparse.picks", start);
         Ok(picked)
     }
