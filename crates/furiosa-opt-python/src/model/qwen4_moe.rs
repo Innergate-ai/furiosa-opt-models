@@ -43,6 +43,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(prep8_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(join_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(tokens4p_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(tokens16p_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(quant4_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(hoist_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(early_check, module)?)?;
@@ -1147,6 +1148,20 @@ fn tokens4p_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(Stri
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_gdn::tokens4_check(device, n))
+    })?)
+}
+
+/// The decode GDN's wide kernels ([`engine::decoder::qwen4_gdn::gdn_tokens16_p`], with the
+/// [`engine::decoder::qwen4_gdn::gdn_tokens8_p`] and [`engine::decoder::qwen4_gdn::gdn_tokens4_p`]
+/// it mixes for smaller batches) against [`engine::decoder::qwen4_gdn::gdn_tokens4_p`], on their
+/// own copies of everything, five tokens in a row, compared in bits (innergate).
+#[pyo3::pyfunction]
+fn tokens16p_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_gdn::tokens16_check(device, n))
     })?)
 }
 

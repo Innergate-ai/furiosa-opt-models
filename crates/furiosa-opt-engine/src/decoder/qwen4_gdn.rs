@@ -1068,6 +1068,398 @@ pub fn gdn_tokens4_p(
             .tile::<m![Chunk / 4], 1, m![Kh, Vg, Vc, Chunk / 4 = 1 #{!} 32, Chunk % 4, Vr]>(group),
     );
 }
+/// One user's block of [`gdn_tokens8_p`] and [`gdn_tokens16_p`]: the next user's loads are
+/// created, this user's [`token_compute`] runs with the next user's transfers issued between its
+/// passes, the output row is kept, the state is stored. `$ldn` stays alive for the next user's
+/// block; `$ld` is dropped here so the compiler can reuse its DM memory. The users are written
+/// out, not looped: a loop over a range runs on the chip and costs.
+macro_rules! gdn_tok_step {
+    (
+        $device:expr, $taps:expr, $cons:expr, $rows:expr, $keep:ident, $u:literal,
+        $ld:expr, $ldn:ident,
+        ($qnext:expr, $knext:expr, $vnext:expr), $abnext:expr, $stnext:expr, $stcur:expr
+    ) => {
+        let mut $ldn = TokenLoads::new();
+        let (o, next) = token_compute(
+            $device,
+            &$ld,
+            $taps,
+            $cons,
+            &mut |device: &mut Device, stage: usize| {
+                token_load(
+                    device,
+                    &mut $ldn,
+                    ($qnext, $knext, $vnext),
+                    $abnext,
+                    &*$stnext,
+                    stage,
+                )
+            },
+        );
+        drop($ld);
+        $keep($device, &o, &mut $rows, $u);
+        next.view().to_hbm_view(&mut $device.tdma, $stcur.view_mut());
+    };
+}
+
+/// [`gdn_tokens4_p`] for eight users in one launch: two groups of four, the same pipelining (the
+/// first user's 14 loads up front, every other user's loads under the user before it), the
+/// outputs landing as rows `8 group..8 group + 8` of a slice-major chunk. The ring copies of
+/// users 0 to 3 sit one and two at a time after the state stores of users 1 to 6; the copies of
+/// users 4 to 7 run under the last user's passes. Same operations, same order, same bits.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_tokens8_p(
+    device: &mut Device,
+    group: &HbmScalar<usize>,
+    states: (
+        (&mut State, &mut State, &mut State, &mut State),
+        (&mut State, &mut State, &mut State, &mut State),
+    ),
+    q: (
+        (KeyIn<'_>, KeyIn<'_>, KeyIn<'_>, KeyIn<'_>),
+        (KeyIn<'_>, KeyIn<'_>, KeyIn<'_>, KeyIn<'_>),
+    ),
+    k: (
+        (KeyIn<'_>, KeyIn<'_>, KeyIn<'_>, KeyIn<'_>),
+        (KeyIn<'_>, KeyIn<'_>, KeyIn<'_>, KeyIn<'_>),
+    ),
+    v: (
+        (ValueIn<'_>, ValueIn<'_>, ValueIn<'_>, ValueIn<'_>),
+        (ValueIn<'_>, ValueIn<'_>, ValueIn<'_>, ValueIn<'_>),
+    ),
+    ab: (
+        (&GateInputs, &GateInputs, &GateInputs, &GateInputs),
+        (&GateInputs, &GateInputs, &GateInputs, &GateInputs),
+    ),
+    q_next: (
+        (&mut KeyRow, &mut KeyRow, &mut KeyRow, &mut KeyRow),
+        (&mut KeyRow, &mut KeyRow, &mut KeyRow, &mut KeyRow),
+    ),
+    k_next: (
+        (&mut KeyRow, &mut KeyRow, &mut KeyRow, &mut KeyRow),
+        (&mut KeyRow, &mut KeyRow, &mut KeyRow, &mut KeyRow),
+    ),
+    v_next: (
+        (&mut ValueRow, &mut ValueRow, &mut ValueRow, &mut ValueRow),
+        (&mut ValueRow, &mut ValueRow, &mut ValueRow, &mut ValueRow),
+    ),
+    taps: (&KeyTaps, &KeyTaps, &ValueTaps),
+    gate_constants: (&GateConstants, &GateConstants, &GateConstants),
+    out: &mut OutputChunkT,
+) {
+    let group = group.to_spm(&mut device.tdma);
+    let q_taps: Dm<KeyWindow> = taps.0.to_dm(&mut device.tdma);
+    let k_taps: Dm<KeyWindow> = taps.1.to_dm(&mut device.tdma);
+    let v_taps: Dm<m![Tap, Vr]> = taps.2.to_dm(&mut device.tdma);
+    let shift: Dm<m![Gab]> = gate_constants.0.to_dm(&mut device.tdma);
+    let sign: Dm<m![Gab]> = gate_constants.1.to_dm(&mut device.tdma);
+    let factor: Dm<m![Gab]> = gate_constants.2.to_dm(&mut device.tdma);
+    let q_taps = taps_vrf(device, &q_taps);
+    let k_taps = taps_vrf(device, &k_taps);
+    let v_taps = device
+        .sub
+        .begin(v_taps.view())
+        .fetch::<m![Tap], m![Vr]>()
+        .collect::<m![Tap], m![Vr]>()
+        .to_vrf();
+    let shift = vrf_pair(device, &shift);
+    let sign = vrf_pair(device, &sign);
+    let factor = vrf_pair(device, &factor);
+    let taps = (&q_taps, &k_taps, &v_taps);
+    let constants = (&shift, &sign, &factor);
+    let mut rows: DmTensor<bf16, Chip, Cl, Sl, m![Chunk % 8, Vr]> = DmTensor::new();
+
+    // User 0's loads up front: nothing runs before them.
+    let mut loads0 = TokenLoads::new();
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 0);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 1);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 2);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 3);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 4);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 5);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 6);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 7);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 8);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 9);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 10);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 11);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 12);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 13);
+
+    // Each user's passes run under the next user's loads; the state's store follows, then the
+    // ring copies of the users before it, one and two at a time.
+    gdn_tok_step!(device, taps, constants, rows, keep_row8, 0, loads0, loads1,
+        (q.0.1, k.0.1, v.0.1), ab.0.1, states.0.1, states.0.0);
+
+    gdn_tok_step!(device, taps, constants, rows, keep_row8, 1, loads1, loads2,
+        (q.0.2, k.0.2, v.0.2), ab.0.2, states.0.2, states.0.1);
+    q.0.0.3.view().to_hbm_view(&mut device.tdma, q_next.0.0.view_mut());
+    k.0.0.3.view().to_hbm_view(&mut device.tdma, k_next.0.0.view_mut());
+
+    gdn_tok_step!(device, taps, constants, rows, keep_row8, 2, loads2, loads3,
+        (q.0.3, k.0.3, v.0.3), ab.0.3, states.0.3, states.0.2);
+    v.0.0.3.view().to_hbm_view(&mut device.tdma, v_next.0.0.view_mut());
+    q.0.1.3.view().to_hbm_view(&mut device.tdma, q_next.0.1.view_mut());
+
+    gdn_tok_step!(device, taps, constants, rows, keep_row8, 3, loads3, loads4,
+        (q.1.0, k.1.0, v.1.0), ab.1.0, states.1.0, states.0.3);
+    k.0.1.3.view().to_hbm_view(&mut device.tdma, k_next.0.1.view_mut());
+    v.0.1.3.view().to_hbm_view(&mut device.tdma, v_next.0.1.view_mut());
+
+    gdn_tok_step!(device, taps, constants, rows, keep_row8, 4, loads4, loads5,
+        (q.1.1, k.1.1, v.1.1), ab.1.1, states.1.1, states.1.0);
+    q.0.2.3.view().to_hbm_view(&mut device.tdma, q_next.0.2.view_mut());
+    k.0.2.3.view().to_hbm_view(&mut device.tdma, k_next.0.2.view_mut());
+
+    gdn_tok_step!(device, taps, constants, rows, keep_row8, 5, loads5, loads6,
+        (q.1.2, k.1.2, v.1.2), ab.1.2, states.1.2, states.1.1);
+    v.0.2.3.view().to_hbm_view(&mut device.tdma, v_next.0.2.view_mut());
+    q.0.3.3.view().to_hbm_view(&mut device.tdma, q_next.0.3.view_mut());
+
+    gdn_tok_step!(device, taps, constants, rows, keep_row8, 6, loads6, loads7,
+        (q.1.3, k.1.3, v.1.3), ab.1.3, states.1.3, states.1.2);
+    k.0.3.3.view().to_hbm_view(&mut device.tdma, k_next.0.3.view_mut());
+    v.0.3.3.view().to_hbm_view(&mut device.tdma, v_next.0.3.view_mut());
+
+    // The last user's passes run under the ring copies of users 4 to 7.
+    let (o, next7) = token_compute(device, &loads7, taps, constants, &mut |device: &mut Device, stage: usize| {
+        match stage {
+            0 => q.1.0.3.view().to_hbm_view(&mut device.tdma, q_next.1.0.view_mut()),
+            1 => k.1.0.3.view().to_hbm_view(&mut device.tdma, k_next.1.0.view_mut()),
+            2 => v.1.0.3.view().to_hbm_view(&mut device.tdma, v_next.1.0.view_mut()),
+            3 => q.1.1.3.view().to_hbm_view(&mut device.tdma, q_next.1.1.view_mut()),
+            4 => k.1.1.3.view().to_hbm_view(&mut device.tdma, k_next.1.1.view_mut()),
+            5 => v.1.1.3.view().to_hbm_view(&mut device.tdma, v_next.1.1.view_mut()),
+            6 => q.1.2.3.view().to_hbm_view(&mut device.tdma, q_next.1.2.view_mut()),
+            7 => k.1.2.3.view().to_hbm_view(&mut device.tdma, k_next.1.2.view_mut()),
+            8 => v.1.2.3.view().to_hbm_view(&mut device.tdma, v_next.1.2.view_mut()),
+            9 => q.1.3.3.view().to_hbm_view(&mut device.tdma, q_next.1.3.view_mut()),
+            10 => k.1.3.3.view().to_hbm_view(&mut device.tdma, k_next.1.3.view_mut()),
+            11 => v.1.3.3.view().to_hbm_view(&mut device.tdma, v_next.1.3.view_mut()),
+            _ => {}
+        }
+    });
+    drop(loads7);
+    keep_row8(device, &o, &mut rows, 7);
+    next7.view().to_hbm_view(&mut device.tdma, states.1.3.view_mut());
+    rows.view().to_hbm_view(
+        &mut device.tdma,
+        out.view_mut()
+            .tile::<m![Chunk / 8], 1, m![Kh, Vg, Vc, Chunk / 8 = 1 #{!} 16, Chunk % 8, Vr]>(group),
+    );
+}
+
+/// [`gdn_tokens4_p`] for sixteen users in one launch: four groups of four, the same pipelining
+/// (the first user's 14 loads up front, every other user's loads under the user before it), the
+/// outputs landing as rows `0..16` of a slice-major chunk, one store of 16 rows of 8 values,
+/// 256 contiguous bytes a slice. The ring copies of users 0 to 11 sit after the state stores of
+/// the later users 1 to 14, never all in one place; the copies of users 12 to 15 run under the
+/// last user's passes. Same operations, same order, same bits.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_tokens16_p(
+    device: &mut Device,
+    states: (
+        (&mut State, &mut State, &mut State, &mut State),
+        (&mut State, &mut State, &mut State, &mut State),
+        (&mut State, &mut State, &mut State, &mut State),
+        (&mut State, &mut State, &mut State, &mut State),
+    ),
+    q: (
+        (KeyIn<'_>, KeyIn<'_>, KeyIn<'_>, KeyIn<'_>),
+        (KeyIn<'_>, KeyIn<'_>, KeyIn<'_>, KeyIn<'_>),
+        (KeyIn<'_>, KeyIn<'_>, KeyIn<'_>, KeyIn<'_>),
+        (KeyIn<'_>, KeyIn<'_>, KeyIn<'_>, KeyIn<'_>),
+    ),
+    k: (
+        (KeyIn<'_>, KeyIn<'_>, KeyIn<'_>, KeyIn<'_>),
+        (KeyIn<'_>, KeyIn<'_>, KeyIn<'_>, KeyIn<'_>),
+        (KeyIn<'_>, KeyIn<'_>, KeyIn<'_>, KeyIn<'_>),
+        (KeyIn<'_>, KeyIn<'_>, KeyIn<'_>, KeyIn<'_>),
+    ),
+    v: (
+        (ValueIn<'_>, ValueIn<'_>, ValueIn<'_>, ValueIn<'_>),
+        (ValueIn<'_>, ValueIn<'_>, ValueIn<'_>, ValueIn<'_>),
+        (ValueIn<'_>, ValueIn<'_>, ValueIn<'_>, ValueIn<'_>),
+        (ValueIn<'_>, ValueIn<'_>, ValueIn<'_>, ValueIn<'_>),
+    ),
+    ab: (
+        (&GateInputs, &GateInputs, &GateInputs, &GateInputs),
+        (&GateInputs, &GateInputs, &GateInputs, &GateInputs),
+        (&GateInputs, &GateInputs, &GateInputs, &GateInputs),
+        (&GateInputs, &GateInputs, &GateInputs, &GateInputs),
+    ),
+    q_next: (
+        (&mut KeyRow, &mut KeyRow, &mut KeyRow, &mut KeyRow),
+        (&mut KeyRow, &mut KeyRow, &mut KeyRow, &mut KeyRow),
+        (&mut KeyRow, &mut KeyRow, &mut KeyRow, &mut KeyRow),
+        (&mut KeyRow, &mut KeyRow, &mut KeyRow, &mut KeyRow),
+    ),
+    k_next: (
+        (&mut KeyRow, &mut KeyRow, &mut KeyRow, &mut KeyRow),
+        (&mut KeyRow, &mut KeyRow, &mut KeyRow, &mut KeyRow),
+        (&mut KeyRow, &mut KeyRow, &mut KeyRow, &mut KeyRow),
+        (&mut KeyRow, &mut KeyRow, &mut KeyRow, &mut KeyRow),
+    ),
+    v_next: (
+        (&mut ValueRow, &mut ValueRow, &mut ValueRow, &mut ValueRow),
+        (&mut ValueRow, &mut ValueRow, &mut ValueRow, &mut ValueRow),
+        (&mut ValueRow, &mut ValueRow, &mut ValueRow, &mut ValueRow),
+        (&mut ValueRow, &mut ValueRow, &mut ValueRow, &mut ValueRow),
+    ),
+    taps: (&KeyTaps, &KeyTaps, &ValueTaps),
+    gate_constants: (&GateConstants, &GateConstants, &GateConstants),
+    out: &mut OutputChunkT,
+) {
+    let q_taps: Dm<KeyWindow> = taps.0.to_dm(&mut device.tdma);
+    let k_taps: Dm<KeyWindow> = taps.1.to_dm(&mut device.tdma);
+    let v_taps: Dm<m![Tap, Vr]> = taps.2.to_dm(&mut device.tdma);
+    let shift: Dm<m![Gab]> = gate_constants.0.to_dm(&mut device.tdma);
+    let sign: Dm<m![Gab]> = gate_constants.1.to_dm(&mut device.tdma);
+    let factor: Dm<m![Gab]> = gate_constants.2.to_dm(&mut device.tdma);
+    let q_taps = taps_vrf(device, &q_taps);
+    let k_taps = taps_vrf(device, &k_taps);
+    let v_taps = device
+        .sub
+        .begin(v_taps.view())
+        .fetch::<m![Tap], m![Vr]>()
+        .collect::<m![Tap], m![Vr]>()
+        .to_vrf();
+    let shift = vrf_pair(device, &shift);
+    let sign = vrf_pair(device, &sign);
+    let factor = vrf_pair(device, &factor);
+    let taps = (&q_taps, &k_taps, &v_taps);
+    let constants = (&shift, &sign, &factor);
+    let mut rows: DmTensor<bf16, Chip, Cl, Sl, m![Chunk % 16, Vr]> = DmTensor::new();
+
+    // User 0's loads up front: nothing runs before them.
+    let mut loads0 = TokenLoads::new();
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 0);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 1);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 2);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 3);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 4);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 5);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 6);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 7);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 8);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 9);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 10);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 11);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 12);
+    token_load(device, &mut loads0, (q.0.0, k.0.0, v.0.0), ab.0.0, &*states.0.0, 13);
+
+    // Each user's passes run under the next user's loads; the state's store follows, then the
+    // ring copies of the users before it, spread over the later users' stores.
+    gdn_tok_step!(device, taps, constants, rows, keep_row16, 0, loads0, loads1,
+        (q.0.1, k.0.1, v.0.1), ab.0.1, states.0.1, states.0.0);
+
+    gdn_tok_step!(device, taps, constants, rows, keep_row16, 1, loads1, loads2,
+        (q.0.2, k.0.2, v.0.2), ab.0.2, states.0.2, states.0.1);
+    q.0.0.3.view().to_hbm_view(&mut device.tdma, q_next.0.0.view_mut());
+    k.0.0.3.view().to_hbm_view(&mut device.tdma, k_next.0.0.view_mut());
+    v.0.0.3.view().to_hbm_view(&mut device.tdma, v_next.0.0.view_mut());
+
+    gdn_tok_step!(device, taps, constants, rows, keep_row16, 2, loads2, loads3,
+        (q.0.3, k.0.3, v.0.3), ab.0.3, states.0.3, states.0.2);
+    q.0.1.3.view().to_hbm_view(&mut device.tdma, q_next.0.1.view_mut());
+    k.0.1.3.view().to_hbm_view(&mut device.tdma, k_next.0.1.view_mut());
+    v.0.1.3.view().to_hbm_view(&mut device.tdma, v_next.0.1.view_mut());
+
+    gdn_tok_step!(device, taps, constants, rows, keep_row16, 3, loads3, loads4,
+        (q.1.0, k.1.0, v.1.0), ab.1.0, states.1.0, states.0.3);
+    q.0.2.3.view().to_hbm_view(&mut device.tdma, q_next.0.2.view_mut());
+    k.0.2.3.view().to_hbm_view(&mut device.tdma, k_next.0.2.view_mut());
+    v.0.2.3.view().to_hbm_view(&mut device.tdma, v_next.0.2.view_mut());
+
+    gdn_tok_step!(device, taps, constants, rows, keep_row16, 4, loads4, loads5,
+        (q.1.1, k.1.1, v.1.1), ab.1.1, states.1.1, states.1.0);
+    q.0.3.3.view().to_hbm_view(&mut device.tdma, q_next.0.3.view_mut());
+    k.0.3.3.view().to_hbm_view(&mut device.tdma, k_next.0.3.view_mut());
+    v.0.3.3.view().to_hbm_view(&mut device.tdma, v_next.0.3.view_mut());
+
+    gdn_tok_step!(device, taps, constants, rows, keep_row16, 5, loads5, loads6,
+        (q.1.2, k.1.2, v.1.2), ab.1.2, states.1.2, states.1.1);
+    q.1.0.3.view().to_hbm_view(&mut device.tdma, q_next.1.0.view_mut());
+    k.1.0.3.view().to_hbm_view(&mut device.tdma, k_next.1.0.view_mut());
+    v.1.0.3.view().to_hbm_view(&mut device.tdma, v_next.1.0.view_mut());
+
+    gdn_tok_step!(device, taps, constants, rows, keep_row16, 6, loads6, loads7,
+        (q.1.3, k.1.3, v.1.3), ab.1.3, states.1.3, states.1.2);
+    q.1.1.3.view().to_hbm_view(&mut device.tdma, q_next.1.1.view_mut());
+    k.1.1.3.view().to_hbm_view(&mut device.tdma, k_next.1.1.view_mut());
+    v.1.1.3.view().to_hbm_view(&mut device.tdma, v_next.1.1.view_mut());
+
+    gdn_tok_step!(device, taps, constants, rows, keep_row16, 7, loads7, loads8,
+        (q.2.0, k.2.0, v.2.0), ab.2.0, states.2.0, states.1.3);
+    q.1.2.3.view().to_hbm_view(&mut device.tdma, q_next.1.2.view_mut());
+    k.1.2.3.view().to_hbm_view(&mut device.tdma, k_next.1.2.view_mut());
+    v.1.2.3.view().to_hbm_view(&mut device.tdma, v_next.1.2.view_mut());
+
+    gdn_tok_step!(device, taps, constants, rows, keep_row16, 8, loads8, loads9,
+        (q.2.1, k.2.1, v.2.1), ab.2.1, states.2.1, states.2.0);
+    q.1.3.3.view().to_hbm_view(&mut device.tdma, q_next.1.3.view_mut());
+    k.1.3.3.view().to_hbm_view(&mut device.tdma, k_next.1.3.view_mut());
+    v.1.3.3.view().to_hbm_view(&mut device.tdma, v_next.1.3.view_mut());
+
+    gdn_tok_step!(device, taps, constants, rows, keep_row16, 9, loads9, loads10,
+        (q.2.2, k.2.2, v.2.2), ab.2.2, states.2.2, states.2.1);
+    q.2.0.3.view().to_hbm_view(&mut device.tdma, q_next.2.0.view_mut());
+    k.2.0.3.view().to_hbm_view(&mut device.tdma, k_next.2.0.view_mut());
+    v.2.0.3.view().to_hbm_view(&mut device.tdma, v_next.2.0.view_mut());
+
+    gdn_tok_step!(device, taps, constants, rows, keep_row16, 10, loads10, loads11,
+        (q.2.3, k.2.3, v.2.3), ab.2.3, states.2.3, states.2.2);
+    q.2.1.3.view().to_hbm_view(&mut device.tdma, q_next.2.1.view_mut());
+    k.2.1.3.view().to_hbm_view(&mut device.tdma, k_next.2.1.view_mut());
+    v.2.1.3.view().to_hbm_view(&mut device.tdma, v_next.2.1.view_mut());
+
+    gdn_tok_step!(device, taps, constants, rows, keep_row16, 11, loads11, loads12,
+        (q.3.0, k.3.0, v.3.0), ab.3.0, states.3.0, states.2.3);
+    q.2.2.3.view().to_hbm_view(&mut device.tdma, q_next.2.2.view_mut());
+    k.2.2.3.view().to_hbm_view(&mut device.tdma, k_next.2.2.view_mut());
+    v.2.2.3.view().to_hbm_view(&mut device.tdma, v_next.2.2.view_mut());
+
+    gdn_tok_step!(device, taps, constants, rows, keep_row16, 12, loads12, loads13,
+        (q.3.1, k.3.1, v.3.1), ab.3.1, states.3.1, states.3.0);
+    q.2.3.3.view().to_hbm_view(&mut device.tdma, q_next.2.3.view_mut());
+
+    gdn_tok_step!(device, taps, constants, rows, keep_row16, 13, loads13, loads14,
+        (q.3.2, k.3.2, v.3.2), ab.3.2, states.3.2, states.3.1);
+    k.2.3.3.view().to_hbm_view(&mut device.tdma, k_next.2.3.view_mut());
+
+    gdn_tok_step!(device, taps, constants, rows, keep_row16, 14, loads14, loads15,
+        (q.3.3, k.3.3, v.3.3), ab.3.3, states.3.3, states.3.2);
+    v.2.3.3.view().to_hbm_view(&mut device.tdma, v_next.2.3.view_mut());
+
+    // The last user's passes run under the ring copies of users 12 to 15.
+    let (o, next15) = token_compute(device, &loads15, taps, constants, &mut |device: &mut Device, stage: usize| {
+        match stage {
+            0 => q.3.0.3.view().to_hbm_view(&mut device.tdma, q_next.3.0.view_mut()),
+            1 => k.3.0.3.view().to_hbm_view(&mut device.tdma, k_next.3.0.view_mut()),
+            2 => v.3.0.3.view().to_hbm_view(&mut device.tdma, v_next.3.0.view_mut()),
+            3 => q.3.1.3.view().to_hbm_view(&mut device.tdma, q_next.3.1.view_mut()),
+            4 => k.3.1.3.view().to_hbm_view(&mut device.tdma, k_next.3.1.view_mut()),
+            5 => v.3.1.3.view().to_hbm_view(&mut device.tdma, v_next.3.1.view_mut()),
+            6 => q.3.2.3.view().to_hbm_view(&mut device.tdma, q_next.3.2.view_mut()),
+            7 => k.3.2.3.view().to_hbm_view(&mut device.tdma, k_next.3.2.view_mut()),
+            8 => v.3.2.3.view().to_hbm_view(&mut device.tdma, v_next.3.2.view_mut()),
+            9 => q.3.3.3.view().to_hbm_view(&mut device.tdma, q_next.3.3.view_mut()),
+            10 => k.3.3.3.view().to_hbm_view(&mut device.tdma, k_next.3.3.view_mut()),
+            11 => v.3.3.3.view().to_hbm_view(&mut device.tdma, v_next.3.3.view_mut()),
+            _ => {}
+        }
+    });
+    drop(loads15);
+    keep_row16(device, &o, &mut rows, 15);
+    next15.view().to_hbm_view(&mut device.tdma, states.3.3.view_mut());
+    rows.view().to_hbm_view(
+        &mut device.tdma,
+        out.view_mut()
+            .tile::<m![Chunk / 16], 1, m![Kh, Vg, Vc, Chunk / 16 = 1 #{!} 8, Chunk % 16, Vr]>(0),
+    );
+}
 
 fn taps_vrf(device: &mut Device, taps: &Dm<KeyWindow>) -> Vrf<KeyWindow> {
     device
@@ -1091,6 +1483,38 @@ fn keep_row(
         .collect::<m![1], m![Vr # 16]>()
         .commit_trim::<m![Vr]>()
         .commit_view(rows.view_mut().tile::<m![Chunk % 4], 1, m![Chunk % 4 = 1 #{!} 4, Vr]>(u));
+}
+
+/// [`keep_row`] with the rows of eight users: row `u` of `Chunk % 8`.
+fn keep_row8(
+    device: &mut Device,
+    o: &DmTensor<bf16, Chip, Cl, Sl, m![Vr]>,
+    rows: &mut DmTensor<bf16, Chip, Cl, Sl, m![Chunk % 8, Vr]>,
+    u: usize,
+) {
+    device
+        .main
+        .begin(o.view())
+        .fetch::<m![1], m![Vr]>()
+        .collect::<m![1], m![Vr # 16]>()
+        .commit_trim::<m![Vr]>()
+        .commit_view(rows.view_mut().tile::<m![Chunk % 8], 1, m![Chunk % 8 = 1 #{!} 8, Vr]>(u));
+}
+
+/// [`keep_row`] with the rows of sixteen users: row `u` of `Chunk % 16`.
+fn keep_row16(
+    device: &mut Device,
+    o: &DmTensor<bf16, Chip, Cl, Sl, m![Vr]>,
+    rows: &mut DmTensor<bf16, Chip, Cl, Sl, m![Chunk % 16, Vr]>,
+    u: usize,
+) {
+    device
+        .main
+        .begin(o.view())
+        .fetch::<m![1], m![Vr]>()
+        .collect::<m![1], m![Vr # 16]>()
+        .commit_trim::<m![Vr]>()
+        .commit_view(rows.view_mut().tile::<m![Chunk % 16], 1, m![Chunk % 16 = 1 #{!} 16, Vr]>(u));
 }
 
 /// One gated delta-net layer's weights in the kernel's forms.
@@ -1519,10 +1943,77 @@ fn tokens4_p() -> bool {
     *ON.get_or_init(|| std::env::var("QWEN4_TOKENS4P").map_or(true, |v| v != "0"))
 }
 
-/// One decode step's tokens of 1 to 16 users: [`gdn_tokens4`] per group of four (row `4 g + u` of
-/// `qkv` and `ab` is user `4 g + u`'s, padding rows included), the outputs landing as rows
-/// `4 g..4 g + 4` of `out`, the whole [`OutputChunkT`]. A group the batch does not fill takes
-/// distinct spares; every sequence used, spares included, advances its `seen`.
+/// `QWEN4_TOKENS16P=0`: the wide kernels off, [`gdn_tokens4_p`] on. Read once.
+fn tokens16p() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+    *ON.get_or_init(|| std::env::var("QWEN4_TOKENS16P").map_or(true, |v| v != "0"))
+}
+
+/// The decode step's kernels. [`TokenKernels::Four`] runs [`gdn_tokens4`] per group of four,
+/// [`TokenKernels::FourOverlapped`] [`gdn_tokens4_p`], and [`TokenKernels::Wide`] the widest of
+/// [`gdn_tokens8_p`], [`gdn_tokens16_p`] and [`gdn_tokens4_p`] the batch's groups of four fill.
+#[derive(Clone, Copy, PartialEq)]
+pub enum TokenKernels {
+    Four,
+    FourOverlapped,
+    Wide,
+}
+
+/// Rows of one user from the step's buffers: q, k and v, and the gate inputs.
+type UserRows = (KeyRow, KeyRow, ValueRow, GateInputs);
+
+/// A group of four users as the tokens kernels take it: states, the q, k and v windows (three
+/// history rows, oldest first, then the user's new row), gate inputs, and the ring slots the new
+/// rows go to.
+struct Quad<'a> {
+    states: (&'a mut State, &'a mut State, &'a mut State, &'a mut State),
+    q: (KeyIn<'a>, KeyIn<'a>, KeyIn<'a>, KeyIn<'a>),
+    k: (KeyIn<'a>, KeyIn<'a>, KeyIn<'a>, KeyIn<'a>),
+    v: (ValueIn<'a>, ValueIn<'a>, ValueIn<'a>, ValueIn<'a>),
+    ab: (&'a GateInputs, &'a GateInputs, &'a GateInputs, &'a GateInputs),
+    q_next: (&'a mut KeyRow, &'a mut KeyRow, &'a mut KeyRow, &'a mut KeyRow),
+    k_next: (&'a mut KeyRow, &'a mut KeyRow, &'a mut KeyRow, &'a mut KeyRow),
+    v_next: (&'a mut ValueRow, &'a mut ValueRow, &'a mut ValueRow, &'a mut ValueRow),
+}
+
+impl<'a> Quad<'a> {
+    /// The next four of `sequences` with their `rows`; each sequence's `seen` advances by one.
+    fn next(
+        sequences: &mut impl Iterator<Item = &'a mut GdnSequence>,
+        rows: &'a [UserRows],
+    ) -> Self {
+        let mut user = |(q, k, v, ab): &'a UserRows| {
+            let GdnSequence { state, q: q_ring, k: k_ring, v: v_ring, seen, .. } = sequences
+                .next()
+                .unwrap_or_else(|| unreachable!("the sequences and spares cover every row"));
+            let at = *seen % 4;
+            *seen += 1;
+            let order = [(at + 1) % 4, (at + 2) % 4, (at + 3) % 4];
+            let (q_next, qh) = split(q_ring, at, order);
+            let (k_next, kh) = split(k_ring, at, order);
+            let (v_next, vh) = split(v_ring, at, order);
+            (state, (qh[0], qh[1], qh[2], q), (kh[0], kh[1], kh[2], k), (vh[0], vh[1], vh[2], v), ab, q_next, k_next, v_next)
+        };
+        let (a, b, c, d) = (user(&rows[0]), user(&rows[1]), user(&rows[2]), user(&rows[3]));
+        Self {
+            states: (a.0, b.0, c.0, d.0),
+            q: (a.1, b.1, c.1, d.1),
+            k: (a.2, b.2, c.2, d.2),
+            v: (a.3, b.3, c.3, d.3),
+            ab: (a.4, b.4, c.4, d.4),
+            q_next: (a.5, b.5, c.5, d.5),
+            k_next: (a.6, b.6, c.6, d.6),
+            v_next: (a.7, b.7, c.7, d.7),
+        }
+    }
+}
+
+/// One decode step's tokens of 1 to 16 users (row `4 g + u` of `qkv` and `ab` is user
+/// `4 g + u`'s, padding rows included), the outputs landing as rows `0..4 * groups` of `out`, the
+/// whole [`OutputChunkT`], in the kernels [`submit_tokens4`] picks from the environment. A group
+/// the batch does not fill takes distinct spares; every sequence used, spares included, advances
+/// its `seen`.
 #[allow(clippy::too_many_arguments)]
 pub fn submit_tokens4(
     device: &mut Device,
@@ -1534,14 +2025,25 @@ pub fn submit_tokens4(
     out: &furiosa_opt_std::runtime::HbmBuffer,
     work: &mut Vec<super::qwen4_arena::Pending>,
 ) -> io::Result<()> {
-    submit_tokens4_with(tokens4_p(), device, weights, users, sequences, qkv, ab, out, work)
+    let kernels = if !tokens4_p() {
+        TokenKernels::Four
+    } else if !tokens16p() {
+        TokenKernels::FourOverlapped
+    } else {
+        TokenKernels::Wide
+    };
+    submit_tokens4_with(kernels, device, weights, users, sequences, qkv, ab, out, work)
 }
 
-/// [`submit_tokens4`] with the kernel chosen: `overlapped` runs [`gdn_tokens4_p`], which puts the
-/// next user's loads under the current user's passes; otherwise [`gdn_tokens4`].
+/// [`submit_tokens4`] with the kernels chosen. [`TokenKernels::Four`] runs [`gdn_tokens4`] and
+/// [`TokenKernels::FourOverlapped`] [`gdn_tokens4_p`], which puts the next user's loads under the
+/// current user's passes, per group of four. [`TokenKernels::Wide`] runs one launch per the
+/// batch's groups of four: sixteen users one [`gdn_tokens16_p`], twelve a [`gdn_tokens8_p`] for
+/// users 0 to 7 and a [`gdn_tokens4_p`] for users 8 to 11, eight one [`gdn_tokens8_p`], four one
+/// [`gdn_tokens4_p`].
 #[allow(clippy::too_many_arguments)]
 fn submit_tokens4_with(
-    overlapped: bool,
+    kernels: TokenKernels,
     device: &mut Device,
     weights: &GdnWeights,
     users: &mut GdnUsers,
@@ -1571,86 +2073,88 @@ fn submit_tokens4_with(
         let row = ab.alias(u * 512..(u + 1) * 512).map_err(io::Error::other)?;
         Ok(super::qwen4_arena::tensor(&row)?)
     };
-    for g in 0..sequences.len().div_ceil(4) {
-        // The group's four sequences: the batch's from row `4 g`, then distinct spares.
-        let [s0, s1, s2, s3] = sequences[4 * g..]
-            .iter_mut()
-            .map(|s| &mut **s)
-            .chain(users.spares.iter_mut())
-            .take(4)
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap_or_else(|_| unreachable!("four sequences"));
-        let (q0, k0, v0) = rows(4 * g)?;
-        let (q1, k1, v1) = rows(4 * g + 1)?;
-        let (q2, k2, v2) = rows(4 * g + 2)?;
-        let (q3, k3, v3) = rows(4 * g + 3)?;
-        let (ab0, ab1, ab2, ab3) = (
-            gates(4 * g)?,
-            gates(4 * g + 1)?,
-            gates(4 * g + 2)?,
-            gates(4 * g + 3)?,
-        );
-        let at0 = s0.seen % 4;
-        let order0 = [(at0 + 1) % 4, (at0 + 2) % 4, (at0 + 3) % 4];
-        let (q0_next, q0_hist) = split(&mut s0.q, at0, order0);
-        let (k0_next, k0_hist) = split(&mut s0.k, at0, order0);
-        let (v0_next, v0_hist) = split(&mut s0.v, at0, order0);
-        let at1 = s1.seen % 4;
-        let order1 = [(at1 + 1) % 4, (at1 + 2) % 4, (at1 + 3) % 4];
-        let (q1_next, q1_hist) = split(&mut s1.q, at1, order1);
-        let (k1_next, k1_hist) = split(&mut s1.k, at1, order1);
-        let (v1_next, v1_hist) = split(&mut s1.v, at1, order1);
-        let at2 = s2.seen % 4;
-        let order2 = [(at2 + 1) % 4, (at2 + 2) % 4, (at2 + 3) % 4];
-        let (q2_next, q2_hist) = split(&mut s2.q, at2, order2);
-        let (k2_next, k2_hist) = split(&mut s2.k, at2, order2);
-        let (v2_next, v2_hist) = split(&mut s2.v, at2, order2);
-        let at3 = s3.seen % 4;
-        let order3 = [(at3 + 1) % 4, (at3 + 2) % 4, (at3 + 3) % 4];
-        let (q3_next, q3_hist) = split(&mut s3.q, at3, order3);
-        let (k3_next, k3_hist) = split(&mut s3.k, at3, order3);
-        let (v3_next, v3_hist) = split(&mut s3.v, at3, order3);
-        let args = (
-            &mut *device,
-            &users.groups[g],
-            (&mut s0.state, &mut s1.state, &mut s2.state, &mut s3.state),
-            (
-                (q0_hist[0], q0_hist[1], q0_hist[2], &q0),
-                (q1_hist[0], q1_hist[1], q1_hist[2], &q1),
-                (q2_hist[0], q2_hist[1], q2_hist[2], &q2),
-                (q3_hist[0], q3_hist[1], q3_hist[2], &q3),
-            ),
-            (
-                (k0_hist[0], k0_hist[1], k0_hist[2], &k0),
-                (k1_hist[0], k1_hist[1], k1_hist[2], &k1),
-                (k2_hist[0], k2_hist[1], k2_hist[2], &k2),
-                (k3_hist[0], k3_hist[1], k3_hist[2], &k3),
-            ),
-            (
-                (v0_hist[0], v0_hist[1], v0_hist[2], &v0),
-                (v1_hist[0], v1_hist[1], v1_hist[2], &v1),
-                (v2_hist[0], v2_hist[1], v2_hist[2], &v2),
-                (v3_hist[0], v3_hist[1], v3_hist[2], &v3),
-            ),
-            (&ab0, &ab1, &ab2, &ab3),
-            (q0_next, q1_next, q2_next, q3_next),
-            (k0_next, k1_next, k2_next, k3_next),
-            (v0_next, v1_next, v2_next, v3_next),
-            (&weights.q_taps, &weights.k_taps, &weights.v_taps),
-            (&weights.shift, &weights.sign, &weights.factor),
-            &mut o,
-        );
-        work.push(super::qwen4_arena::pending(
-            if overlapped {
-                launch(gdn_tokens4_p, args).submit()
-            } else {
-                launch(gdn_tokens4, args).submit()
-            },
-        ));
-        for s in [s0, s1, s2, s3] {
-            s.seen += 1;
-        }
+    // The batch's sequences from row 0, then distinct spares (at most three are ever needed).
+    let groups = sequences.len().div_ceil(4);
+    let inputs = (0..4 * groups)
+        .map(|u| {
+            let (q, k, v) = rows(u)?;
+            Ok((q, k, v, gates(u)?))
+        })
+        .collect::<io::Result<Vec<UserRows>>>()?;
+    let mut sequences = sequences.iter_mut().map(|s| &mut **s).chain(users.spares.iter_mut());
+    let mut quad = |g: usize| Quad::next(&mut sequences, &inputs[4 * g..4 * g + 4]);
+    let taps = (&weights.q_taps, &weights.k_taps, &weights.v_taps);
+    let constants = (&weights.shift, &weights.sign, &weights.factor);
+    let mut g = 0;
+    while g < groups {
+        let left = if kernels == TokenKernels::Wide { groups - g } else { 1 };
+        // Launches of 16 and of 8 users always start at row 0: 13 to 16 users are one launch, 9 to
+        // 12 one of eight and one of four, 5 to 8 one of eight.
+        let (submitted, taken) = match left {
+            4 => {
+                let (a, b, c, d) = (quad(0), quad(1), quad(2), quad(3));
+                let args = (
+                    &mut *device,
+                    (a.states, b.states, c.states, d.states),
+                    (a.q, b.q, c.q, d.q),
+                    (a.k, b.k, c.k, d.k),
+                    (a.v, b.v, c.v, d.v),
+                    (a.ab, b.ab, c.ab, d.ab),
+                    (a.q_next, b.q_next, c.q_next, d.q_next),
+                    (a.k_next, b.k_next, c.k_next, d.k_next),
+                    (a.v_next, b.v_next, c.v_next, d.v_next),
+                    taps,
+                    constants,
+                    &mut o,
+                );
+                (super::qwen4_arena::pending(launch(gdn_tokens16_p, args).submit()), 4)
+            }
+            2 | 3 => {
+                let (a, b) = (quad(0), quad(1));
+                let args = (
+                    &mut *device,
+                    &users.groups[0],
+                    (a.states, b.states),
+                    (a.q, b.q),
+                    (a.k, b.k),
+                    (a.v, b.v),
+                    (a.ab, b.ab),
+                    (a.q_next, b.q_next),
+                    (a.k_next, b.k_next),
+                    (a.v_next, b.v_next),
+                    taps,
+                    constants,
+                    &mut o,
+                );
+                (super::qwen4_arena::pending(launch(gdn_tokens8_p, args).submit()), 2)
+            }
+            _ => {
+                let a = quad(g);
+                let args = (
+                    &mut *device,
+                    &users.groups[g],
+                    a.states,
+                    a.q,
+                    a.k,
+                    a.v,
+                    a.ab,
+                    a.q_next,
+                    a.k_next,
+                    a.v_next,
+                    taps,
+                    constants,
+                    &mut o,
+                );
+                let submitted = if kernels == TokenKernels::Four {
+                    super::qwen4_arena::pending(launch(gdn_tokens4, args).submit())
+                } else {
+                    super::qwen4_arena::pending(launch(gdn_tokens4_p, args).submit())
+                };
+                (submitted, 1)
+            }
+        };
+        work.push(submitted);
+        g += taken;
     }
     Ok(())
 }
@@ -4530,12 +5034,20 @@ struct Tokens4Set {
     out: furiosa_opt_std::runtime::HbmBuffer,
 }
 
-/// [`gdn_tokens4`] against [`gdn_tokens4_p`] (innergate): two sets of sequences that start from
-/// the same random state and ring, five tokens in a row with the same `qkv` and `ab` for both
-/// kernels, the output's rows `0..users` of the chunk and, after the fifth, every user's snapshot
-/// compared in bits. Then, for 16 users, microseconds a `submit_tokens4_with` call over `n` calls
-/// queued back to back, the old and the new alternating twice each.
-pub async fn tokens4_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
+/// Two decode-step kernels on the same random content (innergate): two sets of sequences that
+/// start from the same random state and ring, five tokens in a row with the same `qkv` and `ab`
+/// for both kernels, the output's rows `0..users` of the chunk and, after the fifth, every user's
+/// snapshot compared in bits, for every user count of `users` under the report's `label`. Then,
+/// for 16 users, microseconds a `submit_tokens4_with` call over `n` calls queued back to back,
+/// the old and the new alternating twice each.
+pub async fn tokens_check(
+    device: &mut Device,
+    n: usize,
+    old: TokenKernels,
+    new: TokenKernels,
+    label: &str,
+    users: &[usize],
+) -> io::Result<Vec<(String, f64)>> {
     let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
     let mut seed = 0xa447_7c15_9e37_79b9u64;
     let mut next = move || {
@@ -4596,7 +5108,7 @@ pub async fn tokens4_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
 
     let mut report = Vec::new();
     let mut sixteen: Option<(Tokens4Set, Tokens4Set)> = None;
-    for users in [16usize, 5] {
+    for &users in users {
         // The shared random content: every sequence's state and ring rows, `seen` the user's
         // index so that one group of four sees all four ring phases.
         let snaps: Vec<GdnSnapshot> = (0..users)
@@ -4649,9 +5161,9 @@ pub async fn tokens4_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
             let zeros = upload(device, vec![0u8; 16 * QKV_ROW]).await?;
             let scratch = upload(device, vec![0u8; OutputChunkT::size()]).await?;
             let mut work: Vec<super::qwen4_arena::Pending> = Vec::new();
-            for (overlapped, set) in [(false, &mut set_o), (true, &mut set_n)] {
+            for (kernels, set) in [(old, &mut set_o), (new, &mut set_n)] {
                 let mut seqs: Vec<&mut GdnSequence> = set.sequences.iter_mut().collect();
-                submit_tokens4_with(overlapped, device, &weights, &mut set.users, &mut seqs, &zeros, &zeros, &scratch, &mut work)?;
+                submit_tokens4_with(kernels, device, &weights, &mut set.users, &mut seqs, &zeros, &zeros, &scratch, &mut work)?;
             }
             for w in work {
                 w.await?;
@@ -4677,7 +5189,7 @@ pub async fn tokens4_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
             {
                 let mut seqs: Vec<&mut GdnSequence> = set_o.sequences.iter_mut().collect();
                 submit_tokens4_with(
-                    false,
+                    old,
                     device,
                     &weights,
                     &mut set_o.users,
@@ -4691,7 +5203,7 @@ pub async fn tokens4_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
             {
                 let mut seqs: Vec<&mut GdnSequence> = set_n.sequences.iter_mut().collect();
                 submit_tokens4_with(
-                    true,
+                    new,
                     device,
                     &weights,
                     &mut set_n.users,
@@ -4733,7 +5245,7 @@ pub async fn tokens4_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
                 .map(|(_, x)| x.to_bits())
                 .collect();
             report.push((
-                format!("tokens4p {users} token {t} out differ of {}", out_o_bits.len()),
+                format!("{label} {users} token {t} out differ of {}", out_o_bits.len()),
                 differ_u16(&out_o_bits, &out_n_bits) as f64,
             ));
             if t == 4 {
@@ -4767,16 +5279,16 @@ pub async fn tokens4_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
                     ring_differ += differ_u16(&ro, &rn);
                 }
                 report.push((
-                    format!("tokens4p {users} state differ of {state_total}"),
+                    format!("{label} {users} state differ of {state_total}"),
                     state_differ as f64,
                 ));
                 report.push((
-                    format!("tokens4p {users} ring differ of {ring_total}"),
+                    format!("{label} {users} ring differ of {ring_total}"),
                     ring_differ as f64,
                 ));
-                report.push((format!("tokens4p {users} non-finite"), nonfinite as f64));
+                report.push((format!("{label} {users} non-finite"), nonfinite as f64));
                 report.push((
-                    format!("tokens4p {users} largest output"),
+                    format!("{label} {users} largest output"),
                     f64::from(largest),
                 ));
             }
@@ -4813,7 +5325,7 @@ pub async fn tokens4_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
             for _ in 0..n {
                 let mut seqs: Vec<&mut GdnSequence> = set_o.sequences.iter_mut().collect();
                 submit_tokens4_with(
-                    false,
+                    old,
                     device,
                     &weights,
                     &mut set_o.users,
@@ -4833,7 +5345,7 @@ pub async fn tokens4_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
             for _ in 0..n {
                 let mut seqs: Vec<&mut GdnSequence> = set_n.sequences.iter_mut().collect();
                 submit_tokens4_with(
-                    true,
+                    new,
                     device,
                     &weights,
                     &mut set_n.users,
@@ -4851,4 +5363,32 @@ pub async fn tokens4_check(device: &mut Device, n: usize) -> io::Result<Vec<(Str
         }
     }
     Ok(report)
+}
+
+/// [`gdn_tokens4`] against [`gdn_tokens4_p`] (innergate): [`tokens_check`] with the fixed pair,
+/// so its output does not change.
+pub async fn tokens4_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
+    tokens_check(
+        device,
+        n,
+        TokenKernels::Four,
+        TokenKernels::FourOverlapped,
+        "tokens4p",
+        &[16, 5],
+    )
+    .await
+}
+
+/// [`gdn_tokens4_p`] against [`TokenKernels::Wide`] (innergate): [`tokens_check`] over the user
+/// counts the wide path mixes [`gdn_tokens16_p`], [`gdn_tokens8_p`] and [`gdn_tokens4_p`] for.
+pub async fn tokens16_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
+    tokens_check(
+        device,
+        n,
+        TokenKernels::FourOverlapped,
+        TokenKernels::Wide,
+        "tokens16p",
+        &[16, 14, 12, 8, 6, 3],
+    )
+    .await
 }

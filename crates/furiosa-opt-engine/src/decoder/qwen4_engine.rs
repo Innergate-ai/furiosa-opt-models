@@ -3782,33 +3782,74 @@ impl Qwen4 {
                 if device_selected && !device_check {
                     let key_w = p.wide(&format!("{at}.key_proj"))?;
                     let value_w = p.square(&format!("{at}.value_proj"))?;
-                    let mut rows_at = 0;
-                    for (ri, (embeddings, _)) in embeds.iter().enumerate() {
-                        let run = &mut runs[ri];
-                        let n = run.tokens.len() / 128;
-                        let run_rows = &mut all_rows[rows_at..rows_at + n];
+                    if pf::ple_runs_together() {
+                        // Every run's chunks in one upload, one round of launches and one
+                        // read-back; the same values as the per-run calls below.
                         // A save's conv ends at its count's last token: the nine rows before it.
-                        let mids: Vec<usize> =
-                            run.saves.iter().map(|(count, _)| *count).collect();
-                        let (conv, mid_convs) = pf::ple_device(
+                        let mids: Vec<Vec<usize>> = runs
+                            .iter()
+                            .map(|r| r.saves.iter().map(|(count, _)| *count).collect())
+                            .collect();
+                        let mut ple_runs: Vec<pf::PleRun> = Vec::with_capacity(runs.len());
+                        let mut rest: &mut [pf::StreamRows] = &mut all_rows;
+                        for (ri, (embeddings, _)) in embeds.iter().enumerate() {
+                            let run = &runs[ri];
+                            let (run_rows, tail) = rest.split_at_mut(run.tokens.len() / 128);
+                            rest = tail;
+                            ple_runs.push(pf::PleRun {
+                                embeddings,
+                                valid: run.valid,
+                                mids: &mids[ri],
+                                rows: run_rows,
+                                history_init: &run.slot.conv,
+                            });
+                        }
+                        let results = pf::ple_device_runs(
                             device,
                             &self.ple.device,
                             key_w,
                             value_w,
-                            embeddings,
-                            run.valid,
-                            &mids,
-                            run_rows,
-                            &run.slot.conv,
-                            &workspace.ple,
+                            &mut ple_runs,
+                            &mut workspace.ple,
                         )
                         .await?;
-                        run.slot.conv = conv;
-                        for ((count, saved), conv) in run.saves.iter_mut().zip(mid_convs) {
-                            saved.context = [run.tokens[*count - 2], run.tokens[*count - 1]];
-                            saved.conv = conv;
+                        for (ri, (conv, mid_convs)) in results.into_iter().enumerate() {
+                            let run = &mut runs[ri];
+                            run.slot.conv = conv;
+                            for ((count, saved), conv) in run.saves.iter_mut().zip(mid_convs) {
+                                saved.context = [run.tokens[*count - 2], run.tokens[*count - 1]];
+                                saved.conv = conv;
+                            }
                         }
-                        rows_at += n;
+                    } else {
+                        let mut rows_at = 0;
+                        for (ri, (embeddings, _)) in embeds.iter().enumerate() {
+                            let run = &mut runs[ri];
+                            let n = run.tokens.len() / 128;
+                            let run_rows = &mut all_rows[rows_at..rows_at + n];
+                            // A save's conv ends at its count's last token: the nine rows before it.
+                            let mids: Vec<usize> =
+                                run.saves.iter().map(|(count, _)| *count).collect();
+                            let (conv, mid_convs) = pf::ple_device(
+                                device,
+                                &self.ple.device,
+                                key_w,
+                                value_w,
+                                embeddings,
+                                run.valid,
+                                &mids,
+                                run_rows,
+                                &run.slot.conv,
+                                &workspace.ple,
+                            )
+                            .await?;
+                            run.slot.conv = conv;
+                            for ((count, saved), conv) in run.saves.iter_mut().zip(mid_convs) {
+                                saved.context = [run.tokens[*count - 2], run.tokens[*count - 1]];
+                                saved.conv = conv;
+                            }
+                            rows_at += n;
+                        }
                     }
                     profile::note(
                         "prefill.ple.batch",
@@ -4089,6 +4130,10 @@ impl Qwen4 {
                     profile::record("prefill.ple", t);
                 }
             }
+            // The PLE branch above took `workspace.ple` mutably; the rest of the layer reads the
+            // batch scratch through this binding, which the one before the batch left for the
+            // embeddings' upload.
+            let scratch = &workspace.batch;
             let at = format!("{P}.layers.{layer}");
             let t = Instant::now();
             let mixer = format!("{at}.attn_hyper_connection");
