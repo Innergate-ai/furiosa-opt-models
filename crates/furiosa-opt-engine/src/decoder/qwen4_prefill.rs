@@ -4213,8 +4213,9 @@ fn chunk_angles(start: usize, rotary: &[f32]) -> [Vec<u8>; 4] {
 /// The rotary tables (query cos and sin, key cos and sin) of rows at `positions`.
 pub fn row_angles(positions: impl Iterator<Item = usize>, rotary: &[f32]) -> [Vec<u8>; 4] {
     const ROW: usize = 32 * 4;
-    let [mut q_cos, mut q_sin] = [(); 2].map(|_| Vec::with_capacity(128 * 16 * ROW));
-    let [mut k_cos, mut k_sin] = [(); 2].map(|_| Vec::with_capacity(128 * 2 * ROW));
+    let rows = positions.size_hint().0;
+    let [mut q_cos, mut q_sin] = [(); 2].map(|_| Vec::with_capacity(rows * 16 * ROW));
+    let [mut k_cos, mut k_sin] = [(); 2].map(|_| Vec::with_capacity(rows * 2 * ROW));
     for position in positions {
         let position = position as f32;
         let (mut cos, mut sin) = ([0u8; ROW], [0u8; ROW]);

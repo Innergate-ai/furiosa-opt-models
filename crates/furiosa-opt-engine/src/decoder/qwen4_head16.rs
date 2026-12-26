@@ -488,7 +488,10 @@ impl HeadUsers {
                 launch(greedy, (&mut *device, argmax, &row, &mut token)).submit(),
             ));
         }
-        let read = finish(device, work, &[&self.tokens]).await?;
+        finish(device, work, &[]).await?;
+        super::qwen4_profile::lap("gap.0 step");
+        let read = finish(device, Vec::new(), &[&self.tokens]).await?;
+        super::qwen4_profile::lap("gap.1 tokens to host");
         let bits = |at: usize| u32::from(read[0][at].to_bits());
         Ok((0..users)
             .map(|u| (bits(u * TOKEN / 2) | bits(u * TOKEN / 2 + 1) << 16) as i32)
