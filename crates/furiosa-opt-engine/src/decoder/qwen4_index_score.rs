@@ -37,8 +37,8 @@ pub(super) type Cl = m![1 # 2];
 pub(super) type GatherSlices = Padding<m![TilePages], Broadcast<256>>;
 pub(super) type PagePayload = m![PageBlocks, Dim];
 pub(super) type Gathered = DmTensor<bf16, Chip, Cl, GatherSlices, PagePayload>;
-type One = m![1 # 8];
-type Dots = DmTensor<f32, Chip, Cl, GatherSlices, m![PageBlocks, 1 # 8]>;
+pub(super) type One = m![1 # 8];
+pub(super) type Dots = DmTensor<f32, Chip, Cl, GatherSlices, m![PageBlocks, 1 # 8]>;
 pub(super) type Keys = HbmTensor<bf16, Chip, m![Blocks, Dim]>;
 pub(super) type Zeros = HbmTensor<f32, Chip, m![Blocks]>;
 
@@ -354,7 +354,7 @@ fn project_queries(
     output
 }
 
-fn positive(
+pub(super) fn positive(
     device: &mut Device,
     keys: &Gathered,
     query: &VrfTensor<f32, Chip, Cl, GatherSlices, m![Dim]>,
@@ -377,7 +377,7 @@ fn positive(
         .commit()
 }
 
-fn add(device: &mut Device, sum: &Dots, term: &Dots) -> Dots {
+pub(super) fn add(device: &mut Device, sum: &Dots, term: &Dots) -> Dots {
     let term: VrfTensor<f32, Chip, Cl, GatherSlices, m![PageBlocks, 1 # 8]> = device
         .sub
         .begin(term.view())
@@ -399,7 +399,7 @@ fn add(device: &mut Device, sum: &Dots, term: &Dots) -> Dots {
         .commit()
 }
 
-fn query1(
+pub(super) fn query1(
     device: &mut Device,
     queries: &DmTensor<f32, Chip, Cl, GatherSlices, m![Heads, Dim]>,
     head: usize,
@@ -1767,6 +1767,21 @@ impl ScoreScratch {
 /// The batched decode users a [`UserScores`] holds score regions for: the chip's sequence slots.
 const USERS: usize = super::qwen4_engine::SLOTS;
 
+/// The (user, tile) pairs of [`UserScores::submit_users`] in today's order — each user's tiles in
+/// a row, the users in their order — grouped into launches of four pairs for
+/// [`super::qwen4_scores_users::index_scores1x4`]. Every group holds four pairs but the last,
+/// which holds the one to three leftovers that [`index_scores1`] runs one a launch. Pure host
+/// code: `groups_launch_every_pair_once` checks each pair appears once.
+fn score_groups(tile_counts: &[usize]) -> Vec<Vec<(usize, usize)>> {
+    let mut pairs = Vec::new();
+    for (u, &tiles) in tile_counts.iter().enumerate() {
+        for tile in 0..tiles {
+            pairs.push((u, tile));
+        }
+    }
+    pairs.chunks(4).map(|chunk| chunk.to_vec()).collect()
+}
+
 /// The batched decode step's score storage: every user's page offsets and score tiles in a fixed
 /// region of `tiles` tiles, so one layer uploads every user's offsets, launches every user's score
 /// tiles and downloads every user's scores in one transfer each instead of one per user.
@@ -1882,6 +1897,107 @@ impl UserScores {
                 .output(&mut scores)
                 .submit(),
             ));
+        }
+        Ok(())
+    }
+
+    /// One (user, tile) pair's operands: the user's one-row query, the tile's page offsets and
+    /// the tile's score output, as [`UserScores::submit`] makes them for one tile. `index` is the
+    /// pair's position in the sparse-user list and `tile` its tile within that user; the regions
+    /// are indexed by the pair's global user `users[index].0`.
+    fn pair_operands(
+        &self,
+        users: &[(usize, &HbmBuffer, usize)],
+        (index, tile): (usize, usize),
+    ) -> io::Result<(Queries<R1>, PageOffsets, Scores1)> {
+        let (u, query, _) = users[index];
+        let query: Queries<R1> = alias(
+            query,
+            0..Queries::<R1>::size(),
+            "index_scores1x4 one-row query view",
+        )?;
+        let offsets: PageOffsets = alias(
+            &self.offsets,
+            (u * self.tiles + tile) * PageOffsets::size()
+                ..(u * self.tiles + tile + 1) * PageOffsets::size(),
+            &format!("index_scores1x4 user {u} tile {tile} offsets view"),
+        )?;
+        let scores: Scores1 = alias(
+            &self.scores1,
+            (u * self.tiles + tile) * Scores1::size()
+                ..(u * self.tiles + tile + 1) * Scores1::size(),
+            &format!("index_scores1x4 user {u} tile {tile} output view"),
+        )?;
+        Ok((query, offsets, scores))
+    }
+
+    /// Queues every sparse user's score tiles of one layer: the (user, tile) pairs in
+    /// [`UserScores::submit`]'s order, groups of four in one
+    /// [`super::qwen4_scores_users::index_scores1x4`] launch and the one to three leftovers in
+    /// [`index_scores1`] launches, so every pair is launched exactly once. `QWEN4_SCORES_USERS=0`
+    /// keeps [`UserScores::submit`]'s one-user launches. `users` are (global row, query, complete).
+    pub fn submit_users(
+        &self,
+        device: &mut Device,
+        pool: &super::qwen4_kvcommit::KvPool,
+        layer: usize,
+        users: &[(usize, &HbmBuffer, usize)],
+        work: &mut Vec<super::qwen4_arena::Pending>,
+    ) -> io::Result<()> {
+        if !super::qwen4_scores_users::scores_users() {
+            for &(u, query, complete) in users {
+                self.submit(device, pool, layer, u, query, complete, work)?;
+            }
+            return Ok(());
+        }
+        let tile_counts: Vec<usize> = users
+            .iter()
+            .map(|&(_, _, complete)| complete.div_ceil(TILE_BLOCKS))
+            .collect();
+        if tile_counts.iter().any(|&tiles| tiles > self.tiles) {
+            return Err(invalid("sparse QSA block count out of range"));
+        }
+        for group in score_groups(&tile_counts) {
+            if group.len() == 4 {
+                let (query0, offsets0, mut scores0) = self.pair_operands(users, group[0])?;
+                let (query1, offsets1, mut scores1) = self.pair_operands(users, group[1])?;
+                let (query2, offsets2, mut scores2) = self.pair_operands(users, group[2])?;
+                let (query3, offsets3, mut scores3) = self.pair_operands(users, group[3])?;
+                work.push(super::qwen4_arena::pending(
+                    launch(
+                        super::qwen4_scores_users::index_scores1x4,
+                        (
+                            &mut *device,
+                            pool.block_key_pool(layer)?,
+                            &query0,
+                            &offsets0,
+                            &query1,
+                            &offsets1,
+                            &query2,
+                            &offsets2,
+                            &query3,
+                            &offsets3,
+                            &mut scores0,
+                            &mut scores1,
+                            &mut scores2,
+                            &mut scores3,
+                        ),
+                    )
+                    .submit(),
+                ));
+            } else {
+                for &pair in &group {
+                    let (query, offsets, mut scores) = self.pair_operands(users, pair)?;
+                    work.push(super::qwen4_arena::pending(
+                        launch(
+                            index_scores1,
+                            (&mut *device, &query, pool.block_key_pool(layer)?, &offsets),
+                        )
+                        .output(&mut scores)
+                        .submit(),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -2140,4 +2256,45 @@ pub async fn scores16_check(device: &mut Device, n: usize) -> io::Result<Vec<(St
     report.push(("index_scores128x4_i16 new us".to_string(), new_us));
     report.push(("index_scores128x4_lap new us".to_string(), lap_us));
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::score_groups;
+
+    /// Every (user, tile) pair of `tile_counts` appears in exactly one group, in order, and no
+    /// group holds more than four pairs.
+    fn check(tile_counts: &[usize]) {
+        let groups = score_groups(tile_counts);
+        let expected: Vec<(usize, usize)> = tile_counts
+            .iter()
+            .enumerate()
+            .flat_map(|(u, &tiles)| (0..tiles).map(move |tile| (u, tile)))
+            .collect();
+        let got: Vec<(usize, usize)> = groups.iter().flatten().copied().collect();
+        assert_eq!(got, expected, "tile_counts {tile_counts:?}");
+        for group in &groups {
+            assert!(
+                (1..=4).contains(&group.len()),
+                "tile_counts {tile_counts:?}: group {:?}",
+                group
+            );
+        }
+    }
+
+    #[test]
+    fn groups_launch_every_pair_once() {
+        for total in 0..=9 {
+            check(&[total]);
+        }
+        check(&[]);
+        check(&[0, 0]);
+        check(&[1, 1, 1, 1]);
+        check(&[2, 3, 1]);
+        check(&[4, 4, 4, 4]);
+        check(&[5, 0, 2, 7, 1]);
+        check(&[9, 9, 9]);
+        check(&[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        check(&[0, 5, 0]);
+    }
 }

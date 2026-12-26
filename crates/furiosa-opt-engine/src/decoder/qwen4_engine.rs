@@ -1891,6 +1891,34 @@ impl Qwen4 {
                 .await
                 .map_err(io::Error::other)?;
             }
+            // index_scores1x4 loads its image here, as attend_users4_e3 does above: its first
+            // launch inside a request would load it with the serving pool in place. Four zeroed
+            // queries and page offsets into the zeroed block-key pool, four discarded outputs.
+            {
+                use super::qwen4_index_score::{PageOffsets, Queries, R1, Scores1, TilePages};
+                let query: Queries<R1> =
+                    put(device, vec![0.0; Queries::<R1>::size() / 4]).await?;
+                let offsets: PageOffsets =
+                    put(device, vec![0i32; TilePages::SIZE]).await?;
+                let mut out0: Scores1 = HbmTensor::alloc(device).map_err(io::Error::other)?;
+                let mut out1: Scores1 = HbmTensor::alloc(device).map_err(io::Error::other)?;
+                let mut out2: Scores1 = HbmTensor::alloc(device).map_err(io::Error::other)?;
+                let mut out3: Scores1 = HbmTensor::alloc(device).map_err(io::Error::other)?;
+                launch(
+                    super::qwen4_scores_users::index_scores1x4,
+                    (
+                        &mut *device,
+                        pool.block_key_pool(0)?,
+                        &query, &offsets,
+                        &query, &offsets,
+                        &query, &offsets,
+                        &query, &offsets,
+                        &mut out0, &mut out1, &mut out2, &mut out3,
+                    ),
+                )
+                .await
+                .map_err(io::Error::other)?;
+            }
             // A kernel image's first launch in a process can miscompute: run the row kernels here.
             for (at, slot) in slots.iter_mut().enumerate() {
                 self.clear(device, pool, at, slot).await?;
@@ -6806,14 +6834,19 @@ largest difference {largest:e}, relative rms {rms:e}"
                                 device.pdma.to_hbm(pairs).await,
                             )?;
                         }
-                        for (u, _, _, complete) in &sparse {
-                            let query = &users[*u].1.index[layer / 4].query;
-                            batch_scores
-                                .submit(device, pool, layer / 4, *u, query, *complete, &mut work)
-                                .map_err(|error| {
-                                    other(format!("batched sparse score submission: {error}"))
-                                })?;
-                        }
+                        // Four (user, tile) pairs in one launch (`qwen4_scores_users`), the rest
+                        // one a launch; `QWEN4_SCORES_USERS=0` keeps the one-user launches.
+                        let sparse_users: Vec<(usize, &HbmBuffer, usize)> = sparse
+                            .iter()
+                            .map(|(u, _, _, complete)| {
+                                (*u, &users[*u].1.index[layer / 4].query, *complete)
+                            })
+                            .collect();
+                        batch_scores
+                            .submit_users(device, pool, layer / 4, &sparse_users, &mut work)
+                            .map_err(|error| {
+                                other(format!("batched sparse score submission: {error}"))
+                            })?;
                         sparse_context(
                             "batched sparse score wait",
                             qwen4_arena::finish(device, std::mem::take(&mut work), &[]).await,
