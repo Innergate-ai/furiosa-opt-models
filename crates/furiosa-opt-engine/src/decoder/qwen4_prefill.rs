@@ -771,7 +771,7 @@ pub(crate) type LCl = m![Lines / 256];
 pub(crate) type LSl = m![Lines % 256];
 pub(crate) type Line<D = bf16> = DmTensor<D, Chip, LCl, LSl, m![Hidden]>;
 
-fn lines_of(device: &mut Device, rows: &Rows<Wide>) -> Line {
+pub(crate) fn lines_of(device: &mut Device, rows: &Rows<Wide>) -> Line {
     // SAFETY: [128, 8192] is 512 lines of 2048 in order.
     let lines: HbmTensorView<'_, bf16, Chip, m![Lines, Hidden]> = unsafe { rows.view().reshape() };
     lines.to_dm(&mut device.tdma)
@@ -2756,7 +2756,21 @@ pub fn gdn_fronts4(
     let ([g0, g1, g2, g3], [q0, q1, q2, q3]) = (&mut g, &mut q);
     let ([z0, z1, z2, z3], [a0, a1, a2, a3]) = (&mut z, &mut a);
     Ok(super::qwen4_arena::pending(
-        if rows_by_switch() && super::qwen4_front_dm::front_dm() { launch(
+        if rows_by_switch() && super::qwen4_front_dm::front_dm() && super::qwen4_front_lap::front_lap() { launch(
+            super::qwen4_front_lap::gdn_front_rows_lap_x4,
+            (
+                &mut *device,
+                offsets,
+                parts.mixer,
+                (codes, scales, wz, wab),
+                (&inputs[0], &inputs[1], &inputs[2], &inputs[3]),
+                (g0, g1, g2, g3),
+                (q0, q1, q2, q3),
+                (z0, z1, z2, z3),
+                (a0, a1, a2, a3),
+            ),
+        )
+        .submit() } else if rows_by_switch() && super::qwen4_front_dm::front_dm() { launch(
             super::qwen4_front_dm::gdn_front_rows_dm_x4,
             (
                 &mut *device,
@@ -9868,7 +9882,24 @@ pub async fn moe_half_batch(
             let [l0, l1, l2, l3] = logits else { unreachable!() };
             let [(g0, _, s0), (g1, _, s1), (g2, _, s2), (g3, _, s3)] = front else { unreachable!() };
             work.push(super::qwen4_arena::pending(
-                if super::qwen4_front_dm::front_dm() {
+                if super::qwen4_front_dm::front_dm() && super::qwen4_front_lap::front_lap() {
+                    launch(
+                    super::qwen4_front_lap::moe_router_rows_lap_x4,
+                    (
+                        &mut *device,
+                        offsets,
+                        parts.mixer,
+                        parts.router,
+                        parts.gate16,
+                        (&h[0], &h[1], &h[2], &h[3]),
+                        (x0, x1, x2, x3),
+                        (g0, g1, g2, g3),
+                        (l0, l1, l2, l3),
+                        (s0, s1, s2, s3),
+                    ),
+                )
+                .submit()
+                } else if super::qwen4_front_dm::front_dm() {
                     launch(
                     super::qwen4_front_dm::moe_router_rows_dm_x4,
                     (
