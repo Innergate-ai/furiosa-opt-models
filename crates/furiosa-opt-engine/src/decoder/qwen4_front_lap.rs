@@ -22,10 +22,11 @@ use super::qwen4_front_dm::{store_ab, LowOnce, WLine};
 use super::qwen4_hc::{Gates, Rank, Streams};
 use super::qwen4_prefill::{
     contract_landed_dm, contract_landed_into, contract_landed_kept, dense8_slab, half_op, half_vrf, lines_of,
-    load_up_turned, project_routes_landed, routes_slab, AbPanel, Chip, Chunk, FCl, FInRows, FR, FResult, FWeight,
-    FS, GateRows16, G16, LCl, Line, LSl, RowDm, Routes, Rows, StreamRows,
+    load_up_turned, narrow_pair_slab, panel_first, panel_second, project_routes_landed, routes_slab,
+    store_panel_rows, AbPanel, Chip, Chunk, FCl, FInRows, FR, FResult, FWeight, FS, FrontKeptOutputs, GateRows16,
+    G16, KeyValue, LCl, Line, LSl, Panel, RowDm, Routes, Rows, StreamRows,
 };
-use super::qwen4_project::{Dense, Experts, Half, Hidden, Wide};
+use super::qwen4_project::{Dense, Experts, Half, Hidden, IndexPadded, Narrow, Wide};
 use furiosa_opt_std::prelude::*;
 
 /// `QWEN4_FRONT_LAP=0`: the fronts of [`super::qwen4_front_dm`]. Read once.
@@ -437,4 +438,120 @@ pub fn gdn_front_rows_lap_x4(
     store_ab(device, &wab, &s1, ab.1);
     store_ab(device, &wab, &s2, ab.2);
     store_ab(device, &wab, &s3, ab.3);
+}
+
+/// [`super::qwen4_prefill::attn_front_rows8_sw_x4`] with the statements reordered as [`gdn_front_rows_lap_x4`]:
+/// the same arithmetic, the same order per value; only the statement order changes. The kv and the
+/// index weights load under the earlier q contractions, as [`gdn_front_rows_lap_x4`] loads `wz`.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_front_rows8_lap_x4(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wq_c, wq_s, wk, wv): (
+        &Dense8<Hidden, Wide>,
+        &Dense8Scales<Hidden, Wide>,
+        &Dense<Hidden, Narrow>,
+        &Dense<Hidden, Narrow>,
+    ),
+    windex: &Dense<Hidden, IndexPadded>,
+    inputs: (&StreamRows, &StreamRows, &StreamRows, &StreamRows),
+    gates: (&mut Rows<Gates>, &mut Rows<Gates>, &mut Rows<Gates>, &mut Rows<Gates>),
+    q: (
+        &mut Rows<Wide>,
+        &mut Rows<Wide>,
+        &mut Rows<Wide>,
+        &mut Rows<Wide>,
+    ),
+    k: (
+        &mut Rows<Narrow>,
+        &mut Rows<Narrow>,
+        &mut Rows<Narrow>,
+        &mut Rows<Narrow>,
+    ),
+    v: (
+        &mut Rows<Narrow>,
+        &mut Rows<Narrow>,
+        &mut Rows<Narrow>,
+        &mut Rows<Narrow>,
+    ),
+    index: (
+        &mut Rows<IndexPadded>,
+        &mut Rows<IndexPadded>,
+        &mut Rows<IndexPadded>,
+        &mut Rows<IndexPadded>,
+    ),
+) {
+    let (w0, w1, w2, w3, low0, low1, low2, low3, up) =
+        lap_front_low_dm(device, offsets, mixer, inputs, gates);
+    // The second half, order B: `P(i+1)`'s passes right after `R(i)`'s transfers, before `S(i)`;
+    // with no `x` store, `R(i)` is the mean pass and the rows into `once`.
+    let mp0 = lap_mix_p_dm(device, &up, &low0);
+    let mq0 = lap_mix_q_dm(device, &mp0, w0);
+    let mr0 = lap_mix_r_dm(device, mq0, None);
+    let mp1 = lap_mix_p_dm(device, &up, &low1);
+    let ms0 = lap_mix_s_dm::<Wide>(device, &mr0);
+    let mq1 = lap_mix_q_dm(device, &mp1, w1);
+    let mr1 = lap_mix_r_dm(device, mq1, None);
+    let mp2 = lap_mix_p_dm(device, &up, &low2);
+    let ms1 = lap_mix_s_dm::<Wide>(device, &mr1);
+    let mq2 = lap_mix_q_dm(device, &mp2, w2);
+    let mr2 = lap_mix_r_dm(device, mq2, None);
+    let mp3 = lap_mix_p_dm(device, &up, &low3);
+    let ms2 = lap_mix_s_dm::<Wide>(device, &mr2);
+    let mq3 = lap_mix_q_dm(device, &mp3, w3);
+    let mr3 = lap_mix_r_dm(device, mq3, None);
+    let ms3 = lap_mix_s_dm::<Wide>(device, &mr3);
+    let slab = dense8_slab(device, wq_c, wq_s);
+    // The kv and the index weights load under the earlier q contractions, one each, as `gdn_front_rows_lap_x4`
+    // loads `wz` under its first.
+    let mut kv_dm: FWeight<Hidden, KeyValue> = DmTensor::new();
+    contract_landed_kept(device, &slab, &ms0, q.0, |device| {
+        kv_dm = narrow_pair_slab(device, (wk, wv));
+    });
+    let mut widx_dm: FWeight<Hidden, IndexPadded> = DmTensor::new();
+    contract_landed_kept(device, &slab, &ms1, q.1, |device| {
+        widx_dm = windex.to_dm(&mut device.tdma);
+    });
+    contract_landed_into(device, &slab, &ms2, q.2);
+    contract_landed_into(device, &slab, &ms3, q.3);
+    // SAFETY: the three projections tile their inputs alike, so the landed rows have one physical layout.
+    let ms0: FInRows<Hidden, KeyValue> = unsafe { ms0.reshape() };
+    let ms1: FInRows<Hidden, KeyValue> = unsafe { ms1.reshape() };
+    let ms2: FInRows<Hidden, KeyValue> = unsafe { ms2.reshape() };
+    let ms3: FInRows<Hidden, KeyValue> = unsafe { ms3.reshape() };
+    let mut kv0: Panel<KeyValue, FrontKeptOutputs<Hidden, KeyValue>> = HbmTensor::new();
+    contract_landed_into(device, &kv_dm, &ms0, &mut kv0);
+    store_panel_rows(device, &panel_first(&kv0), k.0.view_mut());
+    store_panel_rows(device, &panel_second(&kv0), v.0.view_mut());
+    let mut kv1: Panel<KeyValue, FrontKeptOutputs<Hidden, KeyValue>> = HbmTensor::new();
+    contract_landed_into(device, &kv_dm, &ms1, &mut kv1);
+    store_panel_rows(device, &panel_first(&kv1), k.1.view_mut());
+    store_panel_rows(device, &panel_second(&kv1), v.1.view_mut());
+    let mut kv2: Panel<KeyValue, FrontKeptOutputs<Hidden, KeyValue>> = HbmTensor::new();
+    contract_landed_into(device, &kv_dm, &ms2, &mut kv2);
+    store_panel_rows(device, &panel_first(&kv2), k.2.view_mut());
+    store_panel_rows(device, &panel_second(&kv2), v.2.view_mut());
+    let mut kv3: Panel<KeyValue, FrontKeptOutputs<Hidden, KeyValue>> = HbmTensor::new();
+    contract_landed_into(device, &kv_dm, &ms3, &mut kv3);
+    store_panel_rows(device, &panel_first(&kv3), k.3.view_mut());
+    store_panel_rows(device, &panel_second(&kv3), v.3.view_mut());
+    // SAFETY: as above.
+    let ms0: FInRows<Hidden, IndexPadded> = unsafe { ms0.reshape() };
+    let ms1: FInRows<Hidden, IndexPadded> = unsafe { ms1.reshape() };
+    let ms2: FInRows<Hidden, IndexPadded> = unsafe { ms2.reshape() };
+    let ms3: FInRows<Hidden, IndexPadded> = unsafe { ms3.reshape() };
+    let mut idx0: Panel<IndexPadded, FrontKeptOutputs<Hidden, IndexPadded>> = HbmTensor::new();
+    contract_landed_into(device, &widx_dm, &ms0, &mut idx0);
+    store_panel_rows(device, &idx0, index.0.view_mut());
+    let mut idx1: Panel<IndexPadded, FrontKeptOutputs<Hidden, IndexPadded>> = HbmTensor::new();
+    contract_landed_into(device, &widx_dm, &ms1, &mut idx1);
+    store_panel_rows(device, &idx1, index.1.view_mut());
+    let mut idx2: Panel<IndexPadded, FrontKeptOutputs<Hidden, IndexPadded>> = HbmTensor::new();
+    contract_landed_into(device, &widx_dm, &ms2, &mut idx2);
+    store_panel_rows(device, &idx2, index.2.view_mut());
+    let mut idx3: Panel<IndexPadded, FrontKeptOutputs<Hidden, IndexPadded>> = HbmTensor::new();
+    contract_landed_into(device, &widx_dm, &ms3, &mut idx3);
+    store_panel_rows(device, &idx3, index.3.view_mut());
 }

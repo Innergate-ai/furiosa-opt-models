@@ -234,7 +234,7 @@ pub(crate) type FFolded<I, O> = m![
 
 pub(crate) type Panel<W, H> = HbmTensor<bf16, Chip, m![W / ({ Symbol<H> }), Chunk, W % ({ Symbol<H> })]>;
 
-fn panel_first<A: AxisName, B: AxisName, H: AxisName>(
+pub(crate) fn panel_first<A: AxisName, B: AxisName, H: AxisName>(
     panel: &Panel<FrontPair<A, B>, H>,
 ) -> Panel<A, H> {
     // SAFETY: a joint panel's first output half is a contiguous feature-block range.
@@ -251,7 +251,7 @@ fn panel_first<A: AxisName, B: AxisName, H: AxisName>(
     }
 }
 
-fn panel_second<A: AxisName, B: AxisName, H: AxisName>(
+pub(crate) fn panel_second<A: AxisName, B: AxisName, H: AxisName>(
     panel: &Panel<FrontPair<A, B>, H>,
 ) -> Panel<A, H> {
     // SAFETY: the equal-width second half follows the first in feature-block order.
@@ -498,7 +498,7 @@ fn project_landed8_into<I: AxisName, O: AxisName, LE: M, E: M>(
     contract_landed_into(device, &slab, landed, output);
 }
 
-fn land_panel<I: AxisName, O: AxisName, H: AxisName>(
+pub(crate) fn land_panel<I: AxisName, O: AxisName, H: AxisName>(
     device: &mut Device,
     input: &Panel<I, H>,
 ) -> FIn<I, O, H> {
@@ -590,7 +590,7 @@ fn rows_by_switch() -> bool {
 
 /// A chunk's rows landed for a projection to `O`: the DMA writes each value once, two rows' 256 inputs a
 /// slice, and the switch copies them to the 32 slices that share the inputs. Every `O` tiles its slices alike.
-fn land_hidden<O: AxisName>(device: &mut Device, rows: &Rows<Hidden>) -> FInRows<Hidden, O> {
+pub(crate) fn land_hidden<O: AxisName>(device: &mut Device, rows: &Rows<Hidden>) -> FInRows<Hidden, O> {
     const { assert!(front_tile(Hidden::SIZE, O::SIZE).0 == 8) };
     let once: DmTensor<bf16, Chip, FCl, m![Chunk % 64 / 2, Hidden / 256], m![Chunk % 2, Hidden % 256]> =
         rows.to_dm(&mut device.tdma);
@@ -632,7 +632,7 @@ fn project_up<H: AxisName>(device: &mut Device, up: &Dense<Rank, Wide>, low: &Pa
     output
 }
 
-type KeyValue = FrontPair<Narrow, Narrow>;
+pub(crate) type KeyValue = FrontPair<Narrow, Narrow>;
 
 /// [`project_pair`] of the two `Narrow` weights (key and value, or the shared expert's gate and up) over landed
 /// rows, each weight loaded straight into its half of the slab.
@@ -661,7 +661,7 @@ fn project_narrow_pair(
 
 /// [`project_narrow_pair`]'s joint slab on its own: the two `Narrow` weights loaded straight into
 /// their halves once, for the four chunks' contractions.
-fn narrow_pair_slab(
+pub(crate) fn narrow_pair_slab(
     device: &mut Device,
     weights: (&Dense<Hidden, Narrow>, &Dense<Hidden, Narrow>),
 ) -> FWeight<Hidden, KeyValue> {
