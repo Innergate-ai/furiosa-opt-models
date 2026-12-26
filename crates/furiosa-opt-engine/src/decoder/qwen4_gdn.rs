@@ -1960,50 +1960,52 @@ pub enum TokenKernels {
     Wide,
 }
 
-/// One user's inputs for a tokens kernel launch: the three history rows of its q, k and v rings,
-/// oldest first, the next ring slot of each, the projected rows and gate inputs (owners of their
-/// bytes, from the row buffers), the state and `seen`, which the launch site advances by one
-/// after its submit.
-struct UserIn<'a> {
-    q_hist: [&'a KeyRow; 3],
-    k_hist: [&'a KeyRow; 3],
-    v_hist: [&'a ValueRow; 3],
-    q_next: &'a mut KeyRow,
-    k_next: &'a mut KeyRow,
-    v_next: &'a mut ValueRow,
-    q: KeyRow,
-    k: KeyRow,
-    v: ValueRow,
-    ab: GateInputs,
-    state: &'a mut State,
-    seen: &'a mut usize,
+/// Rows of one user from the step's buffers: q, k and v, and the gate inputs.
+type UserRows = (KeyRow, KeyRow, ValueRow, GateInputs);
+
+/// A group of four users as the tokens kernels take it: states, the q, k and v windows (three
+/// history rows, oldest first, then the user's new row), gate inputs, and the ring slots the new
+/// rows go to.
+struct Quad<'a> {
+    states: (&'a mut State, &'a mut State, &'a mut State, &'a mut State),
+    q: (KeyIn<'a>, KeyIn<'a>, KeyIn<'a>, KeyIn<'a>),
+    k: (KeyIn<'a>, KeyIn<'a>, KeyIn<'a>, KeyIn<'a>),
+    v: (ValueIn<'a>, ValueIn<'a>, ValueIn<'a>, ValueIn<'a>),
+    ab: (&'a GateInputs, &'a GateInputs, &'a GateInputs, &'a GateInputs),
+    q_next: (&'a mut KeyRow, &'a mut KeyRow, &'a mut KeyRow, &'a mut KeyRow),
+    k_next: (&'a mut KeyRow, &'a mut KeyRow, &'a mut KeyRow, &'a mut KeyRow),
+    v_next: (&'a mut ValueRow, &'a mut ValueRow, &'a mut ValueRow, &'a mut ValueRow),
 }
 
-/// One user as a [`UserIn`]: the ring split the batched submit does per sequence, the current
-/// rows from the row buffers.
-fn prepare_user<'a>(
-    sequence: &'a mut GdnSequence,
-    (q, k, v): (KeyRow, KeyRow, ValueRow),
-    ab: GateInputs,
-) -> UserIn<'a> {
-    let at = sequence.seen % 4;
-    let order = [(at + 1) % 4, (at + 2) % 4, (at + 3) % 4];
-    let (q_next, q_hist) = split(&mut sequence.q, at, order);
-    let (k_next, k_hist) = split(&mut sequence.k, at, order);
-    let (v_next, v_hist) = split(&mut sequence.v, at, order);
-    UserIn {
-        q_hist,
-        k_hist,
-        v_hist,
-        q_next,
-        k_next,
-        v_next,
-        q,
-        k,
-        v,
-        ab,
-        state: &mut sequence.state,
-        seen: &mut sequence.seen,
+impl<'a> Quad<'a> {
+    /// The next four of `sequences` with their `rows`; each sequence's `seen` advances by one.
+    fn next(
+        sequences: &mut impl Iterator<Item = &'a mut GdnSequence>,
+        rows: &'a [UserRows],
+    ) -> Self {
+        let mut user = |(q, k, v, ab): &'a UserRows| {
+            let GdnSequence { state, q: q_ring, k: k_ring, v: v_ring, seen, .. } = sequences
+                .next()
+                .unwrap_or_else(|| unreachable!("the sequences and spares cover every row"));
+            let at = *seen % 4;
+            *seen += 1;
+            let order = [(at + 1) % 4, (at + 2) % 4, (at + 3) % 4];
+            let (q_next, qh) = split(q_ring, at, order);
+            let (k_next, kh) = split(k_ring, at, order);
+            let (v_next, vh) = split(v_ring, at, order);
+            (state, (qh[0], qh[1], qh[2], q), (kh[0], kh[1], kh[2], k), (vh[0], vh[1], vh[2], v), ab, q_next, k_next, v_next)
+        };
+        let (a, b, c, d) = (user(&rows[0]), user(&rows[1]), user(&rows[2]), user(&rows[3]));
+        Self {
+            states: (a.0, b.0, c.0, d.0),
+            q: (a.1, b.1, c.1, d.1),
+            k: (a.2, b.2, c.2, d.2),
+            v: (a.3, b.3, c.3, d.3),
+            ab: (a.4, b.4, c.4, d.4),
+            q_next: (a.5, b.5, c.5, d.5),
+            k_next: (a.6, b.6, c.6, d.6),
+            v_next: (a.7, b.7, c.7, d.7),
+        }
     }
 }
 
@@ -2071,497 +2073,88 @@ fn submit_tokens4_with(
         let row = ab.alias(u * 512..(u + 1) * 512).map_err(io::Error::other)?;
         Ok(super::qwen4_arena::tensor(&row)?)
     };
-    // Every row of every group of four: the batch's sequences from row 0, then distinct spares
-    // (at most three are ever needed). One iterator over the sequences and the spares, so the
-    // rows' sequences are borrowed one after the other and stay disjoint.
-    let n_rows = sequences.len().div_ceil(4) * 4;
-    let mut seqs = sequences
-        .iter_mut()
-        .map(|s| &mut **s)
-        .chain(users.spares.iter_mut());
-    let mut rest = Vec::with_capacity(n_rows);
-    for u in 0..n_rows {
-        let (q, k, v) = rows(u)?;
-        let gate = gates(u)?;
-        let sequence = seqs
-            .next()
-            .unwrap_or_else(|| unreachable!("the sequences and spares cover every row"));
-        rest.push(prepare_user(sequence, (q, k, v), gate));
-    }
-    match kernels {
-        TokenKernels::Four | TokenKernels::FourOverlapped => {
-            for g in 0..n_rows / 4 {
-                let [u0, u1, u2, u3] = [
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                ];
+    // The batch's sequences from row 0, then distinct spares (at most three are ever needed).
+    let groups = sequences.len().div_ceil(4);
+    let inputs = (0..4 * groups)
+        .map(|u| {
+            let (q, k, v) = rows(u)?;
+            Ok((q, k, v, gates(u)?))
+        })
+        .collect::<io::Result<Vec<UserRows>>>()?;
+    let mut sequences = sequences.iter_mut().map(|s| &mut **s).chain(users.spares.iter_mut());
+    let mut quad = |g: usize| Quad::next(&mut sequences, &inputs[4 * g..4 * g + 4]);
+    let taps = (&weights.q_taps, &weights.k_taps, &weights.v_taps);
+    let constants = (&weights.shift, &weights.sign, &weights.factor);
+    let mut g = 0;
+    while g < groups {
+        let left = if kernels == TokenKernels::Wide { groups - g } else { 1 };
+        // Launches of 16 and of 8 users always start at row 0: 13 to 16 users are one launch, 9 to
+        // 12 one of eight and one of four, 5 to 8 one of eight.
+        let (submitted, taken) = match left {
+            4 => {
+                let (a, b, c, d) = (quad(0), quad(1), quad(2), quad(3));
+                let args = (
+                    &mut *device,
+                    (a.states, b.states, c.states, d.states),
+                    (a.q, b.q, c.q, d.q),
+                    (a.k, b.k, c.k, d.k),
+                    (a.v, b.v, c.v, d.v),
+                    (a.ab, b.ab, c.ab, d.ab),
+                    (a.q_next, b.q_next, c.q_next, d.q_next),
+                    (a.k_next, b.k_next, c.k_next, d.k_next),
+                    (a.v_next, b.v_next, c.v_next, d.v_next),
+                    taps,
+                    constants,
+                    &mut o,
+                );
+                (super::qwen4_arena::pending(launch(gdn_tokens16_p, args).submit()), 4)
+            }
+            2 | 3 => {
+                let (a, b) = (quad(0), quad(1));
+                let args = (
+                    &mut *device,
+                    &users.groups[0],
+                    (a.states, b.states),
+                    (a.q, b.q),
+                    (a.k, b.k),
+                    (a.v, b.v),
+                    (a.ab, b.ab),
+                    (a.q_next, b.q_next),
+                    (a.k_next, b.k_next),
+                    (a.v_next, b.v_next),
+                    taps,
+                    constants,
+                    &mut o,
+                );
+                (super::qwen4_arena::pending(launch(gdn_tokens8_p, args).submit()), 2)
+            }
+            _ => {
+                let a = quad(g);
                 let args = (
                     &mut *device,
                     &users.groups[g],
-                    (u0.state, u1.state, u2.state, u3.state),
-                    (
-                        (u0.q_hist[0], u0.q_hist[1], u0.q_hist[2], &u0.q),
-                        (u1.q_hist[0], u1.q_hist[1], u1.q_hist[2], &u1.q),
-                        (u2.q_hist[0], u2.q_hist[1], u2.q_hist[2], &u2.q),
-                        (u3.q_hist[0], u3.q_hist[1], u3.q_hist[2], &u3.q),
-                    ),
-                    (
-                        (u0.k_hist[0], u0.k_hist[1], u0.k_hist[2], &u0.k),
-                        (u1.k_hist[0], u1.k_hist[1], u1.k_hist[2], &u1.k),
-                        (u2.k_hist[0], u2.k_hist[1], u2.k_hist[2], &u2.k),
-                        (u3.k_hist[0], u3.k_hist[1], u3.k_hist[2], &u3.k),
-                    ),
-                    (
-                        (u0.v_hist[0], u0.v_hist[1], u0.v_hist[2], &u0.v),
-                        (u1.v_hist[0], u1.v_hist[1], u1.v_hist[2], &u1.v),
-                        (u2.v_hist[0], u2.v_hist[1], u2.v_hist[2], &u2.v),
-                        (u3.v_hist[0], u3.v_hist[1], u3.v_hist[2], &u3.v),
-                    ),
-                    (&u0.ab, &u1.ab, &u2.ab, &u3.ab),
-                    (u0.q_next, u1.q_next, u2.q_next, u3.q_next),
-                    (u0.k_next, u1.k_next, u2.k_next, u3.k_next),
-                    (u0.v_next, u1.v_next, u2.v_next, u3.v_next),
-                    (&weights.q_taps, &weights.k_taps, &weights.v_taps),
-                    (&weights.shift, &weights.sign, &weights.factor),
+                    a.states,
+                    a.q,
+                    a.k,
+                    a.v,
+                    a.ab,
+                    a.q_next,
+                    a.k_next,
+                    a.v_next,
+                    taps,
+                    constants,
                     &mut o,
                 );
-                work.push(super::qwen4_arena::pending(
-                    if kernels == TokenKernels::FourOverlapped {
-                        launch(gdn_tokens4_p, args).submit()
-                    } else {
-                        launch(gdn_tokens4, args).submit()
-                    },
-                ));
-                *u0.seen += 1;
-                *u1.seen += 1;
-                *u2.seen += 1;
-                *u3.seen += 1;
+                let submitted = if kernels == TokenKernels::Four {
+                    super::qwen4_arena::pending(launch(gdn_tokens4, args).submit())
+                } else {
+                    super::qwen4_arena::pending(launch(gdn_tokens4_p, args).submit())
+                };
+                (submitted, 1)
             }
-        }
-        TokenKernels::Wide => match n_rows / 4 {
-            // Sixteen users: one `gdn_tokens16_p`, rows 0 to 16.
-            4 => {
-                let [u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15] = [
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                ];
-                let args = (
-                    &mut *device,
-                    (
-                        (u0.state, u1.state, u2.state, u3.state),
-                        (u4.state, u5.state, u6.state, u7.state),
-                        (u8.state, u9.state, u10.state, u11.state),
-                        (u12.state, u13.state, u14.state, u15.state),
-                    ),
-                    (
-                        (
-                            (u0.q_hist[0], u0.q_hist[1], u0.q_hist[2], &u0.q),
-                            (u1.q_hist[0], u1.q_hist[1], u1.q_hist[2], &u1.q),
-                            (u2.q_hist[0], u2.q_hist[1], u2.q_hist[2], &u2.q),
-                            (u3.q_hist[0], u3.q_hist[1], u3.q_hist[2], &u3.q),
-                        ),
-                        (
-                            (u4.q_hist[0], u4.q_hist[1], u4.q_hist[2], &u4.q),
-                            (u5.q_hist[0], u5.q_hist[1], u5.q_hist[2], &u5.q),
-                            (u6.q_hist[0], u6.q_hist[1], u6.q_hist[2], &u6.q),
-                            (u7.q_hist[0], u7.q_hist[1], u7.q_hist[2], &u7.q),
-                        ),
-                        (
-                            (u8.q_hist[0], u8.q_hist[1], u8.q_hist[2], &u8.q),
-                            (u9.q_hist[0], u9.q_hist[1], u9.q_hist[2], &u9.q),
-                            (u10.q_hist[0], u10.q_hist[1], u10.q_hist[2], &u10.q),
-                            (u11.q_hist[0], u11.q_hist[1], u11.q_hist[2], &u11.q),
-                        ),
-                        (
-                            (u12.q_hist[0], u12.q_hist[1], u12.q_hist[2], &u12.q),
-                            (u13.q_hist[0], u13.q_hist[1], u13.q_hist[2], &u13.q),
-                            (u14.q_hist[0], u14.q_hist[1], u14.q_hist[2], &u14.q),
-                            (u15.q_hist[0], u15.q_hist[1], u15.q_hist[2], &u15.q),
-                        ),
-                    ),
-                    (
-                        (
-                            (u0.k_hist[0], u0.k_hist[1], u0.k_hist[2], &u0.k),
-                            (u1.k_hist[0], u1.k_hist[1], u1.k_hist[2], &u1.k),
-                            (u2.k_hist[0], u2.k_hist[1], u2.k_hist[2], &u2.k),
-                            (u3.k_hist[0], u3.k_hist[1], u3.k_hist[2], &u3.k),
-                        ),
-                        (
-                            (u4.k_hist[0], u4.k_hist[1], u4.k_hist[2], &u4.k),
-                            (u5.k_hist[0], u5.k_hist[1], u5.k_hist[2], &u5.k),
-                            (u6.k_hist[0], u6.k_hist[1], u6.k_hist[2], &u6.k),
-                            (u7.k_hist[0], u7.k_hist[1], u7.k_hist[2], &u7.k),
-                        ),
-                        (
-                            (u8.k_hist[0], u8.k_hist[1], u8.k_hist[2], &u8.k),
-                            (u9.k_hist[0], u9.k_hist[1], u9.k_hist[2], &u9.k),
-                            (u10.k_hist[0], u10.k_hist[1], u10.k_hist[2], &u10.k),
-                            (u11.k_hist[0], u11.k_hist[1], u11.k_hist[2], &u11.k),
-                        ),
-                        (
-                            (u12.k_hist[0], u12.k_hist[1], u12.k_hist[2], &u12.k),
-                            (u13.k_hist[0], u13.k_hist[1], u13.k_hist[2], &u13.k),
-                            (u14.k_hist[0], u14.k_hist[1], u14.k_hist[2], &u14.k),
-                            (u15.k_hist[0], u15.k_hist[1], u15.k_hist[2], &u15.k),
-                        ),
-                    ),
-                    (
-                        (
-                            (u0.v_hist[0], u0.v_hist[1], u0.v_hist[2], &u0.v),
-                            (u1.v_hist[0], u1.v_hist[1], u1.v_hist[2], &u1.v),
-                            (u2.v_hist[0], u2.v_hist[1], u2.v_hist[2], &u2.v),
-                            (u3.v_hist[0], u3.v_hist[1], u3.v_hist[2], &u3.v),
-                        ),
-                        (
-                            (u4.v_hist[0], u4.v_hist[1], u4.v_hist[2], &u4.v),
-                            (u5.v_hist[0], u5.v_hist[1], u5.v_hist[2], &u5.v),
-                            (u6.v_hist[0], u6.v_hist[1], u6.v_hist[2], &u6.v),
-                            (u7.v_hist[0], u7.v_hist[1], u7.v_hist[2], &u7.v),
-                        ),
-                        (
-                            (u8.v_hist[0], u8.v_hist[1], u8.v_hist[2], &u8.v),
-                            (u9.v_hist[0], u9.v_hist[1], u9.v_hist[2], &u9.v),
-                            (u10.v_hist[0], u10.v_hist[1], u10.v_hist[2], &u10.v),
-                            (u11.v_hist[0], u11.v_hist[1], u11.v_hist[2], &u11.v),
-                        ),
-                        (
-                            (u12.v_hist[0], u12.v_hist[1], u12.v_hist[2], &u12.v),
-                            (u13.v_hist[0], u13.v_hist[1], u13.v_hist[2], &u13.v),
-                            (u14.v_hist[0], u14.v_hist[1], u14.v_hist[2], &u14.v),
-                            (u15.v_hist[0], u15.v_hist[1], u15.v_hist[2], &u15.v),
-                        ),
-                    ),
-                    (
-                        (&u0.ab, &u1.ab, &u2.ab, &u3.ab),
-                        (&u4.ab, &u5.ab, &u6.ab, &u7.ab),
-                        (&u8.ab, &u9.ab, &u10.ab, &u11.ab),
-                        (&u12.ab, &u13.ab, &u14.ab, &u15.ab),
-                    ),
-                    (
-                        (u0.q_next, u1.q_next, u2.q_next, u3.q_next),
-                        (u4.q_next, u5.q_next, u6.q_next, u7.q_next),
-                        (u8.q_next, u9.q_next, u10.q_next, u11.q_next),
-                        (u12.q_next, u13.q_next, u14.q_next, u15.q_next),
-                    ),
-                    (
-                        (u0.k_next, u1.k_next, u2.k_next, u3.k_next),
-                        (u4.k_next, u5.k_next, u6.k_next, u7.k_next),
-                        (u8.k_next, u9.k_next, u10.k_next, u11.k_next),
-                        (u12.k_next, u13.k_next, u14.k_next, u15.k_next),
-                    ),
-                    (
-                        (u0.v_next, u1.v_next, u2.v_next, u3.v_next),
-                        (u4.v_next, u5.v_next, u6.v_next, u7.v_next),
-                        (u8.v_next, u9.v_next, u10.v_next, u11.v_next),
-                        (u12.v_next, u13.v_next, u14.v_next, u15.v_next),
-                    ),
-                    (&weights.q_taps, &weights.k_taps, &weights.v_taps),
-                    (&weights.shift, &weights.sign, &weights.factor),
-                    &mut o,
-                );
-                work.push(super::qwen4_arena::pending(launch(gdn_tokens16_p, args).submit()));
-                *u0.seen += 1;
-                *u1.seen += 1;
-                *u2.seen += 1;
-                *u3.seen += 1;
-                *u4.seen += 1;
-                *u5.seen += 1;
-                *u6.seen += 1;
-                *u7.seen += 1;
-                *u8.seen += 1;
-                *u9.seen += 1;
-                *u10.seen += 1;
-                *u11.seen += 1;
-                *u12.seen += 1;
-                *u13.seen += 1;
-                *u14.seen += 1;
-                *u15.seen += 1;
-            }
-            // Twelve users: users 0 to 7 in one `gdn_tokens8_p` (rows 0 to 8), users 8 to 11 in a
-            // `gdn_tokens4_p` (rows 8 to 12, group 2).
-            3 => {
-                let [u0, u1, u2, u3, u4, u5, u6, u7] = [
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                ];
-                let args = (
-                    &mut *device,
-                    &users.groups[0],
-                    (
-                        (u0.state, u1.state, u2.state, u3.state),
-                        (u4.state, u5.state, u6.state, u7.state),
-                    ),
-                    (
-                        (
-                            (u0.q_hist[0], u0.q_hist[1], u0.q_hist[2], &u0.q),
-                            (u1.q_hist[0], u1.q_hist[1], u1.q_hist[2], &u1.q),
-                            (u2.q_hist[0], u2.q_hist[1], u2.q_hist[2], &u2.q),
-                            (u3.q_hist[0], u3.q_hist[1], u3.q_hist[2], &u3.q),
-                        ),
-                        (
-                            (u4.q_hist[0], u4.q_hist[1], u4.q_hist[2], &u4.q),
-                            (u5.q_hist[0], u5.q_hist[1], u5.q_hist[2], &u5.q),
-                            (u6.q_hist[0], u6.q_hist[1], u6.q_hist[2], &u6.q),
-                            (u7.q_hist[0], u7.q_hist[1], u7.q_hist[2], &u7.q),
-                        ),
-                    ),
-                    (
-                        (
-                            (u0.k_hist[0], u0.k_hist[1], u0.k_hist[2], &u0.k),
-                            (u1.k_hist[0], u1.k_hist[1], u1.k_hist[2], &u1.k),
-                            (u2.k_hist[0], u2.k_hist[1], u2.k_hist[2], &u2.k),
-                            (u3.k_hist[0], u3.k_hist[1], u3.k_hist[2], &u3.k),
-                        ),
-                        (
-                            (u4.k_hist[0], u4.k_hist[1], u4.k_hist[2], &u4.k),
-                            (u5.k_hist[0], u5.k_hist[1], u5.k_hist[2], &u5.k),
-                            (u6.k_hist[0], u6.k_hist[1], u6.k_hist[2], &u6.k),
-                            (u7.k_hist[0], u7.k_hist[1], u7.k_hist[2], &u7.k),
-                        ),
-                    ),
-                    (
-                        (
-                            (u0.v_hist[0], u0.v_hist[1], u0.v_hist[2], &u0.v),
-                            (u1.v_hist[0], u1.v_hist[1], u1.v_hist[2], &u1.v),
-                            (u2.v_hist[0], u2.v_hist[1], u2.v_hist[2], &u2.v),
-                            (u3.v_hist[0], u3.v_hist[1], u3.v_hist[2], &u3.v),
-                        ),
-                        (
-                            (u4.v_hist[0], u4.v_hist[1], u4.v_hist[2], &u4.v),
-                            (u5.v_hist[0], u5.v_hist[1], u5.v_hist[2], &u5.v),
-                            (u6.v_hist[0], u6.v_hist[1], u6.v_hist[2], &u6.v),
-                            (u7.v_hist[0], u7.v_hist[1], u7.v_hist[2], &u7.v),
-                        ),
-                    ),
-                    (
-                        (&u0.ab, &u1.ab, &u2.ab, &u3.ab),
-                        (&u4.ab, &u5.ab, &u6.ab, &u7.ab),
-                    ),
-                    (
-                        (u0.q_next, u1.q_next, u2.q_next, u3.q_next),
-                        (u4.q_next, u5.q_next, u6.q_next, u7.q_next),
-                    ),
-                    (
-                        (u0.k_next, u1.k_next, u2.k_next, u3.k_next),
-                        (u4.k_next, u5.k_next, u6.k_next, u7.k_next),
-                    ),
-                    (
-                        (u0.v_next, u1.v_next, u2.v_next, u3.v_next),
-                        (u4.v_next, u5.v_next, u6.v_next, u7.v_next),
-                    ),
-                    (&weights.q_taps, &weights.k_taps, &weights.v_taps),
-                    (&weights.shift, &weights.sign, &weights.factor),
-                    &mut o,
-                );
-                work.push(super::qwen4_arena::pending(launch(gdn_tokens8_p, args).submit()));
-                *u0.seen += 1;
-                *u1.seen += 1;
-                *u2.seen += 1;
-                *u3.seen += 1;
-                *u4.seen += 1;
-                *u5.seen += 1;
-                *u6.seen += 1;
-                *u7.seen += 1;
-                let [u8, u9, u10, u11] = [
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                ];
-                let args = (
-                    &mut *device,
-                    &users.groups[2],
-                    (u8.state, u9.state, u10.state, u11.state),
-                    (
-                        (u8.q_hist[0], u8.q_hist[1], u8.q_hist[2], &u8.q),
-                        (u9.q_hist[0], u9.q_hist[1], u9.q_hist[2], &u9.q),
-                        (u10.q_hist[0], u10.q_hist[1], u10.q_hist[2], &u10.q),
-                        (u11.q_hist[0], u11.q_hist[1], u11.q_hist[2], &u11.q),
-                    ),
-                    (
-                        (u8.k_hist[0], u8.k_hist[1], u8.k_hist[2], &u8.k),
-                        (u9.k_hist[0], u9.k_hist[1], u9.k_hist[2], &u9.k),
-                        (u10.k_hist[0], u10.k_hist[1], u10.k_hist[2], &u10.k),
-                        (u11.k_hist[0], u11.k_hist[1], u11.k_hist[2], &u11.k),
-                    ),
-                    (
-                        (u8.v_hist[0], u8.v_hist[1], u8.v_hist[2], &u8.v),
-                        (u9.v_hist[0], u9.v_hist[1], u9.v_hist[2], &u9.v),
-                        (u10.v_hist[0], u10.v_hist[1], u10.v_hist[2], &u10.v),
-                        (u11.v_hist[0], u11.v_hist[1], u11.v_hist[2], &u11.v),
-                    ),
-                    (&u8.ab, &u9.ab, &u10.ab, &u11.ab),
-                    (u8.q_next, u9.q_next, u10.q_next, u11.q_next),
-                    (u8.k_next, u9.k_next, u10.k_next, u11.k_next),
-                    (u8.v_next, u9.v_next, u10.v_next, u11.v_next),
-                    (&weights.q_taps, &weights.k_taps, &weights.v_taps),
-                    (&weights.shift, &weights.sign, &weights.factor),
-                    &mut o,
-                );
-                work.push(super::qwen4_arena::pending(launch(gdn_tokens4_p, args).submit()));
-                *u8.seen += 1;
-                *u9.seen += 1;
-                *u10.seen += 1;
-                *u11.seen += 1;
-            }
-            // Eight users: one `gdn_tokens8_p`, rows 0 to 8.
-            2 => {
-                let [u0, u1, u2, u3, u4, u5, u6, u7] = [
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                ];
-                let args = (
-                    &mut *device,
-                    &users.groups[0],
-                    (
-                        (u0.state, u1.state, u2.state, u3.state),
-                        (u4.state, u5.state, u6.state, u7.state),
-                    ),
-                    (
-                        (
-                            (u0.q_hist[0], u0.q_hist[1], u0.q_hist[2], &u0.q),
-                            (u1.q_hist[0], u1.q_hist[1], u1.q_hist[2], &u1.q),
-                            (u2.q_hist[0], u2.q_hist[1], u2.q_hist[2], &u2.q),
-                            (u3.q_hist[0], u3.q_hist[1], u3.q_hist[2], &u3.q),
-                        ),
-                        (
-                            (u4.q_hist[0], u4.q_hist[1], u4.q_hist[2], &u4.q),
-                            (u5.q_hist[0], u5.q_hist[1], u5.q_hist[2], &u5.q),
-                            (u6.q_hist[0], u6.q_hist[1], u6.q_hist[2], &u6.q),
-                            (u7.q_hist[0], u7.q_hist[1], u7.q_hist[2], &u7.q),
-                        ),
-                    ),
-                    (
-                        (
-                            (u0.k_hist[0], u0.k_hist[1], u0.k_hist[2], &u0.k),
-                            (u1.k_hist[0], u1.k_hist[1], u1.k_hist[2], &u1.k),
-                            (u2.k_hist[0], u2.k_hist[1], u2.k_hist[2], &u2.k),
-                            (u3.k_hist[0], u3.k_hist[1], u3.k_hist[2], &u3.k),
-                        ),
-                        (
-                            (u4.k_hist[0], u4.k_hist[1], u4.k_hist[2], &u4.k),
-                            (u5.k_hist[0], u5.k_hist[1], u5.k_hist[2], &u5.k),
-                            (u6.k_hist[0], u6.k_hist[1], u6.k_hist[2], &u6.k),
-                            (u7.k_hist[0], u7.k_hist[1], u7.k_hist[2], &u7.k),
-                        ),
-                    ),
-                    (
-                        (
-                            (u0.v_hist[0], u0.v_hist[1], u0.v_hist[2], &u0.v),
-                            (u1.v_hist[0], u1.v_hist[1], u1.v_hist[2], &u1.v),
-                            (u2.v_hist[0], u2.v_hist[1], u2.v_hist[2], &u2.v),
-                            (u3.v_hist[0], u3.v_hist[1], u3.v_hist[2], &u3.v),
-                        ),
-                        (
-                            (u4.v_hist[0], u4.v_hist[1], u4.v_hist[2], &u4.v),
-                            (u5.v_hist[0], u5.v_hist[1], u5.v_hist[2], &u5.v),
-                            (u6.v_hist[0], u6.v_hist[1], u6.v_hist[2], &u6.v),
-                            (u7.v_hist[0], u7.v_hist[1], u7.v_hist[2], &u7.v),
-                        ),
-                    ),
-                    (
-                        (&u0.ab, &u1.ab, &u2.ab, &u3.ab),
-                        (&u4.ab, &u5.ab, &u6.ab, &u7.ab),
-                    ),
-                    (
-                        (u0.q_next, u1.q_next, u2.q_next, u3.q_next),
-                        (u4.q_next, u5.q_next, u6.q_next, u7.q_next),
-                    ),
-                    (
-                        (u0.k_next, u1.k_next, u2.k_next, u3.k_next),
-                        (u4.k_next, u5.k_next, u6.k_next, u7.k_next),
-                    ),
-                    (
-                        (u0.v_next, u1.v_next, u2.v_next, u3.v_next),
-                        (u4.v_next, u5.v_next, u6.v_next, u7.v_next),
-                    ),
-                    (&weights.q_taps, &weights.k_taps, &weights.v_taps),
-                    (&weights.shift, &weights.sign, &weights.factor),
-                    &mut o,
-                );
-                work.push(super::qwen4_arena::pending(launch(gdn_tokens8_p, args).submit()));
-                *u0.seen += 1;
-                *u1.seen += 1;
-                *u2.seen += 1;
-                *u3.seen += 1;
-                *u4.seen += 1;
-                *u5.seen += 1;
-                *u6.seen += 1;
-                *u7.seen += 1;
-            }
-            // Four users: one `gdn_tokens4_p`, rows 0 to 4.
-            _ => {
-                let [u0, u1, u2, u3] = [
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                    rest.remove(0),
-                ];
-                let args = (
-                    &mut *device,
-                    &users.groups[0],
-                    (u0.state, u1.state, u2.state, u3.state),
-                    (
-                        (u0.q_hist[0], u0.q_hist[1], u0.q_hist[2], &u0.q),
-                        (u1.q_hist[0], u1.q_hist[1], u1.q_hist[2], &u1.q),
-                        (u2.q_hist[0], u2.q_hist[1], u2.q_hist[2], &u2.q),
-                        (u3.q_hist[0], u3.q_hist[1], u3.q_hist[2], &u3.q),
-                    ),
-                    (
-                        (u0.k_hist[0], u0.k_hist[1], u0.k_hist[2], &u0.k),
-                        (u1.k_hist[0], u1.k_hist[1], u1.k_hist[2], &u1.k),
-                        (u2.k_hist[0], u2.k_hist[1], u2.k_hist[2], &u2.k),
-                        (u3.k_hist[0], u3.k_hist[1], u3.k_hist[2], &u3.k),
-                    ),
-                    (
-                        (u0.v_hist[0], u0.v_hist[1], u0.v_hist[2], &u0.v),
-                        (u1.v_hist[0], u1.v_hist[1], u1.v_hist[2], &u1.v),
-                        (u2.v_hist[0], u2.v_hist[1], u2.v_hist[2], &u2.v),
-                        (u3.v_hist[0], u3.v_hist[1], u3.v_hist[2], &u3.v),
-                    ),
-                    (&u0.ab, &u1.ab, &u2.ab, &u3.ab),
-                    (u0.q_next, u1.q_next, u2.q_next, u3.q_next),
-                    (u0.k_next, u1.k_next, u2.k_next, u3.k_next),
-                    (u0.v_next, u1.v_next, u2.v_next, u3.v_next),
-                    (&weights.q_taps, &weights.k_taps, &weights.v_taps),
-                    (&weights.shift, &weights.sign, &weights.factor),
-                    &mut o,
-                );
-                work.push(super::qwen4_arena::pending(launch(gdn_tokens4_p, args).submit()));
-                *u0.seen += 1;
-                *u1.seen += 1;
-                *u2.seen += 1;
-                *u3.seen += 1;
-            }
-        },
+        };
+        work.push(submitted);
+        g += taken;
     }
     Ok(())
 }
