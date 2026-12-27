@@ -7970,7 +7970,7 @@ macro_rules! inject_half {
 }
 
 /// [`inject_quarters`] with the two halves written out.
-fn inject_quarters_flat(device: &mut Device, h: &mut StreamRows, hs: &QLine, y: &CDm, gates: &CDm<m![G64, Streams]>) {
+pub(crate) fn inject_quarters_flat(device: &mut Device, h: &mut StreamRows, hs: &QLine, y: &CDm, gates: &CDm<m![G64, Streams]>) {
     type T8 = m![Streams, Hidden % 512 / 8];
     type T4 = m![Streams, Hidden % 512 / 4];
     // As FP32 first: a fetch takes one FP32 value a step, not one BF16.

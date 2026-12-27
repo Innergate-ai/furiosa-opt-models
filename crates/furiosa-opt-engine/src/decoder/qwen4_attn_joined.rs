@@ -14,12 +14,13 @@ use super::qwen4_indexer::{
     Cl, Full, HeadsS, Hd, Ih, Kh, NormRows, PageBlocks, PageOffsets, ProjectedRows, Qk,
     QueryChunk, RawBlocks, Rot, RowPass, Rows,
 };
-use super::qwen4_prefill::{inject_quarters, load_inject, project_back, Chunk, StreamRows};
+use super::qwen4_prefill::{inject_quarters_flat, load_inject, project_back, Chunk, StreamRows};
 use super::qwen4_project::{Dense, Half, Hidden};
-use super::qwen4_attn::{CacheChunk, ChunkRows, D, Kv};
+use super::qwen4_attn::{Cache, CacheChunk, ChunkRows, D, G, Kv};
+use super::qwen4_chunk_attn::{attn_chunk_v2_body, ChunkAttended, ChunkBias, Queries};
 use super::qwen4_rope as rope;
 use super::qwen4_rope::{Hd as Rh, Qg, Qh, Rot as Rrot, Rows as RRows};
-use super::qwen4_kvcommit::{commit_chunk_body, PageOffsets as CommitPageOffsets};
+use super::qwen4_kvcommit::{commit_chunk_body, gather_window_body, PageOffsets as CommitPageOffsets, WindowOffsets};
 use super::qwen4_tail::{
     AttnDim, AttnHeads, ChunkHeadRows, ChunkQRows, GateHalf, RowCl, RowHeads, RowSl,
 };
@@ -158,22 +159,21 @@ pub fn gate_inject(
     gates: &super::qwen4_prefill::Rows<super::qwen4_hc::Gates>,
     h: &mut StreamRows,
 ) {
-    gate_inject_body(device, attended, q, core, out, gates, h);
+    gate_inject_body(device, attended.view(), q.view(), core, out, gates, h);
 }
 
 /// The body of [`gate_inject`], also run from [`attn_chunk_joined`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gate_inject_body(
     device: &mut Device,
-    attended: &ChunkHeadRows,
-    q: &ChunkQRows,
+    attended: HbmTensorView<'_, bf16, Chip, m![Chunk, AttnHeads, AttnDim]>,
+    q: HbmTensorView<'_, bf16, Chip, m![Chunk, AttnHeads, GateHalf, AttnDim]>,
     core: &mut super::qwen4_prefill::Rows<Half>,
     out: &Dense<Half, Hidden>,
     gates: &super::qwen4_prefill::Rows<super::qwen4_hc::Gates>,
     h: &mut StreamRows,
 ) {
     let gate: RowHeads<bf16> = q
-        .view()
         .tile::<m![GateHalf], 1, m![Chunk, AttnHeads, AttnDim # 512]>(1)
         .to_dm(&mut device.tdma);
     let att: RowHeads<bf16> = attended.to_dm(&mut device.tdma);
@@ -232,7 +232,7 @@ pub(crate) fn gate_inject_body(
     // The output projection and the inject read `core` back through the same argument.
     let y = project_back(device, out, &*core);
     let input = load_inject(device, h, &y, gates);
-    inject_quarters(device, h, &input.0, &input.1, &input.2);
+    inject_quarters_flat(device, h, &input.0, &input.1, &input.2);
 }
 
 /// [`super::qwen4_rope::prologue_rows2`] then [`super::qwen4_kvcommit::commit_chunk_body`] in one
@@ -252,7 +252,7 @@ pub fn prologue_commit(
     k_norm: &rope::NormRows<super::qwen4_rope::Kh>,
     (q_cos, q_sin): (&rope::AngleRows<Qh>, &rope::AngleRows<Qh>),
     (k_cos, k_sin): (&rope::AngleRows<super::qwen4_rope::Kh>, &rope::AngleRows<super::qwen4_rope::Kh>),
-    query: &mut rope::QueryChunk,
+    query: &mut Queries,
     key: &mut CacheChunk,
     value: &mut CacheChunk,
     page_offsets: &CommitPageOffsets,
@@ -288,7 +288,7 @@ pub(crate) fn prologue_commit_body(
     k_norm: &rope::NormRows<super::qwen4_rope::Kh>,
     (q_cos, q_sin): (&rope::AngleRows<Qh>, &rope::AngleRows<Qh>),
     (k_cos, k_sin): (&rope::AngleRows<super::qwen4_rope::Kh>, &rope::AngleRows<super::qwen4_rope::Kh>),
-    query: &mut rope::QueryChunk,
+    query: &mut Queries,
     key: &mut CacheChunk,
     value: &mut CacheChunk,
     page_offsets: &CommitPageOffsets,
@@ -344,13 +344,13 @@ pub(crate) fn prologue_commit_body(
                 .commit_trim::<m![Rh % 8]>()
                 .commit();
             // SAFETY: as above.
-            let scaled: DmTensor<f32, Chip, Cl, m![RRows = 16, Qh], m![Rh]> =
+            let scaled: DmTensor<f32, Chip, Cl, m![Chunk = 16, Kv, G], m![D]> =
                 unsafe { scaled.reshape() };
             scaled.view().to_hbm_view(
                 &mut device.tdma,
                 query
                     .view_mut()
-                    .tile::<m![RRows], 16, m![RRows = 16 #{!} RRows, Qh, Rh]>(first),
+                    .tile::<m![Chunk], 16, m![Chunk = 16 #{!} Chunk, Kv, G, D]>(first),
             );
         }};
     }
@@ -364,4 +364,44 @@ pub(crate) fn prologue_commit_body(
     qpass!(7);
     // The commit reads `key` and `value` back through the same arguments.
     commit_chunk_body(device, &*key, &*value, page_offsets, key_pool, value_pool);
+}
+
+/// A whole 128-row attention chunk of a prompt whose window is dense (up to 2,048 positions) in one launch: the index
+/// preparation, the prologue, the commit of its keys and values, the gather of the window they belong to, the attention,
+/// the gate and the inject. The pools are one argument each, written by the commit and then read by the gather.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_chunk_joined(
+    device: &mut Device,
+    projected: &ProjectedRows,
+    (iq_norm, ik_norm): (&NormRows<Ih>, &NormRows<Kh>),
+    (iq_cos, iq_sin): (&AngleRows, &AngleRows),
+    (ik_cos, ik_sin): (&BlockAngles, &BlockAngles),
+    (index_query, block_key_pool): (&mut QueryChunk, &mut HbmBuffer),
+    (q, k, v): (&rope::QChunk, &rope::KChunk, &CacheChunk),
+    (q_norm, k_norm): (&rope::NormRows<Qh>, &rope::NormRows<rope::Kh>),
+    (q_cos, q_sin): (&rope::AngleRows<Qh>, &rope::AngleRows<Qh>),
+    (k_cos, k_sin): (&rope::AngleRows<rope::Kh>, &rope::AngleRows<rope::Kh>),
+    (query, key, value): (&mut Queries, &mut CacheChunk, &mut CacheChunk),
+    (block_offsets, page_offsets, window_offsets): (&PageOffsets, &CommitPageOffsets, &WindowOffsets),
+    (key_pool, value_pool): (&mut HbmBuffer, &mut HbmBuffer),
+    (keys, values): (&mut Cache, &mut Cache),
+    bias: &ChunkBias,
+    (attended, core): (&mut ChunkAttended, &mut super::qwen4_prefill::Rows<Half>),
+    (out, gates): (&Dense<Half, Hidden>, &super::qwen4_prefill::Rows<super::qwen4_hc::Gates>),
+    h: &mut StreamRows,
+) {
+    index_prep_body(
+        device, projected, iq_norm, ik_norm, iq_cos, iq_sin, ik_cos, ik_sin, block_offsets, index_query, block_key_pool,
+    );
+    prologue_commit_body(
+        device, q, k, v, q_norm, k_norm, (q_cos, q_sin), (k_cos, k_sin), query, key, value, page_offsets, key_pool,
+        value_pool,
+    );
+    gather_window_body(device, &*key_pool, &*value_pool, window_offsets, keys, values);
+    attn_chunk_v2_body(device, &*keys, &*values, &*query, bias, attended);
+    // SAFETY: two KV heads of eight groups are the 16 heads in order; the q rows are the gate's rows.
+    let att = unsafe { attended.view().reshape() };
+    let gate_rows = unsafe { q.view().reshape() };
+    gate_inject_body(device, att, gate_rows, core, out, gates, h);
 }
