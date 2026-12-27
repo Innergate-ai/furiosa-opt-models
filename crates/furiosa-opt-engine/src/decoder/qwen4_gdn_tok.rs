@@ -14,9 +14,9 @@ use furiosa_opt_std::prelude::*;
 
 use super::qwen4_bank::U16;
 use super::qwen4_gdn::{
-    gates_rows, state_dot, channels_one, outer, rounded_sum, state_scale, sum, vrf_channels,
-    vrf_pair, value_conv_rows, value_silu_rows, Chunk, Chip, Cl, Gab, GateConstants, GateInputs,
-    Kd, KeyRow, KeyTaps, KeyWindow, Kh, One, OutputChunkT, PLanes, Sl, State, Tap, ValueRow,
+    state_dot, channels_one, outer, rounded_sum, state_scale, sum, vrf_channels,
+    value_conv_rows, value_silu_rows, Chunk, Chip, Cl, Gab, GateConstants, GateInputs,
+    Kd, KeyRow, KeyTaps, KeyWindow, Kh, One, OutputChunkT, Sl, State, Tap, ValueRow,
     ValueTaps, Vg, Vc, Vr, keep_row16,
 };
 
@@ -165,24 +165,24 @@ fn value_windows16(
     value_window_user(device, window, wins.3.3, 15);
 }
 
-/// One user's gate inputs into row `u`, as `gdn_token` loads `ab` per user: the inputs match the
-/// slices' own axes, so they land once, 16 values a slice.
+/// One user's gate inputs into its own slices, 16 bytes once a key head and cluster (into every value
+/// chunk's slice it took 16 times the writes, ~2 us a user on the chip).
 fn ab_user(
     device: &mut Device,
-    inputs: &mut DmTensor<bf16, Chip, Cl, Sl, m![U16, Gab]>,
+    inputs: &mut DmTensor<bf16, Chip, Cl, USl, m![Gab]>,
     ab: &GateInputs,
     u: usize,
 ) {
     ab.view().to_dm_view(
         &mut device.tdma,
-        inputs.view_mut().tile::<m![U16], 1, m![U16 = 1 #{!} 16, Gab]>(u),
+        inputs.view_mut().slice_tile::<m![U16], 1, m![Kh, 1 #{!} U16]>(u),
     );
 }
 
 /// All sixteen users' gate inputs.
 fn ab16(
     device: &mut Device,
-    inputs: &mut DmTensor<bf16, Chip, Cl, Sl, m![U16, Gab]>,
+    inputs: &mut DmTensor<bf16, Chip, Cl, USl, m![Gab]>,
     abs: &Quad4<&GateInputs>,
 ) {
     ab_user(device, inputs, abs.0.0, 0);
@@ -239,9 +239,9 @@ fn part1(
     let q_taps: DmTensor<f32, Chip, Cl, USl, KeyWindow> = taps.0.to_dm(&mut device.tdma);
     let k_taps: DmTensor<f32, Chip, Cl, USl, KeyWindow> = taps.1.to_dm(&mut device.tdma);
     let v_taps: Dm<m![Tap, Vr]> = taps.2.to_dm(&mut device.tdma);
-    let shift: Dm<m![Gab]> = gate_constants.0.to_dm(&mut device.tdma);
-    let sign: Dm<m![Gab]> = gate_constants.1.to_dm(&mut device.tdma);
-    let factor: Dm<m![Gab]> = gate_constants.2.to_dm(&mut device.tdma);
+    let shift: DmTensor<f32, Chip, Cl, USl, m![Gab]> = gate_constants.0.to_dm(&mut device.tdma);
+    let sign: DmTensor<f32, Chip, Cl, USl, m![Gab]> = gate_constants.1.to_dm(&mut device.tdma);
+    let factor: DmTensor<f32, Chip, Cl, USl, m![Gab]> = gate_constants.2.to_dm(&mut device.tdma);
     let q_taps = taps_vrf_on(device, &q_taps);
     let k_taps = taps_vrf_on(device, &k_taps);
     let v_taps = device
@@ -250,9 +250,9 @@ fn part1(
         .fetch::<m![Tap], m![Vr]>()
         .collect::<m![Tap], m![Vr]>()
         .to_vrf();
-    let shift = vrf_pair(device, &shift);
-    let sign = vrf_pair(device, &sign);
-    let factor = vrf_pair(device, &factor);
+    let shift = vrf_pair_on(device, &shift);
+    let sign = vrf_pair_on(device, &sign);
+    let factor = vrf_pair_on(device, &factor);
 
     // The windows of all sixteen users: q and k on the users' slices, the values and the gate
     // inputs on the value chunks' slices with the user an outer time axis.
@@ -262,7 +262,7 @@ fn part1(
     windows16(device, &mut kw, k);
     let mut vw: DmTensor<bf16, Chip, Cl, Sl, m![U16, Tap, Vr]> = DmTensor::new();
     value_windows16(device, &mut vw, v);
-    let mut inputs: DmTensor<bf16, Chip, Cl, Sl, m![U16, Gab]> = DmTensor::new();
+    let mut inputs: DmTensor<bf16, Chip, Cl, USl, m![Gab]> = DmTensor::new();
     ab16(device, &mut inputs, ab);
 
     // The key paths, one pass a user's slices: the convolution, the SiLU, the L2 norm and the
@@ -295,37 +295,10 @@ fn part1(
     drop(vw);
     let value = value_silu_rows(device, &vc);
     drop(vc);
-    let pair = gates_rows(device, &inputs, &shift, &sign, &factor);
+    let gates = gates_on(device, &inputs, &shift, &sign, &factor);
     drop(inputs);
+    let pair = spread_pair(device, &gates);
     (qn_all, kn_all, kq_all, value, pair)
-}
-
-/// Step 2 of the design: all of part 1, the results stored so the work is kept. The stores are
-/// for the count only; in the final kernel the step reads the tensors from DM.
-#[device(chip = 1)]
-#[allow(clippy::too_many_arguments)]
-pub fn gdn_tok16_p1(
-    device: &mut Device,
-    q: &Quad4<KeyIn4<'_>>,
-    k: &Quad4<KeyIn4<'_>>,
-    v: &Quad4<ValueIn4<'_>>,
-    ab: &Quad4<&GateInputs>,
-    taps: (&KeyTaps, &KeyTaps, &ValueTaps),
-    gate_constants: (&GateConstants, &GateConstants, &GateConstants),
-    q_out: &mut HbmTensor<f32, Chip, m![Vg, Kh, Vc, U16, Kd]>,
-    k_out: &mut HbmTensor<f32, Chip, m![Vg, Kh, Vc, U16, Kd]>,
-    v_out: &mut HbmTensor<f32, Chip, m![Vg, Kh, Vc, U16, Vr]>,
-    pair_out: &mut HbmTensor<f32, Chip, m![Vg, Kh, Vc, U16, Gab]>,
-) {
-    let (qn_all, kn_all, kq_all, value, pair) = part1(device, q, k, v, ab, taps, gate_constants);
-    qn_all.view().to_hbm_view(&mut device.tdma, q_out.view_mut());
-    kn_all.view().to_hbm_view(&mut device.tdma, k_out.view_mut());
-    // SAFETY: the same slots a slice holds, in the same order; the dot's padding lanes are
-    // allocated.
-    let kq_all: DmTensor<f32, Chip, Cl, Sl, m![U16, PLanes]> = unsafe { kq_all.reshape() };
-    let _kq: HbmTensor<f32, Chip, m![Vg, Kh, Vc, U16, PLanes]> = kq_all.to_hbm(&mut device.tdma);
-    value.view().to_hbm_view(&mut device.tdma, v_out.view_mut());
-    pair.view().to_hbm_view(&mut device.tdma, pair_out.view_mut());
 }
 
 /// [`super::qwen4_gdn::taps_vrf`] over the user's slices: the taps are the same for every user,
@@ -532,38 +505,85 @@ fn spread_dot(
         .commit()
 }
 
-/// Step 1 of the design: the q windows of all sixteen users, their convolutions, SiLUs, norms and
-/// dot on the users' slices, and the spread over the value chunks. Counted on its own; the store
-/// at the end keeps the work from being dropped.
-#[device(chip = 1)]
-pub fn gdn_tok16_q(
+/// [`spread_key`] for the gates.
+fn spread_pair(
     device: &mut Device,
-    q: (
-        (KeyIn4<'_>, KeyIn4<'_>, KeyIn4<'_>, KeyIn4<'_>),
-        (KeyIn4<'_>, KeyIn4<'_>, KeyIn4<'_>, KeyIn4<'_>),
-        (KeyIn4<'_>, KeyIn4<'_>, KeyIn4<'_>, KeyIn4<'_>),
-        (KeyIn4<'_>, KeyIn4<'_>, KeyIn4<'_>, KeyIn4<'_>),
-    ),
-    q_taps: &KeyTaps,
-    out: &mut HbmTensor<f32, Chip, m![Vg, Kh, Vc, U16, Kd]>,
-) {
-    let taps: DmTensor<f32, Chip, Cl, USl, KeyWindow> = q_taps.to_dm(&mut device.tdma);
-    let taps = taps_vrf_on(device, &taps);
-    let mut qw: DmTensor<bf16, Chip, Cl, USl, RowWindow> = DmTensor::new();
-    windows16(device, &mut qw, &q);
-    let qc = key_conv_on(device, &qw, &taps);
-    let qa = key_silu_on(device, &qc);
-    let qn = l2_normalized_on(device, &qa, 0.088_388_35);
-    let kv = vrf_key_on(device, &qn);
-    let kq = key_dot_on(device, &qn, &kv);
-    let qn_all = spread_key(device, &qn);
-    let kq_all = spread_dot(device, &kq);
-    qn_all.view().to_hbm_view(&mut device.tdma, out.view_mut());
-    // SAFETY: the same 128 slots a slice holds, in the same order; the dot's padding lanes are
-    // allocated, and this store is only here to keep the work from being dropped.
-    let kq_all: DmTensor<f32, Chip, Cl, Sl, m![U16, PLanes]> = unsafe { kq_all.reshape() };
-    let _kq: HbmTensor<f32, Chip, m![Vg, Kh, Vc, U16, PLanes]> = kq_all.to_hbm(&mut device.tdma);
+    x: &DmTensor<f32, Chip, Cl, USl, m![Gab]>,
+) -> DmTensor<f32, Chip, Cl, Sl, m![U16, Gab]> {
+    device
+        .main
+        .begin(x.view())
+        .fetch::<m![1], m![Gab]>()
+        .switch::<Sl, m![1, U16]>(SwitchConfig::CustomBroadcast { ring_size: 16 })
+        .collect::<m![1, U16], m![Gab]>()
+        .commit_trim::<m![Gab]>()
+        .commit()
 }
+
+/// [`super::qwen4_gdn::vrf_pair`] over the slices `S`.
+fn vrf_pair_on<S: M>(device: &mut Device, x: &DmTensor<f32, Chip, Cl, S, m![Gab]>) -> VrfTensor<f32, Chip, Cl, S, m![Gab]> {
+    device
+        .sub
+        .begin(x.view())
+        .fetch::<m![1], m![Gab]>()
+        .collect::<m![1], m![Gab]>()
+        .to_vrf()
+}
+
+/// `super::qwen4_gdn::gates` over the slices `S`.
+fn gates_on<S: M>(
+    device: &mut Device,
+    inputs: &DmTensor<bf16, Chip, Cl, S, m![Gab]>,
+    c: &VrfTensor<f32, Chip, Cl, S, m![Gab]>,
+    s: &VrfTensor<f32, Chip, Cl, S, m![Gab]>,
+    m: &VrfTensor<f32, Chip, Cl, S, m![Gab]>,
+) -> DmTensor<f32, Chip, Cl, S, m![Gab]> {
+    let shifted: DmTensor<f32, Chip, Cl, S, m![Gab]> = device
+        .main
+        .begin(inputs.view())
+        .fetch::<m![1], m![Gab]>()
+        .fetch_cast::<f32>()
+        .collect::<m![1], m![Gab]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Gab / 4], m![Gab % 4]>()
+        .vector_fp_binary(FpBinaryOp::AddF, c)
+        .vector_widen_concat::<m![1], m![Gab]>()
+        .vector_final()
+        .commit_trim::<m![Gab]>()
+        .commit();
+    let lifted: DmTensor<f32, Chip, Cl, S, m![Gab]> = device
+        .main
+        .begin(shifted.view())
+        .fetch::<m![1], m![Gab]>()
+        .collect::<m![1], m![Gab]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Gab / 4], m![Gab % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), s)
+        .vector_fp_unary(FpUnaryOp::Exp)
+        .vector_widen_concat::<m![1], m![Gab]>()
+        .vector_clip(ClipBinaryOpF32::Add, 1.0f32)
+        .vector_final()
+        .commit_trim::<m![Gab]>()
+        .commit();
+    device
+        .main
+        .begin(lifted.view())
+        .fetch::<m![1], m![Gab]>()
+        .collect::<m![1], m![Gab]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Gab / 4], m![Gab % 4]>()
+        .vector_fp_unary(FpUnaryOp::Log)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), m)
+        .vector_fp_unary(FpUnaryOp::Exp)
+        .vector_widen_concat::<m![1], m![Gab]>()
+        .vector_final()
+        .commit_trim::<m![Gab]>()
+        .commit()
+}
+
 /// [`super::qwen4_gdn`'s private `vrf_key`] of user `u`'s row of the spread normalized q or k:
 /// the tile view holds the same values the tensor held per user before the spread, and the fetch
 /// is the one `vrf_key` runs.
