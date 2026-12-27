@@ -537,7 +537,7 @@ impl KvPool {
     }
 
     /// A layer's key and value pools, to write in a launch submitted while the guards are held.
-    fn cache_writers(
+    pub(crate) fn cache_writers(
         &self,
         layer: usize,
     ) -> io::Result<(MutexGuard<'_, HbmBuffer>, MutexGuard<'_, HbmBuffer>)> {
@@ -586,6 +586,44 @@ impl KvPool {
         self.tables
             .get(slot)
             .ok_or_else(|| invalid("slot out of range"))
+    }
+
+    /// The offsets [`Self::submit_commit_chunk`] and [`Self::submit_gather_window`] write for the chunk at `start`,
+    /// into the same control buffers, for the kernel that does both.
+    pub(crate) async fn chunk_and_window_offsets(
+        &self,
+        device: &mut Device,
+        layer: usize,
+        slot: usize,
+        start: usize,
+        place: usize,
+    ) -> io::Result<(PageOffsets, WindowOffsets)> {
+        let table = self.table(slot)?;
+        if start % PAGE_TOKENS != 0
+            || start
+                .checked_add(128)
+                .is_none_or(|end| end > table.capacity())
+        {
+            return Err(invalid("cache chunk start out of range"));
+        }
+        let chunk = (0..8)
+            .map(|page| table.page_offset(start / PAGE_TOKENS + page))
+            .collect::<Vec<_>>();
+        let window = (0..WindowPages::SIZE)
+            .map(|page| {
+                table
+                    .pages()
+                    .get(page)
+                    .map_or(self.sink_offset, |_| table.page_offset(page))
+            })
+            .collect::<Vec<_>>();
+        let control = layer * BATCH_CHUNKS + place;
+        write_i32(device, &self.chunk_offsets[control], &chunk).await?;
+        write_i32(device, &self.window_offsets[control], &window).await?;
+        Ok((
+            super::qwen4_arena::tensor(&self.chunk_offsets[control])?,
+            super::qwen4_arena::tensor(&self.window_offsets[control])?,
+        ))
     }
 
     /// Submits a commit of the staged 128-row chunk at 16-row-aligned `start` of `slot` in `layer`.

@@ -4674,6 +4674,30 @@ fn index_angles(start: usize, rotary: &[f32]) -> [Vec<f32>; 6] {
     [q_cos, q_sin, k_cos, k_sin, row_k_cos, row_k_sin]
 }
 
+/// `QWEN4_ATTN_JOIN=0`: a dense attention chunk's eight launches; else one, unless a switch asks for one of the eight in
+/// another form or on its own. Read once.
+fn attn_join() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let zero = |v: &str| std::env::var(v).is_ok_and(|v| v == "0");
+        !zero("QWEN4_ATTN_JOIN")
+            && !zero("QWEN4_ATTN_CHUNK_V2")
+            && [
+                "QWEN4_PROLOGUE_PER_ROW",
+                "QWEN4_PROLOGUE_CHECK",
+                "QWEN4_PROLOGUE_GROUPS",
+                "QWEN4_ATTN_SPLIT",
+                "QWEN4_ATTN_CHECK",
+                "QWEN4_ATTN_REF",
+                "QWEN4_GATE_PER_ROW",
+                "QWEN4_GATE_CHECK",
+                "QWEN4_GATE_HEAD_SLICES",
+            ]
+            .iter()
+            .all(|v| std::env::var_os(v).is_none())
+    })
+}
+
 /// Submits QSA prep after the chunk front. Page-aligned chunks do not touch the ring: their end is
 /// four-aligned, so the next row starts a fresh ring slot and overwrites all four rows before a key
 /// completes. Other chunks run row prep, both for partial blocks and for block groups that cross
@@ -5673,6 +5697,74 @@ pub async fn attn_half(
         .find(|(at, _)| *at == start)
         .ok_or_else(|| io::Error::other("indexer chunk has no angle tables"))?
         .1;
+    let bias = consts.biases.iter().find(|(at, _)| *at == start).map(|(_, b)| b);
+    if let Some(bias) = bias.filter(|_| {
+        attn_join() && !per_row && !index_check && start % super::qwen4_kvpool::PAGE_TOKENS == 0
+    }) {
+        use super::qwen4_indexer as ix;
+        let control = &scratch.index_controls[place];
+        let (iq_cos, iq_sin): (ix::AngleRows, ix::AngleRows) = (tensor(&index_angles[0])?, tensor(&index_angles[1])?);
+        let (ik_cos, ik_sin): (ix::BlockAngles, ix::BlockAngles) =
+            (tensor(&index_angles[2])?, tensor(&index_angles[3])?);
+        let mut block_offsets: ix::PageOffsets = tensor(&control.0)?;
+        write_into(device, pool.block_key_chunk_offsets(slot, start)?, &mut block_offsets).await?;
+        let (page_offsets, window_offsets) =
+            pool.chunk_and_window_offsets(device, index, slot, start, place).await?;
+        let mut index_query: ix::QueryChunk = tensor(&index_state.query)?;
+        let (q, k): (super::qwen4_rope::QChunk, super::qwen4_rope::KChunk) = (tensor(&q_b)?, tensor(&k_b)?);
+        let v: super::qwen4_attn::CacheChunk = tensor(&v_b)?;
+        let (q_cos, q_sin): (super::qwen4_rope::AngleRows<Qh>, super::qwen4_rope::AngleRows<Qh>) =
+            (tensor(&q_cos_b)?, tensor(&q_sin_b)?);
+        let (k_cos, k_sin): (super::qwen4_rope::AngleRows<Kh>, super::qwen4_rope::AngleRows<Kh>) =
+            (tensor(&k_cos_b)?, tensor(&k_sin_b)?);
+        let mut query: super::qwen4_chunk_attn::Queries = tensor(&scratch.queries)?;
+        let (mut key, mut value): (super::qwen4_attn::CacheChunk, super::qwen4_attn::CacheChunk) =
+            (tensor(&keys_b)?, tensor(&values_b)?);
+        let (mut window_keys, mut window_values): (super::qwen4_attn::Cache, super::qwen4_attn::Cache) =
+            (tensor(&consts.window.0)?, tensor(&consts.window.1)?);
+        let mut attended: super::qwen4_chunk_attn::ChunkAttended = tensor(&att_b)?;
+        let mut core: Rows<Half> = tensor(&core_b)?;
+        let joined = {
+            let mut block_key_pool = pool.block_key_writer(index)?;
+            let (mut key_pool, mut value_pool) = pool.cache_writers(index)?;
+            super::qwen4_arena::pending(
+                launch(
+                    super::qwen4_attn_joined::attn_chunk_joined,
+                    (
+                        &mut *device,
+                        &packed_index,
+                        (parts.index_norms.q_norm(), parts.index_norms.k_norm()),
+                        (&iq_cos, &iq_sin),
+                        (&ik_cos, &ik_sin),
+                        (&mut index_query, &mut *block_key_pool),
+                        (&q, &k, &v),
+                        (parts.q_norm, parts.k_norm),
+                        (&q_cos, &q_sin),
+                        (&k_cos, &k_sin),
+                        (&mut query, &mut key, &mut value),
+                        (&block_offsets, &page_offsets, &window_offsets),
+                        (&mut *key_pool, &mut *value_pool),
+                        (&mut window_keys, &mut window_values),
+                        bias,
+                        (&mut attended, &mut core),
+                        (parts.out, &gates),
+                        &mut *input,
+                    ),
+                )
+                .submit(),
+            )
+        };
+        if let Some(defer) = defer {
+            defer.append(&mut front_work);
+            defer.push(joined);
+        } else {
+            for w in front_work {
+                w.await?;
+            }
+            joined.await?;
+        }
+        return Ok(());
+    }
     submit_index_chunk(
         device,
         parts,
