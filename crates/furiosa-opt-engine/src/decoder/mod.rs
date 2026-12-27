@@ -24,6 +24,7 @@ pub mod qwen4_arena;
 pub mod qwen4_attn;
 pub mod qwen4_attend_users;
 pub mod qwen4_attn_joined;
+pub mod qwen4_attn_joined_check;
 pub mod qwen4_bank;
 pub mod qwen4_bank8;
 pub mod qwen4_bank8h;
