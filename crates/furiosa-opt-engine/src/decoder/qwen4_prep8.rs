@@ -368,12 +368,8 @@ pub fn gdn_prep_rows_b16_s8(
 /// [`key_batch_path`] does, then one conv, silu and normalize for all 128 rows. `part` picks the
 /// q (0) or k (1) half of `ext`. Same operations in the same order as [`key_batch_path`].
 ///
-/// A single broadcast load of rows `4b + s` for all slots and phases, with one overwriting load
-/// a phase for the slots below `p` (rows `4b + 4 + s`, a view from 3 rows on so it ends at row
-/// 130 as `value_rows3` does), lowers the window loads from 32 to 8 transfers and their cycles
-/// from 26.5k to 18.4k, but every variant of it made the scheduler hold the final stores a
-/// constant ~14.1k cycles with the device idle, for a worse end (87.4k against 83.5k); the 16
-/// loads stay.
+/// [`load_keys`] does the 16 window loads in 4 (2026-12-27). It was first dropped for a plan with the
+/// device idle for a constant ~14.1k cycles: that hole is only in the plan (runtime loops), not on the chip.
 fn key_batch_path_s9(
     device: &mut Device,
     ext: &furiosa_opt_std::runtime::HbmBuffer,
