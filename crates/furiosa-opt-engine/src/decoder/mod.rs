@@ -60,6 +60,7 @@ pub mod qwen4_kvpool;
 pub mod qwen4_prefix;
 pub mod qwen4_mix;
 pub mod qwen4_moe;
+pub mod qwen4_moe_layer16;
 pub mod qwen4_ple;
 pub mod qwen4_pair;
 mod qwen4_pick;

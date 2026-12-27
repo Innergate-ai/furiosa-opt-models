@@ -107,6 +107,18 @@ pub fn route_rows16(
     let logits: DmTensor<bf16, Chip, Cl, m![U16 # 256], m![Experts]> = logits
         .tile::<m![Eighth], 1, m![1 # 8, U16, Experts]>(0)
         .to_dm(&mut device.tdma);
+    route_rows16_body(device, ranks, shifts, logits, picked, weights)
+}
+
+/// [`route_rows16`] from the loaded logits on, for it and the joined launches of [`super::qwen4_moe_layer16`].
+pub(super) fn route_rows16_body(
+    device: &mut Device,
+    ranks: &RowsRanks,
+    shifts: &RowsShifts,
+    logits: DmTensor<bf16, Chip, Cl, m![U16 # 256], m![Experts]>,
+    picked: &mut RowsPicked,
+    weights: &mut RowsWeights,
+) {
     let ranks: DmTensor<i32, Chip, Cl, m![U16 # 256], m![Experts]> = ranks.to_dm(&mut device.tdma);
     let shifts: DmTensor<i32, Chip, Cl, m![U16 # 256], m![Four4, 1 # 8]> =
         shifts.to_dm(&mut device.tdma);

@@ -589,6 +589,19 @@ pub fn moe_combine_routed16(
     gates: &Rows<Gates>,
     h: &mut StreamRows,
 ) {
+    moe_combine_routed16_body(device, routed, shared, sgl, gates, h)
+}
+
+/// The body of [`moe_combine_routed16`], verbatim, so [`super::qwen4_moe_layer16`] runs it inside
+/// one joined launch: the same statements in the same order.
+pub(super) fn moe_combine_routed16_body(
+    device: &mut Device,
+    routed: &Rows<Hidden>,
+    shared: &Rows<Hidden>,
+    sgl: &Rows<G16>,
+    gates: &Rows<Gates>,
+    h: &mut StreamRows,
+) {
     let acc: CDm16 = routed.to_dm(&mut device.tdma);
     combine_tail16(device, acc, shared, sgl, gates, h);
 }

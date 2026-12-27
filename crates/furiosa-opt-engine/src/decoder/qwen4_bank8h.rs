@@ -226,6 +226,57 @@ fn load_codes(
     }
 }
 
+/// The statements of a kernel of [`bank_rows_h`].
+macro_rules! bank_rows_passes {
+    ($device:ident, $bank:ident, $picked:ident, $weights:ident, $x:ident, $out:ident,
+     $rows:literal, $oct:ident, $all:ident, $of:ident, $load:ident) => {
+            let scales = $all($device, $bank, $picked, $weights);
+            let mut a = OctLoads::new();
+            let w = (rows_word($device, $picked, 0, 0), rows_word($device, $picked, 0, 1));
+            // Written out: in a macro `#[unroll]` leaves a loop with a branch for every stage.
+            $load($device, $bank, w, $weights, $x, 0, &mut a, 0);
+            $load($device, $bank, w, $weights, $x, 0, &mut a, 1);
+            $load($device, $bank, w, $weights, $x, 0, &mut a, 3);
+            $load($device, $bank, w, $weights, $x, 0, &mut a, 5);
+            $load($device, $bank, w, $weights, $x, 0, &mut a, 7);
+            $load($device, $bank, w, $weights, $x, 0, &mut a, 9);
+            $load($device, $bank, w, $weights, $x, 0, &mut a, 11);
+            $load($device, $bank, w, $weights, $x, 0, &mut a, 13);
+            $load($device, $bank, w, $weights, $x, 0, &mut a, 15);
+            $load($device, $bank, w, $weights, $x, 0, &mut a, 17);
+            $load($device, $bank, w, $weights, $x, 0, &mut a, 19);
+            $load($device, $bank, w, $weights, $x, 0, &mut a, 21);
+            $load($device, $bank, w, $weights, $x, 0, &mut a, 23);
+            $load($device, $bank, w, $weights, $x, 0, &mut a, 25);
+            $load($device, $bank, w, $weights, $x, 0, &mut a, 27);
+            $load($device, $bank, w, $weights, $x, 0, &mut a, 29);
+            $load($device, $bank, w, $weights, $x, 0, &mut a, 31);
+            for u in 0..$rows / 2 - 1 {
+                let mut b = OctLoads::new();
+                let n = (rows_word($device, $picked, 2 * u + 1, 0), rows_word($device, $picked, 2 * u + 1, 1));
+                let first = $oct($device, &a, $of(&scales, 2 * u), |device: &mut Device, stage| {
+                    $load(device, $bank, n, $weights, $x, 2 * u + 1, &mut b, stage)
+                });
+                let mut c = OctLoads::new();
+                let m = (rows_word($device, $picked, 2 * u + 2, 0), rows_word($device, $picked, 2 * u + 2, 1));
+                let second = $oct($device, &b, $of(&scales, 2 * u + 1), |device: &mut Device, stage| {
+                    $load(device, $bank, m, $weights, $x, 2 * u + 2, &mut c, stage)
+                });
+                store_row($device, &first, $out, 2 * u);
+                store_row($device, &second, $out, 2 * u + 1);
+                a = c;
+            }
+            let mut b = OctLoads::new();
+            let n = (rows_word($device, $picked, $rows - 1, 0), rows_word($device, $picked, $rows - 1, 1));
+            let first = $oct($device, &a, $of(&scales, $rows - 2), |device: &mut Device, stage| {
+                $load(device, $bank, n, $weights, $x, $rows - 1, &mut b, stage)
+            });
+            store_row($device, &first, $out, $rows - 2);
+            let second = $oct($device, &b, $of(&scales, $rows - 1), |_: &mut Device, _| {});
+            store_row($device, &second, $out, $rows - 1);
+    };
+}
+
 macro_rules! bank_rows_h {
     ($(#[$doc:meta])* $name:ident, $rows:literal, $oct:ident) => {
         bank_rows_h!($(#[$doc])* $name, $rows, $oct, scales_only, of_user, load_codes);
@@ -241,52 +292,21 @@ macro_rules! bank_rows_h {
             x: &RowsX,
             out: &mut RowsX,
         ) {
-            let scales = $all(device, bank, picked, weights);
-            let mut a = OctLoads::new();
-            let w = (rows_word(device, picked, 0, 0), rows_word(device, picked, 0, 1));
-            // Written out: in a macro `#[unroll]` leaves a loop with a branch for every stage.
-            $load(device, bank, w, weights, x, 0, &mut a, 0);
-            $load(device, bank, w, weights, x, 0, &mut a, 1);
-            $load(device, bank, w, weights, x, 0, &mut a, 3);
-            $load(device, bank, w, weights, x, 0, &mut a, 5);
-            $load(device, bank, w, weights, x, 0, &mut a, 7);
-            $load(device, bank, w, weights, x, 0, &mut a, 9);
-            $load(device, bank, w, weights, x, 0, &mut a, 11);
-            $load(device, bank, w, weights, x, 0, &mut a, 13);
-            $load(device, bank, w, weights, x, 0, &mut a, 15);
-            $load(device, bank, w, weights, x, 0, &mut a, 17);
-            $load(device, bank, w, weights, x, 0, &mut a, 19);
-            $load(device, bank, w, weights, x, 0, &mut a, 21);
-            $load(device, bank, w, weights, x, 0, &mut a, 23);
-            $load(device, bank, w, weights, x, 0, &mut a, 25);
-            $load(device, bank, w, weights, x, 0, &mut a, 27);
-            $load(device, bank, w, weights, x, 0, &mut a, 29);
-            $load(device, bank, w, weights, x, 0, &mut a, 31);
-            for u in 0..$rows / 2 - 1 {
-                let mut b = OctLoads::new();
-                let n = (rows_word(device, picked, 2 * u + 1, 0), rows_word(device, picked, 2 * u + 1, 1));
-                let first = $oct(device, &a, $of(&scales, 2 * u), |device: &mut Device, stage| {
-                    $load(device, bank, n, weights, x, 2 * u + 1, &mut b, stage)
-                });
-                let mut c = OctLoads::new();
-                let m = (rows_word(device, picked, 2 * u + 2, 0), rows_word(device, picked, 2 * u + 2, 1));
-                let second = $oct(device, &b, $of(&scales, 2 * u + 1), |device: &mut Device, stage| {
-                    $load(device, bank, m, weights, x, 2 * u + 2, &mut c, stage)
-                });
-                store_row(device, &first, out, 2 * u);
-                store_row(device, &second, out, 2 * u + 1);
-                a = c;
-            }
-            let mut b = OctLoads::new();
-            let n = (rows_word(device, picked, $rows - 1, 0), rows_word(device, picked, $rows - 1, 1));
-            let first = $oct(device, &a, $of(&scales, $rows - 2), |device: &mut Device, stage| {
-                $load(device, bank, n, weights, x, $rows - 1, &mut b, stage)
-            });
-            store_row(device, &first, out, $rows - 2);
-            let second = $oct(device, &b, $of(&scales, $rows - 1), |_: &mut Device, _| {});
-            store_row(device, &second, out, $rows - 1);
+            bank_rows_passes!(device, bank, picked, weights, x, out, $rows, $oct, $all, $of, $load);
         }
     };
+}
+
+/// [`bank_rows16_w`]'s statements, for the joined launches of [`super::qwen4_moe_layer16`].
+pub(super) fn bank_rows16_w_body(
+    device: &mut Device,
+    bank: &HbmBuffer,
+    picked: &RowsPicked,
+    weights: &RowsWeights,
+    x: &RowsX,
+    out: &mut RowsX,
+) {
+    bank_rows_passes!(device, bank, picked, weights, x, out, 16, oct_in_place, all_operands, operands_of, load_codes_x);
 }
 
 bank_rows_h!(

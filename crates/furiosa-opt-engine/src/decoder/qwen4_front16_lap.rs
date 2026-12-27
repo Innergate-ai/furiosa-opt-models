@@ -274,6 +274,41 @@ pub fn moe_front_rows16_lap(
         &mut Rows<G16>,
     ),
 ) {
+    moe_front_rows16_lap_body(
+        device,
+        offsets,
+        mixer,
+        router,
+        gate16,
+        (shared_gate, shared_up, shared_down),
+        input,
+        (x, gates, logits, shared, sgl),
+    )
+}
+
+/// The body of [`moe_front_rows16_lap`], verbatim, so [`super::qwen4_moe_layer16`] runs it inside
+/// one joined launch: the same statements in the same order.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn moe_front_rows16_lap_body(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    router: &Dense<Hidden, Experts>,
+    gate16: &GateRows16,
+    (shared_gate, shared_up, shared_down): (
+        &Dense<Hidden, Narrow>,
+        &Dense<Hidden, Narrow>,
+        &Dense<Narrow, Hidden>,
+    ),
+    input: &StreamRows,
+    (x, gates, logits, shared, sgl): (
+        &mut Rows<Hidden>,
+        &mut Rows<Gates>,
+        &mut Rows<Experts>,
+        &mut Rows<Hidden>,
+        &mut Rows<G16>,
+    ),
+) {
     let (down, up, inject) = mixer;
     // The input load and the offsets load, before the norm's passes.
     let xin: Line = input.to_dm(&mut device.tdma);
