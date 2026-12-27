@@ -19,7 +19,12 @@ use super::qwen4_gdn::{
     Chip, GdnSequence, GdnUsers, GdnWeights, Kd, KeyRow, Kh, OutputChunkT, Qkv, QkvHalf, State,
     ValueRow, Vc, Vg, Vr, QKV_ROW,
 };
+use super::qwen4_front16::{Rows, StreamRows};
+use super::qwen4_gdn_layer16::gdn_layer16;
 use super::qwen4_gdn_tok::{gdn_tokens16_r, StepGates, StepRows};
+use super::qwen4_hc::Gates;
+use super::qwen4_head16::WideRows;
+use super::qwen4_project::{Experts, Half, Hidden, Wide};
 
 axes![U4 = 4];
 
@@ -236,6 +241,18 @@ pub fn tokens16r() -> bool {
     *ON.get_or_init(|| std::env::var("QWEN4_TOKENS16R").map_or(true, |v| v != "0"))
 }
 
+/// `QWEN4_LAYER16=0`: a layer's front, projection, token and back as four launches. Read once.
+pub fn layer16() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("QWEN4_LAYER16").map_or(true, |v| v != "0")
+            && super::qwen4_front16::front16()
+            && super::qwen4_front16::front16_split()
+            && super::qwen4_front16_lap::front16_lap()
+            && super::qwen4_back16::back16()
+    })
+}
+
 fn other(e: furiosa_opt_std::Error) -> io::Error {
     io::Error::other(e.to_string())
 }
@@ -257,6 +274,12 @@ impl StepRing {
         Ok([quad(0)?, quad(1)?, quad(2)?])
     }
 
+    /// To the next step, after one of `users` users: it wrote nothing of use into the rows past theirs.
+    fn advance(&mut self, users: usize) {
+        self.clock += 1;
+        self.loads[users..].fill(0);
+    }
+
     /// Row `row` of the three history buffers, oldest first.
     fn ones(&self, row: usize) -> io::Result<[OneRows; 3]> {
         let one = |age: usize| -> io::Result<OneRows> {
@@ -270,6 +293,25 @@ impl StepRing {
 /// The ring slots of the last three tokens of a sequence that has seen `seen`, oldest first.
 fn last3(seen: usize) -> [usize; 3] {
     [(seen + 1) % 4, (seen + 2) % 4, (seen + 3) % 4]
+}
+
+type FourStates<'a> = (&'a mut State, &'a mut State, &'a mut State, &'a mut State);
+
+/// The states of one token of `sequences`, each one token further, and of spares up to sixteen.
+fn states16<'a>(
+    sequences: &'a mut [&mut GdnSequence],
+    spares: &'a mut [GdnSequence; 3],
+) -> io::Result<(FourStates<'a>, FourStates<'a>, FourStates<'a>, FourStates<'a>)> {
+    let missing = 16 - sequences.len();
+    let mut states: Vec<&mut State> = Vec::with_capacity(16);
+    for sequence in sequences.iter_mut() {
+        sequence.seen += 1;
+        states.push(&mut sequence.state);
+    }
+    states.extend(spares.iter_mut().map(|s| &mut s.state).take(missing));
+    let mut states = states.into_iter();
+    let mut quad = || four(states.by_ref().take(4).collect());
+    Ok((quad()?, quad()?, quad()?, quad()?))
 }
 
 /// Three of four slots mutably, in the order of `at` (distinct).
@@ -424,6 +466,52 @@ impl GdnUsers {
         ring.bufs[ring.clock % 4].alias(..).map_err(other)
     }
 
+    /// A whole layer for every user of [`Self::ring_front`] in one launch, [`gdn_layer16`]: its front,
+    /// the projection into the step's buffer, [`Self::ring_step`]'s token and the back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ring_layer(
+        &mut self,
+        device: &mut Device,
+        layer: usize,
+        sequences: &mut [&mut GdnSequence],
+        parts: &super::qwen4_prefill::GdnParts<'_>,
+        offsets: &Rows<Wide>,
+        h: &mut StreamRows,
+        between: (&mut Rows<Hidden>, &mut Rows<Gates>, &mut Rows<Half>, &mut Rows<Experts>),
+        out: &HbmBuffer,
+        work: &mut Vec<Pending>,
+    ) -> io::Result<()> {
+        let (codes, scales) = (parts.wide16.as_ref())
+            .ok_or_else(|| io::Error::other("the step buffers take the rows of `wide16`"))?;
+        let ring = (self.rings.layers.get_mut(&layer))
+            .ok_or_else(|| io::Error::other("a step without its buffers"))?;
+        let step = |age: usize| -> io::Result<StepRows> { tensor(&ring.bufs[(ring.clock + 1 + age) % 4]) };
+        let (r0, r1, r2) = (step(0)?, step(1)?, step(2)?);
+        let mut newest: WideRows = tensor(&ring.bufs[ring.clock % 4])?;
+        let mut o: OutputChunkT = tensor(out)?;
+        let states = states16(sequences, &mut self.spares)?;
+        let weights = parts.conv;
+        let args = (
+            &mut *device,
+            offsets,
+            parts.mixer,
+            (parts.inputs.1, parts.inputs.2),
+            (codes, *scales),
+            states,
+            (&r0, &r1, &r2),
+            (&weights.q_taps, &weights.k_taps, &weights.v_taps),
+            (&weights.shift, &weights.sign, &weights.factor),
+            (parts.tiled, parts.out),
+            h,
+            between,
+            &mut newest,
+            &mut o,
+        );
+        work.push(pending(launch(gdn_layer16, args).submit()));
+        ring.advance(sequences.len());
+        Ok(())
+    }
+
     /// One token of every user of [`Self::ring_front`], whose buffer holds the step's rows by now.
     #[allow(clippy::too_many_arguments)]
     pub fn ring_step(
@@ -442,19 +530,10 @@ impl GdnUsers {
         let (r0, r1, r2, r3) = (step(0)?, step(1)?, step(2)?, step(3)?);
         let gates: StepGates = tensor(&ab.alias(0..StepGates::size()).map_err(other)?)?;
         let mut o: OutputChunkT = tensor(out)?;
-        let mut states = Vec::new();
-        for sequence in sequences.iter_mut() {
-            sequence.seen += 1;
-            states.push(&mut sequence.state);
-        }
-        states.extend(self.spares.iter_mut().map(|s| &mut s.state).take(16 - states.len()));
-        let mut states = states.into_iter();
-        let mut quad = || -> io::Result<(&mut State, &mut State, &mut State, &mut State)> {
-            four(states.by_ref().take(4).collect())
-        };
+        let states = states16(sequences, &mut self.spares)?;
         let args = (
             &mut *device,
-            (quad()?, quad()?, quad()?, quad()?),
+            states,
             (&r0, &r1, &r2, &r3),
             &gates,
             (&weights.q_taps, &weights.k_taps, &weights.v_taps),
@@ -462,9 +541,7 @@ impl GdnUsers {
             &mut o,
         );
         work.push(pending(launch(gdn_tokens16_r, args).submit()));
-        ring.clock += 1;
-        // The step wrote nothing of use into the rows past its users'.
-        ring.loads[sequences.len()..].fill(0);
+        ring.advance(sequences.len());
         Ok(())
     }
 }
