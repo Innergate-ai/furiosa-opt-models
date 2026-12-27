@@ -2213,7 +2213,7 @@ pub fn gdn_front_rows_ref(
 
 /// A back's output projection of a chunk's core rows, landed as whole rows: its slices hold fewer inputs than a panel's
 /// 256.
-fn project_back(
+pub(crate) fn project_back(
     device: &mut Device,
     out: &Dense<Half, Hidden>,
     core: &Rows<Half>,

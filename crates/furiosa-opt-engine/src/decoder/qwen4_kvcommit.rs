@@ -35,7 +35,7 @@ type Token = m![Kv, D];
 type DecodeLocal<T> = DmTensor<T, Chip, Cl, m![DecodeRows # 256], Token>;
 type RowLocal<T> = DmTensor<T, Chip, Cl, m![1 # 256], Token>;
 type PagePayload = m![PageTokens, Kv, D];
-type PageOffsets = HbmTensor<i32, Chip, m![ChunkPages]>;
+pub(crate) type PageOffsets = HbmTensor<i32, Chip, m![ChunkPages]>;
 /// Byte offsets of a slot's 128 logical pages, with unheld pages naming the sink.
 pub type WindowOffsets = HbmTensor<i32, Chip, m![WindowPages]>;
 type DecodeChunk = HbmTensor<bf16, Chip, m![DecodeRows, Kv, D]>;
@@ -60,8 +60,7 @@ pub(crate) fn convert<C: M, S: M, E: M + 'static>(
 }
 
 /// Converts 128 key and value rows and writes their eight pages at `page_offsets`.
-#[device(chip = 1)]
-pub fn commit_chunk(
+pub(crate) fn commit_chunk_body(
     device: &mut Device,
     keys: &CacheChunk,
     values: &CacheChunk,
@@ -92,10 +91,22 @@ pub fn commit_chunk(
         .from_dm(&mut device.tdma, values);
 }
 
+/// Converts 128 key and value rows and writes their eight pages at `page_offsets`.
+#[device(chip = 1)]
+pub fn commit_chunk(
+    device: &mut Device,
+    keys: &CacheChunk,
+    values: &CacheChunk,
+    page_offsets: &PageOffsets,
+    key_pool: &mut HbmBuffer,
+    value_pool: &mut HbmBuffer,
+) {
+    commit_chunk_body(device, keys, values, page_offsets, key_pool, value_pool);
+}
+
 /// Gathers a slot's 2,048 positions from the FP8 pools and converts them into dense BF16 windows.
 /// Pages the slot does not hold name the zeroed sink. Each converted pool is stored as long runs.
-#[device(chip = 1)]
-pub fn gather_window(
+pub(crate) fn gather_window_body(
     device: &mut Device,
     key_pool: &HbmBuffer,
     value_pool: &HbmBuffer,
@@ -125,6 +136,20 @@ pub fn gather_window(
         .forward(device, gathered)
         .view()
         .to_hbm_view(&mut device.tdma, out);
+}
+
+/// Gathers a slot's 2,048 positions from the FP8 pools and converts them into dense BF16 windows.
+/// Pages the slot does not hold name the zeroed sink. Each converted pool is stored as long runs.
+#[device(chip = 1)]
+pub fn gather_window(
+    device: &mut Device,
+    key_pool: &HbmBuffer,
+    value_pool: &HbmBuffer,
+    page_offsets: &WindowOffsets,
+    keys: &mut Cache,
+    values: &mut Cache,
+) {
+    gather_window_body(device, key_pool, value_pool, page_offsets, keys, values);
 }
 
 /// Converts 64 key and value rows and writes each at its token byte offset; padding offsets name the sink.

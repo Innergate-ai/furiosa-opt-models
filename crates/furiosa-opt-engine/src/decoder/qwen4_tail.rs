@@ -218,9 +218,9 @@ pub fn gate_out_rows(
 
 /// Rows on slices: the chunk's 128 rows over both clusters' first 64 slices, a whole row (16 heads of 256)
 /// in each slice's element.
-type RowCl = m![Chunk / 64];
-type RowSl = m![Chunk % 64 # 256];
-type RowHeads<D> = DmTensor<D, Chip, RowCl, RowSl, m![AttnHeads, AttnDim]>;
+pub(crate) type RowCl = m![Chunk / 64];
+pub(crate) type RowSl = m![Chunk % 64 # 256];
+pub(crate) type RowHeads<D> = DmTensor<D, Chip, RowCl, RowSl, m![AttnHeads, AttnDim]>;
 
 /// [`gate_out_rows`] with the rows on slices (innergate 2026-12-16): the loads and the store move whole 8 KB rows
 /// (the head-sliced store wrote 32-byte runs, 316k of its 432k static cycles). A vector pass a head; the same

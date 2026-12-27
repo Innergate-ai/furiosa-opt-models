@@ -1886,6 +1886,21 @@ fn flash_finish(device: &mut Device, accum: &FProduct, mass: &FStat) -> FAttende
         .commit()
 }
 
+pub(crate) fn attn_chunk_v2_body(
+    device: &mut Device,
+    keys: &Cache,
+    values: &Cache,
+    queries: &Queries,
+    bias: &ChunkBias,
+    out: &mut ChunkAttended,
+) {
+    let (accum, _, mass) = flash_window(device, keys, values, queries, bias, |_, _| {});
+    let attended = flash_finish(device, &accum, &mass);
+    attended
+        .view()
+        .to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
 /// Dense chunk attention as one window of [`flash_window`], normalized at the end (innergate 2026-12-24); its
 /// reduction order differs from [`attn_chunk`]'s.
 #[device(chip = 1)]
@@ -1901,11 +1916,7 @@ pub fn attn_chunk_v2(
     zeros_d: &ZerosD,
     out: &mut ChunkAttended,
 ) {
-    let (accum, _, mass) = flash_window(device, keys, values, queries, bias, |_, _| {});
-    let attended = flash_finish(device, &accum, &mass);
-    attended
-        .view()
-        .to_hbm_view(&mut device.tdma, out.view_mut());
+    attn_chunk_v2_body(device, keys, values, queries, bias, out);
 }
 
 /// [`attn_chunk`] and [`attn_chunk_v2`] on random rows against the same softmax in f64 on the host, for the chunks
