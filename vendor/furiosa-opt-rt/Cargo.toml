@@ -1,0 +1,32 @@
+# furiosa-opt-rt of furiosa-opt-preview 0b224afa (Apache-2.0, see LICENSE and NOTICE) with one change (innergate,
+# 2026-12-27; src/function/slots.rs and src/function/completion.rs): a function counts its launches in flight, and
+# collecting finished work passes over functions with none. Every host transfer walks all loaded functions, 16 slots
+# each, so with the hundreds of kernels a server holds a 4 KB read took ~85 us instead of ~27.
+# When the pinned revision of furiosa-opt-preview moves, take its furiosa-opt-rt and put this change on it again, or
+# drop this copy and the [patch] in the workspace's Cargo.toml if the walk is gone.
+[package]
+name = "furiosa-opt-rt"
+version = "0.9.0+g613bee5d"
+edition = "2024"
+license = "Apache-2.0"
+description = "Host runtime for executing Furiosa Opt device functions on Furiosa NPUs."
+publish = false
+
+[dependencies]
+arrayvec = { version = "0.7.6", features = ["serde"] }
+bytemuck = "1"
+dma-heap = "0.4"
+furiosa-opt-abi = { git = "https://github.com/furiosa-ai/furiosa-opt-preview", rev = "0b224afab3159cfa48098a66ca814303148a5a06", features = ["bincode"] }
+furiosa-opt-ipc = { git = "https://github.com/furiosa-ai/furiosa-opt-preview", rev = "0b224afab3159cfa48098a66ca814303148a5a06" }
+io-uring = "0.6.4"
+log = "0.4"
+memmap2 = "0.9"
+nix = { version = "0.29.0", default-features = false, features = ["fs", "ioctl", "mman"] }
+smallvec = "1.15.0"
+thiserror = "2.0.17"
+tracing = "0.1.37"
+
+[dev-dependencies]
+tempfile = "3.7.0"
+tokio = { version = "1.29.1", features = ["full"] }
+tracing-subscriber = { version = "0.3.17", features = ["fmt", "std", "env-filter", "json"] }

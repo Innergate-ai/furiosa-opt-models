@@ -613,7 +613,6 @@ dependencies = [
 [[package]]
 name = "furiosa-opt-rt"
 version = "0.9.0+g613bee5d"
-source = "git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=0b224afab3159cfa48098a66ca814303148a5a06#0b224afab3159cfa48098a66ca814303148a5a06"
 dependencies = [
  "arrayvec",
  "bytemuck",
