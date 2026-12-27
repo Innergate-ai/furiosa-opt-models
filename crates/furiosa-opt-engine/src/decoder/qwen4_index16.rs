@@ -6,8 +6,8 @@
 //! heads of all sixteen users sit on slices `m![U16, Ih]` padded to 256 and the pooled keys and
 //! commit rows on slices `m![U16]` padded to 256, so one `norm_rotate_views`, one `to_f32`, one
 //! `pool4` and one `convert` serve all sixteen. Per user remain the ring store and load (the
-//! rings stay separate buffers), the query store, the block-key scatter and the two commit
-//! scatters, all from that user's slices. Every value is computed by the same operations in the
+//! rings stay separate buffers), and the query store; one
+//! scatter a pool writes every user's row at its own offset. Every value is computed by the same operations in the
 //! same order as [`super::qwen4_index4::index_commit4`].
 
 use super::qwen4_attn::{D, Kv, Row};
@@ -102,8 +102,8 @@ type Sixteen<T> = (Four<T>, Four<T>, Four<T>, Four<T>);
 /// 256, so one `norm_rotate_views`, one `to_f32`, one `pool4` and one `convert` serve all
 /// sixteen. The q, the raw keys, the angles, the key rows and the value rows of all sixteen users
 /// lie side by side and load in one transfer each; the two norm weights load once and broadcast
-/// to every user's slices. Per user remain the ring store and load, the query store, the
-/// block-key scatter and the two commit scatters, from that user's slices. Every value is
+/// to every user's slices. Per user remain the ring store and load and the query store.
+/// Every value is
 /// computed by the same operations in the same order as [`super::qwen4_index4::index_commit4`]:
 /// the norm, the pooling and the conversion are per slice (per user head, per user block, per
 /// row), and batching only changes which slice holds a user's data and how many transfers move
@@ -246,6 +246,95 @@ pub fn index_commit16(
     HbmTensorViewMut::<f8e4m3, Chip, Token>::scatter_buffer(value_pool)
         .by_byte_offsets(token_offsets.view())
         .from_dm(&mut device.tdma, values4);
+}
+
+/// Whether a decode step of 16 users takes [`index_commit16`] (`QWEN4_INDEX16=0`: four launches of `index_commit4`).
+pub fn index16() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::qwen4_index4::index4() && std::env::var("QWEN4_INDEX16").map_or(true, |v| v != "0"))
+}
+
+/// What [`index_commit16`] takes of a step's positions, the users side by side: written once a step, read by every
+/// attention layer.
+pub struct Positions {
+    /// A row of 1,280 bytes a user; the engine's places are these rows.
+    pub angles: HbmBuffer,
+    ring_slots: HbmBuffer,
+    block_key_offsets: HbmBuffer,
+    token_offsets: HbmBuffer,
+}
+
+impl Positions {
+    pub fn new(arena: &mut super::qwen4_arena::Arena) -> io::Result<Self> {
+        Ok(Self {
+            angles: arena.take(Angles16::size())?,
+            ring_slots: arena.take(4)?,
+            block_key_offsets: arena.take(Offsets16::size())?,
+            token_offsets: arena.take(Offsets16::size())?,
+        })
+    }
+
+    /// Each buffer but the angles with its bytes, from every user's ring slot, block key offset and token offset.
+    pub fn parts(&self, controls: &[[i32; 3]; 16]) -> io::Result<Vec<(Vec<u8>, HbmBuffer)>> {
+        let slots = controls.iter().enumerate().fold(0u32, |word, (u, c)| word | (c[0] as u32) << (2 * u));
+        let column = |i: usize| controls.iter().flat_map(|c| c[i].to_le_bytes()).collect::<Vec<u8>>();
+        let whole = |buffer: &HbmBuffer| buffer.alias(..).map_err(io::Error::other);
+        Ok(vec![
+            (slots.to_le_bytes().to_vec(), whole(&self.ring_slots)?),
+            (column(1), whole(&self.block_key_offsets)?),
+            (column(2), whole(&self.token_offsets)?),
+        ])
+    }
+}
+
+/// Submits [`index_commit16`] for the 16 users whose rows `projected`, `keys` and `values` begin with.
+pub fn submit(
+    device: &mut Device,
+    (q_norm, k_norm): (&NormRows<Ih>, &NormRows<Kh>),
+    (block_key_pool, key_pool, value_pool): (&mut HbmBuffer, &mut HbmBuffer, &mut HbmBuffer),
+    positions: &Positions,
+    (projected, keys, values): (&HbmBuffer, &HbmBuffer, &HbmBuffer),
+    slots: &[&super::qwen4_indexer::IndexSlot],
+) -> io::Result<super::qwen4_arena::Pending> {
+    use super::qwen4_arena::tensor;
+    let head = |buffer: &HbmBuffer, bytes: usize| buffer.alias(..bytes).map_err(io::Error::other);
+    let rings = slots.iter().map(|slot| tensor(&slot.ring)).collect::<io::Result<Vec<RawKeyRing>>>()?;
+    let queries = slots.iter().map(|slot| tensor(&head(&slot.query, IndexQuery::size())?));
+    let queries = queries.collect::<io::Result<Vec<IndexQuery>>>()?;
+    let sixteen = |_| io::Error::other("index_commit16 takes sixteen users");
+    let mut rings: [RawKeyRing; 16] = rings.try_into().map_err(|v: Vec<_>| sixteen(v.len()))?;
+    let mut queries: [IndexQuery; 16] = queries.try_into().map_err(|v: Vec<_>| sixteen(v.len()))?;
+    macro_rules! fours {
+        ($all:ident) => {{
+            let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = &mut $all;
+            ((a, b, c, d), (e, f, g, h), (i, j, k, l), (m, n, o, p))
+        }};
+    }
+    let projected: Projected16 = tensor(&head(projected, Projected16::size())?)?;
+    let keys: Rows16 = tensor(&head(keys, Rows16::size())?)?;
+    let values: Rows16 = tensor(&head(values, Rows16::size())?)?;
+    let angles: Angles16 = tensor(&positions.angles)?;
+    let ring_slots: RingSlots = tensor(&positions.ring_slots)?;
+    let block_key_offsets: Offsets16 = tensor(&positions.block_key_offsets)?;
+    let token_offsets: Offsets16 = tensor(&positions.token_offsets)?;
+    let args = (
+        &mut *device,
+        q_norm,
+        k_norm,
+        block_key_pool,
+        key_pool,
+        value_pool,
+        &projected,
+        &angles,
+        &keys,
+        &values,
+        &ring_slots,
+        fours!(rings),
+        &block_key_offsets,
+        fours!(queries),
+        &token_offsets,
+    );
+    Ok(super::qwen4_arena::pending(launch(index_commit16, args).submit()))
 }
 
 /// One group of four users through [`super::qwen4_index4::index_commit4`], submitted as work not

@@ -708,6 +708,25 @@ impl KvPool {
         super::qwen4_index4::submit(device, norms, (&mut *block_key_pool, &mut *key_pool, &mut *value_pool), users)
     }
 
+    /// [`super::qwen4_index16::index_commit16`] on `layer`'s pools.
+    pub fn submit_index_commit16(
+        &self,
+        device: &mut Device,
+        layer: usize,
+        norms: (
+            &super::qwen4_indexer::NormRows<super::qwen4_indexer::Ih>,
+            &super::qwen4_indexer::NormRows<super::qwen4_indexer::Kh>,
+        ),
+        positions: &super::qwen4_index16::Positions,
+        rows: (&HbmBuffer, &HbmBuffer, &HbmBuffer),
+        slots: &[&super::qwen4_indexer::IndexSlot],
+    ) -> io::Result<super::qwen4_arena::Pending> {
+        let (mut key_pool, mut value_pool) = self.cache_writers(layer)?;
+        let mut block_key_pool = self.block_key_writer(layer)?;
+        let pools = (&mut *block_key_pool, &mut *key_pool, &mut *value_pool);
+        super::qwen4_index16::submit(device, norms, pools, positions, rows, slots)
+    }
+
     /// Commits a 128-row chunk starting at 16-row-aligned `start` of `slot` in `layer`.
     pub async fn commit_chunk(
         &self,

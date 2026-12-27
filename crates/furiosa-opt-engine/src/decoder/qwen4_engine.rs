@@ -730,6 +730,16 @@ pub struct Qwen4 {
     tail_norm: qwen4_tail::Norm,
 }
 
+/// The QSA index's words of `slot`'s `position`: the ring slot, the block key's offset (the sink's unless the position
+/// completes a block) and the token's offset in the pools.
+fn index_control(pool: &KvPool, slot: usize, position: usize) -> io::Result<[i32; 3]> {
+    const BLOCK: usize = qwen4_kvpool::QSA_BLOCK;
+    let table = pool.table(slot)?;
+    let complete = position % BLOCK == BLOCK - 1;
+    let block_key = if complete { table.block_key_offset(position / BLOCK) } else { pool.block_key_sink_offset() };
+    Ok([(position % BLOCK) as i32, block_key, table.token_offset(position)])
+}
+
 /// The buffers the host writes once per position: the position's pooled decode table and bias, its
 /// rotary angles, and the QSA index's angles and control; [`Scratch::places`] holds one a slot.
 struct Place {
@@ -743,12 +753,12 @@ struct Place {
 }
 
 impl Place {
-    fn new(arena: &mut qwen4_arena::Arena) -> io::Result<Self> {
+    fn new(arena: &mut qwen4_arena::Arena, index_angles: HbmBuffer) -> io::Result<Self> {
         Ok(Self {
             decode_table: arena.take(qwen4_kvattn_decode::Table::size())?,
             decode_bias: arena.take(qwen4_kvattn_decode::Bias::size())?,
             angles: arena.take(2 * (16 + 2) * 32 * 4)?,
-            index_angles: arena.take(2 * (4 + 1) * 32 * 4)?,
+            index_angles,
             index_control: arena.take(3 * 4)?,
         })
     }
@@ -792,6 +802,8 @@ struct Scratch {
     index_projected: HbmBuffer,
     /// One [`Place`] a slot: the five buffers the host writes per position.
     places: Vec<Place>,
+    /// The same positions as `index_commit16` takes them; its rows of angles are the places'.
+    index16: super::qwen4_index16::Positions,
     qsa: super::qwen4_index_score::ScoreScratch,
     qsa_next: super::qwen4_index_score::ScoreScratch,
     /// The scores of the chunks in flight in [`super::qwen4_prefill::AttnAhead`].
@@ -802,6 +814,8 @@ impl Scratch {
     async fn new(device: &mut Device, positions: usize) -> io::Result<Self> {
         // ~1.2 MiB: the shared rows, the LM head's logits and 16 places a slot.
         let mut arena = qwen4_arena::Arena::new(device, 4 << 20)?;
+        let index16 = super::qwen4_index16::Positions::new(&mut arena)?;
+        const ANGLES: usize = 2 * (4 + 1) * 32 * 4;
         Ok(Self {
             hc: HcScratch::new(&mut arena)?,
             qkv: arena.take(8192 * 2)?,
@@ -828,8 +842,12 @@ impl Scratch {
             shared_gate: arena.take(8)?,
             index_projected: arena.take(IndexPadded::SIZE * 2)?,
             places: (0..SLOTS)
-                .map(|_| Place::new(&mut arena))
+                .map(|u| {
+                    let angles = index16.angles.alias(u * ANGLES..(u + 1) * ANGLES).map_err(other)?;
+                    Place::new(&mut arena, angles)
+                })
                 .collect::<io::Result<_>>()?,
+            index16,
             qsa: super::qwen4_index_score::ScoreScratch::new(device, positions).await?,
             qsa_next: super::qwen4_index_score::ScoreScratch::new(device, positions).await?,
             qsa_ahead: {
@@ -2843,21 +2861,7 @@ impl Qwen4 {
         for (table, heads) in [(&cos, 4), (&sin, 4), (&block_cos, 1), (&block_sin, 1)] {
             index_angles.extend_from_slice(&row(table).repeat(heads));
         }
-        let block_key_offset = if position % qwen4_kvpool::QSA_BLOCK == qwen4_kvpool::QSA_BLOCK - 1
-        {
-            pool.table(slot)?
-                .block_key_offset(position / qwen4_kvpool::QSA_BLOCK)
-        } else {
-            pool.block_key_sink_offset()
-        };
-        let control = [
-            (position % qwen4_kvpool::QSA_BLOCK) as i32,
-            block_key_offset,
-            pool.table(slot)?.token_offset(position),
-        ]
-        .into_iter()
-        .flat_map(i32::to_le_bytes)
-        .collect::<Vec<_>>();
+        let control = index_control(pool, slot, position)?.into_iter().flat_map(i32::to_le_bytes).collect::<Vec<_>>();
         let whole = |buffer: &HbmBuffer| buffer.alias(..).map_err(other);
         let mut parts = Vec::with_capacity(5);
         if listed <= qwen4_kvpool::PICKED {
@@ -6692,6 +6696,13 @@ largest difference {largest:e}, relative rms {rms:e}"
                     &self.scratch.places[u],
                 )?);
             }
+            if attn_rows.is_some() && users.len() == SLOTS && super::qwen4_index16::index16() {
+                let mut controls = [[0; 3]; SLOTS];
+                for (control, (at, slot, _)) in controls.iter_mut().zip(users.iter()) {
+                    *control = index_control(pool, *at, slot.position)?;
+                }
+                parts.extend(self.scratch.index16.parts(&controls)?);
+            }
             if let Some(b) = attn_rows {
                 let tables = super::qwen4_prefill::row_angles(
                     users.iter().map(|(_, slot, _)| slot.position),
@@ -6811,8 +6822,23 @@ largest difference {largest:e}, relative rms {rms:e}"
                     && std::env::var_os("QWEN4_QSA_CHECK").is_none()
                 {
                     // Four users a launch (QWEN4_INDEX4=0: two launches a user).
-                    let fours = if super::qwen4_index4::index4() { users.len() / 4 * 4 } else { 0 };
-                    for first in (0..fours).step_by(4) {
+                    let mut fours = if super::qwen4_index4::index4() { users.len() / 4 * 4 } else { 0 };
+                    // All sixteen in one.
+                    let sixteen = users.len() == SLOTS && super::qwen4_index16::index16();
+                    if sixteen {
+                        let slots = users.iter().map(|(_, slot, _)| &slot.index[layer / 4]).collect::<Vec<_>>();
+                        let norms = &self.attentions[&layer].index;
+                        work.push(pool.submit_index_commit16(
+                            device,
+                            layer / 4,
+                            (norms.q_norm(), norms.k_norm()),
+                            &self.scratch.index16,
+                            (&b.index, &b.keys, &b.values),
+                            &slots,
+                        )?);
+                        fours = SLOTS;
+                    }
+                    for first in (0..if sixteen { 0 } else { fours }).step_by(4) {
                         let group = users[first..first + 4].iter().enumerate().map(|(i, (_, slot, _))| {
                             let (u, place) = (first + i, &self.scratch.places[first + i]);
                             super::qwen4_index4::User::new(
