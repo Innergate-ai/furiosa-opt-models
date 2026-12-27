@@ -55,6 +55,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(early_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(index4_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(index16_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(xfer_probe, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(front_dm_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(pair_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(ple16_check, module)?)?;
@@ -1317,6 +1318,17 @@ fn index16_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(Strin
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_index16::index16_check(device, n))
+    })?)
+}
+
+/// The small host transfers of a decode step in several shapes, in microseconds (innergate).
+#[pyo3::pyfunction]
+fn xfer_probe(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_xfer_probe::xfer_probe(device, n))
     })?)
 }
 
