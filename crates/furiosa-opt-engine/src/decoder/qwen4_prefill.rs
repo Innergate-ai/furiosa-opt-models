@@ -3343,6 +3343,24 @@ fn gdn_half_body(
     let mut gates: Rows<Gates> = tensor(&scratch.gates)?;
     let mut z: Rows<Half> = tensor(&z_b)?;
     let mut ab: Rows<Experts> = tensor(&ab_b)?;
+    if super::qwen4_gdn_ring::layer16() {
+        if let GdnRecurrence::Users { sequences, together: Some(users), ring: Some(layer) } = &mut recurrence {
+            // The front, the projection, the token and the back in one launch.
+            use super::qwen4_front16::first;
+            let x: Rows<Hidden> = tensor(&scratch.x)?;
+            return users.ring_layer(
+                device,
+                *layer,
+                sequences,
+                parts,
+                &first(offsets)?,
+                &mut first(&*input)?,
+                (&mut first(&x)?, &mut first(&gates)?, &mut first(&z)?, &mut first(&ab)?),
+                &o_b,
+                work,
+            );
+        }
+    }
     gdn_front_rows_launch(
         device,
         parts,
