@@ -1778,15 +1778,34 @@ fn pick_inline() -> usize {
     })
 }
 
-/// A user's best blocks from its downloaded score tiles, as [`ScoreScratch::select1`] decodes them.
-fn pick_user(tiles: &[u8], complete: usize) -> [usize; super::qwen4_kvpool::PICKED] {
-    let scores: Vec<f32> = tiles
-        .chunks_exact(8 * 4)
-        .take(complete)
-        .map(|block| f32::from_le_bytes([block[0], block[1], block[2], block[3]]))
-        .collect();
-    assert_eq!(scores.len(), complete);
-    super::qwen4_kvpool::top_picked(&scores)
+/// A user's best blocks from its downloaded score tiles, in block order: the blocks of
+/// [`super::qwen4_kvpool::top_picked`], but of several equal scores at the last place the first
+/// ones. The last score that makes it is selected, then one scan in block order collects, so
+/// nothing is sorted.
+fn pick_user<'a>(tiles: impl Iterator<Item = &'a [u8]>, complete: usize) -> [usize; super::qwen4_kvpool::PICKED] {
+    const PICKED: usize = super::qwen4_kvpool::PICKED;
+    let mut keys: Vec<i32> = Vec::with_capacity(complete.next_multiple_of(TILE_BLOCKS));
+    for tile in tiles {
+        // An integer in the order of `f32::total_cmp`.
+        keys.extend(tile.chunks_exact(8 * 4).map(|block| {
+            let x = i32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+            x ^ (((x >> 31) as u32) >> 1) as i32
+        }));
+    }
+    assert!(complete > PICKED && keys.len() >= complete);
+    keys.truncate(complete);
+    let last = *keys.clone().select_nth_unstable_by(PICKED - 1, |a, b| b.cmp(a)).1;
+    let mut equal = PICKED - keys.iter().filter(|&&key| key > last).count();
+    let mut picked = [0; PICKED + 1];
+    let mut count = 0;
+    for (block, &key) in keys.iter().enumerate() {
+        let tie = key == last && equal > 0;
+        equal -= tie as usize;
+        picked[count] = block;
+        count += (key > last || tie) as usize;
+    }
+    assert_eq!(count, PICKED);
+    *picked.first_chunk().expect("one place more")
 }
 
 /// The (user, tile) pairs of [`UserScores::submit_users`] in today's order — each user's tiles in
@@ -1816,6 +1835,32 @@ pub struct UserScores {
 
 struct UserScoresHost {
     bytes: HugeBuf,
+    /// The decode tables on their way to the chip, [`TABLE`] bytes a user.
+    tables: HugeBuf,
+}
+
+/// The bytes between two users' decode tables, on the chip and in [`UserScoresHost`].
+pub const TABLE: usize = 4096;
+
+/// Whether the users' scores and decode tables lie side by side and move in one piece
+/// (`QWEN4_PICK_PIECES=0`: a piece a user). A small transfer costs ~27 us and ~3 us more a piece,
+/// whatever its size. Read once.
+pub fn one_piece() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_PICK_PIECES").as_deref() != Ok("0"))
+}
+
+/// `ranges` in order, neighbours joined.
+fn joined(mut ranges: Vec<std::ops::Range<usize>>) -> Vec<std::ops::Range<usize>> {
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut out: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match out.last_mut() {
+            Some(last) if last.end == range.start => last.end = range.end,
+            _ => out.push(range),
+        }
+    }
+    out
 }
 
 impl UserScores {
@@ -1835,8 +1880,43 @@ impl UserScores {
             tiles,
             host: tokio::sync::Mutex::new(UserScoresHost {
                 bytes: HugeBuf::new(scores1_bytes),
+                tables: HugeBuf::new(USERS * TABLE),
             }),
         })
+    }
+
+    /// Where user `u`'s scores of `tile` start, on the chip and in the host's copy: the users of a
+    /// tile side by side, so a download is one piece a tile and not one a user
+    /// (`QWEN4_PICK_PIECES=0`: a user's tiles side by side).
+    fn scores_at(&self, u: usize, tile: usize) -> usize {
+        let place = if one_piece() { tile * USERS + u } else { u * self.tiles + tile };
+        place * Scores1::size()
+    }
+
+    /// Uploads users' decode tables, `(row u, bytes)`, to the front of their [`TABLE`] bytes of
+    /// `target`, neighbours in one piece.
+    pub async fn upload_tables(
+        &self,
+        device: &mut Device,
+        target: &HbmBuffer,
+        tables: &[(usize, Vec<u8>)],
+    ) -> io::Result<()> {
+        let mut host = self.host.lock().await;
+        let mut ranges = Vec::with_capacity(tables.len());
+        for (u, bytes) in tables {
+            host.tables[u * TABLE..u * TABLE + bytes.len()].copy_from_slice(bytes);
+            ranges.push(u * TABLE..(u + 1) * TABLE);
+        }
+        let ranges = joined(ranges);
+        let mut views = Vec::with_capacity(ranges.len());
+        for range in &ranges {
+            views.push(sparse_site("user tables target view", target.alias(range.clone()))?);
+        }
+        let mut pairs = Vec::with_capacity(ranges.len());
+        for (view, range) in views.iter_mut().zip(ranges) {
+            pairs.push((&host.tables[range], sparse_site("user tables target slice", view.slice_mut(0, ..))?));
+        }
+        sparse_site("user tables upload", device.pdma.to_hbm(pairs).await)
     }
 
     /// Uploads every user's page byte offsets in one transfer: users are (row u, slot index,
@@ -1907,8 +1987,7 @@ impl UserScores {
             )?;
             let mut scores: Scores1 = alias(
                 &self.scores1,
-                (u * self.tiles + tile) * Scores1::size()
-                    ..(u * self.tiles + tile + 1) * Scores1::size(),
+                self.scores_at(u, tile)..self.scores_at(u, tile) + Scores1::size(),
                 &format!("index_scores1 tile {tile} output view"),
             )?;
             work.push(super::qwen4_arena::pending(
@@ -1946,8 +2025,7 @@ impl UserScores {
         )?;
         let scores: Scores1 = alias(
             &self.scores1,
-            (u * self.tiles + tile) * Scores1::size()
-                ..(u * self.tiles + tile + 1) * Scores1::size(),
+            self.scores_at(u, tile)..self.scores_at(u, tile) + Scores1::size(),
             &format!("index_scores1x4 user {u} tile {tile} output view"),
         )?;
         Ok((query, offsets, scores))
@@ -2034,29 +2112,33 @@ impl UserScores {
         users: &[(usize, usize)],
     ) -> io::Result<Vec<[usize; super::qwen4_kvpool::PICKED]>> {
         let start = std::time::Instant::now();
-        let region = self.tiles * Scores1::size();
         let mut picked: Vec<[usize; super::qwen4_kvpool::PICKED]> =
             vec![[0; super::qwen4_kvpool::PICKED]; users.len()];
         let mut host = self.host.lock().await;
-        let mut views = Vec::with_capacity(users.len());
+        let mut ranges = Vec::with_capacity(users.len());
         for &(u, complete) in users {
             if complete <= super::qwen4_kvpool::PICKED || complete > self.tiles * TILE_BLOCKS {
                 return Err(invalid("sparse QSA block count out of range"));
             }
-            let used = complete.div_ceil(TILE_BLOCKS) * Scores1::size();
-            let at = u * region;
-            let view =
-                sparse_site("user scores read-back view", self.scores1.alias(at..at + used))?;
-            views.push((view, used));
+            for tile in 0..complete.div_ceil(TILE_BLOCKS) {
+                let at = self.scores_at(u, tile);
+                ranges.push(at..at + Scores1::size());
+            }
+        }
+        let ranges = joined(ranges);
+        let mut views = Vec::with_capacity(ranges.len());
+        for range in &ranges {
+            views.push(sparse_site("user scores read-back view", self.scores1.alias(range.clone()))?);
         }
         let bytes = &mut host.bytes[..];
         let mut pairs = Vec::with_capacity(users.len());
-        for ((view, used), &(u, _)) in views.iter().zip(users) {
+        for (view, range) in views.iter().zip(&ranges) {
             let source = sparse_site("user scores read-back slice", view.slice(0, ..))?;
-            // SAFETY: the users' rows are distinct, so their fixed host regions are disjoint
-            // in-bounds ranges of this buffer, and `used` never exceeds one region.
+            assert!(range.end <= bytes.len());
+            // SAFETY: the users' rows are distinct, so the joined ranges are disjoint, and in
+            // bounds of this buffer by the assertion.
             let target =
-                unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().add(u * region), *used) };
+                unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().add(range.start), range.len()) };
             pairs.push((source, target));
         }
         sparse_site(
@@ -2067,8 +2149,11 @@ impl UserScores {
         let start = std::time::Instant::now();
         let bytes = &host.bytes[..];
         let pick = |&(u, complete): &(usize, usize)| {
-            let used = complete.div_ceil(TILE_BLOCKS) * Scores1::size();
-            pick_user(&bytes[u * region..u * region + used], complete)
+            let tiles = (0..complete.div_ceil(TILE_BLOCKS)).map(|tile| {
+                let at = self.scores_at(u, tile);
+                &bytes[at..at + Scores1::size()]
+            });
+            pick_user(tiles, complete)
         };
         if users.iter().map(|&(_, complete)| complete).sum::<usize>() <= pick_inline() {
             for (row, user) in picked.iter_mut().zip(users) {
@@ -2300,6 +2385,54 @@ mod tests {
                 "tile_counts {tile_counts:?}: group {:?}",
                 group
             );
+        }
+    }
+
+    #[test]
+    fn neighbours_join() {
+        assert_eq!(super::joined(vec![8..12, 0..4, 4..8, 16..20]), [0..12, 16..20]);
+        assert!(super::joined(vec![]).is_empty());
+    }
+
+    /// [`super::pick_user`] over padded tiles picks [`super::super::qwen4_kvpool::top_picked`]'s blocks of distinct
+    /// scores, and with equal ones as many of the same scores, in block order.
+    #[test]
+    fn picks_users_as_top_picked() {
+        const PICKED: usize = super::super::qwen4_kvpool::PICKED;
+        let mut state = 1u64;
+        for complete in [PICKED + 1, 750, super::TILE_BLOCKS, super::TILE_BLOCKS + 7, 3000] {
+            for levels in [1 << 24, 40, 1] {
+                let scores: Vec<f32> = (0..complete)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        ((state >> 32) % levels) as f32 / 64.0
+                    })
+                    .collect();
+                let tiles = complete.div_ceil(super::TILE_BLOCKS);
+                // Past the row's blocks the tile holds scores that must never be picked.
+                let mut bytes = Vec::new();
+                for block in 0..tiles * super::TILE_BLOCKS {
+                    bytes.extend(scores.get(block).copied().unwrap_or(f32::MAX).to_le_bytes());
+                    bytes.extend([0xff; 28]);
+                }
+                let new = super::pick_user(bytes.chunks(super::TILE_BLOCKS * 32), complete);
+                let old = super::super::qwen4_kvpool::top_picked(&scores);
+                assert!(new.is_sorted_by(|a, b| a < b) && new[PICKED - 1] < complete);
+                let sorted = |picked: [usize; PICKED]| {
+                    let mut taken = picked.map(|block| scores[block].to_bits());
+                    taken.sort_unstable();
+                    taken
+                };
+                assert_eq!(sorted(new), sorted(old));
+                let mut distinct: Vec<u32> = scores.iter().map(|score| score.to_bits()).collect();
+                distinct.sort_unstable();
+                distinct.dedup();
+                if distinct.len() == complete {
+                    assert_eq!(new, old);
+                }
+            }
         }
     }
 

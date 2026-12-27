@@ -753,9 +753,9 @@ struct Place {
 }
 
 impl Place {
-    fn new(arena: &mut qwen4_arena::Arena, index_angles: HbmBuffer) -> io::Result<Self> {
+    fn new(arena: &mut qwen4_arena::Arena, decode_table: HbmBuffer, index_angles: HbmBuffer) -> io::Result<Self> {
         Ok(Self {
-            decode_table: arena.take(qwen4_kvattn_decode::Table::size())?,
+            decode_table,
             decode_bias: arena.take(qwen4_kvattn_decode::Bias::size())?,
             angles: arena.take(2 * (16 + 2) * 32 * 4)?,
             index_angles,
@@ -804,6 +804,8 @@ struct Scratch {
     places: Vec<Place>,
     /// The same positions as `index_commit16` takes them; its rows of angles are the places'.
     index16: super::qwen4_index16::Positions,
+    /// The places' decode tables side by side.
+    tables: HbmBuffer,
     qsa: super::qwen4_index_score::ScoreScratch,
     qsa_next: super::qwen4_index_score::ScoreScratch,
     /// The scores of the chunks in flight in [`super::qwen4_prefill::AttnAhead`].
@@ -816,6 +818,7 @@ impl Scratch {
         let mut arena = qwen4_arena::Arena::new(device, 4 << 20)?;
         let index16 = super::qwen4_index16::Positions::new(&mut arena)?;
         const ANGLES: usize = 2 * (4 + 1) * 32 * 4;
+        let tables = arena.take(SLOTS * super::qwen4_index_score::TABLE)?;
         Ok(Self {
             hc: HcScratch::new(&mut arena)?,
             qkv: arena.take(8192 * 2)?,
@@ -844,10 +847,13 @@ impl Scratch {
             places: (0..SLOTS)
                 .map(|u| {
                     let angles = index16.angles.alias(u * ANGLES..(u + 1) * ANGLES).map_err(other)?;
-                    Place::new(&mut arena, angles)
+                    const TABLE: usize = super::qwen4_index_score::TABLE;
+                    let table = tables.alias(u * TABLE..u * TABLE + qwen4_kvattn_decode::Table::size());
+                    Place::new(&mut arena, table.map_err(other)?, angles)
                 })
                 .collect::<io::Result<_>>()?,
             index16,
+            tables,
             qsa: super::qwen4_index_score::ScoreScratch::new(device, positions).await?,
             qsa_next: super::qwen4_index_score::ScoreScratch::new(device, positions).await?,
             qsa_ahead: {
@@ -6979,25 +6985,37 @@ largest difference {largest:e}, relative rms {rms:e}"
                                 .map_err(|error| {
                                     other(format!("batched sparse score selection: {error}"))
                                 })?;
-                            let mut parts = Vec::with_capacity(part.len());
+                            let mut tables = Vec::with_capacity(part.len());
                             for ((u, at, position, _), row) in part.iter().zip(&picked) {
                                 let entries =
                                     qwen4_kvpool::sparse_entries(pool.table(*at)?, row, *position);
-                                let table = qwen4_kvattn_decode::table_bytes(*position, &entries);
-                                let target = self.scratch.places[*u]
-                                    .decode_table
-                                    .alias(..table.len())
-                                    .map_err(other)?;
-                                parts.push((table, target));
+                                tables.push((*u, qwen4_kvattn_decode::table_bytes(*position, &entries)));
                             }
-                            let mut pairs = Vec::with_capacity(parts.len());
-                            for (bytes, buffer) in parts.iter_mut() {
-                                pairs.push((bytes.as_slice(), buffer.slice_mut(0, ..).map_err(other)?));
+                            let start = Instant::now();
+                            if super::qwen4_index_score::one_piece() {
+                                batch_scores
+                                    .upload_tables(device, &self.scratch.tables, &tables)
+                                    .await
+                                    .map_err(|error| other(format!("batched sparse tables: {error}")))?;
+                            } else {
+                                let mut parts = Vec::with_capacity(tables.len());
+                                for (u, table) in &tables {
+                                    let target = self.scratch.places[*u]
+                                        .decode_table
+                                        .alias(..table.len())
+                                        .map_err(other)?;
+                                    parts.push((table, target));
+                                }
+                                let mut pairs = Vec::with_capacity(parts.len());
+                                for (bytes, buffer) in parts.iter_mut() {
+                                    pairs.push((bytes.as_slice(), buffer.slice_mut(0, ..).map_err(other)?));
+                                }
+                                sparse_context(
+                                    "batched sparse table upload",
+                                    device.pdma.to_hbm(pairs).await,
+                                )?;
                             }
-                            sparse_context(
-                                "batched sparse table upload",
-                                device.pdma.to_hbm(pairs).await,
-                            )?;
+                            profile::record("sparse.tables_up", start);
                             if halves {
                                 for (u, _, position, _) in part {
                                     self.submit_attention_joined(
