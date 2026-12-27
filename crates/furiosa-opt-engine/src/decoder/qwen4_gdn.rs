@@ -1950,6 +1950,13 @@ fn tokens16p() -> bool {
     *ON.get_or_init(|| std::env::var("QWEN4_TOKENS16P").map_or(true, |v| v != "0"))
 }
 
+/// `QWEN4_TOKENS16J=0`: [`gdn_tokens16_p`] for 13 to 16 users instead of
+/// [`super::qwen4_gdn_tok::gdn_tokens16_j`]. Read once.
+fn tokens16j() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_TOKENS16J").map_or(true, |v| v != "0"))
+}
+
 /// The decode step's kernels. [`TokenKernels::Four`] runs [`gdn_tokens4`] per group of four,
 /// [`TokenKernels::FourOverlapped`] [`gdn_tokens4_p`], and [`TokenKernels::Wide`] the widest of
 /// [`gdn_tokens8_p`], [`gdn_tokens16_p`] and [`gdn_tokens4_p`] the batch's groups of four fill.
@@ -2032,8 +2039,10 @@ pub fn submit_tokens4(
         TokenKernels::Four
     } else if !tokens16p() {
         TokenKernels::FourOverlapped
-    } else {
+    } else if !tokens16j() {
         TokenKernels::Wide
+    } else {
+        TokenKernels::Joined
     };
     submit_tokens4_with(kernels, device, weights, users, sequences, qkv, ab, out, work)
 }
