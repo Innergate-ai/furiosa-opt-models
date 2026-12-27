@@ -36,7 +36,7 @@ pub type KeyRows = HbmTensor<f32, Chip, m![Vg, Kh, Vc, Kd]>;
 /// Eight values per slice.
 pub type Channels = HbmTensor<f32, Chip, m![Vg, Kh, Vc, Vr]>;
 
-fn vrf_channels(device: &mut Device, x: &Dm<m![Vr]>) -> Vrf<m![Vr]> {
+pub(crate) fn vrf_channels(device: &mut Device, x: &Dm<m![Vr]>) -> Vrf<m![Vr]> {
     device
         .sub
         .begin(x.view())
@@ -55,7 +55,7 @@ fn vrf_key(device: &mut Device, x: &Dm<m![Kd]>) -> Vrf<m![Kd]> {
 }
 
 /// `S^T x` of each slice's 8 channels: sum over the key axis of `S[k, c] x[k]`.
-fn state_dot(device: &mut Device, s: &Dm<m![Kd, Vr]>, x: &Vrf<m![Kd]>) -> Dm<m![Vr]> {
+pub(crate) fn state_dot(device: &mut Device, s: &Dm<m![Kd, Vr]>, x: &Vrf<m![Kd]>) -> Dm<m![Vr]> {
     device
         .main
         .begin(s.view())
@@ -107,7 +107,7 @@ fn by_channel(device: &mut Device, x: &Dm<m![Kd, Vr]>, y: &Vrf<m![Vr]>) -> Dm<m!
 }
 
 /// `x + y` over a slice's [Kd, Vr].
-fn sum(device: &mut Device, x: &Dm<m![Kd, Vr]>, y: &Dm<m![Kd, Vr]>) -> Dm<m![Kd, Vr]> {
+pub(crate) fn sum(device: &mut Device, x: &Dm<m![Kd, Vr]>, y: &Dm<m![Kd, Vr]>) -> Dm<m![Kd, Vr]> {
     device
         .main
         .begin_interleaved::<Side, _, _, _, _, _>(x.view(), y.view())
@@ -494,7 +494,7 @@ fn pair_slot(device: &mut Device, pair: &Dm<m![Gab]>, which: usize) -> Vrf<One> 
 }
 
 /// `x op s` over a slice's 8 channels, `s` its scalar.
-fn channels_one(device: &mut Device, x: &Dm<m![Vr]>, op: FpBinaryOp, s: &Vrf<One>) -> Dm<m![Vr]> {
+pub(crate) fn channels_one(device: &mut Device, x: &Dm<m![Vr]>, op: FpBinaryOp, s: &Vrf<One>) -> Dm<m![Vr]> {
     device
         .main
         .begin(x.view())
@@ -511,7 +511,7 @@ fn channels_one(device: &mut Device, x: &Dm<m![Vr]>, op: FpBinaryOp, s: &Vrf<One
 }
 
 /// `S s` for the slice's scalar `s`.
-fn state_scale(device: &mut Device, x: &Dm<m![Kd, Vr]>, s: &Vrf<One>) -> Dm<m![Kd, Vr]> {
+pub(crate) fn state_scale(device: &mut Device, x: &Dm<m![Kd, Vr]>, s: &Vrf<One>) -> Dm<m![Kd, Vr]> {
     device
         .main
         .begin(x.view())
@@ -528,7 +528,7 @@ fn state_scale(device: &mut Device, x: &Dm<m![Kd, Vr]>, s: &Vrf<One>) -> Dm<m![K
 }
 
 /// `k (x) delta`: delta read again for every key channel, times k.
-fn outer(device: &mut Device, delta: &Dm<m![Vr]>, k: &Vrf<m![Kd]>) -> Dm<m![Kd, Vr]> {
+pub(crate) fn outer(device: &mut Device, delta: &Dm<m![Vr]>, k: &Vrf<m![Kd]>) -> Dm<m![Kd, Vr]> {
     device
         .main
         .begin(delta.view())
@@ -545,7 +545,7 @@ fn outer(device: &mut Device, delta: &Dm<m![Vr]>, k: &Vrf<m![Kd]>) -> Dm<m![Kd, 
 }
 
 /// `x + y` over a slice's 8 channels, rounded to BF16.
-fn rounded_sum(
+pub(crate) fn rounded_sum(
     device: &mut Device,
     x: &Dm<m![Vr]>,
     y: &Vrf<m![Vr]>,
@@ -1502,7 +1502,7 @@ fn keep_row8(
 }
 
 /// [`keep_row`] with the rows of sixteen users: row `u` of `Chunk % 16`.
-fn keep_row16(
+pub(crate) fn keep_row16(
     device: &mut Device,
     o: &DmTensor<bf16, Chip, Cl, Sl, m![Vr]>,
     rows: &mut DmTensor<bf16, Chip, Cl, Sl, m![Chunk % 16, Vr]>,
@@ -1953,11 +1953,14 @@ fn tokens16p() -> bool {
 /// The decode step's kernels. [`TokenKernels::Four`] runs [`gdn_tokens4`] per group of four,
 /// [`TokenKernels::FourOverlapped`] [`gdn_tokens4_p`], and [`TokenKernels::Wide`] the widest of
 /// [`gdn_tokens8_p`], [`gdn_tokens16_p`] and [`gdn_tokens4_p`] the batch's groups of four fill.
+/// [`TokenKernels::Joined`] is [`TokenKernels::Wide`] except that a launch of sixteen runs
+/// [`super::qwen4_gdn_tok::gdn_tokens16_j`].
 #[derive(Clone, Copy, PartialEq)]
 pub enum TokenKernels {
     Four,
     FourOverlapped,
     Wide,
+    Joined,
 }
 
 /// Rows of one user from the step's buffers: q, k and v, and the gate inputs.
@@ -2087,7 +2090,11 @@ fn submit_tokens4_with(
     let constants = (&weights.shift, &weights.sign, &weights.factor);
     let mut g = 0;
     while g < groups {
-        let left = if kernels == TokenKernels::Wide { groups - g } else { 1 };
+        let left = if kernels == TokenKernels::Wide || kernels == TokenKernels::Joined {
+            groups - g
+        } else {
+            1
+        };
         // Launches of 16 and of 8 users always start at row 0: 13 to 16 users are one launch, 9 to
         // 12 one of eight and one of four, 5 to 8 one of eight.
         let (submitted, taken) = match left {
@@ -2107,7 +2114,14 @@ fn submit_tokens4_with(
                     constants,
                     &mut o,
                 );
-                (super::qwen4_arena::pending(launch(gdn_tokens16_p, args).submit()), 4)
+                let submitted = if kernels == TokenKernels::Joined {
+                    super::qwen4_arena::pending(
+                        launch(super::qwen4_gdn_tok::gdn_tokens16_j, args).submit(),
+                    )
+                } else {
+                    super::qwen4_arena::pending(launch(gdn_tokens16_p, args).submit())
+                };
+                (submitted, 4)
             }
             2 | 3 => {
                 let (a, b) = (quad(0), quad(1));
@@ -2713,7 +2727,7 @@ pub(crate) fn key_conv_rows<R: AxisName, S: M>(
         .commit()
 }
 
-fn value_conv_rows<R: AxisName>(
+pub(crate) fn value_conv_rows<R: AxisName>(
     device: &mut Device,
     window: &DmTensor<bf16, Chip, Cl, Sl, m![R, Tap, Vr]>,
     taps: &Vrf<m![Tap, Vr]>,
@@ -2760,7 +2774,7 @@ pub(crate) fn key_silu_rows<R: AxisName, S: M>(
         .commit()
 }
 
-fn value_silu_rows<R: AxisName>(device: &mut Device, x: &Dm<m![R, Vr]>) -> Dm<m![R, Vr]> {
+pub(crate) fn value_silu_rows<R: AxisName>(device: &mut Device, x: &Dm<m![R, Vr]>) -> Dm<m![R, Vr]> {
     device
         .main
         .begin(x.view())
@@ -5389,6 +5403,22 @@ pub async fn tokens16_check(device: &mut Device, n: usize) -> io::Result<Vec<(St
         TokenKernels::Wide,
         "tokens16p",
         &[16, 14, 12, 8, 6, 3],
+    )
+    .await
+}
+
+/// [`super::qwen4_gdn_tok::gdn_tokens16_j`] against [`TokenKernels::Wide`] (innergate): the
+/// sixteen users in one launch with the windows loaded once a user, over the user counts the wide
+/// path mixes [`gdn_tokens16_p`], [`gdn_tokens8_p`] and [`gdn_tokens4_p`] for; every user count
+/// below sixteen runs the same wide kernels on both sides.
+pub async fn tokens16j_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
+    tokens_check(
+        device,
+        n,
+        TokenKernels::Wide,
+        TokenKernels::Joined,
+        "16j",
+        &[16, 14, 13],
     )
     .await
 }
