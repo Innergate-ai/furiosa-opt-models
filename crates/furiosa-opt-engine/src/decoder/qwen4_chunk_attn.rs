@@ -1893,8 +1893,9 @@ pub(crate) fn attn_chunk_v2_body(
     queries: &Queries,
     bias: &ChunkBias,
     out: &mut ChunkAttended,
+    prefetch: impl FnMut(&mut Device, usize),
 ) {
-    let (accum, _, mass) = flash_window(device, keys, values, queries, bias, |_, _| {});
+    let (accum, _, mass) = flash_window(device, keys, values, queries, bias, prefetch);
     let attended = flash_finish(device, &accum, &mass);
     attended
         .view()
@@ -1916,7 +1917,7 @@ pub fn attn_chunk_v2(
     zeros_d: &ZerosD,
     out: &mut ChunkAttended,
 ) {
-    attn_chunk_v2_body(device, keys, values, queries, bias, out);
+    attn_chunk_v2_body(device, keys, values, queries, bias, out, |_, _| {});
 }
 
 /// [`attn_chunk`] and [`attn_chunk_v2`] on random rows against the same softmax in f64 on the host, for the chunks

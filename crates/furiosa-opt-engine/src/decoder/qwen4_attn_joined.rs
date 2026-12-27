@@ -14,7 +14,7 @@ use super::qwen4_indexer::{
     Cl, Full, HeadsS, Hd, Ih, Kh, NormRows, PageBlocks, PageOffsets, ProjectedRows, Qk,
     QueryChunk, RawBlocks, Rot, RowPass, Rows,
 };
-use super::qwen4_prefill::{inject_quarters_flat, load_inject, project_back, Chunk, StreamRows};
+use super::qwen4_prefill::{inject_quarters_flat, load_back, load_inject, project_back_with, BackWeight, Chunk, StreamRows};
 use super::qwen4_project::{Dense, Half, Hidden};
 use super::qwen4_attn::{Cache, CacheChunk, ChunkRows, D, G, Kv};
 use super::qwen4_chunk_attn::{attn_chunk_v2_body, ChunkAttended, ChunkBias, Queries};
@@ -159,7 +159,7 @@ pub fn gate_inject(
     gates: &super::qwen4_prefill::Rows<super::qwen4_hc::Gates>,
     h: &mut StreamRows,
 ) {
-    gate_inject_body(device, attended.view(), q.view(), core, out, gates, h);
+    gate_inject_body(device, attended.view(), q.view(), core, None, out, gates, h);
 }
 
 /// The body of [`gate_inject`], also run from [`attn_chunk_joined`].
@@ -169,6 +169,7 @@ pub(crate) fn gate_inject_body(
     attended: HbmTensorView<'_, bf16, Chip, m![Chunk, AttnHeads, AttnDim]>,
     q: HbmTensorView<'_, bf16, Chip, m![Chunk, AttnHeads, GateHalf, AttnDim]>,
     core: &mut super::qwen4_prefill::Rows<Half>,
+    w: Option<BackWeight>,
     out: &Dense<Half, Hidden>,
     gates: &super::qwen4_prefill::Rows<super::qwen4_hc::Gates>,
     h: &mut StreamRows,
@@ -230,7 +231,11 @@ pub(crate) fn gate_inject_body(
     let gated_rows: DmTensor<bf16, Chip, RowCl, RowSl, m![Half]> = unsafe { gated.reshape() };
     gated_rows.view().to_hbm_view(&mut device.tdma, core.view_mut());
     // The output projection and the inject read `core` back through the same argument.
-    let y = project_back(device, out, &*core);
+    let w = match w {
+        Some(w) => w,
+        None => load_back(device, out),
+    };
+    let y = project_back_with(device, &w, &*core);
     let input = load_inject(device, h, &y, gates);
     inject_quarters_flat(device, h, &input.0, &input.1, &input.2);
 }
@@ -399,9 +404,15 @@ pub fn attn_chunk_joined(
         value_pool,
     );
     gather_window_body(device, &*key_pool, &*value_pool, window_offsets, keys, values);
-    attn_chunk_v2_body(device, &*keys, &*values, &*query, bias, attended);
+    // The output projection's weight, the longest load of the chunk, under the attention's products.
+    let mut w = None;
+    attn_chunk_v2_body(device, &*keys, &*values, &*query, bias, attended, |d, step| {
+        if step == 0 {
+            w = Some(load_back(d, out));
+        }
+    });
     // SAFETY: two KV heads of eight groups are the 16 heads in order; the q rows are the gate's rows.
     let att = unsafe { attended.view().reshape() };
     let gate_rows = unsafe { q.view().reshape() };
-    gate_inject_body(device, att, gate_rows, core, out, gates, h);
+    gate_inject_body(device, att, gate_rows, core, w, out, gates, h);
 }

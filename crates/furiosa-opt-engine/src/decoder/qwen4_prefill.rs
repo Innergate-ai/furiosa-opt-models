@@ -2218,10 +2218,25 @@ pub(crate) fn project_back(
     out: &Dense<Half, Hidden>,
     core: &Rows<Half>,
 ) -> Panel<Hidden, FrontKeptOutputs<Half, Hidden>> {
-    let w: FWeight<Half, Hidden> = out.to_dm(&mut device.tdma);
+    let w = load_back(device, out);
+    project_back_with(device, &w, core)
+}
+
+/// The weight of [`project_back`], for a kernel that loads it under earlier passes.
+pub(crate) type BackWeight = FWeight<Half, Hidden>;
+pub(crate) fn load_back(device: &mut Device, out: &Dense<Half, Hidden>) -> BackWeight {
+    out.to_dm(&mut device.tdma)
+}
+
+/// [`project_back`] with the weight loaded before.
+pub(crate) fn project_back_with(
+    device: &mut Device,
+    w: &BackWeight,
+    core: &Rows<Half>,
+) -> Panel<Hidden, FrontKeptOutputs<Half, Hidden>> {
     let landed = land_rows::<Half, Hidden>(device, core);
     let mut y = HbmTensor::new();
-    contract_landed_into(device, &w, &landed, &mut y);
+    contract_landed_into(device, w, &landed, &mut y);
     y
 }
 
