@@ -36,6 +36,28 @@ use furiosa_opt_std::runtime::HbmBuffer;
 
 type Chip = m![1];
 
+/// How a step of 15 or 16 users runs its experts' half, `QWEN4_MOE_LAYER16`: 1 (the default) in one launch,
+/// 2 in two, 0 in the four they replace. Read once.
+pub(crate) fn joined(users: usize) -> u8 {
+    static KIND: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let kind = *KIND.get_or_init(|| {
+        let same_kernels = super::qwen4_front16::front16()
+            && super::qwen4_front16::front16_split()
+            && super::qwen4_front16_lap::front16_lap()
+            && super::qwen4_bank8::bank8()
+            && super::qwen4_bank8h::rows_w()
+            && super::qwen4_back16::back16();
+        match std::env::var("QWEN4_MOE_LAYER16").as_deref() {
+            _ if !same_kernels => 0,
+            Ok("0") => 0,
+            Ok("2") => 2,
+            _ => 1,
+        }
+    });
+    // Fewer users have a bank kernel of fewer rows.
+    if users > 14 { kind } else { 0 }
+}
+
 /// The front and the routing, then the results of both in HBM.
 #[allow(clippy::too_many_arguments)]
 fn pick_body(

@@ -8251,6 +8251,61 @@ pub fn moe_half_users(
     let mut logits: Rows<Experts> = tensor(&scratch.logits)?;
     let mut shared: Rows<Hidden> = tensor(&scratch.shared)?;
     let mut sgl: Rows<G16> = tensor(&scratch.sgl)?;
+    let joined = super::qwen4_moe_layer16::joined(users);
+    if joined > 0 {
+        use super::qwen4_front16::first;
+        use super::qwen4_moe_layer16::{moe_bank16, moe_layer16, moe_pick16};
+        let (mut x, mut gates, mut logits, mut shared, mut sgl) =
+            (first(&x)?, first(&gates)?, first(&logits)?, first(&shared)?, first(&sgl)?);
+        let mut picked: RowsPicked = tensor(&scratch.picked)?;
+        let mut weights: RowsWeights = tensor(&scratch.weights)?;
+        let mut routed: RowsX = tensor(&scratch.routed.alias(..RowsX::size()).map_err(other)?)?;
+        let (offsets, mut h) = (first(offsets)?, first(&*h)?);
+        let (ranks, shifts) = tables;
+        if joined == 1 {
+            let args = (
+                &mut *device,
+                &offsets,
+                parts.mixer,
+                parts.router,
+                parts.gate16,
+                parts.shared,
+                ranks,
+                shifts,
+                parts.bank,
+                &mut h,
+                (&mut x, &mut gates, &mut logits, &mut shared, &mut sgl),
+                (&mut picked, &mut weights),
+                &mut routed,
+            );
+            work.push(super::qwen4_arena::pending(launch(moe_layer16, args).submit()));
+        } else {
+            let args = (
+                &mut *device,
+                &offsets,
+                parts.mixer,
+                parts.router,
+                parts.gate16,
+                parts.shared,
+                ranks,
+                shifts,
+                &h,
+                (&mut x, &mut gates, &mut logits, &mut shared, &mut sgl),
+                (&mut picked, &mut weights),
+            );
+            work.push(super::qwen4_arena::pending(launch(moe_pick16, args).submit()));
+            let args = (
+                &mut *device,
+                parts.bank,
+                (&picked, &weights),
+                (&x, &gates, &shared, &sgl),
+                &mut routed,
+                &mut h,
+            );
+            work.push(super::qwen4_arena::pending(launch(moe_bank16, args).submit()));
+        }
+        return Ok(());
+    }
     if super::qwen4_front16::front16() {
         use super::qwen4_front16::{first, front16_split, moe_front_rows16, moe_front_rows16_split};
         work.push(super::qwen4_arena::pending(

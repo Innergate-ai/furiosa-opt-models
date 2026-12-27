@@ -474,6 +474,11 @@ pub(crate) fn submit(
     submit_with(if !sum8() { 0 } else if in_place() { 2 } else { 1 }, device, users, bank, picked, weights, x, out)
 }
 
+/// Whether [`submit`] launches the `_w` kernels.
+pub(crate) fn rows_w() -> bool {
+    bank8h() && sum8() && in_place()
+}
+
 /// [`submit`] with the experts' rows added one at a time (0), in one pass (1), or in one pass before the copy (2).
 #[allow(clippy::too_many_arguments)]
 fn submit_with(
