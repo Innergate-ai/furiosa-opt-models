@@ -52,6 +52,7 @@ pub mod qwen4_index_score;
 pub mod qwen4_scores_lap;
 pub mod qwen4_scores_users;
 pub mod qwen4_index4;
+pub mod qwen4_index16;
 pub mod qwen4_indexer;
 pub mod qwen4_kvattn;
 pub mod qwen4_kvattn_decode;
