@@ -867,7 +867,16 @@ pub async fn moe_layer16_check(device: &mut Device, n: usize) -> io::Result<Vec<
             read_moe_out(device, &a_set).await?,
             read_moe_out(device, &b_set).await?,
         );
-        let byte_differ = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(x, y)| x != y).count();
+        // The picks and the weights hold one word in every 2 and every 8, the rest is padding that keeps the prefill:
+        // the words a kernel writes are compared apart from the padding.
+        let words = |v: &[u8], of: usize, padding: bool| -> Vec<u32> {
+            let words = v.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().expect("4 bytes")));
+            words.enumerate().filter(|(i, _)| (i % of != 0) == padding).map(|(_, w)| w).collect()
+        };
+        let word_differ = |a: &[u8], b: &[u8], of: usize, padding: bool| {
+            let (a, b) = (words(a, of, padding), words(b, of, padding));
+            (a.len(), a.iter().zip(&b).filter(|(x, y)| x != y).count())
+        };
         let names = [
             "h",
             "x",
@@ -889,14 +898,24 @@ pub async fn moe_layer16_check(device: &mut Device, n: usize) -> io::Result<Vec<
                     "shared" => (old_out.shared.len(), differ_u16(&old_out.shared, &out.shared)),
                     "sgl" => (old_out.sgl.len(), differ_u16(&old_out.sgl, &out.sgl)),
                     "routed" => (old_out.routed.len(), differ_u16(&old_out.routed, &out.routed)),
-                    "picked" => (old_out.picked.len(), byte_differ(&old_out.picked, &out.picked)),
-                    _ => (old_out.weights.len(), byte_differ(&old_out.weights, &out.weights)),
+                    "picked" => word_differ(&old_out.picked, &out.picked, 2, false),
+                    _ => word_differ(&old_out.weights, &out.weights, 8, false),
                 };
                 report.push((
                     format!("moe16 {side} round {t} {name} differ of {n}: {d}"),
                     d as f64,
                 ));
             }
+            // Not a result: how much of the padding still differs as the prefills do.
+            let (n, d) = word_differ(&old_out.picked, &out.picked, 2, true);
+            report.push((format!("moe16 {side} round {t} picks' padding unlike in {d} of {n}"), d as f64));
+            let filled = |v: &[u8], byte: u8, of: usize| words(v, of, true).iter().all(|w| w.to_le_bytes() == [byte; 4]);
+            let fill = if side == "a" { 0xff } else { 0x5a };
+            let kept = filled(&old_out.picked, 0x7f, 2)
+                && filled(&old_out.weights, 0x7f, 8)
+                && filled(&out.picked, fill, 2)
+                && filled(&out.weights, fill, 8);
+            report.push((format!("moe16 {side} round {t} all padding still its prefill (1: yes)"), f64::from(u8::from(kept))));
         }
     }
 
