@@ -111,6 +111,34 @@ pub async fn xfer_probe(device: &mut Device, n: usize) -> io::Result<Vec<(String
             }
         }
     }
+    // As in a step: other work, or nothing, for a while between one transfer and the next.
+    for (what, pause) in [("back to back", 0.0), ("0.1 ms apart", 1e-4), ("0.3 ms apart", 3e-4), ("1 ms apart", 1e-3), ("3 ms apart", 3e-3)] {
+        for sleeps in [false, true] {
+            let mut times = [vec![], vec![]];
+            for _ in 0..n {
+                for way in 0..2 {
+                    let start = Instant::now();
+                    if sleeps {
+                        std::thread::sleep(std::time::Duration::from_secs_f64(pause));
+                    }
+                    while start.elapsed().as_secs_f64() < pause {
+                        std::hint::spin_loop();
+                    }
+                    let start = Instant::now();
+                    if way == 0 {
+                        read(device, &chip, &mut huge, 8, 24576, 65536).await?;
+                    } else {
+                        write(device, &chip, &plain, 8, 3072, 65536).await?;
+                    }
+                    times[way].push(start.elapsed().as_secs_f64() * 1e6);
+                }
+            }
+            let [reads, writes] = times;
+            let how = if sleeps { "asleep" } else { "spinning" };
+            report.push((format!("{what}, {how}: read 8 x 24576 us"), median(reads)));
+            report.push((format!("{what}, {how}: write 8 x 3072 us"), median(writes)));
+        }
+    }
     report.push(("wrong bytes".to_string(), wrong as f64));
     Ok(report)
 }
