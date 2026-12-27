@@ -1575,6 +1575,9 @@ type FState = (FProduct, FStat, FStat);
 
 /// One window's unnormalized state; `prefetch` is called ahead of its last three passes.
 #[allow(clippy::too_many_arguments)]
+/// [`flash_window`]'s prefetch step after the masked scores; the steps 0, 1 and 2 are around the products.
+pub(crate) const EARLY: usize = 9;
+
 fn flash_window(
     device: &mut Device,
     keys: &Cache,
@@ -1619,6 +1622,7 @@ fn flash_window(
     let values: FKey = values.to_dm(&mut device.tdma);
     let bias = flash_upcast(device, &bias);
     let masked = flash_mask(device, &scores, &bias);
+    prefetch(device, EARLY);
     // Dropping Hidden from the slice axes broadcasts one maximum across the
     // group's 32 key slices. Mass stays local until flash_stat sums the slices.
     let peak_shared = flash_reduce::<m![G, 32]>(
@@ -1728,11 +1732,12 @@ pub fn attn_window_merge(
                     unsafe { old_peak.view().reshape() };
                 v.to_dm_view(&mut device.tdma, peak0.view_mut());
             }
-            _ => {
+            2 => {
                 let v: HbmTensorView<'_, f32, Chip, m![Kv, G, Chunk, StatLanes]> =
                     unsafe { old_mass.view().reshape() };
                 v.to_dm_view(&mut device.tdma, mass0.view_mut());
             }
+            _ => {}
         }
     });
     // SAFETY: a statistic is lane 0 of its eight.

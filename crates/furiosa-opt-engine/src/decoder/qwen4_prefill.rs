@@ -7437,7 +7437,7 @@ pub fn experts_rows2(
 /// The combine's layout: a slice holds a quarter (512 features) of one row.
 type CCl = m![Chunk / 64];
 type CSl2 = m![Chunk % 64, Hidden / 512];
-type CDm<E = m![Hidden % 512]> = DmTensor<bf16, Chip, CCl, CSl2, E>;
+pub(crate) type CDm<E = m![Hidden % 512]> = DmTensor<bf16, Chip, CCl, CSl2, E>;
 
 /// `bf16(a op b)` of every value, `b` through the VRF.
 fn combine_op(device: &mut Device, a: &CDm, b: &CDm, op: FpBinaryOp) -> CDm {
@@ -7644,17 +7644,17 @@ pub fn moe_combine_wide(
 
 type CDm32<E> = DmTensor<f32, Chip, CCl, CSl2, E>;
 /// A row's four streams in [`CDm`]'s slices: a slice holds a quarter of every stream.
-type QLine = CDm<m![Streams, Hidden % 512]>;
+pub(crate) type QLine = CDm<m![Streams, Hidden % 512]>;
 
 /// The streams in quarters.
-fn load_quarters(device: &mut Device, h: &StreamRows) -> QLine {
+pub(crate) fn load_quarters(device: &mut Device, h: &StreamRows) -> QLine {
     // SAFETY: the 512 lines are [Chunk, Streams] in order.
     let v: HbmTensorView<'_, bf16, Chip, m![Chunk, Streams, Hidden]> = unsafe { h.view().reshape() };
     v.to_dm(&mut device.tdma)
 }
 
 /// The gate rows whole, as every slice of a row needs all four stream gates here.
-fn load_gate_rows(device: &mut Device, gates: &Rows<Gates>) -> CDm<m![G64, Streams]> {
+pub(crate) fn load_gate_rows(device: &mut Device, gates: &Rows<Gates>) -> CDm<m![G64, Streams]> {
     // SAFETY: 256 gates are 64 groups of 4 in order; the first group are the stream gates.
     let v: HbmTensorView<'_, bf16, Chip, m![Chunk, G64, Streams]> = unsafe { gates.view().reshape() };
     v.to_dm(&mut device.tdma)

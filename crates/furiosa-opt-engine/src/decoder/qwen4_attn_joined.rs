@@ -14,10 +14,11 @@ use super::qwen4_indexer::{
     Cl, Full, HeadsS, Hd, Ih, Kh, NormRows, PageBlocks, PageOffsets, ProjectedRows, Qk,
     QueryChunk, RawBlocks, Rot, RowPass, Rows,
 };
-use super::qwen4_prefill::{inject_quarters_flat, load_back, load_inject, project_back_with, BackWeight, Chunk, StreamRows};
+use super::qwen4_prefill::{inject_quarters_flat, load_back, load_gate_rows, load_quarters, project_back_with, BackWeight, CDm, Chunk, G64, QLine, StreamRows};
+use super::qwen4_hc::Streams;
 use super::qwen4_project::{Dense, Half, Hidden};
 use super::qwen4_attn::{Cache, CacheChunk, ChunkRows, D, G, Kv};
-use super::qwen4_chunk_attn::{attn_chunk_v2_body, ChunkAttended, ChunkBias, Queries};
+use super::qwen4_chunk_attn::{attn_chunk_v2_body, ChunkAttended, EARLY, ChunkBias, Queries};
 use super::qwen4_rope as rope;
 use super::qwen4_rope::{Hd as Rh, Qg, Qh, Rot as Rrot, Rows as RRows};
 use super::qwen4_kvcommit::{commit_chunk_body, gather_window_body, PageOffsets as CommitPageOffsets, WindowOffsets};
@@ -169,7 +170,7 @@ pub(crate) fn gate_inject_body(
     attended: HbmTensorView<'_, bf16, Chip, m![Chunk, AttnHeads, AttnDim]>,
     q: HbmTensorView<'_, bf16, Chip, m![Chunk, AttnHeads, GateHalf, AttnDim]>,
     core: &mut super::qwen4_prefill::Rows<Half>,
-    w: Option<BackWeight>,
+    early: Option<(BackWeight, QLine, CDm<m![G64, Streams]>)>,
     out: &Dense<Half, Hidden>,
     gates: &super::qwen4_prefill::Rows<super::qwen4_hc::Gates>,
     h: &mut StreamRows,
@@ -231,13 +232,13 @@ pub(crate) fn gate_inject_body(
     let gated_rows: DmTensor<bf16, Chip, RowCl, RowSl, m![Half]> = unsafe { gated.reshape() };
     gated_rows.view().to_hbm_view(&mut device.tdma, core.view_mut());
     // The output projection and the inject read `core` back through the same argument.
-    let w = match w {
-        Some(w) => w,
-        None => load_back(device, out),
+    let (w, hs, gate_rows) = match early {
+        Some(early) => early,
+        None => (load_back(device, out), load_quarters(device, h), load_gate_rows(device, gates)),
     };
     let y = project_back_with(device, &w, &*core);
-    let input = load_inject(device, h, &y, gates);
-    inject_quarters_flat(device, h, &input.0, &input.1, &input.2);
+    let y: CDm = y.to_dm(&mut device.tdma);
+    inject_quarters_flat(device, h, &hs, &y, &gate_rows);
 }
 
 /// [`super::qwen4_rope::prologue_rows2`] then [`super::qwen4_kvcommit::commit_chunk_body`] in one
@@ -371,12 +372,13 @@ pub(crate) fn prologue_commit_body(
     commit_chunk_body(device, &*key, &*value, page_offsets, key_pool, value_pool);
 }
 
-/// A whole 128-row attention chunk of a prompt whose window is dense (up to 2,048 positions) in one launch: the index
-/// preparation, the prologue, the commit of its keys and values, the gather of the window they belong to, the attention,
-/// the gate and the inject. The pools are one argument each, written by the commit and then read by the gather.
-#[device(chip = 1)]
-#[allow(clippy::too_many_arguments)]
-pub fn attn_chunk_joined(
+/// The body of both joined kernels: they differ only in where the output weight's load stands.
+macro_rules! joined_kernel {
+    ($(#[$doc:meta])* $name:ident, $early:literal) => {
+        $(#[$doc])*
+        #[device(chip = 1)]
+        #[allow(clippy::too_many_arguments)]
+        pub fn $name(
     device: &mut Device,
     projected: &ProjectedRows,
     (iq_norm, ik_norm): (&NormRows<Ih>, &NormRows<Kh>),
@@ -396,6 +398,7 @@ pub fn attn_chunk_joined(
     (out, gates): (&Dense<Half, Hidden>, &super::qwen4_prefill::Rows<super::qwen4_hc::Gates>),
     h: &mut StreamRows,
 ) {
+    let weight_early = $early;
     index_prep_body(
         device, projected, iq_norm, ik_norm, iq_cos, iq_sin, ik_cos, ik_sin, block_offsets, index_query, block_key_pool,
     );
@@ -404,15 +407,37 @@ pub fn attn_chunk_joined(
         value_pool,
     );
     gather_window_body(device, &*key_pool, &*value_pool, window_offsets, keys, values);
-    // The output projection's weight, the longest load of the chunk, under the attention's products.
-    let mut w = None;
-    attn_chunk_v2_body(device, &*keys, &*values, &*query, bias, attended, |d, step| {
-        if step == 0 {
-            w = Some(load_back(d, out));
+    // The inject's loads and the output projection's weight, the longest of the chunk, under the attention's passes.
+    let (mut w, mut small) = (None, None);
+    attn_chunk_v2_body(device, &*keys, &*values, &*query, bias, attended, |d, step| match step {
+        // The inject's two small loads after the masked scores, and the weight there too or at the first product.
+        EARLY => {
+            if weight_early {
+                w = Some(load_back(d, out));
+            }
+            small = Some((load_quarters(d, h), load_gate_rows(d, gates)));
         }
+        0 if !weight_early => w = Some(load_back(d, out)),
+        _ => {}
     });
+    let early = w.zip(small).map(|(w, (hs, gate_rows))| (w, hs, gate_rows));
     // SAFETY: two KV heads of eight groups are the 16 heads in order; the q rows are the gate's rows.
     let att = unsafe { attended.view().reshape() };
     let gate_rows = unsafe { q.view().reshape() };
-    gate_inject_body(device, att, gate_rows, core, w, out, gates, h);
+    gate_inject_body(device, att, gate_rows, core, early, out, gates, h);
 }
+    };
+}
+
+joined_kernel!(
+    /// A whole 128-row attention chunk of a prompt whose window is dense (up to 2,048 positions) in one launch: the
+    /// index preparation, the prologue, the commit of its keys and values, the gather of the window they belong to, the
+    /// attention, the gate and the inject. The pools are one argument each, written by the commit and then read by the
+    /// gather. The output weight loads under the attention's products: 313,626 cycles, the plan ends at 359,532.
+    attn_chunk_joined, false
+);
+joined_kernel!(
+    /// [`attn_chunk_joined`] with the output weight's load before the reductions: 300,695 cycles, but the plan ends at
+    /// 381,706. The chip decides (attn_joined_check times both).
+    attn_chunk_joined_early, true
+);
