@@ -46,6 +46,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(tokens16p_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(tokens16j_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(tokens16s_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(tokens16r_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(quant4_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(hoist_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(early_check, module)?)?;
@@ -1196,6 +1197,20 @@ fn tokens16s_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(Str
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_gdn::tokens16s_check(device, n))
+    })?)
+}
+
+/// The decode GDN's step-buffer kernel
+/// [`engine::decoder::qwen4_gdn_tok::gdn_tokens16_r`], whose history comes from the four step
+/// buffers, against [`engine::decoder::qwen4_gdn_tok::gdn_tokens16_s`], on their own copies of
+/// everything, six tokens in a row, compared in bits (innergate).
+#[pyo3::pyfunction]
+fn tokens16r_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_gdn_tok::tokens16r_check(device, n))
     })?)
 }
 

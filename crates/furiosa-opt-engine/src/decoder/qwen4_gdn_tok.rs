@@ -1552,3 +1552,939 @@ pub fn gdn_tokens16_s(
             .tile::<m![Chunk / 16], 1, m![Kh, Vg, Vc, Chunk / 16 = 1 #{!} 8, Chunk % 16, Vr]>(0),
     );
 }
+// ---------------------------------------------------------------------------------------------
+// [`gdn_tokens16_r`] (innergate): the history of the sixteen users comes from the step buffers
+// themselves. A decode step leaves every user's q, k and v rows in its `StepRows` buffer, so the
+// last four steps' buffers ARE the four taps of the conv windows, already side by side: tap `j` of
+// all sixteen users' q, k and v windows is one transfer each from `rows.j`, twelve transfers in
+// all, instead of the 144 history-row transfers and the three newest transfers of [`gdn_tokens16_s`].
+// The results are the same bit for bit: the windows hold the same values in the same slots and
+// every pass after them is `part1_s`'s and `token_step_u`'s unchanged, with no ring copies.
+// ---------------------------------------------------------------------------------------------
+
+/// The q, k and v of tap `j` of all sixteen users from the step buffer `rows`, one transfer each,
+/// as [`newest16`] does its three for the newest tap: the tap the windows' `Tap` axis, the source
+/// the step buffer's own `Qkv` slots (q and k) and its `v` part (the two last `Qkv` slots, read as
+/// `QkvHalf` 1). The values land in the same slots and the same per-user layout `key_hist16`,
+/// `value_hist16` and `newest16` leave them, so the bits are theirs.
+fn step_tap16(
+    device: &mut Device,
+    qw: &mut DmTensor<bf16, Chip, Cl, USl, RowWindow>,
+    kw: &mut DmTensor<bf16, Chip, Cl, USl, RowWindow>,
+    vw: &mut DmTensor<bf16, Chip, Cl, USl, m![Tap, Vc, Vr]>,
+    rows: &StepRows,
+    j: usize,
+) {
+    rows.view()
+        .tile::<m![Qkv], 1, m![U16, Qkv = 1 # Qkv, Kh, Kd]>(0)
+        .to_dm_view(
+            &mut device.tdma,
+            qw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Kd]>(j),
+        );
+    rows.view()
+        .tile::<m![Qkv], 1, m![U16, Qkv = 1 # Qkv, Kh, Kd]>(1)
+        .to_dm_view(
+            &mut device.tdma,
+            kw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Kd]>(j),
+        );
+    // SAFETY: as in [`newest16`], half 1 of a row is its v part, [Kh, Vg, Vc, Vr].
+    let v_rows: HbmTensorView<'_, bf16, Chip, m![U16, QkvHalf, Kh, Vg, Vc, Vr]> =
+        unsafe { rows.view().reshape() };
+    v_rows
+        .tile::<m![QkvHalf], 1, m![U16, QkvHalf = 1 # QkvHalf, Kh, Vg, Vc, Vr]>(1)
+        .to_dm_view(
+            &mut device.tdma,
+            vw.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Vc, Vr]>(j),
+        );
+}
+
+/// All of [`part1_s`] with the four taps of the three windows from the four step buffers instead of
+/// the history tensors and the newest `qkv`: [`step_tap16`] once a step, the gate inputs one
+/// transfer from `ab`. The passes are `part1_s`'s in their order over the same per-user values.
+#[allow(clippy::too_many_arguments)]
+fn part1_r(
+    device: &mut Device,
+    rows: (&StepRows, &StepRows, &StepRows, &StepRows),
+    ab: &StepGates,
+    taps: (&KeyTaps, &KeyTaps, &ValueTaps),
+    gate_constants: (&GateConstants, &GateConstants, &GateConstants),
+) -> (
+    DmTensor<f32, Chip, Cl, Sl, m![U16, Kd]>,
+    DmTensor<f32, Chip, Cl, Sl, m![U16, Kd]>,
+    DmTensor<f32, Chip, Cl, Sl, m![U16, 1 # 8]>,
+    DmTensor<f32, Chip, Cl, Sl, m![U16, Vr]>,
+    DmTensor<f32, Chip, Cl, Sl, m![U16, Gab]>,
+) {
+    // The taps and the gate constants, once a launch as in `part1_s`: the key taps on the users'
+    // slices, the value taps grouped like them and replicated over the users, the constants on
+    // the users' slices.
+    let q_taps: DmTensor<f32, Chip, Cl, USl, KeyWindow> = taps.0.to_dm(&mut device.tdma);
+    let k_taps: DmTensor<f32, Chip, Cl, USl, KeyWindow> = taps.1.to_dm(&mut device.tdma);
+    let v_taps: DmTensor<f32, Chip, Cl, USl, m![Vc / 2, Tap, Vc % 2, Vr]> =
+        taps.2.to_dm(&mut device.tdma);
+    let shift: DmTensor<f32, Chip, Cl, USl, m![Gab]> = gate_constants.0.to_dm(&mut device.tdma);
+    let sign: DmTensor<f32, Chip, Cl, USl, m![Gab]> = gate_constants.1.to_dm(&mut device.tdma);
+    let factor: DmTensor<f32, Chip, Cl, USl, m![Gab]> = gate_constants.2.to_dm(&mut device.tdma);
+    let q_taps = taps_vrf_on(device, &q_taps);
+    let k_taps = taps_vrf_on(device, &k_taps);
+    let v_taps = v_taps_vrf_on(device, &v_taps);
+    let shift = vrf_pair_on(device, &shift);
+    let sign = vrf_pair_on(device, &sign);
+    let factor = vrf_pair_on(device, &factor);
+
+    // The windows of all sixteen users: the four taps of q, k and v from the four step buffers,
+    // one transfer each, the gate inputs one transfer.
+    let mut qw: DmTensor<bf16, Chip, Cl, USl, RowWindow> = DmTensor::new();
+    let mut kw: DmTensor<bf16, Chip, Cl, USl, RowWindow> = DmTensor::new();
+    let mut vw: DmTensor<bf16, Chip, Cl, USl, m![Tap, Vc, Vr]> = DmTensor::new();
+    step_tap16(device, &mut qw, &mut kw, &mut vw, rows.0, 0);
+    step_tap16(device, &mut qw, &mut kw, &mut vw, rows.1, 1);
+    step_tap16(device, &mut qw, &mut kw, &mut vw, rows.2, 2);
+    step_tap16(device, &mut qw, &mut kw, &mut vw, rows.3, 3);
+    let mut inputs: DmTensor<bf16, Chip, Cl, USl, m![Gab]> = DmTensor::new();
+    ab.view().to_dm_view(&mut device.tdma, inputs.view_mut());
+
+    // The key paths, the spread, the values and the gates, as `part1_s` runs them.
+    let qc = key_conv_on(device, &qw, &q_taps);
+    let kc = key_conv_on(device, &kw, &k_taps);
+    let qa = key_silu_on(device, &qc);
+    let ka = key_silu_on(device, &kc);
+    let qn = l2_normalized_on(device, &qa, 0.088_388_35);
+    let kn = l2_normalized_on(device, &ka, 1.0);
+    let kv = vrf_key_on(device, &kn);
+    let kq = key_dot_on(device, &qn, &kv);
+    drop(qw);
+    drop(kw);
+    drop(qc);
+    drop(kc);
+    drop(qa);
+    drop(ka);
+
+    let qn_all = spread_key(device, &qn);
+    let kn_all = spread_key(device, &kn);
+    let kq_all = spread_dot(device, &kq);
+    drop(qn);
+    drop(kn);
+    drop(kq);
+
+    let vc = value_conv_on(device, &vw, &v_taps);
+    drop(vw);
+    let vs = value_silu_on(device, &vc);
+    drop(vc);
+    let value = turn_value(device, &vs);
+    drop(vs);
+    let gates = gates_on(device, &inputs, &shift, &sign, &factor);
+    drop(inputs);
+    let pair = spread_pair(device, &gates);
+    (qn_all, kn_all, kq_all, value, pair)
+}
+
+/// [`gdn_tokens16_s`] with the history read from the four step buffers (innergate): `rows` the
+/// four steps' `StepRows`, oldest first and the newest last, tap `j` of the three windows from
+/// `rows.j`. There are no q, k or v user tensors and no `q_next`, `k_next` or `v_next`: part 2 runs
+/// `token_step_u` for the sixteen users as [`gdn_tokens16_s`] does, with an empty ring closure, so
+/// no row is copied anywhere. Same operations, same order, same bits.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_tokens16_r(
+    device: &mut Device,
+    states: (
+        (&mut State, &mut State, &mut State, &mut State),
+        (&mut State, &mut State, &mut State, &mut State),
+        (&mut State, &mut State, &mut State, &mut State),
+        (&mut State, &mut State, &mut State, &mut State),
+    ),
+    rows: (&StepRows, &StepRows, &StepRows, &StepRows),
+    ab: &StepGates,
+    taps: (&KeyTaps, &KeyTaps, &ValueTaps),
+    gate_constants: (&GateConstants, &GateConstants, &GateConstants),
+    out: &mut OutputChunkT,
+) {
+    let mut rows_out: DmTensor<bf16, Chip, Cl, Sl, m![Chunk % 16, Vr]> = DmTensor::new();
+
+    // User 0's state loads during part 1; part 1 loads every user's windows and computes every
+    // user's inputs; user 1's state loads before the first pass of user 0's step, and each later
+    // user's state before the first pass of the step before it.
+    let s0: Dm<m![Kd, Vr]> = states.0.0.to_dm(&mut device.tdma);
+    let (qn_all, kn_all, kq_all, value, pair) = part1_r(device, rows, ab, taps, gate_constants);
+    let s1: Dm<m![Kd, Vr]> = states.0.1.to_dm(&mut device.tdma);
+
+    let (o, next0) = token_step_u(device, &s0, &qn_all, &kn_all, &kq_all, &value, &pair, 0,
+        &mut |_device: &mut Device, _stage: usize| {});
+    keep_row16(device, &o, &mut rows_out, 0);
+    next0.view().to_hbm_view(&mut device.tdma, states.0.0.view_mut());
+    drop(next0);
+    drop(s0);
+
+    let s2: Dm<m![Kd, Vr]> = states.0.2.to_dm(&mut device.tdma);
+    let (o, next1) = token_step_u(device, &s1, &qn_all, &kn_all, &kq_all, &value, &pair, 1,
+        &mut |_device: &mut Device, _stage: usize| {});
+    keep_row16(device, &o, &mut rows_out, 1);
+    next1.view().to_hbm_view(&mut device.tdma, states.0.1.view_mut());
+    drop(next1);
+    drop(s1);
+
+    let s3: Dm<m![Kd, Vr]> = states.0.3.to_dm(&mut device.tdma);
+    let (o, next2) = token_step_u(device, &s2, &qn_all, &kn_all, &kq_all, &value, &pair, 2,
+        &mut |_device: &mut Device, _stage: usize| {});
+    keep_row16(device, &o, &mut rows_out, 2);
+    next2.view().to_hbm_view(&mut device.tdma, states.0.2.view_mut());
+    drop(next2);
+    drop(s2);
+
+    let s4: Dm<m![Kd, Vr]> = states.1.0.to_dm(&mut device.tdma);
+    let (o, next3) = token_step_u(device, &s3, &qn_all, &kn_all, &kq_all, &value, &pair, 3,
+        &mut |_device: &mut Device, _stage: usize| {});
+    keep_row16(device, &o, &mut rows_out, 3);
+    next3.view().to_hbm_view(&mut device.tdma, states.0.3.view_mut());
+    drop(next3);
+    drop(s3);
+
+    let s5: Dm<m![Kd, Vr]> = states.1.1.to_dm(&mut device.tdma);
+    let (o, next4) = token_step_u(device, &s4, &qn_all, &kn_all, &kq_all, &value, &pair, 4,
+        &mut |_device: &mut Device, _stage: usize| {});
+    keep_row16(device, &o, &mut rows_out, 4);
+    next4.view().to_hbm_view(&mut device.tdma, states.1.0.view_mut());
+    drop(next4);
+    drop(s4);
+
+    let s6: Dm<m![Kd, Vr]> = states.1.2.to_dm(&mut device.tdma);
+    let (o, next5) = token_step_u(device, &s5, &qn_all, &kn_all, &kq_all, &value, &pair, 5,
+        &mut |_device: &mut Device, _stage: usize| {});
+    keep_row16(device, &o, &mut rows_out, 5);
+    next5.view().to_hbm_view(&mut device.tdma, states.1.1.view_mut());
+    drop(next5);
+    drop(s5);
+
+    let s7: Dm<m![Kd, Vr]> = states.1.3.to_dm(&mut device.tdma);
+    let (o, next6) = token_step_u(device, &s6, &qn_all, &kn_all, &kq_all, &value, &pair, 6,
+        &mut |_device: &mut Device, _stage: usize| {});
+    keep_row16(device, &o, &mut rows_out, 6);
+    next6.view().to_hbm_view(&mut device.tdma, states.1.2.view_mut());
+    drop(next6);
+    drop(s6);
+
+    let s8: Dm<m![Kd, Vr]> = states.2.0.to_dm(&mut device.tdma);
+    let (o, next7) = token_step_u(device, &s7, &qn_all, &kn_all, &kq_all, &value, &pair, 7,
+        &mut |_device: &mut Device, _stage: usize| {});
+    keep_row16(device, &o, &mut rows_out, 7);
+    next7.view().to_hbm_view(&mut device.tdma, states.1.3.view_mut());
+    drop(next7);
+    drop(s7);
+
+    let s9: Dm<m![Kd, Vr]> = states.2.1.to_dm(&mut device.tdma);
+    let (o, next8) = token_step_u(device, &s8, &qn_all, &kn_all, &kq_all, &value, &pair, 8,
+        &mut |_device: &mut Device, _stage: usize| {});
+    keep_row16(device, &o, &mut rows_out, 8);
+    next8.view().to_hbm_view(&mut device.tdma, states.2.0.view_mut());
+    drop(next8);
+    drop(s8);
+
+    let s10: Dm<m![Kd, Vr]> = states.2.2.to_dm(&mut device.tdma);
+    let (o, next9) = token_step_u(device, &s9, &qn_all, &kn_all, &kq_all, &value, &pair, 9,
+        &mut |_device: &mut Device, _stage: usize| {});
+    keep_row16(device, &o, &mut rows_out, 9);
+    next9.view().to_hbm_view(&mut device.tdma, states.2.1.view_mut());
+    drop(next9);
+    drop(s9);
+
+    let s11: Dm<m![Kd, Vr]> = states.2.3.to_dm(&mut device.tdma);
+    let (o, next10) = token_step_u(device, &s10, &qn_all, &kn_all, &kq_all, &value, &pair, 10,
+        &mut |_device: &mut Device, _stage: usize| {});
+    keep_row16(device, &o, &mut rows_out, 10);
+    next10.view().to_hbm_view(&mut device.tdma, states.2.2.view_mut());
+    drop(next10);
+    drop(s10);
+
+    let s12: Dm<m![Kd, Vr]> = states.3.0.to_dm(&mut device.tdma);
+    let (o, next11) = token_step_u(device, &s11, &qn_all, &kn_all, &kq_all, &value, &pair, 11,
+        &mut |_device: &mut Device, _stage: usize| {});
+    keep_row16(device, &o, &mut rows_out, 11);
+    next11.view().to_hbm_view(&mut device.tdma, states.2.3.view_mut());
+    drop(next11);
+    drop(s11);
+
+    let s13: Dm<m![Kd, Vr]> = states.3.1.to_dm(&mut device.tdma);
+    let (o, next12) = token_step_u(device, &s12, &qn_all, &kn_all, &kq_all, &value, &pair, 12,
+        &mut |_device: &mut Device, _stage: usize| {});
+    keep_row16(device, &o, &mut rows_out, 12);
+    next12.view().to_hbm_view(&mut device.tdma, states.3.0.view_mut());
+    drop(next12);
+    drop(s12);
+
+    let s14: Dm<m![Kd, Vr]> = states.3.2.to_dm(&mut device.tdma);
+    let (o, next13) = token_step_u(device, &s13, &qn_all, &kn_all, &kq_all, &value, &pair, 13,
+        &mut |_device: &mut Device, _stage: usize| {});
+    keep_row16(device, &o, &mut rows_out, 13);
+    next13.view().to_hbm_view(&mut device.tdma, states.3.1.view_mut());
+    drop(next13);
+    drop(s13);
+
+    let s15: Dm<m![Kd, Vr]> = states.3.3.to_dm(&mut device.tdma);
+    let (o, next14) = token_step_u(device, &s14, &qn_all, &kn_all, &kq_all, &value, &pair, 14,
+        &mut |_device: &mut Device, _stage: usize| {});
+    keep_row16(device, &o, &mut rows_out, 14);
+    next14.view().to_hbm_view(&mut device.tdma, states.3.2.view_mut());
+    drop(next14);
+    drop(s14);
+
+    let (o, next15) = token_step_u(device, &s15, &qn_all, &kn_all, &kq_all, &value, &pair, 15,
+        &mut |_device: &mut Device, _stage: usize| {});
+    keep_row16(device, &o, &mut rows_out, 15);
+    next15.view().to_hbm_view(&mut device.tdma, states.3.3.view_mut());
+    drop(s15);
+    rows_out.view().to_hbm_view(
+        &mut device.tdma,
+        out.view_mut()
+            .tile::<m![Chunk / 16], 1, m![Kh, Vg, Vc, Chunk / 16 = 1 #{!} 8, Chunk % 16, Vr]>(0),
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// [`tokens16r_check`], the host check for [`gdn_tokens16_r`] (innergate).
+// ---------------------------------------------------------------------------------------------
+
+use furiosa_opt_std::runtime::{launch, HbmBuffer};
+use super::qwen4_arena::{pending, tensor, Pending};
+use super::qwen4_gdn::{split, GdnSequence, GdnSnapshot, GdnWeights, QKV_ROW};
+use std::io;
+
+/// Four users' inputs for a [`gdn_tokens16_s`] launch, pulled from four [`GdnSequence`]s: the
+/// states, the three history rows of q, k and v (oldest first) and the ring slots the newest rows
+/// go to. Each sequence's `seen` advances by one, as `Quad::next` in `qwen4_gdn` does.
+struct OldGroup<'a> {
+    states: (&'a mut State, &'a mut State, &'a mut State, &'a mut State),
+    q: (KeyIn3<'a>, KeyIn3<'a>, KeyIn3<'a>, KeyIn3<'a>),
+    k: (KeyIn3<'a>, KeyIn3<'a>, KeyIn3<'a>, KeyIn3<'a>),
+    v: (ValueIn3<'a>, ValueIn3<'a>, ValueIn3<'a>, ValueIn3<'a>),
+    q_next: (&'a mut KeyRow, &'a mut KeyRow, &'a mut KeyRow, &'a mut KeyRow),
+    k_next: (&'a mut KeyRow, &'a mut KeyRow, &'a mut KeyRow, &'a mut KeyRow),
+    v_next: (&'a mut ValueRow, &'a mut ValueRow, &'a mut ValueRow, &'a mut ValueRow),
+}
+
+/// One group of four users of [`gdn_tokens16_s`] from the next four sequences.
+fn old_group<'a>(
+    sequences: &mut impl Iterator<Item = &'a mut GdnSequence>,
+) -> OldGroup<'a> {
+    let mut one = || {
+        let GdnSequence {
+            state,
+            q: q_ring,
+            k: k_ring,
+            v: v_ring,
+            seen,
+            ..
+        } = sequences.next().expect("sixteen sequences");
+        let at = *seen % 4;
+        *seen += 1;
+        let order = [(at + 1) % 4, (at + 2) % 4, (at + 3) % 4];
+        let (q_next, qh) = split(q_ring, at, order);
+        let (k_next, kh) = split(k_ring, at, order);
+        let (v_next, vh) = split(v_ring, at, order);
+        (
+            state,
+            (qh[0], qh[1], qh[2]),
+            (kh[0], kh[1], kh[2]),
+            (vh[0], vh[1], vh[2]),
+            q_next,
+            k_next,
+            v_next,
+        )
+    };
+    let (a, b, c, d) = (one(), one(), one(), one());
+    OldGroup {
+        states: (a.0, b.0, c.0, d.0),
+        q: (a.1, b.1, c.1, d.1),
+        k: (a.2, b.2, c.2, d.2),
+        v: (a.3, b.3, c.3, d.3),
+        q_next: (a.4, b.4, c.4, d.4),
+        k_next: (a.5, b.5, c.5, d.5),
+        v_next: (a.6, b.6, c.6, d.6),
+    }
+}
+
+/// One group of four users' states for a [`gdn_tokens16_r`] launch, from the next four sequences
+/// (the new kernel has no ring, so `seen` is not touched).
+fn states_group<'a>(
+    sequences: &mut impl Iterator<Item = &'a mut GdnSequence>,
+) -> (&'a mut State, &'a mut State, &'a mut State, &'a mut State) {
+    let mut one = || {
+        let GdnSequence { state, .. } = sequences.next().expect("sixteen sequences");
+        state
+    };
+    (one(), one(), one(), one())
+}
+
+/// [`super::qwen4_gdn::gdn_tokens16_s`] against [`gdn_tokens16_r`] (innergate): the sixteen users'
+/// history read from the four step buffers instead of the user tensors and the ring copies, on
+/// their own copies of everything, six tokens in a row, compared in bits. Every user has its own
+/// random state and its own three random history rows for q, k and v; the old kernel gets them as
+/// the user tensors, the new one as rows of three step buffers built on the host from the same
+/// values, the newest token's rows rotating the four step buffers on the host side. After the six
+/// tokens, every user's state is compared in bits and the new kernel's output counted for non-finite
+/// values; then a control exchanges users 0 and 1 in the oldest step buffer and shows the output
+/// changes; then `n` launches of each are timed back to back, the two alternating.
+pub async fn tokens16r_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
+    let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+    let mut seed = 0xa447_7c15_9e37_79b9u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let unit = |r: u64| (r >> 40) as f32 / (1u64 << 24) as f32;
+    async fn upload(
+        device: &mut Device,
+        bytes: Vec<u8>,
+    ) -> io::Result<furiosa_opt_std::runtime::HbmBuffer> {
+        let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+        let host = HostBuffer::from_vec(bytes);
+        host.slice(..)
+            .map_err(other)?
+            .to_hbm(&mut device.pdma)
+            .await
+            .map_err(other)
+    }
+    let bf16_bytes = |v: &[bf16]| -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_bits().to_le_bytes()).collect()
+    };
+    let differ_u16 = |a: &[u16], b: &[u16]| a.iter().zip(b).filter(|(x, y)| x != y).count();
+
+    // The weights, random in the host layouts `GdnWeights::new` takes, in tokens_check's ranges.
+    let n_key_taps = Kh::SIZE * (Kd::SIZE / 16) * Tap::SIZE * 16;
+    let n_val_taps = Kh::SIZE * Vg::SIZE * Vc::SIZE * Tap::SIZE * Vr::SIZE;
+    let q_taps: Vec<f32> = (0..n_key_taps).map(|_| 0.5 * unit(next()) - 0.25).collect();
+    let k_taps: Vec<f32> = (0..n_key_taps).map(|_| 0.5 * unit(next()) - 0.25).collect();
+    let v_taps: Vec<f32> = (0..n_val_taps).map(|_| 0.5 * unit(next()) - 0.25).collect();
+    let (mut shift_v, mut sign_v, mut factor_v) =
+        (vec![0f32; 256], vec![0f32; 256], vec![0f32; 256]);
+    for head in 0..32 {
+        shift_v[head * 8] = 2.0 * unit(next());
+        sign_v[head * 8] = 1.0;
+        sign_v[head * 8 + 1] = -1.0;
+        factor_v[head * 8] = -(4.0 * unit(next())).exp();
+        factor_v[head * 8 + 1] = -1.0;
+    }
+    let weights =
+        GdnWeights::new(device, q_taps, k_taps, v_taps, shift_v, sign_v, factor_v).await?;
+
+    let n_state = Vg::SIZE * Kh::SIZE * Vc::SIZE * Kd::SIZE * Vr::SIZE;
+    let n_key_row = Kh::SIZE * Kd::SIZE;
+    let n_val_row = Kh::SIZE * Vg::SIZE * Vc::SIZE * Vr::SIZE;
+    let n_ab = Kh::SIZE * Vg::SIZE * Gab::SIZE;
+
+    // Every user's own random state and its own three random history rows for q, k and v.
+    let mut states_host: Vec<Vec<f32>> = Vec::new();
+    let mut hist_q: Vec<Vec<Vec<bf16>>> = Vec::new();
+    let mut hist_k: Vec<Vec<Vec<bf16>>> = Vec::new();
+    let mut hist_v: Vec<Vec<Vec<bf16>>> = Vec::new();
+    for _u in 0..16 {
+        states_host.push((0..n_state).map(|_| 0.2 * unit(next()) - 0.1).collect());
+        hist_q.push(
+            (0..3)
+                .map(|_| (0..n_key_row).map(|_| bf16::from_f32(2.0 * unit(next()) - 1.0)).collect())
+                .collect(),
+        );
+        hist_k.push(
+            (0..3)
+                .map(|_| (0..n_key_row).map(|_| bf16::from_f32(2.0 * unit(next()) - 1.0)).collect())
+                .collect(),
+        );
+        hist_v.push(
+            (0..3)
+                .map(|_| (0..n_val_row).map(|_| bf16::from_f32(2.0 * unit(next()) - 1.0)).collect())
+                .collect(),
+        );
+    }
+
+    // The old kernel's snapshots: the three history rows in ring slots 1 to 3 (slot 0 is the next
+    // token's, overwritten), so `Quad::next`'s order reads them oldest first.
+    let snaps: Vec<GdnSnapshot> = (0..16)
+        .map(|u| {
+            let mut q_slots = vec![vec![bf16::from_f32(0.0); n_key_row]; 4];
+            let mut k_slots = vec![vec![bf16::from_f32(0.0); n_key_row]; 4];
+            let mut v_slots = vec![vec![bf16::from_f32(0.0); n_val_row]; 4];
+            for j in 0..3 {
+                q_slots[j + 1] = hist_q[u][j].clone();
+                k_slots[j + 1] = hist_k[u][j].clone();
+                v_slots[j + 1] = hist_v[u][j].clone();
+            }
+            GdnSnapshot {
+                state: states_host[u].clone(),
+                q: q_slots,
+                k: k_slots,
+                v: v_slots,
+                seen: 0,
+            }
+        })
+        .collect();
+
+    // The two sets, from the same content; the outputs start filled so a row a kernel does not
+    // write shows.
+    let mut seqs_o = Vec::new();
+    let mut seqs_n = Vec::new();
+    for snap in &snaps {
+        let mut so = GdnSequence::new(device).await?;
+        so.restore(device, snap).await?;
+        seqs_o.push(so);
+        let mut sn = GdnSequence::new(device).await?;
+        sn.restore(device, snap).await?;
+        seqs_n.push(sn);
+    }
+    let out_o = upload(device, vec![0x7fu8; OutputChunkT::size()]).await?;
+    let out_n = upload(device, vec![0xffu8; OutputChunkT::size()]).await?;
+    let mut out_o_t: OutputChunkT = tensor(&out_o)?;
+    let mut out_n_t: OutputChunkT = tensor(&out_n)?;
+
+    // The four step buffers: the three history rows as step buffers (row `u` of buffer `j` is user
+    // `u`'s history row `j`, its q, k and v packed as `StepRows` documents), and a placeholder for
+    // the newest. `rot` is the oldest-first index into them.
+    let mut bufs: Vec<HbmBuffer> = Vec::new();
+    for j in 0..3 {
+        let mut bytes = Vec::with_capacity(16 * QKV_ROW);
+        for u in 0..16 {
+            bytes.extend(bf16_bytes(&hist_q[u][j]));
+            bytes.extend(bf16_bytes(&hist_k[u][j]));
+            bytes.extend(bf16_bytes(&hist_v[u][j]));
+        }
+        bufs.push(upload(device, bytes).await?);
+    }
+    bufs.push(upload(device, vec![0u8; 16 * QKV_ROW]).await?);
+    let ab_buf = upload(device, vec![0u8; 16 * 512]).await?;
+    let mut step_views: Vec<StepRows> = Vec::new();
+    for b in &bufs {
+        step_views.push(tensor(b)?);
+    }
+    let ab_s: StepGates = tensor(&ab_buf)?;
+    let mut rot = 0usize;
+
+    let taps = (&weights.q_taps, &weights.k_taps, &weights.v_taps);
+    let constants = (&weights.shift, &weights.sign, &weights.factor);
+    let mut report = Vec::new();
+
+    // A kernel image's first launch in a process may miscompute: one uncounted token each, then the
+    // content again.
+    {
+        let scratch = upload(device, vec![0u8; OutputChunkT::size()]).await?;
+        let mut scratch_t: OutputChunkT = tensor(&scratch)?;
+        let mut work: Vec<Pending> = Vec::new();
+        {
+            let mut it_o = seqs_o.iter_mut();
+            let (g0, g1, g2, g3) = (
+                old_group(&mut it_o),
+                old_group(&mut it_o),
+                old_group(&mut it_o),
+                old_group(&mut it_o),
+            );
+            let args = (
+                &mut *device,
+                (g0.states, g1.states, g2.states, g3.states),
+                (g0.q, g1.q, g2.q, g3.q),
+                (g0.k, g1.k, g2.k, g3.k),
+                (g0.v, g1.v, g2.v, g3.v),
+                &step_views[3],
+                &ab_s,
+                (g0.q_next, g1.q_next, g2.q_next, g3.q_next),
+                (g0.k_next, g1.k_next, g2.k_next, g3.k_next),
+                (g0.v_next, g1.v_next, g2.v_next, g3.v_next),
+                taps,
+                constants,
+                &mut scratch_t,
+            );
+            work.push(pending(launch(gdn_tokens16_s, args).submit()));
+        }
+        {
+            let mut it_n = seqs_n.iter_mut();
+            let (s0, s1, s2, s3) = (
+                states_group(&mut it_n),
+                states_group(&mut it_n),
+                states_group(&mut it_n),
+                states_group(&mut it_n),
+            );
+            let args = (
+                &mut *device,
+                (s0, s1, s2, s3),
+                (&step_views[0], &step_views[1], &step_views[2], &step_views[3]),
+                &ab_s,
+                taps,
+                constants,
+                &mut scratch_t,
+            );
+            work.push(pending(launch(gdn_tokens16_r, args).submit()));
+        }
+        for w in work {
+            w.await?;
+        }
+    }
+    for (seq, snap) in seqs_o.iter_mut().zip(&snaps) {
+        seq.restore(device, snap).await?;
+    }
+    for (seq, snap) in seqs_n.iter_mut().zip(&snaps) {
+        seq.restore(device, snap).await?;
+    }
+
+    // Six tokens in a row, the same `qkv` and `ab` for both kernels.
+    for t in 0..6 {
+        let qkv_vals: Vec<bf16> = (0..16 * QKV_ROW / 2)
+            .map(|_| bf16::from_f32(2.0 * unit(next()) - 1.0))
+            .collect();
+        let qkv_bytes = bf16_bytes(&qkv_vals);
+        let ab_vals: Vec<bf16> = (0..16 * n_ab)
+            .map(|_| bf16::from_f32(2.0 * unit(next()) - 1.0))
+            .collect();
+        let ab_bytes = bf16_bytes(&ab_vals);
+        // The newest rows go into the step buffer that will be `rows.3`; the gate inputs into their
+        // own buffer. Both kernels read them.
+        {
+            let mut tb = bufs[(rot + 3) % 4].alias(..).map_err(other)?;
+            let tgt = tb.slice_mut(0, ..).map_err(other)?;
+            device
+                .pdma
+                .to_hbm(vec![(qkv_bytes.as_slice(), tgt)])
+                .await
+                .map_err(other)?;
+        }
+        {
+            let mut tb = ab_buf.alias(..).map_err(other)?;
+            let tgt = tb.slice_mut(0, ..).map_err(other)?;
+            device
+                .pdma
+                .to_hbm(vec![(ab_bytes.as_slice(), tgt)])
+                .await
+                .map_err(other)?;
+        }
+
+        let mut work: Vec<Pending> = Vec::new();
+        {
+            let mut it_o = seqs_o.iter_mut();
+            let (g0, g1, g2, g3) = (
+                old_group(&mut it_o),
+                old_group(&mut it_o),
+                old_group(&mut it_o),
+                old_group(&mut it_o),
+            );
+            let args = (
+                &mut *device,
+                (g0.states, g1.states, g2.states, g3.states),
+                (g0.q, g1.q, g2.q, g3.q),
+                (g0.k, g1.k, g2.k, g3.k),
+                (g0.v, g1.v, g2.v, g3.v),
+                &step_views[(rot + 3) % 4],
+                &ab_s,
+                (g0.q_next, g1.q_next, g2.q_next, g3.q_next),
+                (g0.k_next, g1.k_next, g2.k_next, g3.k_next),
+                (g0.v_next, g1.v_next, g2.v_next, g3.v_next),
+                taps,
+                constants,
+                &mut out_o_t,
+            );
+            work.push(pending(launch(gdn_tokens16_s, args).submit()));
+        }
+        {
+            let mut it_n = seqs_n.iter_mut();
+            let (s0, s1, s2, s3) = (
+                states_group(&mut it_n),
+                states_group(&mut it_n),
+                states_group(&mut it_n),
+                states_group(&mut it_n),
+            );
+            let args = (
+                &mut *device,
+                (s0, s1, s2, s3),
+                (
+                    &step_views[rot],
+                    &step_views[(rot + 1) % 4],
+                    &step_views[(rot + 2) % 4],
+                    &step_views[(rot + 3) % 4],
+                ),
+                &ab_s,
+                taps,
+                constants,
+                &mut out_n_t,
+            );
+            work.push(pending(launch(gdn_tokens16_r, args).submit()));
+        }
+        for w in work {
+            w.await?;
+        }
+
+        // The written output rows of the sixteen users, in bits. The `Chunk` axis is the row;
+        // `Vr` is the fastest axis, so the row of flat index `i` is `(i / Vr) % Chunk`.
+        let vals_o = out_o_t
+            .to_host::<m![Kh, Vg, Vc, Chunk, Vr]>(&mut device.pdma)
+            .await
+            .map_err(other)?
+            .into_vec();
+        let vals_n = out_n_t
+            .to_host::<m![Kh, Vg, Vc, Chunk, Vr]>(&mut device.pdma)
+            .await
+            .map_err(other)?
+            .into_vec();
+        let in_rows = |i: usize| (i / Vr::SIZE) % Chunk::SIZE < 16;
+        let out_o_bits: Vec<u16> = vals_o
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| in_rows(*i))
+            .map(|(_, x)| x.to_bits())
+            .collect();
+        let out_n_bits: Vec<u16> = vals_n
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| in_rows(*i))
+            .map(|(_, x)| x.to_bits())
+            .collect();
+        report.push((
+            format!("16r token {t} out differ of {}", out_o_bits.len()),
+            differ_u16(&out_o_bits, &out_n_bits) as f64,
+        ));
+
+        // The old kernel's history advanced by its ring copies (its `seen` did in `old_group`);
+        // the new one's by rotating the four step buffers, no copies.
+        if t < 5 {
+            rot = (rot + 1) % 4;
+        }
+    }
+
+    // After the six: every user's state in bits, and the new kernel's output and states counted for
+    // non-finite values.
+    let vals_n = out_n_t
+        .to_host::<m![Kh, Vg, Vc, Chunk, Vr]>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec();
+    let in_rows = |i: usize| (i / Vr::SIZE) % Chunk::SIZE < 16;
+    let mut nonfinite = 0usize;
+    let mut out_checked = 0usize;
+    for (i, x) in vals_n.iter().enumerate() {
+        if in_rows(i) {
+            out_checked += 1;
+            if !x.to_f32().is_finite() {
+                nonfinite += 1;
+            }
+        }
+    }
+    let mut state_differ = 0usize;
+    let mut state_total = 0usize;
+    for u in 0..16 {
+        let st_o = seqs_o[u]
+            .state
+            .to_host::<m![Vg, Kh, Vc, Kd, Vr]>(&mut device.pdma)
+            .await
+            .map_err(other)?
+            .into_vec();
+        let st_n = seqs_n[u]
+            .state
+            .to_host::<m![Vg, Kh, Vc, Kd, Vr]>(&mut device.pdma)
+            .await
+            .map_err(other)?
+            .into_vec();
+        state_total += st_o.len();
+        state_differ += st_o
+            .iter()
+            .map(|x| x.to_bits())
+            .zip(st_n.iter().map(|x| x.to_bits()))
+            .filter(|(a, b)| a != b)
+            .count();
+        nonfinite += st_n.iter().filter(|x| !x.is_finite()).count();
+    }
+    report.push((
+        format!("16r state differ of {state_total}"),
+        state_differ as f64,
+    ));
+    report.push((
+        format!("16r of {} values non-finite", out_checked + state_total),
+        nonfinite as f64,
+    ));
+
+    // The control, which must be large: users 0 and 1 exchanged in the oldest step buffer change the
+    // output, on states put back to a known snapshot.
+    let mut snap_n = Vec::new();
+    for seq in seqs_n.iter() {
+        snap_n.push(seq.snapshot(device).await?);
+    }
+    let scratch = upload(device, vec![0u8; OutputChunkT::size()]).await?;
+    let mut scratch_t: OutputChunkT = tensor(&scratch)?;
+    let scratch2 = upload(device, vec![0u8; 16 * QKV_ROW]).await?;
+    let scratch2_view: StepRows = tensor(&scratch2)?;
+    // The launch without the exchange.
+    {
+        let mut it_n = seqs_n.iter_mut();
+        let (s0, s1, s2, s3) = (
+            states_group(&mut it_n),
+            states_group(&mut it_n),
+            states_group(&mut it_n),
+            states_group(&mut it_n),
+        );
+        let args = (
+            &mut *device,
+            (s0, s1, s2, s3),
+            (
+                &step_views[rot],
+                &step_views[(rot + 1) % 4],
+                &step_views[(rot + 2) % 4],
+                &step_views[(rot + 3) % 4],
+            ),
+            &ab_s,
+            taps,
+            constants,
+            &mut scratch_t,
+        );
+        pending(launch(gdn_tokens16_r, args).submit()).await?;
+    }
+    let out_a = scratch_t
+        .to_host::<m![Kh, Vg, Vc, Chunk, Vr]>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec();
+    for (seq, snap) in seqs_n.iter_mut().zip(&snap_n) {
+        seq.restore(device, snap).await?;
+    }
+    // The oldest step buffer with users 0 and 1 exchanged.
+    let mut host = vec![0u8; 16 * QKV_ROW];
+    {
+        let slice = bufs[rot].slice(0, ..).map_err(other)?;
+        device
+            .pdma
+            .to_host(vec![(slice, host.as_mut_slice())])
+            .await
+            .map_err(other)?;
+    }
+    {
+        let (u0, rest) = host.split_at_mut(QKV_ROW);
+        let (u1, _) = rest.split_at_mut(QKV_ROW);
+        u0.swap_with_slice(u1);
+    }
+    {
+        let mut tb = scratch2.alias(..).map_err(other)?;
+        let tgt = tb.slice_mut(0, ..).map_err(other)?;
+        device
+            .pdma
+            .to_hbm(vec![(host.as_slice(), tgt)])
+            .await
+            .map_err(other)?;
+    }
+    // The launch with the exchange, on the states put back.
+    {
+        let mut it_n = seqs_n.iter_mut();
+        let (s0, s1, s2, s3) = (
+            states_group(&mut it_n),
+            states_group(&mut it_n),
+            states_group(&mut it_n),
+            states_group(&mut it_n),
+        );
+        let args = (
+            &mut *device,
+            (s0, s1, s2, s3),
+            (
+                &scratch2_view,
+                &step_views[(rot + 1) % 4],
+                &step_views[(rot + 2) % 4],
+                &step_views[(rot + 3) % 4],
+            ),
+            &ab_s,
+            taps,
+            constants,
+            &mut scratch_t,
+        );
+        pending(launch(gdn_tokens16_r, args).submit()).await?;
+    }
+    let out_b = scratch_t
+        .to_host::<m![Kh, Vg, Vc, Chunk, Vr]>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec();
+    let in_rows = |i: usize| (i / Vr::SIZE) % Chunk::SIZE < 16;
+    let out_a_bits: Vec<u16> = out_a
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| in_rows(*i))
+        .map(|(_, x)| x.to_bits())
+        .collect();
+    let out_b_bits: Vec<u16> = out_b
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| in_rows(*i))
+        .map(|(_, x)| x.to_bits())
+        .collect();
+    report.push((
+        format!(
+            "16r control, users 0 and 1 swapped in one history buffer, out unlike of {}",
+            out_a_bits.len()
+        ),
+        differ_u16(&out_a_bits, &out_b_bits) as f64,
+    ));
+
+    // The timing: n launches of each queued back to back, the old and the new alternating twice
+    // each.
+    for _ in 0..2 {
+        let t0 = std::time::Instant::now();
+        let mut work: Vec<Pending> = Vec::new();
+        for _ in 0..n {
+            let mut it_o = seqs_o.iter_mut();
+            let (g0, g1, g2, g3) = (
+                old_group(&mut it_o),
+                old_group(&mut it_o),
+                old_group(&mut it_o),
+                old_group(&mut it_o),
+            );
+            let args = (
+                &mut *device,
+                (g0.states, g1.states, g2.states, g3.states),
+                (g0.q, g1.q, g2.q, g3.q),
+                (g0.k, g1.k, g2.k, g3.k),
+                (g0.v, g1.v, g2.v, g3.v),
+                &step_views[(rot + 3) % 4],
+                &ab_s,
+                (g0.q_next, g1.q_next, g2.q_next, g3.q_next),
+                (g0.k_next, g1.k_next, g2.k_next, g3.k_next),
+                (g0.v_next, g1.v_next, g2.v_next, g3.v_next),
+                taps,
+                constants,
+                &mut out_o_t,
+            );
+            work.push(pending(launch(gdn_tokens16_s, args).submit()));
+        }
+        for w in work {
+            w.await?;
+        }
+        report.push((
+            "old us".into(),
+            t0.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64,
+        ));
+        let t0 = std::time::Instant::now();
+        let mut work: Vec<Pending> = Vec::new();
+        for _ in 0..n {
+            let mut it_n = seqs_n.iter_mut();
+            let (s0, s1, s2, s3) = (
+                states_group(&mut it_n),
+                states_group(&mut it_n),
+                states_group(&mut it_n),
+                states_group(&mut it_n),
+            );
+            let args = (
+                &mut *device,
+                (s0, s1, s2, s3),
+                (
+                    &step_views[rot],
+                    &step_views[(rot + 1) % 4],
+                    &step_views[(rot + 2) % 4],
+                    &step_views[(rot + 3) % 4],
+                ),
+                &ab_s,
+                taps,
+                constants,
+                &mut out_n_t,
+            );
+            work.push(pending(launch(gdn_tokens16_r, args).submit()));
+        }
+        for w in work {
+            w.await?;
+        }
+        report.push((
+            "new us".into(),
+            t0.elapsed().as_secs_f64() * 1e6 / n.max(1) as f64,
+        ));
+    }
+    Ok(report)
+}

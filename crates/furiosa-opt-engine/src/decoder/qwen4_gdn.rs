@@ -1551,11 +1551,11 @@ pub struct GdnSequence {
 
 /// A copy of a [`GdnSequence`]'s device state on the host (checks only).
 pub struct GdnSnapshot {
-    state: Vec<f32>,
-    q: Vec<Vec<bf16>>,
-    k: Vec<Vec<bf16>>,
-    v: Vec<Vec<bf16>>,
-    seen: usize,
+    pub(crate) state: Vec<f32>,
+    pub(crate) q: Vec<Vec<bf16>>,
+    pub(crate) k: Vec<Vec<bf16>>,
+    pub(crate) v: Vec<Vec<bf16>>,
+    pub(crate) seen: usize,
 }
 
 impl GdnSnapshot {
@@ -2243,7 +2243,7 @@ fn as_array<T>(rows: Vec<T>) -> [T; 4] {
 }
 
 /// Slot `at` mutably and the slots `order` (none of them `at`) shared, oldest first.
-fn split<T>(slots: &mut [T; 4], at: usize, order: [usize; 3]) -> (&mut T, [&T; 3]) {
+pub(crate) fn split<T>(slots: &mut [T; 4], at: usize, order: [usize; 3]) -> (&mut T, [&T; 3]) {
     let (before, rest) = slots.split_at_mut(at);
     let (current, after) = rest
         .split_first_mut()
