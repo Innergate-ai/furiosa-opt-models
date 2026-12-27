@@ -1095,39 +1095,36 @@ fn newest16(
         );
 }
 
-/// User `u`'s newest q row of the step's `qkv` tensor, as the ring copies read it.
-fn q_row<'a>(qkv: &'a StepRows, u: usize) -> HbmTensorView<'a, bf16, Chip, m![Kh, Kd]> {
-    // SAFETY: the tile's cells are user u's q part, 2048 values in order.
-    unsafe {
-        qkv.view()
-            .tile::<m![U16], 1, m![U16 = 1 # U16, Qkv, Kh, Kd]>(u)
-            .tile::<m![Qkv], 1, m![U16 = 1 # U16, Qkv = 1 # Qkv, Kh, Kd]>(0)
-            .reshape()
-    }
+/// User `u`'s newest q row in the step's `qkv` tensor, as the ring copies read it.
+fn q_row<'a>(
+    qkv: &'a StepRows,
+    u: usize,
+) -> HbmTensorView<'a, bf16, Chip, m![U16 = 1 # U16, Qkv = 1 # Qkv, Kh, Kd]> {
+    qkv.view()
+        .tile::<m![U16], 1, m![U16 = 1 # U16, Qkv, Kh, Kd]>(u)
+        .tile::<m![Qkv], 1, m![U16 = 1 # U16, Qkv = 1 # Qkv, Kh, Kd]>(0)
 }
 
-/// User `u`'s newest k row of the step's `qkv` tensor.
-fn k_row<'a>(qkv: &'a StepRows, u: usize) -> HbmTensorView<'a, bf16, Chip, m![Kh, Kd]> {
-    // SAFETY: as [`q_row`], the k part.
-    unsafe {
-        qkv.view()
-            .tile::<m![U16], 1, m![U16 = 1 # U16, Qkv, Kh, Kd]>(u)
-            .tile::<m![Qkv], 1, m![U16 = 1 # U16, Qkv = 1 # Qkv, Kh, Kd]>(1)
-            .reshape()
-    }
+/// User `u`'s newest k row in the step's `qkv` tensor.
+fn k_row<'a>(
+    qkv: &'a StepRows,
+    u: usize,
+) -> HbmTensorView<'a, bf16, Chip, m![U16 = 1 # U16, Qkv = 1 # Qkv, Kh, Kd]> {
+    qkv.view()
+        .tile::<m![U16], 1, m![U16 = 1 # U16, Qkv, Kh, Kd]>(u)
+        .tile::<m![Qkv], 1, m![U16 = 1 # U16, Qkv = 1 # Qkv, Kh, Kd]>(1)
 }
 
-/// User `u`'s newest v row of the step's `qkv` tensor.
-fn v_row<'a>(qkv: &'a StepRows, u: usize) -> HbmTensorView<'a, bf16, Chip, m![Kh, Vg, Vc, Vr]> {
-    // SAFETY: as [`newest16`]'s reshape; the tile's cells are user u's v part, 4096 values in
-    // order.
-    unsafe {
-        let rows: HbmTensorView<'_, bf16, Chip, m![U16, QkvHalf, Kh, Vg, Vc, Vr]> =
-            qkv.view().reshape();
-        rows.tile::<m![U16], 1, m![U16 = 1 # U16, QkvHalf, Kh, Vg, Vc, Vr]>(u)
-            .tile::<m![QkvHalf], 1, m![U16 = 1 # U16, QkvHalf = 1 # QkvHalf, Kh, Vg, Vc, Vr]>(1)
-            .reshape()
-    }
+/// User `u`'s newest v row in the step's `qkv` tensor.
+fn v_row<'a>(
+    qkv: &'a StepRows,
+    u: usize,
+) -> HbmTensorView<'a, bf16, Chip, m![U16 = 1 # U16, QkvHalf = 1 # QkvHalf, Kh, Vg, Vc, Vr]> {
+    // SAFETY: as in [`newest16`], half 1 of a row is its v part.
+    let rows: HbmTensorView<'a, bf16, Chip, m![U16, QkvHalf, Kh, Vg, Vc, Vr]> =
+        unsafe { qkv.view().reshape() };
+    rows.tile::<m![U16], 1, m![U16 = 1 # U16, QkvHalf, Kh, Vg, Vc, Vr]>(u)
+        .tile::<m![QkvHalf], 1, m![U16 = 1 # U16, QkvHalf = 1 # QkvHalf, Kh, Vg, Vc, Vr]>(1)
 }
 
 /// [`taps_vrf_on`] for the value taps on the users' slices, grouped like [`KeyWindow`]: the 128
