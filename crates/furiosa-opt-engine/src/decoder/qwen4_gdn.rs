@@ -1957,17 +1957,27 @@ fn tokens16j() -> bool {
     *ON.get_or_init(|| std::env::var("QWEN4_TOKENS16J").map_or(true, |v| v != "0"))
 }
 
+/// `QWEN4_TOKENS16S=0`: [`super::qwen4_gdn_tok::gdn_tokens16_j`] for 13 to 16 users instead of
+/// [`super::qwen4_gdn_tok::gdn_tokens16_s`]. Read once.
+fn tokens16s() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_TOKENS16S").map_or(true, |v| v != "0"))
+}
+
 /// The decode step's kernels. [`TokenKernels::Four`] runs [`gdn_tokens4`] per group of four,
 /// [`TokenKernels::FourOverlapped`] [`gdn_tokens4_p`], and [`TokenKernels::Wide`] the widest of
 /// [`gdn_tokens8_p`], [`gdn_tokens16_p`] and [`gdn_tokens4_p`] the batch's groups of four fill.
 /// [`TokenKernels::Joined`] is [`TokenKernels::Wide`] except that a launch of sixteen runs
-/// [`super::qwen4_gdn_tok::gdn_tokens16_j`].
+/// [`super::qwen4_gdn_tok::gdn_tokens16_j`]; [`TokenKernels::Step`] is [`TokenKernels::Joined`]
+/// except that a launch of sixteen runs [`super::qwen4_gdn_tok::gdn_tokens16_s`], the newest rows
+/// and the gate inputs as one tensor a transfer each.
 #[derive(Clone, Copy, PartialEq)]
 pub enum TokenKernels {
     Four,
     FourOverlapped,
     Wide,
     Joined,
+    Step,
 }
 
 /// Rows of one user from the step's buffers: q, k and v, and the gate inputs.
@@ -2041,10 +2051,20 @@ pub fn submit_tokens4(
         TokenKernels::FourOverlapped
     } else if !tokens16j() {
         TokenKernels::Wide
-    } else {
+    } else if !tokens16s() {
         TokenKernels::Joined
+    } else {
+        TokenKernels::Step
     };
     submit_tokens4_with(kernels, device, weights, users, sequences, qkv, ab, out, work)
+}
+
+type Three<T> = (T, T, T);
+
+/// Four users' windows without their newest rows.
+fn history<T>(w: ((T, T, T, T), (T, T, T, T), (T, T, T, T), (T, T, T, T))) -> (Three<T>, Three<T>, Three<T>, Three<T>) {
+    let three = |(a, b, c, _): (T, T, T, T)| (a, b, c);
+    (three(w.0), three(w.1), three(w.2), three(w.3))
 }
 
 /// [`submit_tokens4`] with the kernels chosen. [`TokenKernels::Four`] runs [`gdn_tokens4`] and
@@ -2099,7 +2119,10 @@ fn submit_tokens4_with(
     let constants = (&weights.shift, &weights.sign, &weights.factor);
     let mut g = 0;
     while g < groups {
-        let left = if kernels == TokenKernels::Wide || kernels == TokenKernels::Joined {
+        let left = if kernels == TokenKernels::Wide
+            || kernels == TokenKernels::Joined
+            || kernels == TokenKernels::Step
+        {
             groups - g
         } else {
             1
@@ -2109,28 +2132,60 @@ fn submit_tokens4_with(
         let (submitted, taken) = match left {
             4 => {
                 let (a, b, c, d) = (quad(0), quad(1), quad(2), quad(3));
-                let args = (
-                    &mut *device,
-                    (a.states, b.states, c.states, d.states),
-                    (a.q, b.q, c.q, d.q),
-                    (a.k, b.k, c.k, d.k),
-                    (a.v, b.v, c.v, d.v),
-                    (a.ab, b.ab, c.ab, d.ab),
-                    (a.q_next, b.q_next, c.q_next, d.q_next),
-                    (a.k_next, b.k_next, c.k_next, d.k_next),
-                    (a.v_next, b.v_next, c.v_next, d.v_next),
-                    taps,
-                    constants,
-                    &mut o,
-                );
-                let submitted = if kernels == TokenKernels::Joined {
-                    super::qwen4_arena::pending(
-                        launch(super::qwen4_gdn_tok::gdn_tokens16_j, args).submit(),
+                if kernels == TokenKernels::Step {
+                    // The step tensors: the newest rows of all sixteen users and their gate
+                    // inputs, each as one tensor over one range of the step's buffers.
+                    let qkv_s: super::qwen4_gdn_tok::StepRows = super::qwen4_arena::tensor(
+                        &qkv.alias(0..16 * QKV_ROW).map_err(io::Error::other)?,
+                    )?;
+                    let ab_s: super::qwen4_gdn_tok::StepGates = super::qwen4_arena::tensor(
+                        &ab.alias(0..16 * 512).map_err(io::Error::other)?,
+                    )?;
+                    let args = (
+                        &mut *device,
+                        (a.states, b.states, c.states, d.states),
+                        (history(a.q), history(b.q), history(c.q), history(d.q)),
+                        (history(a.k), history(b.k), history(c.k), history(d.k)),
+                        (history(a.v), history(b.v), history(c.v), history(d.v)),
+                        &qkv_s,
+                        &ab_s,
+                        (a.q_next, b.q_next, c.q_next, d.q_next),
+                        (a.k_next, b.k_next, c.k_next, d.k_next),
+                        (a.v_next, b.v_next, c.v_next, d.v_next),
+                        taps,
+                        constants,
+                        &mut o,
+                    );
+                    (
+                        super::qwen4_arena::pending(
+                            launch(super::qwen4_gdn_tok::gdn_tokens16_s, args).submit(),
+                        ),
+                        4,
                     )
                 } else {
-                    super::qwen4_arena::pending(launch(gdn_tokens16_p, args).submit())
-                };
-                (submitted, 4)
+                    let args = (
+                        &mut *device,
+                        (a.states, b.states, c.states, d.states),
+                        (a.q, b.q, c.q, d.q),
+                        (a.k, b.k, c.k, d.k),
+                        (a.v, b.v, c.v, d.v),
+                        (a.ab, b.ab, c.ab, d.ab),
+                        (a.q_next, b.q_next, c.q_next, d.q_next),
+                        (a.k_next, b.k_next, c.k_next, d.k_next),
+                        (a.v_next, b.v_next, c.v_next, d.v_next),
+                        taps,
+                        constants,
+                        &mut o,
+                    );
+                    let submitted = if kernels == TokenKernels::Joined {
+                        super::qwen4_arena::pending(
+                            launch(super::qwen4_gdn_tok::gdn_tokens16_j, args).submit(),
+                        )
+                    } else {
+                        super::qwen4_arena::pending(launch(gdn_tokens16_p, args).submit())
+                    };
+                    (submitted, 4)
+                }
             }
             2 | 3 => {
                 let (a, b) = (quad(0), quad(1));
@@ -5427,6 +5482,23 @@ pub async fn tokens16j_check(device: &mut Device, n: usize) -> io::Result<Vec<(S
         TokenKernels::Wide,
         TokenKernels::Joined,
         "16j",
+        &[16, 14, 13],
+    )
+    .await
+}
+
+/// [`super::qwen4_gdn_tok::gdn_tokens16_s`] against [`TokenKernels::Joined`] (innergate): the
+/// sixteen users in one launch with the newest rows and the gate inputs as one tensor a transfer
+/// each and the value windows on the users' slices, over the user counts the wide path mixes
+/// [`gdn_tokens16_p`], [`gdn_tokens8_p`] and [`gdn_tokens4_p`] for; every user count below
+/// sixteen runs the same wide kernels on both sides.
+pub async fn tokens16s_check(device: &mut Device, n: usize) -> io::Result<Vec<(String, f64)>> {
+    tokens_check(
+        device,
+        n,
+        TokenKernels::Joined,
+        TokenKernels::Step,
+        "16s",
         &[16, 14, 13],
     )
     .await
