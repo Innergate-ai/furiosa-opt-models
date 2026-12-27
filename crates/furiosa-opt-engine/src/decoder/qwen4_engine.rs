@@ -1941,7 +1941,10 @@ impl Qwen4 {
             }
             // The experts' kernel depends on the number of users (`qwen4_bank8::submit`; `bank_rows8` without it): the
             // first launch of each in a process can miscompute too.
+            // Everybody's recurrence rows go home before each: of 16 users by fours, of 14 the last two one by one, and
+            // 14 users load theirs the same way, so all four copies of `qwen4_gdn_ring` run here.
             for count in [2, 4, 6, 8, 10, 12, 14] {
+                self.rows_home(device, slots, &[]).await?;
                 for _ in 0..2 {
                     let mut users: Vec<(usize, &mut Slot, i64)> = (slots.iter_mut().take(count).enumerate())
                         .map(|(at, slot)| (at, slot, at as i64))
@@ -1952,6 +1955,7 @@ impl Qwen4 {
                     )?;
                 }
             }
+            self.rows_home(device, slots, &[]).await?;
             for (at, slot) in slots.iter_mut().enumerate() {
                 self.clear(device, pool, at, slot).await?;
             }
@@ -7543,6 +7547,10 @@ impl Decoder for Qwen4 {
                                 users.push((at, slot, token));
                             }
                         }
+                        // Who stays in the recurrence's step buffers keeps its row.
+                        let mut users = super::qwen4_gdn_ring::keep_rows(users, |(_, slot, _)| {
+                            slot.deltas.first().and_then(|delta| delta.away).map(|away| away.row())
+                        });
                         let next = self.step_batch(device, pool, &mut users).await?;
                         for &(si, at, _) in &group {
                             let u = users

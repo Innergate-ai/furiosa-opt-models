@@ -4,9 +4,9 @@
 //! `in_proj_qkv` buffers instead of from every user's own ring. This module owns those buffers, four
 //! a layer in turn, and says whose rows they hold. While a user's rows are here, its own ring is
 //! behind and `GdnSequence::away` says where they are; every reader of the ring refuses such a
-//! sequence ([`GdnSequence::at_home`]). A batch of other users, or of the same ones on other rows,
-//! first copies the rows of those that were here home ([`history_home4`]) and then loads everybody's
-//! ([`history_load4`]).
+//! sequence ([`GdnSequence::at_home`]). A user that leaves or changes its row has its rows copied home
+//! ([`history_home1`], [`history_home4`]); one that comes to a row has them loaded ([`history_load1`],
+//! [`history_load4`]). The others stay as they are, so a batch keeps its users' rows ([`keep_rows`]).
 
 use std::collections::HashMap;
 use std::io;
@@ -135,8 +135,74 @@ pub fn history_load4(
     row_load(device, rows.2, 3, q.3.2, k.3.2, v.3.2);
 }
 
+/// One user's rows of a [`StepRows`].
+pub type OneRows = HbmTensor<bf16, Chip, m![Qkv, Kh, Kd]>;
+
+/// One user's q, k and v of one step into its own ring.
+fn one_home(device: &mut Device, rows: &OneRows, q: &mut KeyRow, k: &mut KeyRow, v: &mut ValueRow) {
+    rows.view()
+        .tile::<m![Qkv], 1, m![Qkv = 1 # Qkv, Kh, Kd]>(0)
+        .to_hbm_view(&mut device.tdma, q.view_mut());
+    rows.view()
+        .tile::<m![Qkv], 1, m![Qkv = 1 # Qkv, Kh, Kd]>(1)
+        .to_hbm_view(&mut device.tdma, k.view_mut());
+    // SAFETY: as in [`row_home`].
+    let halves: HbmTensorView<'_, bf16, Chip, m![QkvHalf, Kh, Vg, Vc, Vr]> =
+        unsafe { rows.view().reshape() };
+    halves
+        .tile::<m![QkvHalf], 1, m![QkvHalf = 1 # QkvHalf, Kh, Vg, Vc, Vr]>(1)
+        .to_hbm_view(&mut device.tdma, v.view_mut());
+}
+
+/// One user's q, k and v of one step from its own ring.
+fn one_load(device: &mut Device, rows: &mut OneRows, q: &KeyRow, k: &KeyRow, v: &ValueRow) {
+    q.view().to_hbm_view(
+        &mut device.tdma,
+        rows.view_mut().tile::<m![Qkv], 1, m![Qkv = 1 #{!} Qkv, Kh, Kd]>(0),
+    );
+    k.view().to_hbm_view(
+        &mut device.tdma,
+        rows.view_mut().tile::<m![Qkv], 1, m![Qkv = 1 #{!} Qkv, Kh, Kd]>(1),
+    );
+    // SAFETY: as in [`row_home`].
+    let halves: HbmTensorViewMut<'_, bf16, Chip, m![QkvHalf, Kh, Vg, Vc, Vr]> =
+        unsafe { rows.view_mut().reshape() };
+    v.view().to_hbm_view(
+        &mut device.tdma,
+        halves.tile::<m![QkvHalf], 1, m![QkvHalf = 1 #{!} QkvHalf, Kh, Vg, Vc, Vr]>(1),
+    );
+}
+
+/// [`history_home4`] for one user.
+#[device(chip = 1)]
+pub fn history_home1(
+    device: &mut Device,
+    rows: (&OneRows, &OneRows, &OneRows),
+    q: KeysMut<'_>,
+    k: KeysMut<'_>,
+    v: ValuesMut<'_>,
+) {
+    one_home(device, rows.0, q.0, k.0, v.0);
+    one_home(device, rows.1, q.1, k.1, v.1);
+    one_home(device, rows.2, q.2, k.2, v.2);
+}
+
+/// [`history_load4`] for one user.
+#[device(chip = 1)]
+pub fn history_load1(
+    device: &mut Device,
+    rows: (&mut OneRows, &mut OneRows, &mut OneRows),
+    q: Keys<'_>,
+    k: Keys<'_>,
+    v: Values<'_>,
+) {
+    one_load(device, rows.0, q.0, k.0, v.0);
+    one_load(device, rows.1, q.1, k.1, v.1);
+    one_load(device, rows.2, q.2, k.2, v.2);
+}
+
 /// Where a sequence's last three rows are while its own ring is behind: row `row` of the layer's
-/// buffers, as long as the layer's load is still number `load`.
+/// buffers, as long as that row's load is still number `load`.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Away {
     row: usize,
@@ -144,12 +210,17 @@ pub struct Away {
 }
 
 /// One layer's four step buffers. Step `clock` writes buffer `clock % 4`; the three before it hold
-/// the history of the `users` sequences of load `load`.
+/// the history of the sequence whose load is `loads[row]`; 0 is nobody's.
 struct StepRing {
     bufs: [HbmBuffer; 4],
     clock: usize,
-    load: u64,
-    users: usize,
+    loads: [u64; 16],
+}
+
+impl Away {
+    pub fn row(&self) -> usize {
+        self.row
+    }
 }
 
 /// Every layer's [`StepRing`], made on first use.
@@ -185,6 +256,15 @@ impl StepRing {
         };
         Ok([quad(0)?, quad(1)?, quad(2)?])
     }
+
+    /// Row `row` of the three history buffers, oldest first.
+    fn ones(&self, row: usize) -> io::Result<[OneRows; 3]> {
+        let one = |age: usize| -> io::Result<OneRows> {
+            let rows = row * QKV_ROW..(row + 1) * QKV_ROW;
+            tensor(&self.bufs[(self.clock + 1 + age) % 4].alias(rows).map_err(other)?)
+        };
+        Ok([one(0)?, one(1)?, one(2)?])
+    }
 }
 
 /// The ring slots of the last three tokens of a sequence that has seen `seen`, oldest first.
@@ -214,7 +294,8 @@ impl GdnUsers {
         let mut any = false;
         for sequence in sequences {
             let Some(away) = sequence.away else { continue };
-            let held = self.rings.layers.get(&layer).is_some_and(|ring| ring.load == away.load);
+            let ring = self.rings.layers.get(&layer);
+            let held = ring.is_some_and(|ring| ring.loads[away.row] == away.load);
             if !held || by_row[away.row].is_some() {
                 return Err(io::Error::other(format!(
                     "layer {layer}: the recurrence rows of a sequence are gone from the step buffers"
@@ -228,7 +309,22 @@ impl GdnUsers {
         }
         let ring = &self.rings.layers[&layer];
         for (group, rows) in by_row.chunks_exact_mut(4).enumerate() {
-            if rows.iter().all(Option::is_none) {
+            // One launch of four users costs as much as three or four of one.
+            if rows.iter().flatten().count() < 3 {
+                for (i, slot) in rows.iter_mut().enumerate() {
+                    let Some(sequence) = slot.take() else { continue };
+                    let [r0, r1, r2] = ring.ones(4 * group + i)?;
+                    sequence.away = None;
+                    let at = last3(sequence.seen);
+                    let args = (
+                        &mut *device,
+                        (&r0, &r1, &r2),
+                        three_mut(&mut sequence.q, at)?,
+                        three_mut(&mut sequence.k, at)?,
+                        three_mut(&mut sequence.v, at)?,
+                    );
+                    work.push(pending(launch(history_home1, args).submit()));
+                }
                 continue;
             }
             let [r0, r1, r2] = ring.quads(group)?;
@@ -268,42 +364,61 @@ impl GdnUsers {
         if !self.rings.layers.contains_key(&layer) {
             let buffer = || HbmBuffer::alloc(device, StepRows::size()).map_err(other);
             let bufs = [buffer()?, buffer()?, buffer()?, buffer()?];
-            let ring = StepRing { bufs, clock: 0, load: 0, users: 0 };
+            let ring = StepRing { bufs, clock: 0, loads: [0; 16] };
             self.rings.layers.insert(layer, ring);
         }
-        let ring = &self.rings.layers[&layer];
-        let ready = ring.users == sequences.len()
-            && (sequences.iter().enumerate())
-                .all(|(row, s)| s.away == Some(Away { row, load: ring.load }));
-        if !ready {
-            self.rows_home(device, layer, sequences.iter_mut().map(|s| &mut **s), work)?;
-            self.rings.loads += 1;
-            let load = self.rings.loads;
+        let loads = self.rings.layers[&layer].loads;
+        let stays: Vec<bool> = (sequences.iter().enumerate())
+            .map(|(row, s)| s.away == Some(Away { row, load: loads[row] }))
+            .collect();
+        if stays.contains(&false) {
+            // Whoever changes its row goes home first: another may be loaded over its old one.
+            let moving = sequences.iter_mut().zip(&stays).filter(|(_, stays)| !**stays);
+            self.rows_home(device, layer, moving.map(|(s, _)| &mut **s), work)?;
             for group in 0..4 {
-                let [mut r0, mut r1, mut r2] = self.rings.layers[&layer].quads(group)?;
-                let (mut q, mut k, mut v) = (Vec::new(), Vec::new(), Vec::new());
-                let mut spares = self.spares.iter();
-                for row in 4 * group..4 * group + 4 {
-                    let sequence: &GdnSequence = match sequences.get(row) {
-                        Some(sequence) => {
-                            sequence.at_home()?;
-                            sequence
-                        }
-                        None => spares.next().ok_or_else(|| io::Error::other("three spares"))?,
-                    };
-                    let [a, b, c] = last3(sequence.seen);
-                    q.push((&sequence.q[a], &sequence.q[b], &sequence.q[c]));
-                    k.push((&sequence.k[a], &sequence.k[b], &sequence.k[c]));
-                    v.push((&sequence.v[a], &sequence.v[b], &sequence.v[c]));
+                let rows = 4 * group..(4 * group + 4).min(sequences.len());
+                let coming: Vec<usize> = rows.clone().filter(|&row| !stays[row]).collect();
+                for &row in &coming {
+                    sequences[row].at_home()?;
                 }
-                let args = (&mut *device, (&mut r0, &mut r1, &mut r2), four(q)?, four(k)?, four(v)?);
-                work.push(pending(launch(history_load4, args).submit()));
+                if coming.len() < 3 || coming.len() < rows.len() {
+                    for &row in &coming {
+                        let [mut r0, mut r1, mut r2] = self.rings.layers[&layer].ones(row)?;
+                        let sequence: &GdnSequence = &*sequences[row];
+                        let [a, b, c] = last3(sequence.seen);
+                        let args = (
+                            &mut *device,
+                            (&mut r0, &mut r1, &mut r2),
+                            (&sequence.q[a], &sequence.q[b], &sequence.q[c]),
+                            (&sequence.k[a], &sequence.k[b], &sequence.k[c]),
+                            (&sequence.v[a], &sequence.v[b], &sequence.v[c]),
+                        );
+                        work.push(pending(launch(history_load1, args).submit()));
+                    }
+                } else {
+                    let [mut r0, mut r1, mut r2] = self.rings.layers[&layer].quads(group)?;
+                    let (mut q, mut k, mut v) = (Vec::new(), Vec::new(), Vec::new());
+                    let mut spares = self.spares.iter();
+                    for row in 4 * group..4 * group + 4 {
+                        let sequence: &GdnSequence = match sequences.get(row) {
+                            Some(sequence) => sequence,
+                            None => spares.next().ok_or_else(|| io::Error::other("three spares"))?,
+                        };
+                        let [a, b, c] = last3(sequence.seen);
+                        q.push((&sequence.q[a], &sequence.q[b], &sequence.q[c]));
+                        k.push((&sequence.k[a], &sequence.k[b], &sequence.k[c]));
+                        v.push((&sequence.v[a], &sequence.v[b], &sequence.v[c]));
+                    }
+                    let args = (&mut *device, (&mut r0, &mut r1, &mut r2), four(q)?, four(k)?, four(v)?);
+                    work.push(pending(launch(history_load4, args).submit()));
+                }
+                for row in coming {
+                    self.rings.loads += 1;
+                    let load = self.rings.loads;
+                    sequences[row].away = Some(Away { row, load });
+                    self.rings.layers.get_mut(&layer).expect("made above").loads[row] = load;
+                }
             }
-            for (row, sequence) in sequences.iter_mut().enumerate() {
-                sequence.away = Some(Away { row, load });
-            }
-            let ring = self.rings.layers.get_mut(&layer).expect("made above");
-            (ring.load, ring.users) = (load, sequences.len());
         }
         let ring = &self.rings.layers[&layer];
         ring.bufs[ring.clock % 4].alias(..).map_err(other)
@@ -348,8 +463,26 @@ impl GdnUsers {
         );
         work.push(pending(launch(gdn_tokens16_r, args).submit()));
         ring.clock += 1;
+        // The step wrote nothing of use into the rows past its users'.
+        ring.loads[sequences.len()..].fill(0);
         Ok(())
     }
+}
+
+/// `users` with those whose rows are in the step buffers on the same rows as before, `row` telling
+/// which, and the others in the places left: a change of the batch then moves few rows.
+pub fn keep_rows<T>(users: Vec<T>, row: impl Fn(&T) -> Option<usize>) -> Vec<T> {
+    let n = users.len();
+    let mut placed: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    let mut rest = Vec::new();
+    for user in users {
+        match row(&user) {
+            Some(at) if at < n && placed[at].is_none() => placed[at] = Some(user),
+            _ => rest.push(user),
+        }
+    }
+    let mut rest = rest.into_iter();
+    placed.into_iter().filter_map(|user| user.or_else(|| rest.next())).collect()
 }
 
 /// The step buffers against every user's own ring over batches that change (innergate): two sets of
@@ -394,8 +527,13 @@ pub async fn ring_check(device: &mut Device, n: usize) -> io::Result<Vec<(String
     // image once and does not count.
     let phases: Vec<(&str, Vec<usize>, usize, Option<usize>)> = vec![
         ("warm", all.clone(), 2, None),
+        ("warm", without(&[5]), 1, None),
+        ("warm", (0..16).map(|u| match u { 5 => 15, 15 => 5, u => u }).collect(), 1, None),
         ("warm", all[..8].to_vec(), 1, None),
         ("16 users", all.clone(), 6, None),
+        ("user 5 left, 15 on its row", (0..15).map(|u| if u == 5 { 15 } else { u }).collect(), 2, None),
+        ("user 5 back on the last row", (0..16).map(|u| match u { 5 => 15, 15 => 5, u => u }).collect(), 5, None),
+        ("user 12 starts afresh, 5 and 15 swap", all.clone(), 1, Some(12)),
         ("user 5 left", without(&[5]), 2, None),
         ("user 5 back", all.clone(), 1, None),
         ("users 0, 7 and 15 left", without(&[0, 7, 15]), 5, None),
@@ -406,7 +544,7 @@ pub async fn ring_check(device: &mut Device, n: usize) -> io::Result<Vec<(String
     ];
     let mut report = Vec::new();
     for (index, (what, batch, steps, cleared)) in phases.into_iter().enumerate() {
-        if index == 2 {
+        if index == 4 {
             for (o, n) in old.iter_mut().zip(&mut new) {
                 o.restore(device, &zero).await?;
                 n.restore(device, &zero).await?;
@@ -474,7 +612,7 @@ pub async fn ring_check(device: &mut Device, n: usize) -> io::Result<Vec<(String
                 }
             }
         }
-        if index >= 2 {
+        if index >= 4 {
             report.push((format!("ring {what}, {steps} steps, out differ of {count}"), differ as f64));
         }
     }
@@ -508,14 +646,12 @@ pub async fn ring_check(device: &mut Device, n: usize) -> io::Result<Vec<(String
     let refused = new[3].snapshot(device).await.is_err();
     report.push(("ring away sequence read, wrong bytes".into(), f64::from(u8::from(!refused))));
     // Time: steps of one batch, then the same with every row going home and back before each step.
-    for (what, change) in [("step", false), ("step and change", true), ("step", false), ("step and change", true)] {
+    for (what, changing) in [("step", 0), ("step and 1 user", 1), ("step and 16 users", 16), ("step", 0), ("step and 1 user", 1), ("step and 16 users", 16)] {
         let mut work = Vec::new();
         let t = std::time::Instant::now();
         for _ in 0..n {
             let mut refs: Vec<&mut GdnSequence> = new.iter_mut().collect();
-            if change {
-                users_n.rows_home(device, 0, refs.iter_mut().map(|s| &mut **s), &mut work)?;
-            }
+            users_n.rows_home(device, 0, refs.iter_mut().take(changing).map(|s| &mut **s), &mut work)?;
             users_n.ring_front(device, 0, &mut refs, &mut work)?;
             users_n.ring_step(device, &weights, 0, &mut refs, &ab, &out_n, &mut work)?;
         }
