@@ -300,13 +300,14 @@ fn ext_part(ext: &HbmBuffer, row: usize, at: usize, bytes: usize) -> io::Result<
         .map_err(|e| io::Error::other(e.to_string()))
 }
 
-/// A chunk's first copy, from the ring slots `read`, and its preparation.
+/// A chunk's first copy, from the ring slots `read`, and its preparation unless `prep` is off.
 #[allow(clippy::too_many_arguments)]
 fn first_part(
     device: &mut Device,
     set: &mut JoinSet,
     read: [usize; 3],
     s: &JoinShared<'_>,
+    prep: bool,
     work: &mut Vec<Pending>,
 ) -> io::Result<()> {
     let [a, b, c] = read;
@@ -340,6 +341,9 @@ fn first_part(
         )
         .submit(),
     ));
+    if !prep {
+        return Ok(());
+    }
     work.push(pending(
         launch(
             gdn_prep_rows_b16_s9,
@@ -374,7 +378,7 @@ fn old_chunk(
     s: &JoinShared<'_>,
     work: &mut Vec<Pending>,
 ) -> io::Result<()> {
-    first_part(device, set, read, s, work)?;
+    first_part(device, set, read, s, true, work)?;
     work.push(pending(
         launch(
             gdn_block_coefs_b16,
@@ -433,7 +437,8 @@ fn old_chunk(
     Ok(())
 }
 
-/// The same chunk with [`gdn_recur_joined`]: three launches.
+/// The same chunk with [`gdn_chunk_joined`], two launches, or (`QWEN4_CHUNK_JOIN=0`) with
+/// [`gdn_recur_joined`], three.
 #[allow(clippy::too_many_arguments)]
 fn new_chunk(
     device: &mut Device,
@@ -443,7 +448,7 @@ fn new_chunk(
     s: &JoinShared<'_>,
     work: &mut Vec<Pending>,
 ) -> io::Result<()> {
-    first_part(device, set, read, s, work)?;
+    first_part(device, set, read, s, !chunk_join(), work)?;
     let (q0, q1, q2): (KeyRow, KeyRow, KeyRow) = (
         tensor(&ext_part(&set.ext, 128, 0, 4096)?)?,
         tensor(&ext_part(&set.ext, 129, 0, 4096)?)?,
@@ -462,6 +467,35 @@ fn new_chunk(
     let [dq0, dq1, dq2] = set.q.get_disjoint_mut(write).map_err(io::Error::other)?;
     let [dk0, dk1, dk2] = set.k.get_disjoint_mut(write).map_err(io::Error::other)?;
     let [dv0, dv1, dv2] = set.v.get_disjoint_mut(write).map_err(io::Error::other)?;
+    if chunk_join() {
+        work.push(pending(
+            launch(
+                gdn_chunk_joined,
+                (
+                    &mut *device,
+                    &set.ext,
+                    s.ab,
+                    (s.q_rtaps, s.k_rtaps, s.v_rtaps),
+                    (s.shift, s.sign, s.factor),
+                    &mut set.state,
+                    &mut set.q16,
+                    &mut set.k16,
+                    &mut set.gates,
+                    s.masks,
+                    &mut set.coefs,
+                    &mut set.out,
+                    (&q0, &q1, &q2),
+                    (&k0, &k1, &k2),
+                    (&v0, &v1, &v2),
+                    (dq0, dq1, dq2),
+                    (dk0, dk1, dk2),
+                    (dv0, dv1, dv2),
+                ),
+            )
+            .submit(),
+        ));
+        return Ok(());
+    }
     work.push(pending(
         launch(
             gdn_recur_joined,

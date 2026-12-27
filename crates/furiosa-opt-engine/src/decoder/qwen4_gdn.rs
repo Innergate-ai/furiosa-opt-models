@@ -4816,6 +4816,12 @@ impl GdnSequence {
             && values_by_switch()
             && std::env::var_os("QWEN4_GDN_PREP_REF").is_none()
             && std::env::var_os("QWEN4_GDN_PREP_BCAST").is_none();
+        // The preparation in the recurrence's launch too ([`super::qwen4_gdn_join::gdn_chunk_joined`]).
+        let chunk_join = b16
+            && join
+            && super::qwen4_gdn_join::chunk_join()
+            && super::qwen4_prep8::prep9()
+            && super::qwen4_prep8::prep8();
         let mut v_rows: PreparedValueChunk = tensor(&v_b)?;
         let mut gate_rows: PreparedGateChunk = tensor(&gates_b)?;
         if b16 {
@@ -4823,7 +4829,9 @@ impl GdnSequence {
             let mut k16_rows: KeyChunk16 = tensor(&k_b.alias(..KeyChunk16::size())?)?;
             // Each `#[device]` kernel is its own type, so the choice branches the launch, not the fn.
             // `QWEN4_PREP9=0`: `gdn_prep_rows_b16_s8`; `QWEN4_PREP8=0` as well: the old kernel.
-            if super::qwen4_prep8::prep9() && super::qwen4_prep8::prep8() {
+            if chunk_join {
+                // Launched with the recurrence below.
+            } else if super::qwen4_prep8::prep9() && super::qwen4_prep8::prep8() {
                 let args = (
                     &mut *device,
                     ext,
@@ -4960,6 +4968,35 @@ impl GdnSequence {
                             self.v.get_disjoint_mut(order).map_err(io::Error::other)?,
                         )
                     };
+                    if chunk_join {
+                        let (mut q16, mut k16, mut gates) = (q16, k16, gates);
+                        work.push(pending(
+                            launch(
+                                super::qwen4_gdn_join::gdn_chunk_joined,
+                                (
+                                    &mut *device,
+                                    ext,
+                                    &ab_rows,
+                                    (&weights.q_rtaps, &weights.k_rtaps, &weights.v_rtaps),
+                                    (&weights.shift, &weights.sign, &weights.factor),
+                                    &mut self.state,
+                                    &mut q16,
+                                    &mut k16,
+                                    &mut gates,
+                                    &weights.masks,
+                                    &mut coefs,
+                                    &mut o,
+                                    (&q0, &q1, &q2),
+                                    (&k0, &k1, &k2),
+                                    (&v0, &v1, &v2),
+                                    (dq0, dq1, dq2),
+                                    (dk0, dk1, dk2),
+                                    (dv0, dv1, dv2),
+                                ),
+                            )
+                            .submit(),
+                        ));
+                    } else {
                     work.push(pending(
                         launch(
                             super::qwen4_gdn_join::gdn_recur_joined,
@@ -4983,6 +5020,7 @@ impl GdnSequence {
                         )
                         .submit(),
                     ));
+                    }
                 } else {
                     work.push(pending(
                         launch(gdn_block_coefs_b16, (&mut *device, &q16, &k16, &gates, &weights.masks, &mut coefs)).submit(),
