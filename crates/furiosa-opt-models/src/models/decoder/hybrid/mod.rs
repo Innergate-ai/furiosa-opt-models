@@ -8,6 +8,7 @@ use crate::modules::{
 use crate::{Either, Fork, Interleave};
 
 pub mod bamba;
+pub mod mistral5;
 pub mod qwen4_moe;
 
 /// Source: vLLM `vllm/model_executor/models/bailing_moe_v3.py`.
