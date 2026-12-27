@@ -2029,6 +2029,7 @@ impl Qwen4 {
                     .map_err(other)?;
                 }
                 sequence.seen = 0;
+                sequence.away = None;
             }
         } else {
             // One launch a layer copies the whole sequence from the zeros: every launch reads the
@@ -2061,6 +2062,7 @@ impl Qwen4 {
                     .submit(),
                 ));
                 sequence.seen = 0;
+                sequence.away = None;
             }
             qwen4_arena::finish(device, work, &[]).await?;
         }
@@ -2084,6 +2086,27 @@ impl Qwen4 {
         slot.context = [EOS; 2];
         slot.conv = vec![vec![0.0; WIDE]; (CONV_TAPS - 1) * NGRAM];
         slot.conv_away = false;
+        Ok(())
+    }
+
+    /// The recurrence rows of every slot but `keep`'s back from the batch's step buffers
+    /// (`qwen4_gdn_ring`): before a batch without them overwrites the buffers, and before anything
+    /// but a batch reads the slots.
+    async fn rows_home(&self, device: &mut Device, slots: &mut [Slot], keep: &[usize]) -> io::Result<()> {
+        let mut rings = self.batch_gdn.lock().await;
+        let Some(rings) = rings.as_mut() else { return Ok(()) };
+        let mut work = Vec::new();
+        for delta in 0..self.deltas.len() {
+            let left = (slots.iter_mut().enumerate())
+                .filter(|(at, _)| !keep.contains(at))
+                .map(|(_, slot)| &mut slot.deltas[delta]);
+            rings.rows_home(device, delta, left, &mut work)?;
+        }
+        if !work.is_empty() {
+            let t = Instant::now();
+            qwen4_arena::finish(device, work, &[]).await?;
+            profile::record("slot.rows_home", t);
+        }
         Ok(())
     }
 
@@ -7044,6 +7067,25 @@ largest difference {largest:e}, relative rms {rms:e}"
                     io::Error::new(io::ErrorKind::NotFound, format!("{mixer} has no inject"))
                 })?;
                 let l = format!("{at}.linear_attn");
+                // 13 to 16 users' rows stay in the layer's step buffers (`qwen4_gdn_ring`); for any
+                // other batch the rows of its users go home first. One chip only: the second's
+                // engine does not see who left.
+                let delta = layer - layer / 4;
+                let ring = (users.len() > 12
+                    && users.len() >= gdn_min
+                    && super::qwen4_gdn::step_buffers()
+                    && batch_wide16()
+                    && self.dense8.contains_key(&layer)
+                    && self.second.is_none()
+                    && std::env::var_os("QWEN4_SECOND_CHIP").is_none()
+                    && std::env::var("QWEN4_GDN_TOKENS4").as_deref() != Ok("0"))
+                .then_some(delta);
+                if ring.is_none() {
+                    if let Some(rings) = self.batch_gdn.lock().await.as_mut() {
+                        let sequences = users.iter_mut().map(|(_, slot, _)| &mut slot.deltas[delta]);
+                        rings.rows_home(device, delta, sequences, &mut work)?;
+                    }
+                }
                 if users.len() >= gdn_min {
                     let workspace = self.prefill.lock().await;
                     let offsets = self.prefill_offsets(device, &mixer, offset).await?;
@@ -7111,6 +7153,7 @@ largest difference {largest:e}, relative rms {rms:e}"
                         &workspace.gdn,
                         &mut work,
                         together,
+                        ring,
                     )?;
                 } else {
                     for (u, entry) in users.iter_mut().enumerate() {
@@ -7403,6 +7446,8 @@ impl Decoder for Qwen4 {
             // Unless QWEN4_STEP_BATCH=0: one-token continuations of found slots at their position, kept,
             // run through step_batch in groups of up to 16 distinct slots; the rest follow below.
             let mut done = vec![false; sequences.len()];
+            // The slots of the last batch: their recurrence rows may stay in the step buffers.
+            let mut stepped: Vec<usize> = Vec::new();
             if step_batching() {
                 let mut candidates: Vec<(usize, usize)> = Vec::new();
                 for (si, sequence) in sequences.iter().enumerate() {
@@ -7487,6 +7532,8 @@ impl Decoder for Qwen4 {
                             pool,
                             ..
                         } = &mut *slots;
+                        let keep: Vec<usize> = group.iter().map(|&(_, at, _)| at).collect();
+                        self.rows_home(device, slots, &keep).await?;
                         let mut users: Vec<(usize, &mut Slot, i64)> =
                             Vec::with_capacity(group.len());
                         for (at, slot) in slots.iter_mut().enumerate() {
@@ -7509,8 +7556,13 @@ impl Decoder for Qwen4 {
                             tokens_out[place] = next[u];
                             done[si] = true;
                         }
+                        stepped = keep;
                     }
                 }
+            }
+            // What is left runs without the batch's step buffers.
+            if done.iter().any(|done| !done) {
+                self.rows_home(device, &mut slots.slots, &stepped).await?;
             }
             // QWEN4_PREFIX_SAVES: the pool's saves. Sequences whose prompt is the start of a stored
             // entry skip provisionally below and restore it on a later call; with no saves none of

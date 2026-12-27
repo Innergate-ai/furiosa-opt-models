@@ -47,6 +47,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(tokens16j_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(tokens16s_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(tokens16r_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(ring_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(quant4_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(hoist_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(early_check, module)?)?;
@@ -1211,6 +1212,17 @@ fn tokens16r_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(Str
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_gdn_tok::tokens16r_check(device, n))
+    })?)
+}
+
+/// The batch's step buffers against every user's own ring over batches that change (innergate).
+#[pyo3::pyfunction]
+fn ring_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_gdn_ring::ring_check(device, n))
     })?)
 }
 

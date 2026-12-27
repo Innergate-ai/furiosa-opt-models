@@ -3254,6 +3254,7 @@ pub fn gdn_half_users(
     scratch: &GdnScratch,
     work: &mut Vec<super::qwen4_arena::Pending>,
     together: Option<&mut super::qwen4_gdn::GdnUsers>,
+    ring: Option<usize>,
 ) -> io::Result<()> {
     gdn_half_body(
         device,
@@ -3265,6 +3266,7 @@ pub fn gdn_half_users(
         GdnRecurrence::Users {
             sequences,
             together,
+            ring,
         },
     )
 }
@@ -3299,6 +3301,8 @@ enum GdnRecurrence<'a, 'b> {
     Users {
         sequences: &'a mut [&'b mut GdnSequence],
         together: Option<&'a mut super::qwen4_gdn::GdnUsers>,
+        /// The layer whose step buffers the rows go through ([`super::qwen4_gdn_ring`]).
+        ring: Option<usize>,
     },
     Rows {
         seq: &'a mut GdnSequence,
@@ -3317,11 +3321,20 @@ fn gdn_half_body(
     input: &mut StreamRows,
     scratch: &GdnScratch,
     work: &mut Vec<super::qwen4_arena::Pending>,
-    recurrence: GdnRecurrence<'_, '_>,
+    mut recurrence: GdnRecurrence<'_, '_>,
 ) -> io::Result<()> {
     // The projected rows from row 3 of `ext`, as `gdn_half`'s per-row path.
     let ext = scratch.ext.alias(..).map_err(other)?;
-    let qkv_b = ext.alias(3 * 16384..).map_err(other)?;
+    let qkv_b = match &mut recurrence {
+        // `wide16` writes the 16 rows a step buffer holds.
+        GdnRecurrence::Users { sequences, together: Some(users), ring: Some(layer) } => {
+            if parts.wide16.is_none() {
+                return Err(io::Error::other("the step buffers take the rows of `wide16`"));
+            }
+            users.ring_front(device, *layer, sequences, work)?
+        }
+        _ => ext.alias(3 * 16384..).map_err(other)?,
+    };
     let (z_b, ab_b, o_b) = (
         scratch.z.alias(..).map_err(other)?,
         scratch.ab.alias(..).map_err(other)?,
@@ -3346,7 +3359,12 @@ fn gdn_half_body(
     // Whether the back reads the outputs as an `OutputChunkT` (`submit_tokens4`'s whole chunk) or
     // as rows.
     let chunked = match recurrence {
-        GdnRecurrence::Users { sequences, together } => match together {
+        GdnRecurrence::Users { sequences, together, ring } => match together {
+            Some(users) if ring.is_some() => {
+                let layer = ring.expect("checked");
+                users.ring_step(device, parts.conv, layer, sequences, &ab_b, &o_b, work)?;
+                true
+            }
             Some(users) => {
                 super::qwen4_gdn::submit_tokens4(
                     device,

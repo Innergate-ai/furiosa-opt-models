@@ -1547,6 +1547,8 @@ pub struct GdnSequence {
     /// The last chunk wrote its last three rows ahead of the next chunk's rows instead of into the ring, which is
     /// stale until a chunk without a next one: the next chunk must be the one it was told of.
     history_ahead: bool,
+    /// The last three rows are in a batch's step buffers and this ring is behind: [`Self::at_home`].
+    pub(crate) away: Option<super::qwen4_gdn_ring::Away>,
 }
 
 /// A copy of a [`GdnSequence`]'s device state on the host (checks only).
@@ -1578,6 +1580,7 @@ impl GdnSnapshot {
 impl GdnSequence {
     /// The state, the conv ring and `seen`, copied to the host.
     pub async fn snapshot(&self, device: &mut Device) -> io::Result<GdnSnapshot> {
+        self.at_home()?;
         let state = self
             .state
             .to_host::<m![Vg, Kh, Vc, Kd, Vr]>(&mut device.pdma)
@@ -1628,6 +1631,7 @@ impl GdnSequence {
         }
         self.seen = snap.seen;
         self.history_ahead = false;
+        self.away = None;
         Ok(())
     }
 }
@@ -1724,7 +1728,17 @@ impl GdnSequence {
             seen: 0,
             groups: as_array(groups),
             history_ahead: false,
+            away: None,
         })
+    }
+
+    /// An error while the last rows are in a batch's step buffers
+    /// ([`super::qwen4_gdn_ring`]): whoever reads the ring brings them home first.
+    pub fn at_home(&self) -> io::Result<()> {
+        match self.away {
+            None => Ok(()),
+            Some(away) => Err(io::Error::other(format!("the conv ring is behind, its rows are {away:?}"))),
+        }
     }
 
     /// The recurrent state, in the step's layout.
@@ -1778,6 +1792,7 @@ impl GdnSequence {
         let v: ValueRow = HbmTensor::try_from(part(8192..16384)?).map_err(io::Error::other)?;
         let ab: GateInputs = super::qwen4_arena::tensor(ab)?;
         let mut o: Output = super::qwen4_arena::tensor(out)?;
+        self.at_home()?;
         let at = self.seen % 4;
         let order = [(at + 1) % 4, (at + 2) % 4, (at + 3) % 4];
         let (q_next, q_hist) = split(&mut self.q, at, order);
@@ -1827,11 +1842,13 @@ impl GdnSequence {
         device: &mut Device,
         src: &GdnSequence,
     ) -> io::Result<super::qwen4_arena::Pending> {
+        src.at_home()?;
         if src.history_ahead {
             return Err(io::Error::other("the source's conv ring is stale: its last chunk was told of a next one"));
         }
         self.seen = src.seen;
         self.history_ahead = false;
+        self.away = None;
         let [q0, q1, q2, q3] = &mut self.q;
         let [k0, k1, k2, k3] = &mut self.k;
         let [v0, v1, v2, v3] = &mut self.v;
@@ -1868,6 +1885,7 @@ impl GdnSequence {
         v: &ValueRow,
         ab: &GateInputs,
     ) -> io::Result<Output> {
+        self.at_home()?;
         let at = self.seen % 4;
         let order = [(at + 1) % 4, (at + 2) % 4, (at + 3) % 4];
         let (q_next, q_hist) = split(&mut self.q, at, order);
@@ -1913,7 +1931,8 @@ impl GdnSequence {
 /// against, and spare sequences that pad a group the batch does not fill.
 pub struct GdnUsers {
     groups: [HbmScalar<usize>; 4],
-    spares: [GdnSequence; 3],
+    pub(crate) spares: [GdnSequence; 3],
+    pub(crate) rings: super::qwen4_gdn_ring::StepRings,
 }
 
 impl GdnUsers {
@@ -1933,6 +1952,7 @@ impl GdnUsers {
         Ok(Self {
             groups: as_array(groups),
             spares: spares.try_into().unwrap_or_else(|_| unreachable!("three spares")),
+            rings: Default::default(),
         })
     }
 }
@@ -2059,6 +2079,11 @@ pub fn submit_tokens4(
     submit_tokens4_with(kernels, device, weights, users, sequences, qkv, ab, out, work)
 }
 
+/// Whether 13 to 16 users may run from the step buffers: every switch of the kernels before is on too.
+pub(crate) fn step_buffers() -> bool {
+    tokens4_p() && tokens16p() && tokens16j() && tokens16s() && super::qwen4_gdn_ring::tokens16r()
+}
+
 type Three<T> = (T, T, T);
 
 /// Four users' windows without their newest rows.
@@ -2090,6 +2115,9 @@ fn submit_tokens4_with(
             io::ErrorKind::InvalidInput,
             "a batch is 1 to 16 users",
         ));
+    }
+    for sequence in sequences.iter() {
+        sequence.at_home()?;
     }
     let mut o: OutputChunkT = super::qwen4_arena::tensor(out)?;
     let rows = |u: usize| -> io::Result<(KeyRow, KeyRow, ValueRow)> {
@@ -4465,6 +4493,7 @@ impl GdnSequence {
             ext.alias(row * QKV_ROW + at..row * QKV_ROW + at + bytes)
                 .map_err(other)
         };
+        self.at_home()?;
         let at = self.seen % 4;
         let order = [(at + 1) % 4, (at + 2) % 4, (at + 3) % 4];
         if std::env::var_os("QWEN4_GDN_RING_EACH").is_some() {
@@ -4682,6 +4711,7 @@ impl GdnSequence {
             ext.alias(row * QKV_ROW + at..row * QKV_ROW + at + bytes)
                 .map_err(other)
         };
+        self.at_home()?;
         let at = self.seen % 4;
         let order = [(at + 1) % 4, (at + 2) % 4, (at + 3) % 4];
         // A padded chunk's conv ring takes its last real rows (`ring`..) instead of the full
