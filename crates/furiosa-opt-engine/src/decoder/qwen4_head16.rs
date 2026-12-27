@@ -246,6 +246,18 @@ pub fn wide16(
     x: &HeadRows,
     out: &mut WideRows,
 ) {
+    wide16_body(device, codes, scales, x, out)
+}
+
+/// The body of [`wide16`], verbatim, so [`super::qwen4_gdn_layer16`] runs it inside one joined
+/// launch: the same statements in the same order.
+pub(super) fn wide16_body(
+    device: &mut Device,
+    codes: &WIDE8Codes,
+    scales: &WIDE8Scales,
+    x: &HeadRows,
+    out: &mut WideRows,
+) {
     let x = quantize16(device, x);
     // SAFETY: both name 16 blocks of 128 in order.
     let scales: HbmTensorView<'_, f32, Chip, m![Wide / 16, HB]> = unsafe { scales.view().reshape() };

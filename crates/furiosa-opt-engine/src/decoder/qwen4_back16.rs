@@ -454,6 +454,19 @@ pub fn gdn_back_rows16_t(
     gates: &Rows<Gates>,
     h: &mut StreamRows,
 ) {
+    gdn_back_rows16_t_body(device, weight, (o, z), out, gates, h)
+}
+
+/// The body of [`gdn_back_rows16_t`], verbatim, so [`super::qwen4_gdn_layer16`] runs it inside one
+/// joined launch: the same statements in the same order.
+pub(super) fn gdn_back_rows16_t_body(
+    device: &mut Device,
+    weight: &Row<Half>,
+    (o, z): (&OutputChunkT, &Rows<Half>),
+    out: &Dense<Half, Hidden>,
+    gates: &Rows<Gates>,
+    h: &mut StreamRows,
+) {
     let core = gated_norm_rows16_t(device, weight, o, z);
     let core: Panel<Half, Rank> = rows_panel16(device, &core);
     let y = project_panel_split(device, out, &core);

@@ -433,6 +433,20 @@ pub fn gdn_front_rows16_lap(
     (x, gates): (&mut Rows<Hidden>, &mut Rows<Gates>),
     (z, ab): (&mut Rows<Half>, &mut Rows<Experts>),
 ) {
+    gdn_front_rows16_lap_body(device, offsets, mixer, (wz, wab), input, (x, gates), (z, ab))
+}
+
+/// The body of [`gdn_front_rows16_lap`], verbatim, so [`super::qwen4_gdn_layer16`] runs it inside
+/// one joined launch: the same statements in the same order.
+pub(super) fn gdn_front_rows16_lap_body(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    (wz, wab): (&Dense<Hidden, Half>, &Dense<Hidden, Experts>),
+    input: &StreamRows,
+    (x, gates): (&mut Rows<Hidden>, &mut Rows<Gates>),
+    (z, ab): (&mut Rows<Half>, &mut Rows<Experts>),
+) {
     let (down, up, inject) = mixer;
     let xin: Line = input.to_dm(&mut device.tdma);
     let off = lines_of(device, offsets);

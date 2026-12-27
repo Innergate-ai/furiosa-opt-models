@@ -1700,6 +1700,25 @@ pub fn gdn_tokens16_r(
     gate_constants: (&GateConstants, &GateConstants, &GateConstants),
     out: &mut OutputChunkT,
 ) {
+    gdn_tokens16_r_body(device, states, rows, ab, taps, gate_constants, out)
+}
+
+/// The body of [`gdn_tokens16_r`], verbatim, so [`super::qwen4_gdn_layer16`] runs it inside one
+/// joined launch: the same statements in the same order.
+pub(super) fn gdn_tokens16_r_body(
+    device: &mut Device,
+    states: (
+        (&mut State, &mut State, &mut State, &mut State),
+        (&mut State, &mut State, &mut State, &mut State),
+        (&mut State, &mut State, &mut State, &mut State),
+        (&mut State, &mut State, &mut State, &mut State),
+    ),
+    rows: (&StepRows, &StepRows, &StepRows, &StepRows),
+    ab: &StepGates,
+    taps: (&KeyTaps, &KeyTaps, &ValueTaps),
+    gate_constants: (&GateConstants, &GateConstants, &GateConstants),
+    out: &mut OutputChunkT,
+) {
     let mut rows_out: DmTensor<bf16, Chip, Cl, Sl, m![Chunk % 16, Vr]> = DmTensor::new();
 
     // User 0's state loads during part 1; part 1 loads every user's windows and computes every

@@ -38,6 +38,7 @@ pub mod qwen4_engine;
 pub mod qwen4_fused;
 pub mod qwen4_gdn;
 pub mod qwen4_gdn_block;
+pub mod qwen4_gdn_layer16;
 pub mod qwen4_gdn_ring;
 pub mod qwen4_gdn_tok;
 pub mod qwen4_gdn_mx;
