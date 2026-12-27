@@ -14,10 +14,10 @@ use super::qwen4_gdn::{
 use super::qwen4_gdn_block::{block_masks, BlockCoefs, BlockMasks};
 use super::qwen4_gdn_mx::{
     gdn_block_coefs_b16, gdn_recur_blocks_mx, KeyChunk16, Sl, Tf, Block_mx,
-    gdn_block_coefs_b16_body, run_block_mx,
+    gdn_block_coefs_b16_body, gdn_block_coefs_b16_with, load_masks, run_block_mx, run_block_mx_with,
 };
 use super::qwen4_prep8::{
-    gdn_prep_rows_b16_s9, rotated_key_taps, rotated_value_taps, RotKeyTaps, RotValueTaps,
+    block_values, load_gates, gdn_prep_rows_b16_s9, load_keys, prep_gates, prep_keys, PrepValues, rotated_key_taps, rotated_value_taps, RotKeyTaps, RotValueTaps,
 };
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{launch, HbmBuffer};
@@ -91,6 +91,109 @@ pub fn gdn_recur_joined(
     rq.2.view().to_hbm_view(&mut device.tdma, dq.2.view_mut());
     rk.2.view().to_hbm_view(&mut device.tdma, dk.2.view_mut());
     rv.2.view().to_hbm_view(&mut device.tdma, dv.2.view_mut());
+}
+
+/// `QWEN4_CHUNK_JOIN=0`: the preparation in a launch of its own. Read once.
+pub(crate) fn chunk_join() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_CHUNK_JOIN").map_or(true, |v| v != "0"))
+}
+
+/// [`super::qwen4_prep8::gdn_prep_rows_b16_s9`] and [`gdn_recur_joined`] in one launch: a chunk's
+/// preparation, coefficients, recurrence and last copy, the same passes. What the preparation
+/// writes (`query`, `key`, `gates`) are the arguments the rest reads, so the compiler orders the
+/// reads after the writes. The values, which the coefficients do not need, are prepared under the
+/// coefficients' passes and stay in the slices, where the recurrence reads them. `ext` is only read here: the last copy writes the
+/// ring or the NEXT chunk's rows, never this chunk's.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_chunk_joined(
+    device: &mut Device,
+    ext: &HbmBuffer,
+    ab: &GateInputChunk,
+    rtaps: (&RotKeyTaps, &RotKeyTaps, &RotValueTaps),
+    constants: (&GateConstants, &GateConstants, &GateConstants),
+    state: &mut State,
+    query: &mut KeyChunk16,
+    key: &mut KeyChunk16,
+    gates: &mut PreparedGateChunk,
+    masks: &BlockMasks,
+    coefs: &mut BlockCoefs,
+    out: &mut OutputChunkT,
+    rq: (&KeyRow, &KeyRow, &KeyRow),
+    rk: (&KeyRow, &KeyRow, &KeyRow),
+    rv: (&ValueRow, &ValueRow, &ValueRow),
+    dq: (&mut KeyRow, &mut KeyRow, &mut KeyRow),
+    dk: (&mut KeyRow, &mut KeyRow, &mut KeyRow),
+    dv: (&mut ValueRow, &mut ValueRow, &mut ValueRow),
+) {
+    // Every load is asked for ahead of the passes that hide it.
+    let gate_inputs = load_gates(device, ab, constants);
+    let queries = load_keys(device, ext, rtaps.0, 0);
+    prep_gates(device, gate_inputs, gates);
+    let keys = load_keys(device, ext, rtaps.1, 1);
+    prep_keys(device, queries, 0.088_388_35, query);
+    let loaded = load_masks(device, masks);
+    let mut values = PrepValues::new();
+    values.taps(device, rtaps.2);
+    prep_keys(device, keys, 1.0, key);
+    values.load(device, ext, 0);
+    values.phases(device, 0);
+    values.load(device, ext, 1);
+    values.phases(device, 1);
+    let mut s: Tf<Sl, m![Kd, Vr]> = DmTensor::new();
+    let mut cur = Block_mx::new();
+    gdn_block_coefs_b16_with(device, &*query, &*key, &*gates, |_| loaded, coefs, |device, stage| match stage {
+        0 => state.view().to_dm_view(&mut device.tdma, s.view_mut()),
+        1 => cur.load_qk(device, (&*query, &*key), 0, 1),
+        2 => cur.load_qk(device, (&*query, &*key), 0, 0),
+        _ => {}
+    });
+    let values = values.finish();
+    let rows = (&*query, &*key, &*coefs);
+    cur.load_kept(device, rows, 0, 2);
+    #[unroll]
+    for block in 0..3 {
+        let mut next = Block_mx::new();
+        let (after, outs) = run_block_mx_with(
+            device,
+            s,
+            &cur,
+            |device| block_values(device, &values, block),
+            |device, piece| next.load_kept(device, rows, block + 1, piece),
+        );
+        s = after;
+        outs.view()
+            .to_hbm_view(&mut device.tdma, output_chunk_group(out, block));
+        cur = next;
+    }
+    let (after, outs) = run_block_mx_with(
+        device,
+        s,
+        &cur,
+        |device| block_values(device, &values, 3),
+        |device, piece| match piece {
+            0 => {
+                rq.0.view().to_hbm_view(&mut device.tdma, dq.0.view_mut());
+                rk.0.view().to_hbm_view(&mut device.tdma, dk.0.view_mut());
+                rv.0.view().to_hbm_view(&mut device.tdma, dv.0.view_mut());
+            }
+            1 => {
+                rq.1.view().to_hbm_view(&mut device.tdma, dq.1.view_mut());
+                rk.1.view().to_hbm_view(&mut device.tdma, dk.1.view_mut());
+                rv.1.view().to_hbm_view(&mut device.tdma, dv.1.view_mut());
+            }
+            2 => {
+                rq.2.view().to_hbm_view(&mut device.tdma, dq.2.view_mut());
+                rk.2.view().to_hbm_view(&mut device.tdma, dk.2.view_mut());
+                rv.2.view().to_hbm_view(&mut device.tdma, dv.2.view_mut());
+            }
+            _ => {}
+        },
+    );
+    outs.view()
+        .to_hbm_view(&mut device.tdma, output_chunk_group(out, 3));
+    after.view().to_hbm_view(&mut device.tdma, state.view_mut());
 }
 
 /// One path's (old or new) buffers for [`join_check`]: the projected rows, the conv ring, the

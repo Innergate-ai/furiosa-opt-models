@@ -500,6 +500,156 @@ fn gdn_prep_body_b16_s9(
     v.view().to_hbm_view(&mut device.tdma, v_out.view_mut());
 }
 
+/// The gate inputs of a chunk's 128 rows and their constants, loaded ahead of [`prep_gates`].
+pub(super) struct GateInputs {
+    rows: DmTensor<bf16, Chip, Cl, Sl, m![PRows, Gab]>,
+    constants: [Dm<m![Gab]>; 3],
+}
+
+pub(super) fn load_gates(
+    device: &mut Device,
+    ab: &GateInputChunk,
+    (shift, sign, factor): (&GateConstants, &GateConstants, &GateConstants),
+) -> GateInputs {
+    GateInputs {
+        rows: ab.to_dm(&mut device.tdma),
+        constants: [
+            shift.to_dm(&mut device.tdma),
+            sign.to_dm(&mut device.tdma),
+            factor.to_dm(&mut device.tdma),
+        ],
+    }
+}
+
+/// [`gdn_prep_body_b16_s9`]'s gates, the 128 rows in one go instead of four groups of 32 (each
+/// group had its own load, store and wait of the two clusters for each other).
+pub(super) fn prep_gates(device: &mut Device, inputs: GateInputs, gates_out: &mut PreparedGateChunk) {
+    let GateInputs { rows, constants: [shift, sign, factor] } = inputs;
+    let shift = vrf_pair(device, &shift);
+    let sign = vrf_pair(device, &sign);
+    let factor = vrf_pair(device, &factor);
+    let pairs = gates_rows(device, &rows, &shift, &sign, &factor);
+    // SAFETY: 128 rows are 4 groups of 32 in order.
+    let pairs: Dm<m![PGroup4, GRows, Gab]> = unsafe { pairs.reshape() };
+    pairs
+        .view()
+        .slice_tile::<m![Vc], 1, m![Kh, 1 # Vc]>(0)
+        .to_hbm_view(&mut device.tdma, gates_out.view_mut());
+}
+
+/// The queries' or keys' windows and taps for [`prep_keys`], loaded ahead of their passes: 4
+/// transfers instead of [`key_batch_path_s9`]'s 16.
+pub(super) struct KeyInputs {
+    taps: PrepTaps,
+    win: PrepWin16,
+}
+
+pub(super) fn load_keys(
+    device: &mut Device,
+    ext: &furiosa_opt_std::runtime::HbmBuffer,
+    rtaps: &RotKeyTaps,
+    part: usize,
+) -> KeyInputs {
+    let taps: PrepTaps = rtaps.to_dm(&mut device.tdma);
+    let mut win: PrepWin16 = DmTensor::new();
+    // Slot `s` of phase `p` holds row `4b + s`, or `4b + 4 + s` for the slots below `p`: the first
+    // rows once for all phases, then the later rows over them, phase by phase.
+    let rows = HbmTensorView::<bf16, Chip, m![PHalf, BRows, Tap, Qkv, Kh, Kd]>::new(ext, 0);
+    rows.tile::<m![Qkv], 1, m![PHalf, BRows, Tap, Qkv = 1 # Qkv, Kh, Kd]>(part)
+        .to_dm_view(&mut device.tdma, win.view_mut());
+    // A view from row 3 on: one from row 4 would end past `ext`.
+    macro_rules! later {
+        ($($n:literal)*) => { $({
+            let rows = HbmTensorView::<bf16, Chip, m![PHalf, BRows, Tap, Qkv, Kh, Kd]>::new(ext, 3 * QKV_ROW);
+            rows.tile::<m![Tap], $n, m![PHalf, BRows, Tap = $n # 4, Qkv, Kh, Kd]>(1)
+                .tile::<m![Qkv], 1, m![PHalf, BRows, Tap = $n # 4, Qkv = 1 # Qkv, Kh, Kd]>(part)
+                .to_dm_view(
+                    &mut device.tdma,
+                    win.view_mut()
+                        .tile::<m![Tap], $n, m![BRows, Tap = $n #{!} 4, Kd]>(0)
+                        .slice_tile::<m![PPhase], 1, m![Kh, PHalf, 1 #{!} 4, 1 # 2]>($n),
+                );
+        })* };
+    }
+    later!(1 2 3);
+    KeyInputs { taps, win }
+}
+
+/// [`key_batch_path_s9`]'s passes on loaded inputs, and the store.
+pub(super) fn prep_keys(
+    device: &mut Device,
+    KeyInputs { taps, win }: KeyInputs,
+    scale: f32,
+    out: &mut super::qwen4_gdn_mx::KeyChunk16,
+) {
+    let tv: VrfTensor<f32, Chip, Cl, PrepSl, m![Tap, Kd]> = device
+        .sub
+        .begin(taps.view())
+        .fetch::<m![Tap, Kd / 8], m![Kd % 8]>()
+        .collect::<m![Tap, Kd / 8], m![Kd % 8]>()
+        .to_vrf();
+    let c = key_conv_rows(device, &win, &tv);
+    drop(tv);
+    let a = key_silu_rows(device, &c);
+    let mut rows: PrepOut16 = DmTensor::new();
+    l2_normalized_into_b16_preps(device, &a, scale, &mut rows);
+    store_key16(device, rows, out);
+}
+
+/// [`gdn_prep_body_b16_s9`]'s value path in pieces, so the joined chunk kernel can run it under the
+/// coefficients' passes: the loads of a half, then its four phases. The rows stay in the slices.
+pub(super) struct PrepValues {
+    vrot: Dm<m![PPhase, Tap, Vr]>,
+    vw: ValueWindow,
+    ahead: ValueWindow,
+    all: PrepDm<Sl, m![Vr]>,
+}
+
+impl PrepValues {
+    pub(super) fn new() -> Self {
+        Self { vrot: DmTensor::new(), vw: DmTensor::new(), ahead: DmTensor::new(), all: DmTensor::new() }
+    }
+
+    pub(super) fn taps(&mut self, device: &mut Device, v_rtaps: &RotValueTaps) {
+        self.vrot = v_rtaps.to_dm(&mut device.tdma);
+    }
+
+    pub(super) fn load(&mut self, device: &mut Device, ext: &furiosa_opt_std::runtime::HbmBuffer, half: usize) {
+        value_rows4(device, ext, half * 64, &mut self.vw);
+        value_rows3(device, ext, half * 64 + 3, &mut self.ahead);
+    }
+
+    pub(super) fn phases(&mut self, device: &mut Device, half: usize) {
+        value_phase_s9(device, &self.vrot, &self.vw, &mut self.all, 0, half);
+        value_slot(device, &self.ahead, &mut self.vw, 0);
+        value_phase_s9(device, &self.vrot, &self.vw, &mut self.all, 1, half);
+        value_slot(device, &self.ahead, &mut self.vw, 1);
+        value_phase_s9(device, &self.vrot, &self.vw, &mut self.all, 2, half);
+        value_slot(device, &self.ahead, &mut self.vw, 2);
+        value_phase_s9(device, &self.vrot, &self.vw, &mut self.all, 3, half);
+    }
+
+    /// The finished rows, block by block.
+    pub(super) fn finish(self) -> Dm<m![PGroup4, GRows, Vr]> {
+        // SAFETY: 2 halves of 16 batch rows of 4 phases are 4 groups of 32 rows in order.
+        unsafe { self.all.reshape() }
+    }
+}
+
+/// Block `block`'s values into the VRF ([`super::qwen4_gdn_block::values_vrf`] of a tile).
+pub(super) fn block_values(
+    device: &mut Device,
+    v: &Dm<m![PGroup4, GRows, Vr]>,
+    block: usize,
+) -> Vrf<m![GRows, Vr]> {
+    device
+        .sub
+        .begin(v.view().tile::<m![PGroup4], 1, m![1 # 4, GRows, Vr]>(block))
+        .fetch::<m![GRows], m![Vr]>()
+        .collect::<m![GRows], m![Vr]>()
+        .to_vrf()
+}
+
 /// [`gdn_prep_rows_b16_s8`] with the conv taps already rotated in HBM (`GdnWeights` builds them
 /// with [`rotated_key_taps`] and [`rotated_value_taps`]). Same output bits: the passes are the
 /// old ones in the old order, and the rotated taps hold the same values `rotate_taps_phase` and

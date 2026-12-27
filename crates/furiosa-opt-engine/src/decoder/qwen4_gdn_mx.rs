@@ -479,6 +479,38 @@ impl Block_mx {
         }
     }
 
+    /// [`Self::load`] without the values (piece 3), which stay in the slices.
+    pub(crate) fn load_kept(
+        &mut self,
+        device: &mut Device,
+        (query, key, coefs): (&KeyChunk16, &KeyChunk16, &BlockCoefs),
+        block: usize,
+        piece: usize,
+    ) {
+        match piece {
+            2 => coefs
+                .view()
+                .tile::<m![PGroup4], 1, m![1 # 4, Vg, Kh, CRows, J]>(block)
+                .to_dm_view(&mut device.tdma, self.coefs.view_mut()),
+            _ => self.load_qk(device, (query, key), block, piece),
+        }
+    }
+
+    /// A block's queries (piece 0) or keys (piece 1).
+    pub(crate) fn load_qk(&mut self, device: &mut Device, (query, key): (&KeyChunk16, &KeyChunk16), block: usize, piece: usize) {
+        match piece {
+            0 => query
+                .view()
+                .tile::<m![PGroup4], 1, m![1 # 4, Vg, Kh, GRows, Kd]>(block)
+                .to_dm_view(&mut device.tdma, self.q.view_mut()),
+            1 => key
+                .view()
+                .tile::<m![PGroup4], 1, m![1 # 4, Vg, Kh, GRows, Kd]>(block)
+                .to_dm_view(&mut device.tdma, self.k.view_mut()),
+            _ => {}
+        }
+    }
+
     /// [`Self::load`]'s pieces that are not the coefficients: 0 the queries, 1 the keys, 3 the values.
     pub(crate) fn load_rows(
         &mut self,
@@ -511,9 +543,21 @@ pub(crate) fn run_block_mx(
     device: &mut Device,
     s: Tf<Sl, m![Kd, Vr]>,
     block: &Block_mx,
+    prefetch: impl FnMut(&mut Device, usize),
+) -> (Tf<Sl, m![Kd, Vr]>, DmTensor<bf16, Chip, Cl, Sl, m![GRows, Vr]>) {
+    run_block_mx_with(device, s, block, |device| values_vrf(device, &block.v), prefetch)
+}
+
+/// [`run_block_mx`] with the block's values fetched by `values`, for
+/// [`super::qwen4_gdn_join::gdn_chunk_joined`], whose values never leave the slices.
+pub(crate) fn run_block_mx_with(
+    device: &mut Device,
+    s: Tf<Sl, m![Kd, Vr]>,
+    block: &Block_mx,
+    values: impl FnOnce(&mut Device) -> VrfTensor<f32, Chip, Cl, Sl, m![GRows, Vr]>,
     mut prefetch: impl FnMut(&mut Device, usize),
 ) -> (Tf<Sl, m![Kd, Vr]>, DmTensor<bf16, Chip, Cl, Sl, m![GRows, Vr]>) {
-    let Block_mx { q, k, v, coefs } = block;
+    let Block_mx { q, k, coefs, .. } = block;
     prefetch(device, 0);
     // The state is split once and held in the TRF; `sk` and `sq` each take two terms from it.
     let (sh, sl) = split_state(device, &s);
@@ -524,7 +568,7 @@ pub(crate) fn run_block_mx(
     let sq = product_bf16(device, q, &sh_trf, &sl_trf);
     let p = coef_row(device, coefs, P_ROW);
     let b = coef_row(device, coefs, B_ROW);
-    let vv = values_vrf(device, v);
+    let vv = values(device);
     let rhs: Tf<Sl, m![GRows, Vr]> = device
         .main
         .begin(sk.view())
@@ -962,11 +1006,32 @@ pub(crate) fn gdn_block_coefs_b16_body(
     gates: &PreparedGateChunk,
     masks: &BlockMasks,
     out: &mut BlockCoefs,
+    prefetch: impl FnMut(&mut Device, usize),
+) {
+    gdn_block_coefs_b16_with(device, query, key, gates, |device| load_masks(device, masks), out, prefetch);
+}
+
+/// The masks in the coefficients' slices, and their unit table.
+pub(crate) type LoadedMasks = (T<BSl, m![Eq8, Ln8]>, T<BSl, m![Masks, GRows, J]>);
+
+/// Loads [`LoadedMasks`].
+pub(crate) fn load_masks(device: &mut Device, masks: &BlockMasks) -> LoadedMasks {
+    let unit_b = unit8(device, masks);
+    (unit_b, masks.to_dm(&mut device.tdma))
+}
+
+/// [`gdn_block_coefs_b16_body`] with the masks from `masks`, which may have loaded them long before.
+pub(crate) fn gdn_block_coefs_b16_with(
+    device: &mut Device,
+    query: &KeyChunk16,
+    key: &KeyChunk16,
+    gates: &PreparedGateChunk,
+    masks: impl FnOnce(&mut Device) -> LoadedMasks,
+    out: &mut BlockCoefs,
     mut prefetch: impl FnMut(&mut Device, usize),
 ) {
     let pairs: T<BSl, m![GRows, Gab]> = gates.to_dm(&mut device.tdma);
-    let unit_b: T<BSl, m![Eq8, Ln8]> = unit8(device, masks);
-    let masks: T<BSl, m![Masks, GRows, J]> = masks.to_dm(&mut device.tdma);
+    let (unit_b, masks) = masks(device);
     let k8: Tb<GSl, m![GRows % 8, Kd]> = key.to_dm(&mut device.tdma);
     let q8: Tb<GSl, m![GRows % 8, Kd]> = query.to_dm(&mut device.tdma);
     // SAFETY: only the row axis's name changes.
