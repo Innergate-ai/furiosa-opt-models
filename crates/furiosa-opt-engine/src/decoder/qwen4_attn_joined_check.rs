@@ -690,41 +690,6 @@ fn queue_joined(device: &mut Device, set: &mut Set, work: &mut Vec<Pending>) {
     ));
 }
 
-/// The joined whole-chunk kernel with the weight loaded early, of one round, submitted.
-fn queue_joined_early(device: &mut Device, set: &mut Set, work: &mut Vec<Pending>) {
-    use super::qwen4_arena::pending;
-    work.push(pending(
-        launch(
-            super::qwen4_attn_joined::attn_chunk_joined_early,
-            (
-                &mut *device,
-                &set.chunk.projected,
-                (&set.iq_norm, &set.ik_norm),
-                (&set.chunk.iq_cos, &set.chunk.iq_sin),
-                (&set.chunk.ik_cos, &set.chunk.ik_sin),
-                (&mut set.chunk.index_query, &mut set.block_key_pool),
-                (&set.chunk.q, &set.chunk.k, &set.chunk.v),
-                (&set.rq_norm, &set.rk_norm),
-                (&set.chunk.rq_cos, &set.chunk.rq_sin),
-                (&set.chunk.rk_cos, &set.chunk.rk_sin),
-                (&mut set.chunk.query, &mut set.chunk.key, &mut set.chunk.value),
-                (
-                    &set.chunk.block_offsets,
-                    &set.chunk.page_offsets,
-                    &set.chunk.window_offsets,
-                ),
-                (&mut set.key_pool, &mut set.value_pool),
-                (&mut set.chunk.win_keys, &mut set.chunk.win_values),
-                &set.chunk.bias,
-                (&mut set.chunk.attended, &mut set.chunk.core),
-                (&set.out, &set.chunk.gates),
-                &mut set.h,
-            ),
-        )
-        .submit(),
-    ));
-}
-
 /// K1's two old launches: the split and the indexer prep.
 fn queue_k1_old(device: &mut Device, set: &mut Set, work: &mut Vec<Pending>) {
     use super::qwen4_arena::pending;
@@ -905,15 +870,12 @@ async fn timing(
 ) -> io::Result<()> {
     let mut eight = 0.0;
     let mut joined = 0.0;
-    let mut early = 0.0;
     for _ in 0..2 {
         eight += timed(&mut *device, &mut *a, n, queue_old8).await?;
         joined += timed(&mut *device, &mut *b, n, queue_joined).await?;
-        early += timed(&mut *device, &mut *b, n, queue_joined_early).await?;
     }
     report.push(("eight us".into(), eight / 2.0));
     report.push(("joined us".into(), joined / 2.0));
-    report.push(("joined, weight early us".into(), early / 2.0));
     report.push(("K1 old us".into(), timed(&mut *device, &mut *a, n, queue_k1_old).await?));
     report.push(("K1 new us".into(), timed(&mut *device, &mut *b, n, queue_k1_new).await?));
     report.push(("K2 old us".into(), timed(&mut *device, &mut *a, n, queue_k2_old).await?));

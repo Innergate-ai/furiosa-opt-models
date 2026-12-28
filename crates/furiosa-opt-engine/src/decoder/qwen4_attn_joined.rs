@@ -372,13 +372,15 @@ pub(crate) fn prologue_commit_body(
     commit_chunk_body(device, &*key, &*value, page_offsets, key_pool, value_pool);
 }
 
-/// The body of both joined kernels: they differ only in where the output weight's load stands.
-macro_rules! joined_kernel {
-    ($(#[$doc:meta])* $name:ident, $early:literal) => {
-        $(#[$doc])*
-        #[device(chip = 1)]
-        #[allow(clippy::too_many_arguments)]
-        pub fn $name(
+/// A whole 128-row attention chunk of a prompt whose window is dense (up to 2,048 positions) in one launch: the
+/// index preparation, the prologue, the commit of its keys and values, the gather of the window they belong to, the
+/// attention, the gate and the inject. The pools are one argument each, written by the commit and then read by the
+/// gather. 300,695 cycles, 282 us on the chip, where the eight launches take 410 (2026-12-28). The output weight loads
+/// before the attention's reductions: under its products instead it took 313,626 cycles and 297 us, though that plan
+/// ended earlier (359,532 against 381,706): the cycles were right, not the plan's end.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_chunk_joined(
     device: &mut Device,
     projected: &ProjectedRows,
     (iq_norm, ik_norm): (&NormRows<Ih>, &NormRows<Kh>),
@@ -398,7 +400,6 @@ macro_rules! joined_kernel {
     (out, gates): (&Dense<Half, Hidden>, &super::qwen4_prefill::Rows<super::qwen4_hc::Gates>),
     h: &mut StreamRows,
 ) {
-    let weight_early = $early;
     index_prep_body(
         device, projected, iq_norm, ik_norm, iq_cos, iq_sin, ik_cos, ik_sin, block_offsets, index_query, block_key_pool,
     );
@@ -408,36 +409,16 @@ macro_rules! joined_kernel {
     );
     gather_window_body(device, &*key_pool, &*value_pool, window_offsets, keys, values);
     // The inject's loads and the output projection's weight, the longest of the chunk, under the attention's passes.
-    let (mut w, mut small) = (None, None);
-    attn_chunk_v2_body(device, &*keys, &*values, &*query, bias, attended, |d, step| match step {
-        // The inject's two small loads after the masked scores, and the weight there too or at the first product.
-        EARLY => {
-            if weight_early {
-                w = Some(load_back(d, out));
-            }
-            small = Some((load_quarters(d, h), load_gate_rows(d, gates)));
+    let mut early = None;
+    attn_chunk_v2_body(device, &*keys, &*values, &*query, bias, attended, |d, step| {
+        // All three after the masked scores, before the reductions.
+        if step == EARLY {
+            let w = load_back(d, out);
+            early = Some((w, load_quarters(d, h), load_gate_rows(d, gates)));
         }
-        0 if !weight_early => w = Some(load_back(d, out)),
-        _ => {}
     });
-    let early = w.zip(small).map(|(w, (hs, gate_rows))| (w, hs, gate_rows));
     // SAFETY: two KV heads of eight groups are the 16 heads in order; the q rows are the gate's rows.
     let att = unsafe { attended.view().reshape() };
     let gate_rows = unsafe { q.view().reshape() };
     gate_inject_body(device, att, gate_rows, core, early, out, gates, h);
 }
-    };
-}
-
-joined_kernel!(
-    /// A whole 128-row attention chunk of a prompt whose window is dense (up to 2,048 positions) in one launch: the
-    /// index preparation, the prologue, the commit of its keys and values, the gather of the window they belong to, the
-    /// attention, the gate and the inject. The pools are one argument each, written by the commit and then read by the
-    /// gather. The output weight loads under the attention's products: 313,626 cycles, the plan ends at 359,532.
-    attn_chunk_joined, false
-);
-joined_kernel!(
-    /// [`attn_chunk_joined`] with the output weight's load before the reductions: 300,695 cycles, but the plan ends at
-    /// 381,706. The chip decides (attn_joined_check times both).
-    attn_chunk_joined_early, true
-);
