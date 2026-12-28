@@ -24,6 +24,7 @@
 mod function;
 
 pub mod decoder;
+#[cfg(test)]
 pub mod diffusion;
 pub mod load;
 pub mod registry;

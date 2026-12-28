@@ -7663,9 +7663,12 @@ pub fn moe_combine_rows(
     let t0 = term(device, 0);
     let t1 = term(device, 1);
     let mut acc = combine_op(device, &t0, &t1, FpBinaryOp::AddF);
-    for k in 2..8 {
-        let t = term(device, k);
-        acc = combine_op(device, &acc, &t, FpBinaryOp::AddF);
+    // Two terms a trip, still in order: a sum carried straight into itself would need a copy a trip.
+    for pair in 1..4 {
+        let a = term(device, 2 * pair);
+        let half = combine_op(device, &acc, &a, FpBinaryOp::AddF);
+        let b = term(device, 2 * pair + 1);
+        acc = combine_op(device, &half, &b, FpBinaryOp::AddF);
     }
     combine_tail(device, acc, shared, sgl, gates, h);
 }
@@ -7697,9 +7700,12 @@ pub fn moe_combine_batch(
     let t0 = term(device, 0);
     let t1 = term(device, 1);
     let mut acc = combine_op(device, &t0, &t1, FpBinaryOp::AddF);
-    for k in 2..8 {
-        let t = term(device, k);
-        acc = combine_op(device, &acc, &t, FpBinaryOp::AddF);
+    // Two terms a trip, still in order: a sum carried straight into itself would need a copy a trip.
+    for pair in 1..4 {
+        let a = term(device, 2 * pair);
+        let half = combine_op(device, &acc, &a, FpBinaryOp::AddF);
+        let b = term(device, 2 * pair + 1);
+        acc = combine_op(device, &half, &b, FpBinaryOp::AddF);
     }
     combine_tail(device, acc, shared, sgl, gates, h);
 }
@@ -7729,9 +7735,12 @@ pub fn moe_combine_wide(
     let t0 = term(device, 0);
     let t1 = term(device, 1);
     let mut acc = combine_op(device, &t0, &t1, FpBinaryOp::AddF);
-    for k in 2..8 {
-        let t = term(device, k);
-        acc = combine_op(device, &acc, &t, FpBinaryOp::AddF);
+    // Two terms a trip, still in order: a sum carried straight into itself would need a copy a trip.
+    for pair in 1..4 {
+        let a = term(device, 2 * pair);
+        let half = combine_op(device, &acc, &a, FpBinaryOp::AddF);
+        let b = term(device, 2 * pair + 1);
+        acc = combine_op(device, &half, &b, FpBinaryOp::AddF);
     }
     combine_tail(device, acc, shared, sgl, gates, h);
 }

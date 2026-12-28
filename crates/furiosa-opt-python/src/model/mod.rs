@@ -26,7 +26,6 @@ use std::path::PathBuf;
 use std::sync::PoisonError;
 
 mod llama;
-pub(super) mod minimax_h3;
 mod mistral;
 mod qwen3;
 mod qwen4_moe;
@@ -50,10 +49,7 @@ type Family = (
 type Constructor = fn(Decoder, Python<'_>) -> PyResult<Py<Decoder>>;
 
 /// A pipeline's class and its family's typed preparation and placement constructor.
-const PIPELINES: &[(Class, PipelineConstructor)] = &[(
-    engine::diffusion::minimax_h3::Pipeline::CLASS,
-    minimax_h3::load,
-)];
+const PIPELINES: &[(Class, PipelineConstructor)] = &[];
 
 type PipelineConstructor =
     fn(Python<'_>, &engine::LoadOptions, &engine::Checkpoint, &Device) -> Result<Py<PyAny>, Error>;
