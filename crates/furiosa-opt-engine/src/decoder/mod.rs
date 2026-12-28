@@ -37,6 +37,7 @@ pub mod qwen4_dense8;
 pub mod qwen4_engine;
 pub mod qwen4_fused;
 pub mod qwen4_gdn;
+pub mod mistral5_gdp;
 pub mod qwen4_gdn_block;
 pub mod qwen4_gdn_layer16;
 pub mod qwen4_gdn_ring;
