@@ -413,19 +413,22 @@ pub fn combine(
     weights: &RowWeights,
     out: &mut Row<Hidden>,
 ) {
-    let mut sum: DmTensor<bf16, Chip, Cl, HiddenSlices, m![Hidden % 16]> = DmTensor::new();
-    for e in 0..9 {
+    let term = |device: &mut Device, e: usize| {
         let weight =
             scalar::<HiddenSlices, _>(device, weights.view().tile::<m![Rows16], 1, m![1 # 16]>(e));
         let row: DmTensor<bf16, Chip, Cl, HiddenSlices, m![Hidden % 16]> = rows
             .view()
             .tile::<m![Rows16], 1, m![1 # 16, Hidden]>(e)
             .to_dm(&mut device.tdma);
-        let term = scale_row(device, &row, &weight, 1.0);
-        sum = match e {
-            0 => term,
-            _ => add_rows(device, &sum, &term),
-        };
+        scale_row(device, &row, &weight, 1.0)
+    };
+    // Two rows a trip, still summed in order: a sum carried straight into itself would need a copy a trip.
+    let mut sum = term(device, 0);
+    for pair in 0..4 {
+        let first = term(device, 2 * pair + 1);
+        let half = add_rows(device, &sum, &first);
+        let second = term(device, 2 * pair + 2);
+        sum = add_rows(device, &half, &second);
     }
     sum.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }

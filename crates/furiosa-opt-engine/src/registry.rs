@@ -184,17 +184,7 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("LlamaBidirectionalForSequenceClassification", &[]),
     ("LlamaBidirectionalModel", &[]),
     ("LlamaEmbeddingModel", &[]),
-    (
-        "LlamaForCausalLM",
-        &[
-            Implementation::tiled::<
-                llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive>,
-                llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant>,
-            >(),
-            Implementation::of::<llama::fp8::ForCausalLM>(),
-            Implementation::of::<launch::Model<llama::Size<"8B">, form::Affine>>(),
-        ],
-    ),
+    ("LlamaForCausalLM", &[]),
     ("LlamaForCausalLMEagle", &[]),
     ("LlamaForCausalLMEagle3", &[]),
     // Source: <https://github.com/sgl-project/sglang/blob/81cb895b85c1ac3361bfd9a241f362b48b75301f/python/sglang/srt/models/llama_classification.py>.
@@ -230,12 +220,7 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     // Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/model_executor/models/minimax_music3/talker.py>.
     ("MiniMaxMusic3TalkerForConditionalGeneration", &[]),
     ("Ministral3ForCausalLM", &[]),
-    (
-        "MistralForCausalLM",
-        &[Implementation::of::<
-            launch::Model<llama::Size<"Mistral-7B">, form::Affine>,
-        >()],
-    ),
+    ("MistralForCausalLM", &[]),
     ("MistralForCausalLMEagle", &[]),
     ("MistralLarge3ForCausalLM", &[]),
     ("MistralLarge3ForCausalLMEagle", &[]),
@@ -292,38 +277,10 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Qwen2MoeForCausalLM", &[]),
     ("Qwen2_5OmniTalkerModel", &[]),
     ("Qwen3DSparkModel", &[]),
-    (
-        "Qwen3ForCausalLM",
-        &[
-            Implementation::of::<launch::Model<qwen3::Size<"0.6B">, form::Affine>>(),
-            Implementation::of::<launch::Model<qwen3::Size<"1.7B">, form::Affine>>(),
-            Implementation::of::<launch::Model<qwen3::Size<"4B">, form::Affine>>(),
-            Implementation::of::<launch::Model<qwen3::Size<"8B">, form::Affine>>(),
-            Implementation::of::<qwen3::fp8::ForCausalLM>(),
-            Implementation::of::<launch::Model<qwen3::Size<"0.6B">, form::ChannelScaled>>(),
-            Implementation::of::<launch::Model<qwen3::Size<"1.7B">, form::ChannelScaled>>(),
-            Implementation::of::<launch::Model<qwen3::Size<"4B">, form::ChannelScaled>>(),
-        ],
-    ),
+    ("Qwen3ForCausalLM", &[]),
     ("Qwen3ForRewardModel", &[]),
-    (
-        "Qwen3ForSequenceClassification",
-        &[
-            Implementation::of::<launch::Classifier<qwen3::Size<"0.6B">, form::Affine>>(),
-            Implementation::of::<launch::Classifier<qwen3::Size<"1.7B">, form::Affine>>(),
-            Implementation::of::<launch::Classifier<qwen3::Size<"4B">, form::Affine>>(),
-            Implementation::of::<launch::Classifier<qwen3::Size<"8B">, form::Affine>>(),
-        ],
-    ),
-    (
-        "Qwen3Model",
-        &[
-            Implementation::of::<launch::Base<qwen3::Size<"0.6B">, form::Affine>>(),
-            Implementation::of::<launch::Base<qwen3::Size<"1.7B">, form::Affine>>(),
-            Implementation::of::<launch::Base<qwen3::Size<"4B">, form::Affine>>(),
-            Implementation::of::<launch::Base<qwen3::Size<"8B">, form::Affine>>(),
-        ],
-    ),
+    ("Qwen3ForSequenceClassification", &[]),
+    ("Qwen3Model", &[]),
     ("Qwen3MoeForCausalLM", &[]),
     ("Qwen3MoeForCausalLMMTP", &[]),
     // Head-free Hugging Face Qwen3 MoE decoder.
@@ -483,10 +440,7 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("GLM4VForCausalLM", &[]),
     ("Gemma3ForConditionalGeneration", &[]),
     ("Gemma3nForConditionalGeneration", &[]),
-    (
-        "Gemma4UnifiedForConditionalGeneration",
-        &[Implementation::of::<gemma4_unified::Encoder<Hbm>>()],
-    ),
+    ("Gemma4UnifiedForConditionalGeneration", &[]),
     ("Glm4vForConditionalGeneration", &[]),
     ("Glm4vMoeForConditionalGeneration", &[]),
     ("Glm5NextForConditionalGeneration", &[]),
@@ -740,10 +694,7 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     // Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/model_executor/models/minicpmo_4_5/batched_token2wav.py>.
     ("MiniCPMO45Code2Wav", &[]),
     ("MiniCPMO45OmniForConditionalGeneration", &[]),
-    (
-        "MiniMaxH3Pipeline",
-        &[Implementation::pipeline::<minimax_h3::Pipeline>()],
-    ),
+    ("MiniMaxH3Pipeline", &[]),
     ("MiniMaxMusic3AcousticForConditionalGeneration", &[]),
     ("MossTTSCodecDecoder", &[]),
     ("NemotronVoiceChatCode2Wav", &[]),

@@ -1471,8 +1471,10 @@ fn load_stream_gates(device: &mut Device, gates: &Rows<Gates>) -> SGate {
     // SAFETY: 256 gates are 64 groups of 4 in order; the first group are the stream gates.
     let gv: HbmTensorView<'_, bf16, Chip, m![Chunk, G64, Streams]> =
         unsafe { gates.view().reshape() };
-    // The stream gates straight into their lines (an HBM-to-HBM copy first was 41.8k cycles at ~0 util).
-    gv.tile::<m![G64], 1, m![Chunk, G64 = 1 # 64, Streams]>(0).to_dm(&mut device.tdma)
+    // Padded to a packet a line first: a load takes no single value (compilers before g7c347e1a staged it unasked).
+    let mut lines: HbmTensor<bf16, Chip, m![Chunk, Streams, 1 # 8]> = HbmTensor::new();
+    gv.tile::<m![G64], 1, m![Chunk, G64 = 1 # 64, Streams]>(0).to_hbm_view(&mut device.tdma, lines.view_mut());
+    lines.to_dm(&mut device.tdma)
 }
 
 fn inject_loaded(device: &mut Device, h: &mut StreamRows, hs: SLine, ys: SLine, gd: SGate) {
