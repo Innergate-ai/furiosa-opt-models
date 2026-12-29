@@ -19,8 +19,9 @@ type Cl = m![Vocab / 131072];
 /// 256 slices a cluster, a slice holding 512 outputs in one run.
 type Sl = m![Vocab / 512 % 256];
 
-/// The head weight, [Vocab, In] BF16: a slice's 512 outputs are one run.
-pub type Weights = HbmTensor<bf16, Chip, m![Vocab, In]>;
+/// The head's weights, a tile's in one piece: with a slice's 512 outputs in one run the 512 loads of a tile start 3 MB
+/// apart, and the chip read them at 500 GB/s.
+pub type Weights = HbmTensor<bf16, Chip, m![Vocab / 16 % 32, Vocab / 512, Vocab % 16, In]>;
 /// The 32 rows, [Grp, Row, In] BF16.
 pub type HeadRows = HbmTensor<bf16, Chip, m![Grp, Row, In]>;
 /// The logits, [Vocab / 512, Grp, Row, Vocab % 512] FP32: one run a slice.
@@ -86,13 +87,13 @@ pub fn head32(device: &mut Device, w: &Weights, rows: &HeadRows, out: &mut HeadL
     let rows = load_rows(device, rows);
     let mut sums: Sums = DmTensor::new();
     let mut weights: TileWeights =
-        w.view().tile::<m![Vocab / 16 % 32], 1, m![Vocab / 512, 1 # 32, Vocab % 16, In]>(0).to_dm(&mut device.tdma);
+        w.view().tile::<m![Vocab / 16 % 32], 1, m![1 # 32, Vocab / 512, Vocab % 16, In]>(0).to_dm(&mut device.tdma);
     #[unroll]
     for tile in 0..31 {
         contract(device, &weights, &rows, &mut sums, 0, tile);
         let next: TileWeights = w
             .view()
-            .tile::<m![Vocab / 16 % 32], 1, m![Vocab / 512, 1 # 32, Vocab % 16, In]>(tile + 1)
+            .tile::<m![Vocab / 16 % 32], 1, m![1 # 32, Vocab / 512, Vocab % 16, In]>(tile + 1)
             .to_dm(&mut device.tdma);
         contract(device, &weights, &rows, &mut sums, 1, tile);
         contract(device, &weights, &rows, &mut sums, 2, tile);
@@ -123,12 +124,14 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let rows: Vec<bf16> = (0..users * inp).map(|_| next(4.0)).collect();
     let factor = |v: usize| 1.0 / (1u32 << (v / 4096 % 5)) as f32;
     let mut weights = Vec::with_capacity(Vocab::SIZE * inp);
-    for v in 0..Vocab::SIZE {
+    for at in 0..Vocab::SIZE {
+        // [tile, slice, output in the tile]
+        let v = at / 16 % 512 * 512 + at / 8192 * 16 + at % 16;
         let f = factor(v);
         weights.extend(first[v % base * inp..][..inp].iter().map(|w| bf16::from_f32(w.to_f32() * f)));
     }
     let w: Weights =
-        HostTensor::<bf16, m![Vocab, In]>::from_vec(weights).to_hbm(&mut device.pdma).await.map_err(other)?;
+        HostTensor::<bf16, m![Vocab / 16 % 32, Vocab / 512, Vocab % 16, In]>::from_vec(weights).to_hbm(&mut device.pdma).await.map_err(other)?;
     let h: HeadRows =
         HostTensor::<bf16, m![Grp, Row, In]>::from_vec(rows.clone()).to_hbm(&mut device.pdma).await.map_err(other)?;
     let size = Vocab::SIZE * users * 4;
