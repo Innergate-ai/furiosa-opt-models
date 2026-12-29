@@ -43,10 +43,13 @@ pub type RowsWide = HbmTensor<bf16, Chip, m![Rows, Wide]>;
 pub type RowsHidden = HbmTensor<bf16, Chip, m![Rows, Hidden]>;
 
 /// The 48 lines over two clusters: cluster `c` takes rows `8c..8c + 8`, and a slice holds one
-/// line -- `(row 8c + r, stream i)` at slice `r * 3 + i` -- the remaining 232 slices padding. A
+/// line -- `(row 8c + r, stream i)` at slice `r * 4 + i` -- the other slices padding. A
 /// line is 3072 BF16 (6 KB); a row's three lines are three consecutive slices of its cluster.
 type WCl = m![Rows / 8];
-type WSl = m![(Rows % 8, Streams) # 256];
+/// An axis with a factor of 3 inside another slice axis is laid out wrongly
+/// on the chip (compiler g7c347e1a, 2026-12-29; the CPU emulation is right): 3 lines take
+/// the room of 4.
+type WSl = m![(Rows % 8, Streams # 4) # 256];
 type Line<D = bf16> = DmTensor<D, Chip, WCl, WSl, m![Hidden]>;
 
 /// One row a slice for the stream sum: cluster `c` takes rows `8c..8c + 8`, slice `r` the row, so
@@ -457,4 +460,22 @@ pub async fn check(device: &mut Device) -> std::io::Result<Vec<(String, f64)>> {
         ("read.us".to_string(), read_us),
         ("write.us".to_string(), write_us),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`check`] on the CPU emulation, its numbers printed.
+    #[test]
+    fn mistral5_wide_on_the_emulation() -> std::io::Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(async {
+            let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
+            for (name, value) in check(&mut device).await? {
+                println!("{name}: {value:.6e}");
+            }
+            Ok(())
+        })
+    }
 }

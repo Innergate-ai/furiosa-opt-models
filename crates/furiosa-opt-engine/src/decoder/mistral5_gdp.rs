@@ -526,3 +526,21 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         ("step.us".to_string(), step_us),
     ])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`check`] on the CPU emulation, its numbers printed.
+    #[test]
+    fn mistral5_gdp_on_the_emulation() -> std::io::Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(async {
+            let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
+            for (name, value) in check(&mut device).await? {
+                println!("{name}: {value:.6e}");
+            }
+            Ok(())
+        })
+    }
+}

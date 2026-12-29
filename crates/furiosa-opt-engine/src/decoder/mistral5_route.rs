@@ -362,7 +362,7 @@ async fn put<D: MaterializableScalar, A: M>(
 
 /// [`route10_rows16`] against the host's [`route_row10`] (innergate check): the rows with other
 /// picks and the largest relative weight difference. Cases 0 and 2 draw their logits from 24
-/// distinct values with no bias, so the cut is full of ties; cases 1 and 3 spread the logits over
+/// distinct values (-6 to 5.5) with no bias, so the cut is full of ties; cases 1 and 3 spread the logits over
 /// -9..7 and the biases over -0.2..0.2.
 pub async fn check(device: &mut Device) -> std::io::Result<Vec<(String, f64)>> {
     let other = |e: furiosa_opt_std::Error| std::io::Error::other(e.to_string());
@@ -379,13 +379,14 @@ pub async fn check(device: &mut Device) -> std::io::Result<Vec<(String, f64)>> {
         .flat_map(|_| (0..Exp::SIZE as i32).rev())
         .collect();
     let on_ranks = put::<i32, m![Users, Exp]>(device, ranks_v).await?;
-    let (mut wrong, mut worst) = (0usize, 0f64);
+    let (mut wrong, mut worst, mut last_us) = (0usize, 0f64, 0f64);
     for case in 0..4 {
         let ties = case % 2 == 0;
         let logits: Vec<f32> = (0..Users::SIZE * Exp::SIZE)
             .map(|_| {
                 if ties {
-                    (next() >> 40) as f32 % 24.0
+                    // Far enough apart that the chip's sigmoid keeps their order, as rounding differs.
+                    ((next() >> 40) % 24) as f32 * 0.5 - 6.0
                 } else {
                     -9.0 + 16.0 * unit()
                 }
@@ -404,12 +405,14 @@ pub async fn check(device: &mut Device) -> std::io::Result<Vec<(String, f64)>> {
         let weights_buf = HbmBuffer::alloc(device, Users::SIZE * Top::SIZE * 8 * 4).map_err(other)?;
         let mut p: RoutePicked = tensor(&picked)?;
         let mut w: RouteWeights = tensor(&weights_buf)?;
+        let t = std::time::Instant::now();
         launch(
             route10_rows16,
             (&mut *device, &on_logits, &on_bias, &on_ranks, &mut p, &mut w),
         )
         .await
         .map_err(other)?;
+        last_us = t.elapsed().as_secs_f64() * 1e6;
         let mut picked_b = vec![0u8; picked.size()];
         picked
             .slice(0, ..)
@@ -450,6 +453,7 @@ pub async fn check(device: &mut Device) -> std::io::Result<Vec<(String, f64)>> {
             "route10 largest relative weight difference".into(),
             worst,
         ),
+        ("route10 us of the fourth launch".into(), last_us),
     ])
 }
 

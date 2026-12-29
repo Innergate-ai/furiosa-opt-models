@@ -1,0 +1,43 @@
+//! NemoChonk's (Mistral 5) kernel checks on the chip; the model's class joins them once it loads
+//! (innergate).
+
+use super::super::tensor::Device;
+use super::super::{Context, Error};
+use super::Constructor;
+use furiosa_opt_engine as engine;
+use pyo3::prelude::*;
+use pyo3::types::PyModule;
+use std::io;
+use std::sync::PoisonError;
+
+/// Adds the checks to `module`.
+pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(pyo3::wrap_pyfunction!(check, module)?)?;
+    Ok(())
+}
+
+/// No decoder yet.
+pub(super) const CLASSES: &[(&str, Constructor)] = &[];
+
+/// One kernel's check by name: (what, value) pairs, a second launch's microseconds among them.
+#[pyo3::pyfunction]
+fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f64)>, Error> {
+    use engine::decoder::{mistral5_gdp, mistral5_gdp16, mistral5_route, mistral5_wide};
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(async {
+            match kernel {
+                "wide" => mistral5_wide::check(device).await,
+                "gdp" => mistral5_gdp::check(device).await,
+                "gdp16" => mistral5_gdp16::check(device).await,
+                "route" => mistral5_route::check(device).await,
+                other => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("no check named {other}"),
+                )),
+            }
+        })
+    })?)
+}

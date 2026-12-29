@@ -27,14 +27,16 @@ use std::sync::PoisonError;
 
 mod llama;
 mod mistral;
+mod mistral5;
 mod qwen3;
 mod qwen4_moe;
 
 /// The submodule of each model type that loads, by family: its name, the function that adds its
 /// classes to it, and its decoder classes by name.
-pub(super) const FAMILIES: [Family; 4] = [
+pub(super) const FAMILIES: [Family; 5] = [
     ("llama", llama::register, llama::CLASSES),
     ("mistral", mistral::register, mistral::CLASSES),
+    ("mistral5", mistral5::register, mistral5::CLASSES),
     ("qwen3", qwen3::register, qwen3::CLASSES),
     ("qwen4_moe", qwen4_moe::register, qwen4_moe::CLASSES),
 ];
