@@ -90,8 +90,8 @@ fn compare(report: &mut Vec<(String, f64)>, name: &str, got: &[f32], want: &[f32
 pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let picked = ints(&bytes("experts.i32")?);
     // --- the weights ---
-    let gate: front::GateW = put(device, halves(&bytes("gate.bf16")?)).await?;
-    let down: front::DownW = put(device, halves(&bytes("down.bf16")?)).await?;
+    let gate: front::GateW = put(device, front::lay(&halves(&bytes("gate.bf16")?), 16)).await?;
+    let down: front::DownW = put(device, front::lay(&halves(&bytes("down.bf16")?), 24)).await?;
     let bias: route::RouteBias = put(device, floats(&bytes("bias.f32")?).repeat(ROWS)).await?;
     let ranks: route::RouteRanks =
         put(device, (0..ROWS).flat_map(|_| (0..EXPERTS as i32).rev()).collect::<Vec<i32>>()).await?;

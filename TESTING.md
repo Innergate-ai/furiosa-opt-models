@@ -41,6 +41,7 @@ FURIOSA_VISIBLE_CHIPS=0 python testing/check_kernels.py route gdp  # some
 | `wide` | reading and writing the residual streams |
 | `gdp`, `gdp16`, `gdpflat` | the recurrence: for one group of users, for 16 users, and for 16 users in one round (the fast one) |
 | `attend` | attention over the context |
+| `front` | the router's scores and the projection to the experts' width, 16 rows |
 | `route` | choosing each token's experts |
 | `experts` | the 4-bit experts, 64 blocks of 8 rows |
 | `shared` | the expert every token uses, 16 rows |
