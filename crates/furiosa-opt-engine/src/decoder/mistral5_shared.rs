@@ -143,7 +143,7 @@ fn activate(
 /// the cluster's 256 slices onto 12 outputs a slice, committed to the group's slice of `sums`.
 fn down_tile(
     device: &mut Device,
-    w2: &Dm<bf16, m![Out, Mid % 8 # 16]>,
+    w2: &Dm<bf16, m![Out, Mid % 8]>,
     a: &Dm<bf16, m![Grp, Row, Mid % 8]>,
     sums: &mut Dm<f32, m![Grp, Row, Out / 256]>,
     group: usize,
@@ -157,7 +157,7 @@ fn down_tile(
     device
         .main
         .begin(w2.view())
-        .fetch::<m![Out, 1], m![Mid % 8 # 16]>()
+        .fetch::<m![Out, 1], m![Mid % 8]>()
         .collect::<m![Out, 1], m![Mid % 8 # 16]>()
         .contract_outer::<m![Out, 1, 1], m![1, Mid % 8 # 16], _, _, _>(&lanes)
         .contract_packet::<m![1]>()
@@ -191,8 +191,9 @@ pub fn shared16(
     let lanes0 = rows_trf(device, &spread, 0);
     up_tile(device, &w1_dm, &lanes0, &mut h, 0);
     // `w2`'s load queued behind the first contraction: a load overlaps only the pass written just
-    // before it.
-    let w2_dm: Dm<bf16, m![Out, Mid % 8 # 16]> = w2.to_dm(&mut device.tdma);
+    // before it. The DM copy is one contiguous 48 KB run a slice; the contraction's collect pads
+    // each 8-input packet to 16.
+    let w2_dm: Dm<bf16, m![Out, Mid % 8]> = w2.to_dm(&mut device.tdma);
     let lanes1 = rows_trf(device, &spread, 1);
     up_tile(device, &w1_dm, &lanes1, &mut h, 1);
     let (_t, a) = activate(device, &h);
@@ -230,7 +231,12 @@ pub fn shared16(
     // destination must name the slice axis the sums are distributed over.
     let out_named: HbmTensorViewMut<'_, bf16, Chip, m![Grp, Row, Mid / 8 % 256, Out / 256]> =
         unsafe { out.view_mut().reshape() };
-    summed.view().to_hbm_view(&mut device.tdma, out_named);
+    // The sums' 12 outputs a slice scatter over the result's rows in 24-byte pieces, which pay a
+    // read-modify-write each in HBM: regroup into whole runs first, as `qwen4_gemv` does.
+    let mut runs: DmTensor<bf16, Chip, Cl, m![Out / 96 # 256], m![Grp, Row, Out / 32]> =
+        DmTensor::new();
+    summed.view().to_dm_view(&mut device.tdma, runs.view_mut());
+    runs.view().to_hbm_view(&mut device.tdma, out_named);
 }
 
 async fn put<D: MaterializableScalar, A: M>(
