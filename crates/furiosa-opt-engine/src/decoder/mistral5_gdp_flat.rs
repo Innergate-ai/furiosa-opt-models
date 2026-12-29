@@ -22,6 +22,8 @@ use super::mistral5_gdp16::{Channels, Chip, Dm, KeyRows, Round, State, Two, Vrf}
 use furiosa_opt_std::prelude::*;
 use std::io;
 
+axes![Four = 4, Many = 8];
+
 /// The eight rounds' channel values into the VRF: `[Round, Vr]`.
 pub(crate) fn vrf_channels(device: &mut Device, x: &Dm<m![Round, Vr]>) -> Vrf<m![Round, Vr]> {
     device
@@ -29,16 +31,6 @@ pub(crate) fn vrf_channels(device: &mut Device, x: &Dm<m![Round, Vr]>) -> Vrf<m!
         .begin(x.view())
         .fetch::<m![Round], m![Vr]>()
         .collect::<m![Round], m![Vr]>()
-        .to_vrf()
-}
-
-/// The eight rounds' key into the VRF: `[Round, Kd]`, 4 KB a slice.
-fn vrf_key(device: &mut Device, x: &Dm<m![Round, Kd]>) -> Vrf<m![Round, Kd]> {
-    device
-        .sub
-        .begin(x.view())
-        .fetch::<m![Round, Kd / 8], m![Kd % 8]>()
-        .collect::<m![Round, Kd / 8], m![Kd % 8]>()
         .to_vrf()
 }
 
@@ -87,27 +79,6 @@ fn channels(
         .commit()
 }
 
-/// `x[k, c] y[c]` over every round's `[Kd, Vr]`.
-fn by_channel(
-    device: &mut Device,
-    x: &Dm<m![Round, Kd, Vr]>,
-    y: &Vrf<m![Round, Vr]>,
-) -> Dm<m![Round, Kd, Vr]> {
-    device
-        .main
-        .begin(x.view())
-        .fetch::<m![Round, Kd], m![Vr]>()
-        .collect::<m![Round, Kd], m![Vr]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Round, Kd, Vr / 4], m![Vr % 4]>()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), y)
-        .vector_widen_concat::<m![Round, Kd], m![Vr]>()
-        .vector_final()
-        .commit_trim::<m![Vr]>()
-        .commit()
-}
-
 /// `x + y` over every round's `[Kd, Vr]`.
 pub(crate) fn sum(
     device: &mut Device,
@@ -150,92 +121,138 @@ pub(crate) fn outer(
         .commit()
 }
 
-/// One token of each of the 16 users in one round: the whole state, keys and channel tensors load
-/// into DM, the three sub-steps run with each round on the time axis, and the one state store and
-/// the one output store sit at the end. User `u = 2r + t` updates the slots `[r, t]` of `state` in
-/// place; every value is computed by [`super::mistral5_gdp16::gdp_step16`]'s own operations in its
-/// own order, so the bits match.
+/// The key-length inputs of a launch, `q k0 k1 k2` side by side in a slice, so one load brings all four.
+pub type KeysAll = HbmTensor<f32, Chip, m![Two, Hg, Hh, Vc, Four, Round, Kd]>;
+/// The channel inputs, `v0 v1 v2 gate beta0 beta1 beta2 kq`, a slice's 2 KB in one run.
+pub type ChannelsAll = HbmTensor<f32, Chip, m![Two, Hg, Hh, Vc, Many, Round, Vr]>;
+/// The output, a slice's rounds in one run of 256 bytes: runs of 32 bytes took 46,000 cycles to store.
+pub type OutputAll = HbmTensor<f32, Chip, m![Two, Hg, Hh, Vc, Round, Vr]>;
+
+/// Key `i` of the four into the VRF.
+fn key(device: &mut Device, x: &Dm<m![Four, Round, Kd]>, i: usize) -> Vrf<m![Round, Kd]> {
+    device
+        .sub
+        .begin(x.view().tile::<m![Four], 1, m![1 # 4, Round, Kd]>(i))
+        .fetch::<m![Round, Kd / 8], m![Kd % 8]>()
+        .collect::<m![Round, Kd / 8], m![Kd % 8]>()
+        .to_vrf()
+}
+
+/// Channel input `i` of the eight into the VRF.
+fn channel(device: &mut Device, x: &Dm<m![Many, Round, Vr]>, i: usize) -> Vrf<m![Round, Vr]> {
+    device
+        .sub
+        .begin(x.view().tile::<m![Many], 1, m![1 # 8, Round, Vr]>(i))
+        .fetch::<m![Round], m![Vr]>()
+        .collect::<m![Round], m![Vr]>()
+        .to_vrf()
+}
+
+/// `beta (v - x)`, or `beta (v - gate x)`: a sub-step's delta, in one pass.
+fn delta(
+    device: &mut Device,
+    x: &Dm<m![Round, Vr]>,
+    v: &Vrf<m![Round, Vr]>,
+    beta: &Vrf<m![Round, Vr]>,
+) -> Dm<m![Round, Vr]> {
+    device
+        .main
+        .begin(x.view())
+        .fetch::<m![Round], m![Vr]>()
+        .collect::<m![Round], m![Vr]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Round, Vr / 4], m![Vr % 4]>()
+        .vector_fp_binary_with_mode(FpBinaryOp::SubF, BinaryArgMode::Mode10, v)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), beta)
+        .vector_widen_concat::<m![Round], m![Vr]>()
+        .vector_final()
+        .commit_trim::<m![Vr]>()
+        .commit()
+}
+
+/// `gate x + y` over every round's `[Kd, Vr]`.
+fn decayed_sum(
+    device: &mut Device,
+    x: &Dm<m![Round, Kd, Vr]>,
+    gate: &Vrf<m![Round, Vr]>,
+    y: &Dm<m![Round, Kd, Vr]>,
+) -> Dm<m![Round, Kd, Vr]> {
+    device
+        .main
+        .begin_interleaved::<Side, _, _, _, _, _>(x.view(), y.view())
+        .fetch::<m![Round, Kd, Side], m![Vr]>()
+        .collect::<m![Round, Kd, Side], m![Vr]>()
+        .vector_init()
+        .vector_intra_slice_unzip::<Side, m![Round, Kd]>()
+        .vector_narrow_split::<m![Round, Kd, Vr / 4], m![Vr % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), gate, ())
+        .vector_fp_zip(FpBinaryOp::AddF)
+        .vector_widen_concat::<m![Round, Kd], m![Vr]>()
+        .vector_final()
+        .commit_trim::<m![Vr]>()
+        .commit()
+}
+
+/// One token of each of the 16 users in one round: [`super::mistral5_gdp16::gdp_step16`]'s operations in its order,
+/// so the bits match. User `u = 2r + t` updates the slots `[r, t]` of `state` in place.
 #[device(chip = 1)]
-#[allow(clippy::too_many_arguments)]
 pub fn gdp_flat16(
     device: &mut Device,
     state: &mut State,
-    query: &KeyRows,
-    keys: (&KeyRows, &KeyRows, &KeyRows),
-    values: (&Channels, &Channels, &Channels),
-    gate: &Channels,
-    betas: (&Channels, &Channels, &Channels),
-    kq: &Channels,
-    output: &mut Channels,
+    keys: &KeysAll,
+    inputs: &ChannelsAll,
+    output: &mut OutputAll,
 ) {
-    // The state first, then the small loads beside it: every tensor whole in DM, no tiles.
+    let inputs: Dm<m![Many, Round, Vr]> = inputs.to_dm(&mut device.tdma);
+    let keys: Dm<m![Four, Round, Kd]> = keys.to_dm(&mut device.tdma);
     let mut s: Dm<m![Round, Kd, Vr]> = state.to_dm(&mut device.tdma);
-    let q: Dm<m![Round, Kd]> = query.to_dm(&mut device.tdma);
-    let k0: Dm<m![Round, Kd]> = keys.0.to_dm(&mut device.tdma);
-    let k1: Dm<m![Round, Kd]> = keys.1.to_dm(&mut device.tdma);
-    let k2: Dm<m![Round, Kd]> = keys.2.to_dm(&mut device.tdma);
-    let v0: Dm<m![Round, Vr]> = values.0.to_dm(&mut device.tdma);
-    let v1: Dm<m![Round, Vr]> = values.1.to_dm(&mut device.tdma);
-    let v2: Dm<m![Round, Vr]> = values.2.to_dm(&mut device.tdma);
-    let g_dm: Dm<m![Round, Vr]> = gate.to_dm(&mut device.tdma);
-    let b0_dm: Dm<m![Round, Vr]> = betas.0.to_dm(&mut device.tdma);
-    let b1_dm: Dm<m![Round, Vr]> = betas.1.to_dm(&mut device.tdma);
-    let b2_dm: Dm<m![Round, Vr]> = betas.2.to_dm(&mut device.tdma);
-    let kq_dm: Dm<m![Round, Vr]> = kq.to_dm(&mut device.tdma);
+    let v0 = channel(device, &inputs, 0);
+    let v1 = channel(device, &inputs, 1);
+    let v2 = channel(device, &inputs, 2);
+    let g = channel(device, &inputs, 3);
+    let b0 = channel(device, &inputs, 4);
+    let b1 = channel(device, &inputs, 5);
+    let b2 = channel(device, &inputs, 6);
+    let kq = channel(device, &inputs, 7);
 
-    // The small channel operands into the VRF; they stay for the whole recurrence.
-    let g = vrf_channels(device, &g_dm);
-    let b0 = vrf_channels(device, &b0_dm);
-    let b1 = vrf_channels(device, &b1_dm);
-    let b2 = vrf_channels(device, &b2_dm);
-    let kq = vrf_channels(device, &kq_dm);
-
-    // j = 0: delta0 = beta0 (v0 - gate S^T k0); S = gate S + k0 (x) delta0.
+    // delta0 = beta0 (v0 - gate S^T k0); S = gate S + k0 (x) delta0.
     {
-        let k0 = vrf_key(device, &k0);
-        let sk = state_dot(device, &s, &k0);
+        let k = key(device, &keys, 1);
+        let sk = state_dot(device, &s, &k);
         let gsk = channels(device, &sk, FpBinaryOp::MulF(FpMulAlu::Mul0), &g);
-        let gsk = vrf_channels(device, &gsk);
-        let residual = channels(device, &v0, FpBinaryOp::SubF, &gsk);
-        let delta = channels(device, &residual, FpBinaryOp::MulF(FpMulAlu::Mul0), &b0);
-        let decayed = by_channel(device, &s, &g);
-        let rank_one = outer(device, &delta, &k0);
-        s = sum(device, &decayed, &rank_one);
+        let delta = delta(device, &gsk, &v0, &b0);
+        let rank_one = outer(device, &delta, &k);
+        s = decayed_sum(device, &s, &g, &rank_one);
     }
-
-    // j = 1: delta1 = beta1 (v1 - S^T k1); S = S + k1 (x) delta1.
+    // delta1 = beta1 (v1 - S^T k1); S = S + k1 (x) delta1.
     {
-        let k1 = vrf_key(device, &k1);
-        let sk = state_dot(device, &s, &k1);
-        let sk = vrf_channels(device, &sk);
-        let residual = channels(device, &v1, FpBinaryOp::SubF, &sk);
-        let delta = channels(device, &residual, FpBinaryOp::MulF(FpMulAlu::Mul0), &b1);
-        let rank_one = outer(device, &delta, &k1);
+        let k = key(device, &keys, 2);
+        let sk = state_dot(device, &s, &k);
+        let delta = delta(device, &sk, &v1, &b1);
+        let rank_one = outer(device, &delta, &k);
         s = sum(device, &s, &rank_one);
     }
-
-    // j = 2: o = S^T q + kq delta2 with delta2 = beta2 (v2 - S^T k2); S = S + k2 (x) delta2.
-    // The two dot products read the same state and touch nothing else, so `q`'s comes first and
-    // `q` drops before `k2` (which its last use, the rank one, still needs) loads: one key a time.
+    // o = S^T q + kq delta2, delta2 = beta2 (v2 - S^T k2); S = S + k2 (x) delta2.
+    let k = key(device, &keys, 3);
+    let sk = state_dot(device, &s, &k);
+    let delta = delta(device, &sk, &v2, &b2);
+    let rank_one = outer(device, &delta, &k);
+    drop(k);
     let sq = {
-        let q = vrf_key(device, &q);
+        let q = key(device, &keys, 0);
         state_dot(device, &s, &q)
     };
-    let k2 = vrf_key(device, &k2);
-    let sk = state_dot(device, &s, &k2);
-    let sk = vrf_channels(device, &sk);
-    let residual = channels(device, &v2, FpBinaryOp::SubF, &sk);
-    let delta = channels(device, &residual, FpBinaryOp::MulF(FpMulAlu::Mul0), &b2);
     let dkq = channels(device, &delta, FpBinaryOp::MulF(FpMulAlu::Mul0), &kq);
     let dkq = vrf_channels(device, &dkq);
     let o = channels(device, &sq, FpBinaryOp::AddF, &dkq);
-    let rank_one = outer(device, &delta, &k2);
-    s = sum(device, &s, &rank_one);
-    drop(k2);
-
-    // The one state store and the one output store, at the end.
-    s.view().to_hbm_view(&mut device.tdma, state.view_mut());
     o.view().to_hbm_view(&mut device.tdma, output.view_mut());
+    s = sum(device, &s, &rank_one);
+    s.view().to_hbm_view(&mut device.tdma, state.view_mut());
+}
+
+async fn put<A: M>(device: &mut Device, values: Vec<f32>) -> io::Result<HbmTensor<f32, Chip, A>> {
+    (HostTensor::<f32, A>::from_vec(values).to_hbm::<Chip, A>(&mut device.pdma)).await.map_err(io::Error::other)
 }
 
 /// One of the 16 users' state tensors uploaded to HBM, as [`super::mistral5_gdp16`]'s checks do.
@@ -401,7 +418,32 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let mut state_a: State = put16_state(device, state16_vec.clone()).await?;
     let mut state_b: State = put16_state(device, state16_vec).await?;
     let mut o_a: Channels = put16_chan(device, vec![0f32; nuser * n_chan]).await?;
-    let mut o_b: Channels = put16_chan(device, vec![0f32; nuser * n_chan]).await?;
+    // The same inputs in the one-round kernel's layouts: `parts` of `[Round, Two, slice, len]` as `[Two, slice, part, Round, len]`.
+    let packed = |parts: &[&Vec<f32>], len: usize| -> Vec<f32> {
+        let slices = nh * nvc;
+        let mut out = Vec::with_capacity(parts.len() * nuser * slices * len);
+        for t in 0..Two::SIZE {
+            for slice in 0..slices {
+                for part in parts {
+                    for r in 0..Round::SIZE {
+                        let at = ((r * Two::SIZE + t) * slices + slice) * len;
+                        out.extend_from_slice(&part[at..at + len]);
+                    }
+                }
+            }
+        }
+        out
+    };
+    let keys_all = packed(&[&query16_vec, &k016_vec, &k116_vec, &k216_vec], nkd);
+    let inputs_all = packed(
+        &[&v016_vec, &v116_vec, &v216_vec, &gate16_vec, &b016_vec, &b116_vec, &b216_vec, &kq16_vec],
+        nvr,
+    );
+    let keys_t: KeysAll = put(device, keys_all).await?;
+    let inputs_t: ChannelsAll =
+        put(device, inputs_all).await?;
+    let mut o_b: OutputAll =
+        put(device, vec![0f32; nuser * n_chan]).await?;
     let query_t: KeyRows = put16_key(device, query16_vec).await?;
     let k0_t: KeyRows = put16_key(device, k016_vec).await?;
     let k1_t: KeyRows = put16_key(device, k116_vec).await?;
@@ -437,12 +479,8 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         (
             &mut *device,
             &mut state_b,
-            &query_t,
-            (&k0_t, &k1_t, &k2_t),
-            (&v0_t, &v1_t, &v2_t),
-            &gate_t,
-            (&b0_t, &b1_t, &b2_t),
-            &kq_t,
+            &keys_t,
+            &inputs_t,
             &mut o_b,
         ),
     )
@@ -465,10 +503,11 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         .map_err(other)?
         .into_vec();
     let o_b_out = o_b
-        .to_host::<m![Round, Two, Hg, Hh, Vc, Vr]>(&mut device.pdma)
+        .to_host::<m![Two, Hg, Hh, Vc, Round, Vr]>(&mut device.pdma)
         .await
         .map_err(other)?
         .into_vec();
+    let o_a_out = packed(&[&o_a_out], nvr);
 
     // The bits of the state and of the output the two launches leave.
     let differ = |a: &[f32], b: &[f32]| {
@@ -507,12 +546,8 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         (
             &mut *device,
             &mut state_b,
-            &query_t,
-            (&k0_t, &k1_t, &k2_t),
-            (&v0_t, &v1_t, &v2_t),
-            &gate_t,
-            (&b0_t, &b1_t, &b2_t),
-            &kq_t,
+            &keys_t,
+            &inputs_t,
             &mut o_b,
         ),
     )
