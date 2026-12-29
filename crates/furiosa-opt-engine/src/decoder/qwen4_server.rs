@@ -3,9 +3,12 @@
 //!
 //! With two chips a call of the scheduler does not run anything. Each chip has a thread that steps its own users and
 //! runs its own prompts ([`work`]), and a call queues its prompts and takes its users' tokens. A step's token is the
-//! next step's input (the server decodes greedily only), so a chip steps on while the scheduler waits for the other
-//! chip's prompt: it keeps up to [`FARTHEST`] tokens a user that no call has asked for yet. The tokens a call brings
-//! back are checked against the ones it was given.
+//! next step's input (the server decodes greedily only), so a chip steps ahead of the calls, by a few tokens a user.
+//! The tokens a call brings back are checked against the ones it was given.
+//!
+//! The scheduler has only those users in a call whose token is made ([`ready`]), and hands over a prompt without its
+//! last token, which comes as a step's input once the prompt ran: so no call waits for a prompt, and neither chip for
+//! the other's.
 
 use super::qwen4_engine::{Given, Qwen4, TOKEN_BYTES};
 use super::qwen4_moe::cache_with_blocks;
@@ -25,10 +28,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const SLOTS: usize = super::qwen4_engine::SLOTS;
-/// A chip steps while one of its users has fewer tokens than this that no call asked for.
-const AHEAD: usize = 24;
+/// A chip steps while one of its users has fewer tokens than this that no call asked for. What a user has when it ends
+/// was made for nothing.
+const AHEAD: usize = 3;
 /// Users with this many wait for the others.
-const FARTHEST: usize = 96;
+const FARTHEST: usize = 6;
+/// A user whose token was ready for this many calls that did not have it ended.
+const PASSED: u32 = 2;
 /// A user who waits inside its prompt for more calls than this was cancelled.
 const WAITS: u64 = 4096;
 /// Prompt tokens a chip runs between two decode steps.
@@ -69,21 +75,58 @@ impl<'a> Load<&'a Checkpoint> for Server {
 struct User {
     /// Tells a user from the one that had its key before.
     number: u64,
-    /// The last token made, the next step's input, and where it goes; `None` while the prompt runs.
+    /// The next step's input and where it goes; `None` while the prompt runs or its last token is missing.
     next: Option<(i32, usize)>,
+    /// The prompt's tokens after `next`, which go in as steps do: a prompt's end is too short for a run of its own.
+    rest: VecDeque<i32>,
+    /// Whether a call takes the token after `rest`: not before the prompt's last.
+    keeps: bool,
     /// Tokens no call has asked for yet.
     made: VecDeque<i32>,
     /// The last token a call took, and the position a call brings it back with.
     taken: (i32, usize),
-    /// Whether the last call had the user.
-    live: bool,
+    /// The calls in a row that did not have the user though its token was ready.
+    passed: u32,
     /// The last call that had it.
     seen: u64,
 }
 
+impl User {
+    fn ended(&self) -> bool {
+        self.passed >= PASSED
+    }
+
+    /// Whether the chip has a step for it, `most` tokens ahead of the calls at most.
+    fn steps(&self, window: usize, most: usize) -> bool {
+        let open = !self.rest.is_empty() || !self.keeps || self.made.len() < most;
+        !self.ended() && open && self.next.is_some_and(|(_, at)| at + 1 < window)
+    }
+
+    /// Goes on with `tokens` from position `at`, the ends of a prompt: steps, of which the last one's token is the
+    /// user's first if `keeps`.
+    fn go_on(&mut self, tokens: &[i64], at: usize, keeps: bool) {
+        let mut tokens = tokens.iter().map(|&token| token as i32);
+        self.next = tokens.next().map(|token| (token, at));
+        self.rest = tokens.collect();
+        self.keeps = keeps;
+        self.taken = (0, at + self.rest.len());
+    }
+
+    /// Takes the token a step made.
+    fn stepped(&mut self, token: i32, at: usize) {
+        self.next = match self.rest.pop_front() {
+            Some(given) => Some((given, at + 1)),
+            None if self.keeps => {
+                self.made.push_back(token);
+                Some((token, at + 1))
+            }
+            None => None,
+        };
+    }
+}
+
 /// A piece of a prompt.
 struct Piece {
-    call: u64,
     user: u64,
     /// Whether the call takes the token after it.
     keep: bool,
@@ -94,8 +137,10 @@ struct Piece {
 struct State {
     users: HashMap<u32, User>,
     pieces: VecDeque<Piece>,
-    /// The calls of the pieces that run now.
+    /// The users of the pieces that run now.
     running: Vec<u64>,
+    /// Users that left whose slots the engine still holds.
+    left: HashSet<u32>,
     failed: Option<String>,
     closing: bool,
 }
@@ -106,7 +151,56 @@ struct Side {
     changed: Condvar,
 }
 
+impl State {
+    /// Whether a call can have the user `key` without waiting: `None` for one this chip does not have.
+    fn ready(&self, key: u32) -> Option<bool> {
+        let user = self.users.get(&key)?;
+        Some(self.failed.is_some() || match user.next {
+            Some(_) => user.keeps && !user.made.is_empty(),
+            None => !self.busy(user.number),
+        })
+    }
+
+    /// Whether a piece of the user's prompt waits or runs.
+    fn busy(&self, user: u64) -> bool {
+        self.running.contains(&user) || self.pieces.iter().any(|piece| piece.user == user)
+    }
+}
+
+/// The chips of the open pair, for the scheduler.
+static OPEN: Mutex<Option<[Arc<Side>; 2]>> = Mutex::new(None);
+/// Rung when a user may have become ready.
+static BELL: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+/// Whether each of the users `keys` (its delta-net block) can be in a call that does not wait. With none ready, waits up
+/// to `patience` for the first. A user no chip has is ready: it is new.
+pub fn ready(keys: &[u32], patience: Duration) -> Vec<bool> {
+    let Some(sides) = OPEN.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
+        return vec![true; keys.len()];
+    };
+    let end = Instant::now() + patience;
+    let mut bell = BELL.0.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        let states = sides.each_ref().map(|side| side.lock());
+        let ready: Vec<bool> =
+            keys.iter().map(|&key| states.iter().find_map(|state| state.ready(key)).unwrap_or(true)).collect();
+        drop(states);
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() || ready.contains(&true) {
+            return ready;
+        }
+        bell = BELL.1.wait_timeout(bell, left).unwrap_or_else(PoisonError::into_inner).0;
+    }
+}
+
 impl Side {
+    /// Tells the calls and the scheduler that the chip's users moved on.
+    fn tell(&self) {
+        self.changed.notify_all();
+        drop(BELL.0.lock().unwrap_or_else(PoisonError::into_inner));
+        BELL.1.notify_all();
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -149,16 +243,16 @@ impl Pair {
             let run = move || work(side, device, engine, &states);
             threads.push(std::thread::Builder::new().name(format!("qwen4-chip-{side}")).spawn(run)?);
         }
+        *OPEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(sides.clone());
         Ok(Self { sides, chips: Default::default(), counts: Default::default(), threads, window, blocks })
     }
 
-    /// The chip of a new user: the one with fewer users, then the one with fewer prompt tokens to run. A user the last
-    /// call did not have ended, unless it waits inside its prompt.
+    /// The chip of a new user: the one with fewer users, then the one with fewer prompt tokens to run.
     fn emptier(&self, call: u64) -> usize {
         let load = |side: &Side| {
             let state = side.lock();
             let users = state.users.values().filter(|user| {
-                user.live || user.next.is_none() && call - user.seen < WAITS
+                !user.ended() && (user.next.is_some() || call - user.seen < WAITS)
             }).count();
             (users, state.pieces.iter().map(|piece| piece.given.tokens.len()).sum::<usize>())
         };
@@ -173,7 +267,9 @@ impl Pair {
         let call = counts.0;
         let mut wanted = Vec::with_capacity(sequences.len());
         for side in &self.sides {
-            side.lock().users.values_mut().for_each(|user| user.live = false);
+            for user in side.lock().users.values_mut().filter(|user| !user.made.is_empty()) {
+                user.passed += 1;
+            }
         }
         // The known users first: they count when the new ones choose a chip.
         let (new, known): (Vec<_>, Vec<_>) = sequences.into_iter().partition(|given| given.cached == 0);
@@ -188,28 +284,45 @@ impl Pair {
             if given.cached == 0 {
                 for side in &self.sides {
                     let mut state = side.lock();
-                    state.users.remove(&key);
+                    if state.users.remove(&key).is_some() {
+                        state.left.insert(key);
+                    }
                     state.pieces.retain(|piece| !piece.given.key().is_ok_and(|other| other == key));
                 }
                 let side = self.emptier(call);
                 chips.insert(key, side);
                 counts.1 += 1;
-                let user =
-                    User { number: counts.1, next: None, made: VecDeque::new(), taken: (0, 0), live: true, seen: call };
+                let user = User {
+                    number: counts.1,
+                    next: None,
+                    rest: VecDeque::new(),
+                    keeps: false,
+                    made: VecDeque::new(),
+                    taken: (0, 0),
+                    passed: 0,
+                    seen: call,
+                };
                 self.sides[side].lock().users.insert(key, user);
             }
             let side = *chips.get(&key).ok_or_else(|| other("a continued user runs on no chip"))?;
             let mut state = self.sides[side].lock();
-            let user = state.users.get_mut(&key).ok_or_else(|| other("a continued user has left its chip"))?;
-            (user.live, user.seen) = (true, call);
-            if user.next.is_some() {
+            let number = state.users.get(&key).ok_or_else(|| other("a continued user has left its chip"))?.number;
+            let busy = state.busy(number);
+            let user = state.users.get_mut(&key).expect("just seen");
+            if user.ended() {
+                return Err(other("a user goes on that was taken as ended"));
+            }
+            (user.passed, user.seen) = (0, call);
+            if user.next.is_some() && user.keeps {
                 let brought = (given.tokens[0] as i32, given.cached);
                 if given.tokens.len() != 1 || !keep || brought != user.taken {
                     return Err(other(format!("a user goes on with {brought:?}, not with {:?}", user.taken)));
                 }
+            } else if given.cached > 0 && given.tokens.len() == 1 && keep && !busy && user.next.is_none() {
+                // The prompt's last token.
+                user.go_on(&given.tokens, given.cached, true);
             } else {
-                let user = user.number;
-                state.pieces.push_back(Piece { call, user, keep, given });
+                state.pieces.push_back(Piece { user: number, keep, given });
             }
             drop(state);
             if keep {
@@ -217,14 +330,6 @@ impl Pair {
             }
         }
         self.sides.iter().for_each(|side| side.changed.notify_all());
-        // A long prompt's pieces come a call each: the next call waits for the last one's, so the users get their tokens
-        // between them.
-        for side in &self.sides {
-            side.wait(|state| {
-                let calls = state.pieces.iter().map(|piece| piece.call).chain(state.running.iter().copied());
-                (calls.min().is_none_or(|oldest| oldest >= call)).then_some(())
-            })?;
-        }
         let mut tokens = vec![0; kept.len()];
         for (row, side, key) in wanted {
             let token = self.sides[side].wait(|state| {
@@ -243,6 +348,7 @@ impl Pair {
 
 impl Drop for Pair {
     fn drop(&mut self) {
+        *OPEN.lock().unwrap_or_else(PoisonError::into_inner) = None;
         for side in &self.sides {
             side.lock().closing = true;
             side.changed.notify_all();
@@ -264,7 +370,7 @@ impl Drop for Ending<'_> {
     fn drop(&mut self) {
         self.share.enter(self.side, Phase::Away);
         self.state.lock().failed.get_or_insert_with(|| "a chip's thread ended".into());
-        self.state.changed.notify_all();
+        self.state.tell();
     }
 }
 
@@ -325,12 +431,10 @@ fn turn(
             if state.closing {
                 return Ok(false);
             }
-            let may = |user: &&User| {
-                user.live && user.next.is_some_and(|(_, at)| at + 1 < engine.window()) && user.made.len() < FARTHEST
-            };
-            let step = state.users.values().filter(may).any(|user| user.made.len() < AHEAD);
+            let window = engine.window();
+            let step = state.users.values().any(|user| user.steps(window, AHEAD));
             if step || !state.pieces.is_empty() {
-                let users = state.users.iter().filter(|(_, user)| step && may(user));
+                let users = state.users.iter().filter(|(_, user)| step && user.steps(window, FARTHEST));
                 break users.map(|(&key, user)| {
                     let (token, at) = user.next.expect("checked");
                     (key, user.number, token, at)
@@ -363,23 +467,25 @@ fn turn(
         let mut state = own.lock();
         for ((key, number, _, at), token) in users.into_iter().zip(tokens) {
             if let Some(user) = state.users.get_mut(&key).filter(|user| user.number == number) {
-                user.next = Some((token, at + 1));
-                user.made.push_back(token);
+                user.stepped(token, at);
             }
         }
         drop(state);
-        own.changed.notify_all();
+        own.tell();
     }
     let (pieces, gone) = {
         let mut state = own.lock();
         let pieces = batch(&mut state.pieces);
-        state.running = pieces.iter().map(|piece| piece.call).collect();
-        // The slots of the users that ended are free for the new ones.
-        let gone: HashSet<u32> = match pieces.is_empty() {
-            true => HashSet::new(),
-            false => state.users.iter().filter(|(_, u)| !u.live && u.next.is_some()).map(|(&key, _)| key).collect(),
-        };
-        state.users.retain(|key, _| !gone.contains(key));
+        state.running = pieces.iter().map(|piece| piece.user).collect();
+        // The new users need slots: of those that left, then of those that ended, the longest first.
+        let new = !pieces.is_empty();
+        let mut gone = if new { std::mem::take(&mut state.left) } else { HashSet::new() };
+        while new && state.users.len() > SLOTS {
+            let ended = state.users.iter().filter(|(_, user)| user.ended()).max_by_key(|(_, user)| user.passed);
+            let Some(key) = ended.map(|(&key, _)| key) else { break };
+            state.users.remove(&key);
+            gone.insert(key);
+        }
         (pieces, gone)
     };
     if pieces.is_empty() {
@@ -388,20 +494,30 @@ fn turn(
     let started = Instant::now();
     share.enter(side, Phase::Prompt);
     let (mut kept, mut row) = (Vec::new(), 0);
-    let mut after = Vec::new();
+    // What each piece's user does next: its position after the run, and either the rest of the piece as steps or the
+    // run's token.
+    let mut after = Vec::with_capacity(pieces.len());
     let mut given = Vec::with_capacity(pieces.len());
     for piece in pieces {
         let mut one = piece.given;
+        let rest = one.tokens.split_off(runs(one.tokens.len(), one.cached));
+        let at = one.cached + one.tokens.len();
+        after.push((one.key()?, piece.user, at, rest, piece.keep));
+        if one.tokens.is_empty() {
+            continue;
+        }
         one.rows = row..row + one.tokens.len();
         row = one.rows.end;
-        if piece.keep {
+        if piece.keep && after.last().is_some_and(|(_, _, _, rest, _)| rest.is_empty()) {
             kept.push(row - 1);
-            after.push((one.key()?, piece.user, one.cached + one.tokens.len()));
         }
         given.push(one);
     }
     let tokens = block_on(async {
         engine.forget(&gone).await;
+        if given.is_empty() {
+            return Ok(Vec::new());
+        }
         engine.run(device, &kept, given, Some(Turn::new(share, side, None))).await
     });
     share.enter(side, Phase::Between);
@@ -409,17 +525,33 @@ fn turn(
     tally.prompts = (tally.prompts.0 + 1, tally.prompts.1 + started.elapsed());
     let mut state = own.lock();
     state.running.clear();
-    for ((key, number, at), token) in after.into_iter().zip(tokens) {
-        if let Some(user) = state.users.get_mut(&key).filter(|user| user.number == number) {
-            user.next = Some((token, at));
+    let mut tokens = tokens.into_iter();
+    for (key, number, at, rest, keep) in after {
+        let token = if keep && rest.is_empty() { tokens.next() } else { None };
+        let Some(user) = state.users.get_mut(&key).filter(|user| user.number == number) else { continue };
+        if !rest.is_empty() {
+            user.go_on(&rest, at, keep);
+        } else if let Some(token) = token {
+            (user.next, user.keeps) = (Some((token, at)), true);
             user.made.push_back(token);
             // Taking the token moves on to `at`.
             user.taken = (token, at - 1);
         }
     }
     drop(state);
-    own.changed.notify_all();
+    own.tell();
     Ok(true)
+}
+
+/// How many of a piece's `size` tokens from position `cached` a prompt run takes; the others go in as steps, beside the
+/// other users'. A run ends on a multiple of four rows and has at least 16 in its last chunk; a user's first has to run.
+fn runs(size: usize, cached: usize) -> usize {
+    let end = size % 128;
+    let end = if end < 16 { 0 } else { end / 4 * 4 };
+    match size / 128 * 128 + end {
+        0 if cached == 0 => size,
+        run => run,
+    }
 }
 
 /// The next pieces to run together: up to [`PROMPT`] tokens, one piece a user. A longer piece is cut.
@@ -447,7 +579,7 @@ fn batch(pieces: &mut VecDeque<Piece>) -> Vec<Piece> {
                 blocks: piece.given.blocks.clone(),
             };
             piece.given.cached += PROMPT;
-            return vec![Piece { call: piece.call, user: piece.user, keep: false, given }];
+            return vec![Piece { user: piece.user, keep: false, given }];
         }
         at += 1;
     }
