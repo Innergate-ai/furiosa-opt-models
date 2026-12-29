@@ -1,0 +1,324 @@
+//! Sort each row's expert picks into chip blocks: one expert applied to up to 8 rows.
+
+pub const ROWS: usize = 16;
+pub const PICKS: usize = 10;
+pub const EXPERTS: usize = 512;
+pub const BLOCK_ROWS: usize = 8;
+pub const LAUNCH_BLOCKS: usize = 64;
+pub const MAX_BLOCKS: usize = 192;
+
+pub struct Blocks {
+    pub launches: usize,
+    pub live: usize,
+    pub expert: [u16; MAX_BLOCKS],
+    pub row: [[u8; BLOCK_ROWS]; MAX_BLOCKS],
+    pub place: [[u16; PICKS]; ROWS],
+}
+
+// inline(always): out-of-line codegen for this body is pathologically slow (rustc 1.96, ~165
+// cycles per fill iteration); inlining at the call sites runs it in ~450 ns.
+#[inline(always)]
+pub fn sort(picks: &[[i32; PICKS]; ROWS], live: usize, out: &mut Blocks) {
+    assert!(live <= ROWS, "live rows {live} > {ROWS}");
+
+    let mut count = [0u8; EXPERTS];
+    for r in 0..live {
+        for p in 0..PICKS {
+            let e = picks[r][p];
+            assert!(
+                (0..EXPERTS as i32).contains(&e),
+                "row {r} pick {p}: expert {e} outside 0..{EXPERTS}"
+            );
+            count[e as usize] += 1;
+        }
+    }
+
+    // Prefix sum: start[e] = first block of expert e. Blocks per expert = ceil(count/8).
+    let mut start = [0u16; EXPERTS];
+    let mut acc = 0u16;
+    for e in 0..EXPERTS {
+        start[e] = acc;
+        acc += ((count[e] as usize + BLOCK_ROWS - 1) / BLOCK_ROWS) as u16;
+    }
+    let nblocks = acc as usize; // <= 16 * ceil(10/8)... at most 160
+
+    out.live = live;
+    out.launches = nblocks.div_ceil(LAUNCH_BLOCKS).max(1);
+    for r in live..ROWS {
+        out.place[r] = [0; PICKS];
+    }
+
+    // Fill live blocks: rows of one expert in ascending order, 8 per block.
+    for b in 0..nblocks {
+        out.row[b] = [u8::MAX; BLOCK_ROWS]; // sentinel for unused places
+    }
+    let mut cursor = [0u16; EXPERTS]; // slots used within expert e
+    let mut first = [u8::MAX; MAX_BLOCKS];
+    for r in 0..live {
+        for p in 0..PICKS {
+            let e = picks[r][p] as usize;
+            let slot = cursor[e];
+            cursor[e] += 1;
+            let b = start[e] as usize + slot as usize / BLOCK_ROWS;
+            let place = slot as usize % BLOCK_ROWS;
+            out.expert[b] = e as u16;
+            out.row[b][place] = r as u8;
+            out.place[r][p] = (b * BLOCK_ROWS + place) as u16;
+            if place == 0 {
+                first[b] = r as u8;
+            }
+        }
+    }
+    // Unused places repeat the block's first row.
+    for b in 0..nblocks {
+        for place in 0..BLOCK_ROWS {
+            if out.row[b][place] == u8::MAX {
+                out.row[b][place] = first[b];
+            }
+        }
+    }
+
+    // Filler blocks repeat live blocks so chip reads spread over places.
+    let total = out.launches * LAUNCH_BLOCKS;
+    if nblocks == 0 {
+        for i in 0..total {
+            out.expert[i] = (i % EXPERTS) as u16;
+            out.row[i] = [0; BLOCK_ROWS];
+        }
+    } else {
+        let mut src = 0usize; // (i - nblocks) % nblocks without a division
+        for i in nblocks..total {
+            out.expert[i] = out.expert[src];
+            out.row[i] = out.row[src];
+            src += 1;
+            if src == nblocks {
+                src = 0;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Xorshift(u64);
+    impl Xorshift {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+
+    fn fresh() -> Blocks {
+        Blocks {
+            launches: 0,
+            live: 0,
+            expert: [0; MAX_BLOCKS],
+            row: [[0; BLOCK_ROWS]; MAX_BLOCKS],
+            place: [[0; PICKS]; ROWS],
+        }
+    }
+
+    /// Independent re-derivation of the expected layout; verifies every rule.
+    fn check(picks: &[[i32; PICKS]; ROWS], live: usize, out: &Blocks) {
+        let total = out.launches * LAUNCH_BLOCKS;
+        assert!(out.launches >= 1 && out.launches <= 3);
+        assert!(total <= MAX_BLOCKS);
+
+        let mut count = [0usize; EXPERTS];
+        for r in 0..live {
+            let mut seen = [false; EXPERTS];
+            for p in 0..PICKS {
+                let e = picks[r][p];
+                assert!((0..EXPERTS as i32).contains(&e));
+                assert!(!seen[e as usize], "row {r} duplicate expert");
+                seen[e as usize] = true;
+                count[e as usize] += 1;
+            }
+        }
+        let mut expected = 0usize;
+        let mut start = [0usize; EXPERTS];
+        let mut acc = 0;
+        for e in 0..EXPERTS {
+            start[e] = acc;
+            let n = (count[e] + BLOCK_ROWS - 1) / BLOCK_ROWS;
+            acc += n;
+            expected += n;
+        }
+        assert_eq!(out.live, live);
+        assert_eq!(out.launches, expected.div_ceil(LAUNCH_BLOCKS).max(1));
+
+        // Expected placement: expert e's k-th row (ascending) -> block start+k/8, place k%8.
+        let mut slot = [0usize; EXPERTS];
+        let mut first_row = [u8::MAX; MAX_BLOCKS];
+        let mut exp_expert = [u16::MAX; MAX_BLOCKS];
+        let mut exp_row = [[u8::MAX; BLOCK_ROWS]; MAX_BLOCKS];
+        for r in 0..live {
+            for p in 0..PICKS {
+                let e = picks[r][p] as usize;
+                let k = slot[e];
+                slot[e] += 1;
+                let b = start[e] + k / BLOCK_ROWS;
+                exp_expert[b] = e as u16;
+                exp_row[b][k % BLOCK_ROWS] = r as u8;
+                if k % BLOCK_ROWS == 0 {
+                    first_row[b] = r as u8;
+                }
+                assert_eq!(
+                    out.place[r][p] as usize,
+                    b * BLOCK_ROWS + k % BLOCK_ROWS,
+                    "row {r} pick {p}"
+                );
+            }
+        }
+        for r in live..ROWS {
+            assert_eq!(out.place[r], [0; PICKS]);
+        }
+        for b in 0..expected {
+            let f = first_row[b];
+            for place in 0..BLOCK_ROWS {
+                if exp_row[b][place] == u8::MAX {
+                    exp_row[b][place] = f;
+                }
+            }
+        }
+
+        // Live blocks: expert, ascending rows in used places, unused places repeat the first row.
+        for b in 0..expected {
+            assert_eq!(out.expert[b], exp_expert[b], "block {b} expert");
+            assert_eq!(out.row[b], exp_row[b], "block {b} rows");
+            let f = first_row[b];
+            assert_ne!(f, u8::MAX);
+            let c = count[out.expert[b] as usize];
+            let used = if b + 1 < expected && exp_expert[b] == exp_expert[b + 1] {
+                BLOCK_ROWS
+            } else if c % BLOCK_ROWS == 0 {
+                BLOCK_ROWS
+            } else {
+                c % BLOCK_ROWS
+            };
+            let mut prev = u8::MIN;
+            for place in 0..used {
+                let r = out.row[b][place];
+                assert!(r >= prev, "block {b} rows not ascending");
+                prev = r;
+                assert!(
+                    picks[r as usize].contains(&(out.expert[b] as i32)),
+                    "block {b} expert not picked by row {r}"
+                );
+            }
+            for place in used..BLOCK_ROWS {
+                assert_eq!(out.row[b][place], f, "block {b} unused place");
+            }
+        }
+
+        // Filler blocks.
+        if expected == 0 {
+            assert_eq!(live, 0);
+            for i in 0..total {
+                assert_eq!(out.expert[i], (i % EXPERTS) as u16);
+                assert_eq!(out.row[i], [0; BLOCK_ROWS]);
+            }
+        } else {
+            for i in expected..total {
+                let src = (i - expected) % expected;
+                assert_eq!(out.expert[i], out.expert[src], "filler {i}");
+                assert_eq!(out.row[i], out.row[src], "filler {i} rows");
+            }
+        }
+    }
+
+    #[test]
+    fn random_inputs_match_brute_force() {
+        let mut rng = Xorshift(0x853c49e6748fea9b);
+        let mut picks = [[0i32; PICKS]; ROWS];
+        let mut out = fresh();
+        for it in 0..2000 {
+            // every 4th input: many rows pick the same expert
+            let hot = (rng.next() % EXPERTS as u64) as i32;
+            let live = (rng.next() % (ROWS as u64 + 1)) as usize;
+            for r in 0..live {
+                let mut used = [false; EXPERTS];
+                if it % 4 == 0 {
+                    picks[r][0] = hot;
+                    used[hot as usize] = true;
+                }
+                for p in (if it % 4 == 0 { 1 } else { 0 })..PICKS {
+                    let mut e;
+                    loop {
+                        e = rng.next() % EXPERTS as u64;
+                        if !used[e as usize] {
+                            break;
+                        }
+                    }
+                    used[e as usize] = true;
+                    picks[r][p] = e as i32;
+                }
+            }
+            sort(&picks, live, &mut out);
+            check(&picks, live, &out);
+        }
+    }
+
+    #[test]
+    fn sixteen_rows_on_one_expert() {
+        // all 16 rows pick expert 7 -> 2 blocks of 8
+        let mut picks = [[0i32; PICKS]; ROWS];
+        for r in 0..ROWS {
+            picks[r][0] = 7;
+            for p in 1..PICKS {
+                picks[r][p] = (100 + r * PICKS + p) as i32; // distinct per row, none is 7
+            }
+        }
+        let mut out = fresh();
+        sort(&picks, ROWS, &mut out);
+        check(&picks, ROWS, &out);
+        assert_eq!(out.expert[0], 7);
+        assert_eq!(out.expert[1], 7);
+        assert_eq!(out.row[0], [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(out.row[1], [8, 9, 10, 11, 12, 13, 14, 15]);
+    }
+
+    #[test]
+    #[should_panic(expected = "row 3 pick 5: expert 512 outside 0..512")]
+    fn bad_expert_panics_with_row_and_pick() {
+        let mut picks = [[0i32; PICKS]; ROWS];
+        picks[3][5] = EXPERTS as i32;
+        let mut out = fresh();
+        sort(&picks, ROWS, &mut out);
+    }
+
+    #[test]
+    fn timing_ns_per_call() {
+        let mut rng = Xorshift(12345);
+        let mut picks = [[0i32; PICKS]; ROWS];
+        for r in 0..ROWS {
+            let mut used = [false; EXPERTS];
+            for p in 0..PICKS {
+                let mut e;
+                loop {
+                    e = rng.next() % EXPERTS as u64;
+                    if !used[e as usize] {
+                        break;
+                    }
+                }
+                used[e as usize] = true;
+                picks[r][p] = e as i32;
+            }
+        }
+        let mut out = fresh();
+        let n = 100_000;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            sort(&picks, 16, &mut out);
+        }
+        let ns = t.elapsed().as_nanos() as f64 / n as f64;
+        println!("{ns:.1} ns per sort call");
+        assert!(ns < 2000.0, "too slow: {ns:.1} ns");
+    }
+}

@@ -41,6 +41,7 @@ pub mod qwen4_engine;
 pub mod qwen4_fused;
 pub mod qwen4_gdn;
 pub mod mistral5_attend;
+pub mod mistral5_blocks;
 pub mod mistral5_expert;
 pub mod mistral5_experts;
 pub mod mistral5_gdp;
