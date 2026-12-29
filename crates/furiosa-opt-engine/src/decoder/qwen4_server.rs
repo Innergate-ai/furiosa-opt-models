@@ -33,10 +33,6 @@ const SLOTS: usize = super::qwen4_engine::SLOTS;
 const AHEAD: usize = 3;
 /// Users with this many wait for the others.
 const FARTHEST: usize = 6;
-/// A user whose token was ready for this many calls that did not have it ended.
-const PASSED: u32 = 2;
-/// A user who waits inside its prompt for more calls than this was cancelled.
-const WAITS: u64 = 4096;
 /// Prompt tokens a chip runs between two decode steps.
 const PROMPT: usize = 2048;
 
@@ -85,21 +81,13 @@ struct User {
     made: VecDeque<i32>,
     /// The last token a call took, and the position a call brings it back with.
     taken: (i32, usize),
-    /// The calls in a row that did not have the user though its token was ready.
-    passed: u32,
-    /// The last call that had it.
-    seen: u64,
 }
 
 impl User {
-    fn ended(&self) -> bool {
-        self.passed >= PASSED
-    }
-
     /// Whether the chip has a step for it, `most` tokens ahead of the calls at most.
     fn steps(&self, window: usize, most: usize) -> bool {
         let open = !self.rest.is_empty() || !self.keeps || self.made.len() < most;
-        !self.ended() && open && self.next.is_some_and(|(_, at)| at + 1 < window)
+        open && self.next.is_some_and(|(_, at)| at + 1 < window)
     }
 
     /// Goes on with `tokens` from position `at`, the ends of a prompt: steps, of which the last one's token is the
@@ -161,6 +149,14 @@ impl State {
         })
     }
 
+    /// Drops the user `key`, which left; the engine gives up its slot before the next prompts.
+    fn leave(&mut self, key: u32) {
+        if self.users.remove(&key).is_some() {
+            self.left.insert(key);
+        }
+        self.pieces.retain(|piece| !piece.given.key().is_ok_and(|other| other == key));
+    }
+
     /// Whether a piece of the user's prompt waits or runs.
     fn busy(&self, user: u64) -> bool {
         self.running.contains(&user) || self.pieces.iter().any(|piece| piece.user == user)
@@ -173,11 +169,17 @@ static OPEN: Mutex<Option<[Arc<Side>; 2]>> = Mutex::new(None);
 static BELL: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 /// Whether each of the users `keys` (its delta-net block) can be in a call that does not wait. With none ready, waits up
-/// to `patience` for the first. A user no chip has is ready: it is new.
+/// to `patience` for the first. A user no chip has is ready: it is new. `keys` are all the users the scheduler runs: the
+/// others the chips have ended, however they did, and are dropped.
 pub fn ready(keys: &[u32], patience: Duration) -> Vec<bool> {
     let Some(sides) = OPEN.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
         return vec![true; keys.len()];
     };
+    for side in &sides {
+        let mut state = side.lock();
+        let ended: Vec<u32> = state.users.keys().copied().filter(|key| !keys.contains(key)).collect();
+        ended.into_iter().for_each(|key| state.leave(key));
+    }
     let end = Instant::now() + patience;
     let mut bell = BELL.0.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
@@ -224,8 +226,8 @@ struct Pair {
     sides: [Arc<Side>; 2],
     /// Each user's chip.
     chips: Mutex<HashMap<u32, usize>>,
-    /// Calls and users so far.
-    counts: Mutex<(u64, u64)>,
+    /// Users so far.
+    count: Mutex<u64>,
     threads: Vec<std::thread::JoinHandle<()>>,
     window: usize,
     blocks: usize,
@@ -244,33 +246,23 @@ impl Pair {
             threads.push(std::thread::Builder::new().name(format!("qwen4-chip-{side}")).spawn(run)?);
         }
         *OPEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(sides.clone());
-        Ok(Self { sides, chips: Default::default(), counts: Default::default(), threads, window, blocks })
+        Ok(Self { sides, chips: Default::default(), count: Default::default(), threads, window, blocks })
     }
 
     /// The chip of a new user: the one with fewer users, then the one with fewer prompt tokens to run.
-    fn emptier(&self, call: u64) -> usize {
+    fn emptier(&self) -> usize {
         let load = |side: &Side| {
             let state = side.lock();
-            let users = state.users.values().filter(|user| {
-                !user.ended() && (user.next.is_some() || call - user.seen < WAITS)
-            }).count();
-            (users, state.pieces.iter().map(|piece| piece.given.tokens.len()).sum::<usize>())
+            (state.users.len(), state.pieces.iter().map(|piece| piece.given.tokens.len()).sum::<usize>())
         };
         usize::from(load(&self.sides[1]) < load(&self.sides[0]))
     }
 
     /// Queues the prompts of a call and takes its users' tokens: one for every row of `kept`, in order.
     fn call(&self, kept: &[usize], sequences: Vec<Given>) -> io::Result<Vec<i32>> {
-        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
         let mut chips = self.chips.lock().unwrap_or_else(PoisonError::into_inner);
-        counts.0 += 1;
-        let call = counts.0;
         let mut wanted = Vec::with_capacity(sequences.len());
-        for side in &self.sides {
-            for user in side.lock().users.values_mut().filter(|user| !user.made.is_empty()) {
-                user.passed += 1;
-            }
-        }
         // The known users first: they count when the new ones choose a chip.
         let (new, known): (Vec<_>, Vec<_>) = sequences.into_iter().partition(|given| given.cached == 0);
         for given in known.into_iter().chain(new) {
@@ -282,25 +274,17 @@ impl Pair {
                 _ => return Err(other("a call takes a token after a request's last row only")),
             };
             if given.cached == 0 {
-                for side in &self.sides {
-                    let mut state = side.lock();
-                    if state.users.remove(&key).is_some() {
-                        state.left.insert(key);
-                    }
-                    state.pieces.retain(|piece| !piece.given.key().is_ok_and(|other| other == key));
-                }
-                let side = self.emptier(call);
+                self.sides.iter().for_each(|side| side.lock().leave(key));
+                let side = self.emptier();
                 chips.insert(key, side);
-                counts.1 += 1;
+                *count += 1;
                 let user = User {
-                    number: counts.1,
+                    number: *count,
                     next: None,
                     rest: VecDeque::new(),
                     keeps: false,
                     made: VecDeque::new(),
                     taken: (0, 0),
-                    passed: 0,
-                    seen: call,
                 };
                 self.sides[side].lock().users.insert(key, user);
             }
@@ -309,10 +293,6 @@ impl Pair {
             let number = state.users.get(&key).ok_or_else(|| other("a continued user has left its chip"))?.number;
             let busy = state.busy(number);
             let user = state.users.get_mut(&key).expect("just seen");
-            if user.ended() {
-                return Err(other("a user goes on that was taken as ended"));
-            }
-            (user.passed, user.seen) = (0, call);
             if user.next.is_some() && user.keeps {
                 let brought = (given.tokens[0] as i32, given.cached);
                 if given.tokens.len() != 1 || !keep || brought != user.taken {
@@ -477,15 +457,8 @@ fn turn(
         let mut state = own.lock();
         let pieces = batch(&mut state.pieces);
         state.running = pieces.iter().map(|piece| piece.user).collect();
-        // The new users need slots: of those that left, then of those that ended, the longest first.
-        let new = !pieces.is_empty();
-        let mut gone = if new { std::mem::take(&mut state.left) } else { HashSet::new() };
-        while new && state.users.len() > SLOTS {
-            let ended = state.users.iter().filter(|(_, user)| user.ended()).max_by_key(|(_, user)| user.passed);
-            let Some(key) = ended.map(|(&key, _)| key) else { break };
-            state.users.remove(&key);
-            gone.insert(key);
-        }
+        // The new users need the slots of those that left.
+        let gone = if pieces.is_empty() { HashSet::new() } else { std::mem::take(&mut state.left) };
         (pieces, gone)
     };
     if pieces.is_empty() {

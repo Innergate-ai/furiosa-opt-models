@@ -57,6 +57,7 @@ class _Chunked:
         # A new request can start at once if a place is free: no waiting for the others then.
         full = len(self.running) >= self.max_num_running_reqs
         patience = 0.0 if len(users) < len(self.running) or (self.waiting and not full) else 0.002
+        # The engine drops every user that is not in this list.
         made = ready([key for _, key in users], patience)
         return frozenset(request for (request, _), made in zip(users, made, strict=True) if not made)
 
