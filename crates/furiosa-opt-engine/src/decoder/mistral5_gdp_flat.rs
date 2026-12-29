@@ -58,7 +58,7 @@ pub(crate) fn state_dot(
 }
 
 /// `x op y` over every round's 8 channels: `[Round, Vr]`.
-fn channels(
+pub(crate) fn channels(
     device: &mut Device,
     x: &Dm<m![Round, Vr]>,
     op: FpBinaryOp,
