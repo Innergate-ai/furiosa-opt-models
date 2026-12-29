@@ -45,6 +45,7 @@ FURIOSA_VISIBLE_CHIPS=0 python testing/check_kernels.py route gdp  # some
 | `route` | choosing each token's experts |
 | `experts` | the 4-bit experts, 64 blocks of 8 rows |
 | `shared` | the expert every token uses, 16 rows |
+| `dense` | the plain feed-forward layer of four blocks, 16 rows |
 | `join` | the end of an expert layer: sums, norm, back to full width, plus the shared expert, 16 rows |
 | `head` | the output head, 32 rows (makes 1.6 GB of weights first) |
 
