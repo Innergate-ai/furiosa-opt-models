@@ -22,13 +22,16 @@ pub(super) const CLASSES: &[(&str, Constructor)] = &[];
 /// One kernel's check by name: (what, value) pairs, a second launch's microseconds among them.
 #[pyo3::pyfunction]
 fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f64)>, Error> {
-    use engine::decoder::{mistral5_expert, mistral5_gdp, mistral5_gdp16, mistral5_route, mistral5_wide};
+    use engine::decoder::{
+        mistral5_attend, mistral5_expert, mistral5_gdp, mistral5_gdp16, mistral5_route, mistral5_wide,
+    };
     let context = device.0.clone();
     Ok(py.detach(|| {
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(async {
             match kernel {
+                "attend" => mistral5_attend::check(device).await,
                 "expert" => mistral5_expert::check(device).await,
                 "wide" => mistral5_wide::check(device).await,
                 "gdp" => mistral5_gdp::check(device).await,
