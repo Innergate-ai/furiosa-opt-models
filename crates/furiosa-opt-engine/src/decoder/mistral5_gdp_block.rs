@@ -12,9 +12,8 @@ use super::mistral5_gdp16::{Round, State, Two};
 use super::mistral5_layer::{compare, floats, halves, other, read};
 use super::qwen4_arena::tensor;
 use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::{HbmBuffer, HostBuffer, launch};
+use furiosa_opt_std::runtime::{HbmBuffer, HostBuffer};
 use std::io;
-use std::time::Instant;
 
 const ROWS: usize = 16;
 const HIDDEN: usize = 3072;
@@ -80,16 +79,21 @@ fn bytes(name: &str) -> io::Result<Vec<u8>> {
     std::fs::read(&path).map_err(|e| io::Error::other(format!("{}: {e}", path.display())))
 }
 
-async fn upload(device: &mut Device, bytes: Vec<u8>) -> io::Result<HbmBuffer> {
+/// Reads a block's file by the name `gdp_case.py` gives it.
+pub(super) type Read<'a> = &'a (dyn Fn(&str) -> io::Result<Vec<u8>> + Sync);
+/// What a run took, by kernel.
+pub(super) type Times = Vec<(&'static str, f64)>;
+
+pub(super) async fn upload(device: &mut Device, bytes: Vec<u8>) -> io::Result<HbmBuffer> {
     HostBuffer::from_vec(bytes).slice(..).map_err(other)?.to_hbm(&mut device.pdma).await.map_err(other)
 }
 
-fn le(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
+pub(super) fn le(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
     values.into_iter().flat_map(f32::to_le_bytes).collect()
 }
 
 /// The projections' weights, the taps and the last three tokens as `gdp_front16` reads them.
-fn front_tables() -> io::Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+fn front_tables(bytes: Read<'_>) -> io::Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let mut mixed = bytes("wq.bf16")?;
     mixed.extend(bytes("wk.bf16")?);
     mixed.extend(bytes("wv.bf16")?);
@@ -130,84 +134,154 @@ fn front_tables() -> io::Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     Ok((weights, le(all_taps), window))
 }
 
+pub(super) fn alloc(device: &mut Device, size: usize) -> io::Result<HbmBuffer> {
+    HbmBuffer::alloc(device, size).map_err(other)
+}
+
+/// One launch, its microseconds noted.
+macro_rules! timed {
+    ($times:expr, $name:expr, $kernel:expr, $args:expr) => {{
+        let started = std::time::Instant::now();
+        furiosa_opt_std::runtime::launch($kernel, $args).await.map_err(super::mistral5_layer::other)?;
+        $times.push(($name, started.elapsed().as_secs_f64() * 1e6));
+    }};
+}
+pub(super) use timed;
+
+/// A block's weights on the chip.
+pub(super) struct Gdp {
+    weights: HbmBuffer,
+    taps: HbmBuffer,
+    scales: HbmBuffer,
+    decays: HbmBuffer,
+    norm: HbmBuffer,
+    wo: HbmBuffer,
+}
+
+/// What goes from kernel to kernel; every block of a chip uses the same.
+pub(super) struct Room {
+    activated: HbmBuffer,
+    plain: HbmBuffer,
+    keys: HbmBuffer,
+    channels: HbmBuffer,
+    gate: HbmBuffer,
+    o: HbmBuffer,
+}
+
+impl Room {
+    pub(super) fn new(device: &mut Device) -> io::Result<Self> {
+        Ok(Self {
+            activated: alloc(device, PARTS * ROWS * COLS * 4)?,
+            plain: alloc(device, PARTS * ROWS * 8 * 4)?,
+            keys: alloc(device, ROWS * HEADS * 8 * 4 * KEY * 4)?,
+            channels: alloc(device, ROWS * HEADS * 8 * Many::SIZE * 8 * 4)?,
+            gate: alloc(device, ROWS * HEADS * VALUE * 4)?,
+            o: alloc(device, ROWS * HEADS * VALUE * 4)?,
+        })
+    }
+}
+
+/// A block's memory of 16 users.
+pub(super) struct Memory {
+    state: HbmBuffer,
+    tail: HbmBuffer,
+}
+
+impl Memory {
+    /// Before the first token.
+    pub(super) async fn empty(device: &mut Device) -> io::Result<Self> {
+        let state = upload(device, vec![0; ROWS * HEADS * VALUE * KEY * 4]).await?;
+        Ok(Self { state, tail: upload(device, vec![0; PARTS * 3 * ROWS * COLS * 2]).await? })
+    }
+}
+
+impl Gdp {
+    /// The block's weights, and the last three tokens' rows of `tail.bf16` as the chip holds them.
+    pub(super) async fn load(device: &mut Device, bytes: Read<'_>) -> io::Result<(Self, Vec<u8>)> {
+        let (weights, taps, window) = front_tables(bytes)?;
+        // [Hg, Two, Hh # 16, Round, ...]: the same for every user.
+        let users = 2 * 2 * 16 * 8;
+        let scales = (0..users).flat_map(|_| [KEY as f32, 1.0, 1.0, 1.0]).flat_map(|v| [v; 8]);
+        let (bias, rate) = (floats(&bytes("bias.f32")?), floats(&bytes("rate.f32")?));
+        let of = |values: &[f32], at: usize| if at / 8 % 16 < 12 { values[at / 256 * 12 + at / 8 % 16] } else { 0.0 };
+        let decays = (0..users).flat_map(|at| [of(&bias, at), of(&rate, at)]).flat_map(|v| [v; 8]);
+        // [Hg, Two, Hh # 16, Vc, Vr]
+        let file = bytes("norm.bf16")?;
+        let mut norm = vec![0u8; 2 * 2 * 16 * VALUE * 2];
+        for (at, run) in norm.chunks_exact_mut(VALUE * 2).enumerate().filter(|(at, _)| at % 16 < 12) {
+            run.copy_from_slice(&file[(at / 32 * 12 + at % 16) * VALUE * 2..][..VALUE * 2]);
+        }
+        let gdp = Self {
+            weights: upload(device, weights).await?,
+            taps: upload(device, taps).await?,
+            scales: upload(device, le(scales)).await?,
+            decays: upload(device, le(decays)).await?,
+            norm: upload(device, norm).await?,
+            wo: upload(device, bytes("wo.bf16")?).await?,
+        };
+        Ok((gdp, window))
+    }
+
+    /// One token of each user: the normed rows to the block's result, `memory` brought forward.
+    pub(super) async fn run(
+        &self,
+        device: &mut Device,
+        room: &Room,
+        memory: &Memory,
+        rows: &HbmBuffer,
+        out: &HbmBuffer,
+        times: &mut Times,
+    ) -> io::Result<()> {
+        let mut tail: front::Tail = tensor(&memory.tail)?;
+        let (mut a, mut p): (front::Activated, front::Plain) = (tensor(&room.activated)?, tensor(&room.plain)?);
+        let (weights, taps): (front::Weights, front::Taps) = (tensor(&self.weights)?, tensor(&self.taps)?);
+        let rows: front::RowsIn = tensor(rows)?;
+        timed!(times, "gdp front 1", gdp_front16, (&mut *device, &weights, &taps, &rows, &mut tail, &mut a, &mut p));
+
+        let (heads, rest): (prep::Heads, prep::Rest) = (tensor(&room.activated)?, tensor(&room.activated)?);
+        let p: prep::Scalars = tensor(&room.plain)?;
+        let (scales, decays): (prep::Scales, prep::Decays) = (tensor(&self.scales)?, tensor(&self.decays)?);
+        let (mut k, mut c): (KeysAll, ChannelsAll) = (tensor(&room.keys)?, tensor(&room.channels)?);
+        let mut z: OutputAll = tensor(&room.gate)?;
+        let args = (&mut *device, &heads, &rest, &p, &scales, &decays, &mut k, &mut c, &mut z);
+        timed!(times, "gdp front 2", gdp_prep16, args);
+
+        let (mut s, mut o): (State, OutputAll) = (tensor(&memory.state)?, tensor(&room.o)?);
+        timed!(times, "gdp core", gdp_flat16, (&mut *device, &mut s, &k, &c, &mut o));
+
+        let (norm, wo): (back::Norm, back::Weights) = (tensor(&self.norm)?, tensor(&self.wo)?);
+        let mut y: back::RowsOut = tensor(out)?;
+        timed!(times, "gdp back", gdp_back16, (&mut *device, &o, &z, &norm, &wo, &mut y));
+        Ok(())
+    }
+}
+
 /// The recurrence ten times from the same state: the last time's values, the first time's result, and the median
 /// microseconds of times 2 to 10.
 pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
-    let (weights, taps, window) = front_tables()?;
-    let weights = upload(device, weights).await?;
-    let taps = upload(device, taps).await?;
+    let (gdp, window) = Gdp::load(device, &bytes).await?;
     let rows = upload(device, bytes("a.bf16")?).await?;
-    // [Hg, Two, Hh # 16, Round, ...]: the same for every user.
-    let users = 2 * 2 * 16 * 8;
-    let scales = (0..users).flat_map(|_| [KEY as f32, 1.0, 1.0, 1.0]).flat_map(|v| [v; 8]);
-    let scales = upload(device, le(scales)).await?;
-    let (bias, rate) = (floats(&bytes("bias.f32")?), floats(&bytes("rate.f32")?));
-    let of = |values: &[f32], at: usize| if at / 8 % 16 < 12 { values[at / 256 * 12 + at / 8 % 16] } else { 0.0 };
-    let decays = (0..users).flat_map(|at| [of(&bias, at), of(&rate, at)]).flat_map(|v| [v; 8]);
-    let decays = upload(device, le(decays)).await?;
-    // [Hg, Two, Hh # 16, Vc, Vr]
-    let file = bytes("norm.bf16")?;
-    let mut norm = vec![0u8; 2 * 2 * 16 * VALUE * 2];
-    for (at, run) in norm.chunks_exact_mut(VALUE * 2).enumerate().filter(|(at, _)| at % 16 < 12) {
-        run.copy_from_slice(&file[(at / 32 * 12 + at % 16) * VALUE * 2..][..VALUE * 2]);
-    }
-    let norm = upload(device, norm).await?;
-    let wo = upload(device, bytes("wo.bf16")?).await?;
     // The state: [user, head, value, key] in the file, [user, head, value / 8, key, value % 8] on the chip.
     let file = floats(&bytes("state.f32")?);
     let mut start = Vec::with_capacity(file.len() * 4);
     for chunk in file.chunks_exact(8 * KEY) {
         start.extend((0..8 * KEY).flat_map(|at| chunk[at % 8 * KEY + at / 8].to_le_bytes()));
     }
-
-    let alloc = |device: &mut Device, size: usize| HbmBuffer::alloc(device, size).map_err(other);
-    let activated = alloc(device, PARTS * ROWS * COLS * 4)?;
-    let plain = alloc(device, PARTS * ROWS * 8 * 4)?;
-    let keys = alloc(device, ROWS * HEADS * 8 * 4 * KEY * 4)?;
-    let channels = alloc(device, ROWS * HEADS * 8 * Many::SIZE * 8 * 4)?;
-    let gate = alloc(device, ROWS * HEADS * VALUE * 4)?;
-    let o = alloc(device, ROWS * HEADS * VALUE * 4)?;
+    let room = Room::new(device)?;
     let out = alloc(device, ROWS * HIDDEN * 2)?;
-
     let mut us: [Vec<f64>; 4] = Default::default();
     let mut first = Vec::new();
-    let mut state = upload(device, start.clone()).await?;
+    let mut memory = Memory::empty(device).await?;
     for time in 0..10 {
-        state = if time == 0 { state } else { upload(device, start.clone()).await? };
-        let tail = upload(device, window.clone()).await?;
-
-        let started = Instant::now();
-        let mut tail: front::Tail = tensor(&tail)?;
-        let (mut a, mut p): (front::Activated, front::Plain) = (tensor(&activated)?, tensor(&plain)?);
-        let args = (&mut *device, &tensor(&weights)?, &tensor(&taps)?, &tensor(&rows)?, &mut tail, &mut a, &mut p);
-        launch(gdp_front16, args).await.map_err(other)?;
-        us[0].push(started.elapsed().as_secs_f64() * 1e6);
-
-        let started = Instant::now();
-        let (heads, rest): (prep::Heads, prep::Rest) = (tensor(&activated)?, tensor(&activated)?);
-        let p: prep::Scalars = tensor(&plain)?;
-        let (scales, decays): (prep::Scales, prep::Decays) = (tensor(&scales)?, tensor(&decays)?);
-        let (mut k, mut c): (KeysAll, ChannelsAll) = (tensor(&keys)?, tensor(&channels)?);
-        let mut z: OutputAll = tensor(&gate)?;
-        let args = (&mut *device, &heads, &rest, &p, &scales, &decays, &mut k, &mut c, &mut z);
-        launch(gdp_prep16, args).await.map_err(other)?;
-        us[1].push(started.elapsed().as_secs_f64() * 1e6);
-
-        let started = Instant::now();
-        let mut s: State = tensor(&state)?;
-        let mut o_out: OutputAll = tensor(&o)?;
-        launch(gdp_flat16, (&mut *device, &mut s, &k, &c, &mut o_out)).await.map_err(other)?;
-        us[2].push(started.elapsed().as_secs_f64() * 1e6);
-
-        let started = Instant::now();
-        let (norm, wo): (back::Norm, back::Weights) = (tensor(&norm)?, tensor(&wo)?);
-        let mut y: back::RowsOut = tensor(&out)?;
-        launch(gdp_back16, (&mut *device, &o_out, &z, &norm, &wo, &mut y)).await.map_err(other)?;
-        us[3].push(started.elapsed().as_secs_f64() * 1e6);
+        memory = Memory { state: upload(device, start.clone()).await?, tail: upload(device, window.clone()).await? };
+        let mut times = Times::new();
+        gdp.run(device, &room, &memory, &rows, &out, &mut times).await?;
+        us.iter_mut().zip(times).for_each(|(us, (_, time))| us.push(time));
         if time == 0 {
             first = read(device, &out).await?;
         }
     }
+    let (keys, channels, o, state) = (&room.keys, &room.channels, &room.o, &memory.state);
 
     // --- against the original model's values ---
     let mut report = Vec::new();
@@ -227,13 +301,13 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let every = |all: Vec<f32>, step: usize, len: usize| -> Vec<f32> {
         all.chunks_exact(step).flat_map(|c| c[..len].to_vec()).collect()
     };
-    let k = floats(&read(device, &keys).await?);
+    let k = floats(&read(device, keys).await?);
     compare(&mut report, "q", &every(part(&k, 4, 0, KEY), 8 * KEY, KEY), &want("want_q")?, KEY);
     // [user, head, step, ...] of the file, one step.
     let step = |file: &[f32], step: usize, len: usize| -> Vec<f32> {
         file.chunks_exact(3 * len).flat_map(|c| c[step * len..][..len].to_vec()).collect()
     };
-    let c = floats(&read(device, &channels).await?);
+    let c = floats(&read(device, channels).await?);
     let (want_k, want_v, want_beta) = (want("want_k")?, want("want_v")?, want("want_beta")?);
     for s in 0..3 {
         let got = every(part(&k, 4, 1 + s, KEY), 8 * KEY, KEY);
@@ -243,8 +317,8 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         compare(&mut report, &format!("beta{s}"), &got, &step(&want_beta, s, 1), HEADS);
     }
     compare(&mut report, "gate", &every(part(&c, 8, 3, 8), VALUE, 1), &want("want_gate")?, HEADS);
-    compare(&mut report, "o", &part(&floats(&read(device, &o).await?), 1, 0, 8), &want("want_o")?, HEADS * VALUE);
-    let got = floats(&read(device, &state).await?);
+    compare(&mut report, "o", &part(&floats(&read(device, o).await?), 1, 0, 8), &want("want_o")?, HEADS * VALUE);
+    let got = floats(&read(device, state).await?);
     let mut plainly = Vec::with_capacity(got.len());
     for chunk in got.chunks_exact(8 * KEY) {
         plainly.extend((0..8 * KEY).map(|at| chunk[at % KEY * 8 + at / KEY]));

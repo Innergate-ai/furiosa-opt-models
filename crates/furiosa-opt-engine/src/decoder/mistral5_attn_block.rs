@@ -5,15 +5,15 @@
 
 use super::mistral5_attend::{Table2Kv, attend_mqa4_blocks};
 use super::mistral5_attn_ends::{self as ends, attn_back16, attn_front16};
+use super::mistral5_gdp_block::{Read, Times, alloc, timed, upload};
 use super::mistral5_layer::{compare, floats, halves, other, read};
 use super::mistral5_shared::RowsIn;
 use super::qwen4_arena::tensor;
 use super::qwen4_attn::{AttendedRows, Query};
 use super::qwen4_kvattn_decode::Bias2;
 use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::{HbmBuffer, HostBuffer, launch};
+use furiosa_opt_std::runtime::HbmBuffer;
 use std::io;
-use std::time::Instant;
 
 const ROWS: usize = 16;
 const HIDDEN: usize = 3072;
@@ -32,10 +32,6 @@ fn bytes(name: &str) -> io::Result<Vec<u8>> {
     std::fs::read(&path).map_err(|e| io::Error::other(format!("{}: {e}", path.display())))
 }
 
-async fn upload(device: &mut Device, bytes: Vec<u8>) -> io::Result<HbmBuffer> {
-    HostBuffer::from_vec(bytes).slice(..).map_err(other)?.to_hbm(&mut device.pdma).await.map_err(other)
-}
-
 /// Every user's cached entries before its token, from the file's row of entries.
 fn pool(file: &[u8]) -> Vec<u8> {
     let mut pool = vec![0u8; ROWS * ROOM];
@@ -46,77 +42,145 @@ fn pool(file: &[u8]) -> Vec<u8> {
     pool
 }
 
-/// The attention ten times from the same cache: the last time's values and the median microseconds of times 2 to 10.
-pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
-    let query_weights = upload(device, bytes("wq.bf16")?).await?;
-    let mut cache_weights = bytes("wk.bf16")?;
-    cache_weights.extend(bytes("wv.bf16")?);
-    let cache_weights = upload(device, cache_weights).await?;
-    let back_weights = upload(device, bytes("wo.bf16")?).await?;
-    let rows = upload(device, bytes("a.bf16")?).await?;
-    let le = |values: Vec<usize>| -> Vec<u8> { values.into_iter().flat_map(|v| (v as i32).to_le_bytes()).collect() };
-    let offsets = upload(device, le((0..ROWS).map(|u| u * ROOM + (FIRST + u) * ENTRY).collect())).await?;
-    let (mut tables, mut biases) = (Vec::new(), Vec::new());
-    for user in 0..ROWS {
-        // [Kv, Ps, E2]: slice s takes blocks 2 s and 2 s + 1 of four entries, the same in both clusters.
-        let table = (0..2).flat_map(|_| (0..512).map(|block| user * ROOM + block * 4 * ENTRY)).collect();
-        tables.push(tensor::<i32, _>(&upload(device, le(table)).await?)?);
-        let bias = (0..2048).map(|at| if at <= FIRST + user { 0f32 } else { -1e30 });
-        biases.push(tensor::<f32, _>(&upload(device, bias.flat_map(f32::to_le_bytes).collect()).await?)?);
+/// A block's weights on the chip.
+pub(super) struct Attention {
+    query: HbmBuffer,
+    cache: HbmBuffer,
+    back: HbmBuffer,
+}
+
+/// What goes from kernel to kernel, and the tables of the users' fixed rooms; every block of a chip uses the same.
+pub(super) struct Room {
+    queries: HbmBuffer,
+    attended: HbmBuffer,
+    tables: Vec<Table2Kv>,
+}
+
+impl Room {
+    pub(super) async fn new(device: &mut Device) -> io::Result<Self> {
+        let mut tables = Vec::new();
+        for user in 0..ROWS {
+            // [Kv, Ps, E2]: slice s takes blocks 2 s and 2 s + 1 of four entries, the same in both clusters.
+            let table = (0..2).flat_map(|_| (0..512).map(|block| (user * ROOM + block * 4 * ENTRY) as i32));
+            tables.push(tensor(&upload(device, table.flat_map(i32::to_le_bytes).collect()).await?)?);
+        }
+        Ok(Self { queries: alloc(device, ROWS * HEADS * 4)?, attended: alloc(device, ROWS * HEADS * 2)?, tables })
     }
-    let (tables, biases): (Vec<Table2Kv>, Vec<Bias2>) = (tables, biases);
-    let (keys, values) = (bytes("keys.f8")?, bytes("values.f8")?);
+}
 
-    let alloc = |device: &mut Device, size: usize| HbmBuffer::alloc(device, size).map_err(other);
-    let queries = alloc(device, ROWS * HEADS * 4)?;
-    let attended = alloc(device, ROWS * HEADS * 2)?;
-    let out = alloc(device, ROWS * HIDDEN * 2)?;
-    let mut us: [Vec<f64>; 3] = Default::default();
-    let mut pools = Vec::new();
-    for _ in 0..10 {
-        let (mut key_pool, mut value_pool) = (upload(device, pool(&keys)).await?, upload(device, pool(&values)).await?);
+/// Where a step's tokens stand: every block of a chip uses the same.
+pub(super) struct Positions {
+    offsets: HbmBuffer,
+    biases: Vec<Bias2>,
+}
 
-        let started = Instant::now();
-        let (wq, wkv): (ends::QueryW, ends::CacheW) = (tensor(&query_weights)?, tensor(&cache_weights)?);
-        let (a, at): (RowsIn, ends::Offsets) = (tensor(&rows)?, tensor(&offsets)?);
-        let mut q: ends::Queries = tensor(&queries)?;
-        let args = (&mut *device, &wq, &wkv, &a, &at, &mut q, &mut key_pool, &mut value_pool);
-        launch(attn_front16, args).await.map_err(other)?;
-        us[0].push(started.elapsed().as_secs_f64() * 1e6);
+impl Positions {
+    /// User `u`'s token is its `at[u]`th, counted from 0: it is cached there and sees the entries up to its own.
+    pub(super) async fn new(device: &mut Device, at: &[usize; ROWS]) -> io::Result<Self> {
+        if let Some(at) = at.iter().find(|&&at| at >= ROOM / ENTRY) {
+            return Err(io::Error::other(format!("token {at} is beyond the {} an attention block reads", ROOM / ENTRY)));
+        }
+        let offsets = at.iter().enumerate().flat_map(|(u, at)| ((u * ROOM + at * ENTRY) as i32).to_le_bytes());
+        let offsets = upload(device, offsets.collect()).await?;
+        let visible = at.iter().flat_map(|&at| (0..2048).map(move |entry| if entry <= at { 0f32 } else { -1e30 }));
+        let all = upload(device, visible.flat_map(f32::to_le_bytes).collect()).await?;
+        let mut biases = Vec::new();
+        for user in 0..ROWS {
+            biases.push(tensor(&all.alias(user * 2048 * 4..(user + 1) * 2048 * 4).map_err(other)?)?);
+        }
+        Ok(Self { offsets, biases })
+    }
+}
 
-        let started = Instant::now();
+/// A block's cache of 16 users.
+pub(super) struct Cache {
+    keys: HbmBuffer,
+    values: HbmBuffer,
+}
+
+impl Cache {
+    pub(super) async fn empty(device: &mut Device) -> io::Result<Self> {
+        let keys = upload(device, vec![0; ROWS * ROOM]).await?;
+        Ok(Self { keys, values: upload(device, vec![0; ROWS * ROOM]).await? })
+    }
+}
+
+impl Attention {
+    pub(super) async fn load(device: &mut Device, bytes: Read<'_>) -> io::Result<Self> {
+        let mut cache = bytes("wk.bf16")?;
+        cache.extend(bytes("wv.bf16")?);
+        Ok(Self {
+            query: upload(device, bytes("wq.bf16")?).await?,
+            cache: upload(device, cache).await?,
+            back: upload(device, bytes("wo.bf16")?).await?,
+        })
+    }
+
+    /// One token of each user: the normed rows to the block's result, their keys and values cached.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run(
+        &self,
+        device: &mut Device,
+        room: &Room,
+        cache: &mut Cache,
+        positions: &Positions,
+        rows: &HbmBuffer,
+        out: &HbmBuffer,
+        times: &mut Times,
+    ) -> io::Result<()> {
+        let (wq, wkv): (ends::QueryW, ends::CacheW) = (tensor(&self.query)?, tensor(&self.cache)?);
+        let (a, at): (RowsIn, ends::Offsets) = (tensor(rows)?, tensor(&positions.offsets)?);
+        let mut q: ends::Queries = tensor(&room.queries)?;
+        let args = (&mut *device, &wq, &wkv, &a, &at, &mut q, &mut cache.keys, &mut cache.values);
+        timed!(times, "attention front", attn_front16, args);
+
         for first in (0..ROWS).step_by(TOGETHER) {
             let (mut q, mut o): (Vec<Query>, Vec<AttendedRows>) = (Vec::new(), Vec::new());
             for user in first..first + TOGETHER {
-                q.push(tensor(&queries.alias(user * HEADS * 4..(user + 1) * HEADS * 4).map_err(other)?)?);
-                o.push(tensor(&attended.alias(user * HEADS * 2..(user + 1) * HEADS * 2).map_err(other)?)?);
+                q.push(tensor(&room.queries.alias(user * HEADS * 4..(user + 1) * HEADS * 4).map_err(other)?)?);
+                o.push(tensor(&room.attended.alias(user * HEADS * 2..(user + 1) * HEADS * 2).map_err(other)?)?);
             }
-            let (t, b) = (&tables[first..], &biases[first..]);
+            let (t, b) = (&room.tables[first..], &positions.biases[first..]);
             let [o0, o1, o2, o3] = &mut o[..] else { unreachable!() };
-            launch(
-                attend_mqa4_blocks,
-                (
-                    &mut *device, &key_pool, &value_pool, &t[0], &q[0], &b[0], &t[1], &q[1], &b[1], &t[2], &q[2], &b[2],
-                    &t[3], &q[3], &b[3], o0, o1, o2, o3,
-                ),
-            )
-            .await
-            .map_err(other)?;
+            let args = (
+                &mut *device, &cache.keys, &cache.values, &t[0], &q[0], &b[0], &t[1], &q[1], &b[1], &t[2], &q[2], &b[2],
+                &t[3], &q[3], &b[3], o0, o1, o2, o3,
+            );
+            timed!(times, "attention heads", attend_mqa4_blocks, args);
         }
-        us[1].push(started.elapsed().as_secs_f64() * 1e6);
 
-        let started = Instant::now();
-        let (o, wo): (ends::Attended, ends::BackW) = (tensor(&attended)?, tensor(&back_weights)?);
-        let mut y: ends::RowsOut = tensor(&out)?;
-        launch(attn_back16, (&mut *device, &o, &wo, &mut y)).await.map_err(other)?;
-        us[2].push(started.elapsed().as_secs_f64() * 1e6);
-        pools = vec![("keys", key_pool), ("values", value_pool)];
+        let (o, wo): (ends::Attended, ends::BackW) = (tensor(&room.attended)?, tensor(&self.back)?);
+        let mut y: ends::RowsOut = tensor(out)?;
+        timed!(times, "attention back", attn_back16, (&mut *device, &o, &wo, &mut y));
+        Ok(())
     }
+}
+
+/// The attention ten times from the same cache: the last time's values and the median microseconds of times 2 to 10.
+pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    let attention = Attention::load(device, &bytes).await?;
+    let rows = upload(device, bytes("a.bf16")?).await?;
+    let positions = Positions::new(device, &std::array::from_fn(|user| FIRST + user)).await?;
+    let (keys, values) = (bytes("keys.f8")?, bytes("values.f8")?);
+    let room = Room::new(device).await?;
+    let out = alloc(device, ROWS * HIDDEN * 2)?;
+    let mut us: [Vec<f64>; 3] = Default::default();
+    let mut cache = Cache::empty(device).await?;
+    for _ in 0..10 {
+        cache = Cache { keys: upload(device, pool(&keys)).await?, values: upload(device, pool(&values)).await? };
+        let mut times = Times::new();
+        attention.run(device, &room, &mut cache, &positions, &rows, &out, &mut times).await?;
+        us[0].push(times[0].1);
+        us[1].push(times[1..5].iter().map(|(_, time)| time).sum());
+        us[2].push(times[5].1);
+    }
+    let pools = [("keys", cache.keys), ("values", cache.values)];
+    let (queries, attended) = (&room.queries, &room.attended);
 
     let mut report = Vec::new();
     let want = |name: &str| bytes(name).map(|b| floats(&b));
     let wide = |b: Vec<u8>| halves(&b).into_iter().map(bf16::to_f32).collect::<Vec<f32>>();
-    compare(&mut report, "queries", &floats(&read(device, &queries).await?), &want("want_q")?, HEADS);
+    compare(&mut report, "queries", &floats(&read(device, queries).await?), &want("want_q")?, HEADS);
     for ((name, got), file) in pools.iter().zip([&keys, &values]) {
         let got = read(device, got).await?;
         // The entry each user added, and all others, which must stay as they were.
@@ -129,7 +193,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         report.push((format!("{name} added that differ (of 4096)"), own as f64));
         report.push((format!("{name} beside them changed"), others as f64));
     }
-    compare(&mut report, "heads' output", &wide(read(device, &attended).await?), &want("want_o")?, HEADS);
+    compare(&mut report, "heads' output", &wide(read(device, attended).await?), &want("want_o")?, HEADS);
     compare(&mut report, "result", &wide(read(device, &out).await?), &want("want_y")?, HIDDEN);
     for (what, times) in ["front", "heads, 4 launches", "back"].iter().zip(&mut us) {
         times.remove(0);

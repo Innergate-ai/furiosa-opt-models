@@ -1,0 +1,634 @@
+//! NemoChonk (Mistral 5) Nano on two chips, decoding (innergate, 2026-12-29): the first 20 of its 40 blocks on one, the
+//! others and the head on the second; 16 users a step, a token each.
+//!
+//! A step's streams go from the first chip to the second over the host. Every launch is awaited: this is the version
+//! that must be right; overlapping comes after it.
+
+use super::mistral5_attn_block::{self as attn, Attention};
+use super::mistral5_dense::{self as dense, dense16};
+use super::mistral5_gdp_block::{self as gdp, Gdp, Read, Times, alloc, timed, upload};
+use super::mistral5_head::{self as head, head32};
+use super::mistral5_layer::{self as layer, Bank, Moe, floats, halves, other, read};
+use super::mistral5_wide::{RowsHidden, RowsWide, Written, wide_read_rows16, wide_write_rows16};
+use super::qwen4_arena::tensor;
+use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::HbmBuffer;
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+/// Users a step.
+pub const USERS: usize = 16;
+const HIDDEN: usize = 3072;
+const STREAMS: usize = 3;
+const VOCAB: usize = 262_144;
+/// An expert's parts, and the values of its two matrices' rows a scale of the checkpoint covers.
+const PARTS: usize = 32;
+const SCALED: usize = 32;
+
+/// The checkpoint's tensors, read where they lie.
+pub struct Checkpoint {
+    files: Vec<File>,
+    /// The file, the format, the first byte and the size of every tensor.
+    tensors: HashMap<String, (usize, String, u64, usize)>,
+    /// The blocks' letters, and the largest share of a stream a write forgets.
+    pattern: Vec<u8>,
+    forget: f32,
+}
+
+impl Checkpoint {
+    pub fn open(folder: &Path) -> io::Result<Self> {
+        let json = |name: &str| -> io::Result<serde_json::Value> {
+            serde_json::from_slice(&std::fs::read(folder.join(name))?).map_err(io::Error::other)
+        };
+        let missing = |what: &str| io::Error::other(format!("the checkpoint has no {what}"));
+        let params = json("params.json")?;
+        let find = |name: &str| find(&params, name).ok_or_else(|| missing(name));
+        let pattern = find("hybrid_layer_pattern")?.as_str().ok_or_else(|| missing("pattern"))?.as_bytes().to_vec();
+        let forget = find("max_forget")?.as_f64().ok_or_else(|| missing("max_forget"))? as f32;
+        let index = json("consolidated.safetensors.index.json")?;
+        let mut names: Vec<&str> = (index["weight_map"].as_object().ok_or_else(|| missing("weight_map"))?.values())
+            .filter_map(|file| file.as_str())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        let (mut files, mut tensors) = (Vec::new(), HashMap::new());
+        for name in names {
+            let file = File::open(folder.join(name))?;
+            let mut size = [0; 8];
+            file.read_exact_at(&mut size, 0)?;
+            let size = u64::from_le_bytes(size);
+            let mut header = vec![0; size as usize];
+            file.read_exact_at(&mut header, 8)?;
+            let header: serde_json::Value = serde_json::from_slice(&header).map_err(io::Error::other)?;
+            for (tensor, about) in header.as_object().ok_or_else(|| missing("header"))? {
+                let at = |i: usize| about["data_offsets"][i].as_u64();
+                if let (Some(dtype), Some(from), Some(to)) = (about["dtype"].as_str(), at(0), at(1)) {
+                    let place = (files.len(), dtype.to_string(), 8 + size + from, (to - from) as usize);
+                    tensors.insert(tensor.clone(), place);
+                }
+            }
+            files.push(file);
+        }
+        Ok(Self { files, tensors, pattern, forget })
+    }
+
+    /// The bytes of `name`, which must be stored as `dtype`.
+    fn get(&self, name: &str, dtype: &str) -> io::Result<Vec<u8>> {
+        let (file, stored, at, size) =
+            self.tensors.get(name).ok_or_else(|| io::Error::other(format!("the checkpoint has no {name}")))?;
+        if stored != dtype {
+            return Err(io::Error::other(format!("{name} is {stored}, not {dtype}")));
+        }
+        let mut bytes = vec![0; *size];
+        self.files[*file].read_exact_at(&mut bytes, *at)?;
+        Ok(bytes)
+    }
+
+    fn bf16(&self, name: &str) -> io::Result<Vec<u8>> {
+        self.get(name, "BF16")
+    }
+
+    /// The values of a BF16 tensor.
+    fn values(&self, name: &str) -> io::Result<Vec<f32>> {
+        Ok(halves(&self.bf16(name)?).into_iter().map(bf16::to_f32).collect())
+    }
+}
+
+/// The value of `name` anywhere in `json`.
+fn find<'a>(json: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    let object = json.as_object()?;
+    (object.get(name)).or_else(|| object.values().find_map(|inside| find(inside, name)))
+}
+
+/// An expert's matrix in the checkpoint's format, [`rows`, ...] codes of two a byte and a power of two for 32 values,
+/// as the chip's: the codes, an E4M3 scale for 16 values, and the gain. The largest power becomes E4M3's 2^7.
+fn chip_matrix(codes: Vec<u8>, powers: &[u8]) -> (Vec<u8>, Vec<u8>, f32) {
+    // A block of zeros has no say, whatever its power.
+    let live = |block: &[u8]| block.iter().any(|b| b & 0x77 != 0);
+    let blocks = || codes.chunks_exact(SCALED / 2).zip(powers);
+    let top = blocks().filter(|(block, _)| live(block)).map(|(_, &p)| i32::from(p) - 127).max().unwrap_or(0) - 7;
+    let scales = blocks()
+        .flat_map(|(block, &p)| {
+            let e = i32::from(p) - 127 - top;
+            let scale = match e {
+                _ if !live(block) => 0,
+                -6..=7 => ((e + 7) << 3) as u8,
+                -9..=-7 => 1 << (e + 9),
+                _ => 0,
+            };
+            [scale; 2]
+        })
+        .collect();
+    (codes, scales, 2f32.powi(top))
+}
+
+/// `values` of [out, `row` bytes] as [part, out, bytes of the part].
+fn by_part(values: &[u8], row: usize) -> Vec<u8> {
+    let piece = row / PARTS;
+    let mut out = Vec::with_capacity(values.len());
+    for part in 0..PARTS {
+        values.chunks_exact(row).for_each(|row| out.extend_from_slice(&row[part * piece..][..piece]));
+    }
+    out
+}
+
+/// A reader and a writer of the three streams.
+struct Reader {
+    coef: HbmBuffer,
+    norm: HbmBuffer,
+}
+struct Writer {
+    keep: HbmBuffer,
+    put: HbmBuffer,
+}
+
+/// A value a stream, for every value of every user's streams.
+fn spread(values: [f32; STREAMS]) -> Vec<u8> {
+    let user = values.iter().flat_map(|&v| bf16::from_f32(v).to_bits().to_le_bytes().repeat(HIDDEN)).collect::<Vec<u8>>();
+    user.repeat(USERS)
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn three(values: Vec<f32>) -> io::Result<[f32; STREAMS]> {
+    values.try_into().map_err(|_| io::Error::other("a stream's factor is missing"))
+}
+
+impl Reader {
+    async fn load(device: &mut Device, checkpoint: &Checkpoint, logit: &str, norm: &str) -> io::Result<Self> {
+        let coef = spread(three(checkpoint.values(logit)?)?.map(sigmoid));
+        let coef = upload(device, coef).await?;
+        Ok(Self { coef, norm: upload(device, checkpoint.bf16(norm)?.repeat(USERS)).await? })
+    }
+
+    async fn run(&self, device: &mut Device, streams: &HbmBuffer, out: &HbmBuffer, times: &mut Times) -> io::Result<()> {
+        let (coef, norm): (RowsWide, RowsHidden) = (tensor(&self.coef)?, tensor(&self.norm)?);
+        let (streams, mut out): (RowsWide, RowsHidden) = (tensor(streams)?, tensor(out)?);
+        timed!(times, "read streams", wide_read_rows16, (&mut *device, &coef, &norm, &streams, &mut out));
+        Ok(())
+    }
+}
+
+impl Writer {
+    async fn load(device: &mut Device, checkpoint: &Checkpoint, prefix: &str) -> io::Result<Self> {
+        let forget = three(checkpoint.values(&format!("{prefix}.writer.discount.retention_logit"))?)?;
+        let put = three(checkpoint.values(&format!("{prefix}.writer.write_logit"))?)?;
+        let keep = spread(forget.map(|x| 1.0 - checkpoint.forget * sigmoid(-x)));
+        let keep = upload(device, keep).await?;
+        Ok(Self { keep, put: upload(device, spread(put.map(|x| 2.0 * sigmoid(x)))).await? })
+    }
+
+    /// `streams.0` with `u` written, into `streams.1`; the two change places.
+    async fn run(
+        &self,
+        device: &mut Device,
+        streams: &mut (HbmBuffer, HbmBuffer),
+        u: &HbmBuffer,
+        times: &mut Times,
+    ) -> io::Result<()> {
+        let (keep, put): (RowsWide, RowsWide) = (tensor(&self.keep)?, tensor(&self.put)?);
+        let (from, u): (RowsWide, RowsHidden) = (tensor(&streams.0)?, tensor(u)?);
+        let mut to: Written = tensor(&streams.1)?;
+        timed!(times, "write streams", wide_write_rows16, (&mut *device, &keep, &put, &from, &u, &mut to));
+        std::mem::swap(&mut streams.0, &mut streams.1);
+        Ok(())
+    }
+}
+
+enum Mixer {
+    Gdp(Gdp, gdp::Memory),
+    Attention(Attention, attn::Cache),
+}
+
+enum Forward {
+    None,
+    Dense([HbmBuffer; 2], Reader, Writer),
+    /// The router reads the streams before the mixer writes.
+    Moe(Box<Moe>, Reader, Reader, Writer),
+}
+
+struct Block {
+    reader: Reader,
+    mixer: Mixer,
+    writer: Writer,
+    forward: Forward,
+}
+
+/// The letters of a block and its numbers among the checkpoint's layers: the mixer's, and a dense layer's.
+struct Shape {
+    attention: bool,
+    mixer: usize,
+    dense: Option<usize>,
+    moe: bool,
+}
+
+/// A mixer and what follows it directly, `-` or `E`, are a block.
+fn shapes(pattern: &[u8]) -> io::Result<Vec<Shape>> {
+    let (mut shapes, mut at) = (Vec::new(), 0);
+    while at < pattern.len() {
+        if !matches!(pattern[at], b'M' | b'*') {
+            return Err(io::Error::other(format!("the layer pattern has no mixer at {at}")));
+        }
+        let next = pattern.get(at + 1);
+        shapes.push(Shape {
+            attention: pattern[at] == b'*',
+            mixer: at,
+            dense: (next == Some(&b'-')).then_some(at + 1),
+            moe: next == Some(&b'E'),
+        });
+        at += if matches!(next, Some(b'-' | b'E')) { 2 } else { 1 };
+    }
+    Ok(shapes)
+}
+
+impl Block {
+    async fn load(device: &mut Device, checkpoint: &Checkpoint, shape: &Shape) -> io::Result<Self> {
+        let p = format!("layers.{}", shape.mixer);
+        let weight = |name: &str| checkpoint.bf16(&format!("{p}.{name}.weight"));
+        let floats = |name: &str| -> io::Result<Vec<u8>> {
+            Ok(checkpoint.values(&format!("{p}.attention.{name}"))?.into_iter().flat_map(f32::to_le_bytes).collect())
+        };
+        let connection = format!("{p}.attention_connection");
+        let reader = format!("{connection}.reader.read_logit");
+        let reader = Reader::load(device, checkpoint, &reader, &format!("{p}.attention_norm.weight")).await?;
+        let writer = Writer::load(device, checkpoint, &connection).await?;
+        // The names of `gdp_case.py`, `attn_case.py` and `layer_case.py`.
+        let mixer = if shape.attention {
+            let read: Read<'_> = &|name| weight(&format!("attention.{}", name.trim_end_matches(".bf16")));
+            Mixer::Attention(Attention::load(device, read).await?, attn::Cache::empty(device).await?)
+        } else {
+            let read: Read<'_> = &|name| match name {
+                "taps.f32" => {
+                    let mut taps = floats("q_conv1d.weight")?;
+                    taps.extend(floats("k_conv1d.weight")?);
+                    taps.extend(floats("v_conv1d.weight")?);
+                    Ok(taps)
+                }
+                "bias.f32" => floats("decay.dt_bias"),
+                "rate.f32" => {
+                    let rates = checkpoint.values(&format!("{p}.attention.decay.A_log"))?;
+                    Ok(rates.into_iter().flat_map(|a| (-a.exp()).to_le_bytes()).collect())
+                }
+                // No token came before the first.
+                "tail.bf16" => Ok(vec![0; USERS * 3 * (3072 + 9216 + 4608) * 2]),
+                "norm.bf16" => weight("attention.o_norm"),
+                name => weight(&format!("attention.{}", name.trim_end_matches(".bf16"))),
+            };
+            Mixer::Gdp(Gdp::load(device, read).await?.0, gdp::Memory::empty(device).await?)
+        };
+        let forward = if let Some(layer) = shape.dense {
+            let q = format!("layers.{layer}");
+            let connection = format!("{q}.ffn_connection");
+            let w1 = checkpoint.bf16(&format!("{q}.ffn.ffn.w1.weight"))?;
+            // [out, mid] in the file, [mid / 24, out, mid % 24] on the chip.
+            let file = checkpoint.bf16(&format!("{q}.ffn.ffn.w2.weight"))?;
+            let mut w2 = Vec::with_capacity(file.len());
+            for at in (0..12288 * 2).step_by(48) {
+                file.chunks_exact(12288 * 2).for_each(|out| w2.extend_from_slice(&out[at..at + 48]));
+            }
+            let reader = format!("{connection}.reader.read_logit");
+            Forward::Dense(
+                [upload(device, w1).await?, upload(device, w2).await?],
+                Reader::load(device, checkpoint, &reader, &format!("{q}.ffn_norm.weight")).await?,
+                Writer::load(device, checkpoint, &connection).await?,
+            )
+        } else if shape.moe {
+            let read: Read<'_> = &|name| match name {
+                "gate.bf16" => weight("gate"),
+                "down.bf16" => weight("routed_expert_down_proj"),
+                "up.bf16" => weight("routed_expert_up_proj"),
+                "norm.bf16" => weight("routed_expert_norm"),
+                "w1.bf16" => weight("shared_experts.w1"),
+                "w2.bf16" => weight("shared_experts.w2"),
+                "bias.f32" => checkpoint.get(&format!("{p}.router_biases"), "F32"),
+                name => Err(io::Error::other(format!("no {name} in an expert layer"))),
+            };
+            let bank = Bank::new(|e, m| {
+                let name = format!("{p}.experts.{e}.w{}.weight", m + 1);
+                let codes = checkpoint.get(&name, "U8")?;
+                let powers = checkpoint.get(&format!("{name}_scale"), "U8")?;
+                let (codes, scales, gain) = chip_matrix(codes, &powers);
+                // The first matrix's parts are its rows' runs already.
+                Ok(Some(if m == 0 { (codes, scales, gain) } else { (by_part(&codes, 2048), by_part(&scales, 256), gain) }))
+            })?;
+            let connection = format!("{p}.ffn_connection");
+            let (shortcut, reader) = (format!("{p}.shortcut_moe_reader.read_logit"), format!("{connection}.reader.read_logit"));
+            Forward::Moe(
+                Box::new(Moe::load(device, read, bank).await?),
+                Reader::load(device, checkpoint, &shortcut, &format!("{p}.shortcut_moe_pre_norm.weight")).await?,
+                Reader::load(device, checkpoint, &reader, &format!("{p}.ffn_norm.weight")).await?,
+                Writer::load(device, checkpoint, &connection).await?,
+            )
+        } else {
+            Forward::None
+        };
+        Ok(Self { reader, mixer, writer, forward })
+    }
+}
+
+/// What the blocks of a chip share.
+struct Room {
+    streams: (HbmBuffer, HbmBuffer),
+    /// The mixer's or feed-forward's input, the router's input, and either's result.
+    rows: HbmBuffer,
+    routed: HbmBuffer,
+    result: HbmBuffer,
+    scratch: HbmBuffer,
+    gdp: gdp::Room,
+    attention: attn::Room,
+    moe: layer::Room,
+}
+
+struct Head {
+    reader: Reader,
+    weights: HbmBuffer,
+    rows: HbmBuffer,
+    logits: HbmBuffer,
+}
+
+/// A chip's blocks, and the head on the last chip.
+pub struct Stage {
+    blocks: Vec<Block>,
+    room: Room,
+    head: Option<Head>,
+}
+
+impl Stage {
+    /// Blocks `range` of the model; the last stage takes the head too.
+    pub async fn load(device: &mut Device, checkpoint: &Checkpoint, range: std::ops::Range<usize>) -> io::Result<Self> {
+        let shapes = shapes(&checkpoint.pattern)?;
+        let wide = USERS * STREAMS * HIDDEN * 2;
+        let room = Room {
+            streams: (alloc(device, wide)?, alloc(device, wide)?),
+            rows: alloc(device, USERS * HIDDEN * 2)?,
+            routed: alloc(device, USERS * HIDDEN * 2)?,
+            result: alloc(device, USERS * HIDDEN * 2)?,
+            scratch: alloc(device, 2 * USERS * HIDDEN * 4)?,
+            gdp: gdp::Room::new(device)?,
+            attention: attn::Room::new(device).await?,
+            moe: layer::Room::new(device).await?,
+        };
+        let last = range.end == shapes.len();
+        let mut blocks = Vec::new();
+        for i in range {
+            let started = std::time::Instant::now();
+            blocks.push(Block::load(device, checkpoint, &shapes[i]).await?);
+            eprintln!("nemochonk: block {i} loaded in {:.1} s", started.elapsed().as_secs_f64());
+        }
+        let head = if last {
+            // [out, in] in the file, [out / 16 % 32, out / 512, out % 16, in] on the chip.
+            let file = checkpoint.bf16("output.weight")?;
+            let run = 16 * HIDDEN * 2;
+            let mut weights = vec![0; file.len()];
+            weights.par_chunks_exact_mut(run).enumerate().for_each(|(at, to)| {
+                to.copy_from_slice(&file[(at % 512 * 32 + at / 512) * run..][..run]);
+            });
+            Some(Head {
+                reader: Reader::load(device, checkpoint, "wide_residual_readout.read_logit", "norm.weight").await?,
+                weights: upload(device, weights).await?,
+                rows: upload(device, vec![0; 2 * USERS * HIDDEN * 2]).await?,
+                logits: alloc(device, 2 * USERS * VOCAB * 4)?,
+            })
+        } else {
+            None
+        };
+        Ok(Self { blocks, room, head })
+    }
+
+    /// Forgets every user.
+    pub async fn reset(&mut self, device: &mut Device) -> io::Result<()> {
+        for block in &mut self.blocks {
+            match &mut block.mixer {
+                Mixer::Gdp(_, memory) => *memory = gdp::Memory::empty(device).await?,
+                Mixer::Attention(_, cache) => *cache = attn::Cache::empty(device).await?,
+            }
+        }
+        Ok(())
+    }
+
+    /// One token of each user, its `at[u]`th: the streams `[user, stream, value]` in BF16 through the stage's blocks.
+    /// `seen` takes the streams after every block.
+    pub async fn run(
+        &mut self,
+        device: &mut Device,
+        streams: Vec<u8>,
+        at: &[usize; USERS],
+        times: &mut Times,
+        mut seen: Option<&mut Vec<Vec<u8>>>,
+    ) -> io::Result<Vec<u8>> {
+        let Room { streams: held, rows, routed, result, scratch, gdp, attention, moe } = &mut self.room;
+        held.0 = upload(device, streams).await?;
+        let positions = attn::Positions::new(device, at).await?;
+        for block in &mut self.blocks {
+            block.reader.run(device, &held.0, rows, times).await?;
+            if let Forward::Moe(_, shortcut, ..) = &block.forward {
+                shortcut.run(device, &held.0, routed, times).await?;
+            }
+            match &mut block.mixer {
+                Mixer::Gdp(weights, memory) => weights.run(device, gdp, memory, rows, result, times).await?,
+                Mixer::Attention(weights, cache) => {
+                    weights.run(device, attention, cache, &positions, rows, result, times).await?
+                }
+            }
+            block.writer.run(device, held, result, times).await?;
+            match &block.forward {
+                Forward::None => (),
+                Forward::Dense([w1, w2], reader, writer) => {
+                    reader.run(device, &held.0, rows, times).await?;
+                    let (w1, w2): (dense::W1, dense::W2) = (tensor(w1)?, tensor(w2)?);
+                    let (f, mut half, mut u): (dense::RowsIn, dense::Scratch, dense::RowsOut) =
+                        (tensor(rows)?, tensor(scratch)?, tensor(result)?);
+                    timed!(times, "dense", dense16, (&mut *device, &w1, &w2, &f, &mut half, &mut u));
+                    writer.run(device, held, result, times).await?;
+                }
+                Forward::Moe(weights, _, reader, writer) => {
+                    reader.run(device, &held.0, rows, times).await?;
+                    weights.run(device, moe, routed, rows, result, times).await?;
+                    writer.run(device, held, result, times).await?;
+                }
+            }
+            if let Some(seen) = seen.as_deref_mut() {
+                seen.push(read(device, &held.0).await?);
+            }
+        }
+        read(device, &held.0).await
+    }
+
+    /// The logits of the streams the last [`Stage::run`] left, `[user][token]`.
+    pub async fn logits(&mut self, device: &mut Device, times: &mut Times) -> io::Result<Vec<Vec<f32>>> {
+        let head = self.head.as_ref().ok_or_else(|| io::Error::other("this stage has no head"))?;
+        let first = head.rows.alias(..USERS * HIDDEN * 2).map_err(other)?;
+        head.reader.run(device, &self.room.streams.0, &first, times).await?;
+        let (weights, rows): (head::Weights, head::HeadRows) = (tensor(&head.weights)?, tensor(&head.rows)?);
+        let mut out: head::HeadLogits = tensor(&head.logits)?;
+        timed!(times, "head", head32, (&mut *device, &weights, &rows, &mut out));
+        // [token / 512, row, token % 512]
+        let all = floats(&read(device, &head.logits).await?);
+        Ok((0..USERS)
+            .into_par_iter()
+            .map(|user| (0..512).flat_map(|high| &all[(high * 2 * USERS + user) * 512..][..512]).copied().collect())
+            .collect())
+    }
+}
+
+/// Every token's row of the embedding in all three streams.
+fn embed(checkpoint: &Checkpoint, tokens: &[usize; USERS]) -> io::Result<Vec<u8>> {
+    let (file, dtype, at, _) = &checkpoint.tensors["tok_embeddings.weight"];
+    assert_eq!(dtype, "BF16");
+    let mut streams = Vec::with_capacity(USERS * STREAMS * HIDDEN * 2);
+    for &token in tokens {
+        let mut row = vec![0; HIDDEN * 2];
+        checkpoint.files[*file].read_exact_at(&mut row, at + (token * HIDDEN * 2) as u64)?;
+        (0..STREAMS).for_each(|_| streams.extend_from_slice(&row));
+    }
+    Ok(streams)
+}
+
+fn best(logits: &[f32]) -> usize {
+    (0..logits.len()).fold(0, |best, at| if logits[at] > logits[best] { at } else { best })
+}
+
+/// The whole model on this device and chip NEMO_SECOND_CHIP, with the checkpoint in NEMO_MODEL and the case that
+/// `furiosa/nemochonk/tools/text_case.py` of our kernels repository made in NEMO_TEXT: the streams after every block at
+/// one step, the reference's next tokens with its own tokens fed back, and then the model's own text, written to
+/// NEMO_TEXT/own.json.
+pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    let need = |name: &str| std::env::var(name).map_err(|_| io::Error::other(format!("{name} is not set")));
+    let (model, case) = (need("NEMO_MODEL")?, need("NEMO_TEXT")?);
+    let chip: u8 = need("NEMO_SECOND_CHIP")?.parse().map_err(io::Error::other)?;
+    let (model, case) = (Path::new(&model), Path::new(&case));
+    let checkpoint = &Checkpoint::open(model)?;
+    let count = shapes(&checkpoint.pattern)?.len();
+    let started = std::time::Instant::now();
+    let (first, second) = std::thread::scope(|scope| {
+        let second = scope.spawn(move || -> io::Result<(Device, Stage)> {
+            let placement = furiosa_opt_std::Placement { chips: vec![chip], pes: 0..8 };
+            let mut device = Device::new(placement).map_err(|e| io::Error::other(e.to_string()))?;
+            let stage = futures_executor::block_on(Stage::load(&mut device, checkpoint, count / 2..count))?;
+            Ok((device, stage))
+        });
+        let first = futures_executor::block_on(Stage::load(device, checkpoint, 0..count / 2));
+        (first, second.join().expect("the second chip's load"))
+    });
+    let (mut first, (mut device2, mut second)) = (first?, second?);
+    let mut report = vec![("text s, load".to_string(), started.elapsed().as_secs_f64())];
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(case.join("case.json"))?).map_err(io::Error::other)?;
+    let lists = |name: &str| -> io::Result<Vec<Vec<usize>>> {
+        let bad = || io::Error::other(format!("case.json has no lists {name}"));
+        let list = |list: &serde_json::Value| -> Option<Vec<usize>> {
+            list.as_array()?.iter().map(|token| token.as_u64().map(|token| token as usize)).collect()
+        };
+        json[name].as_array().ok_or_else(bad)?.iter().map(|l| list(l).ok_or_else(bad)).collect()
+    };
+    let (prompts, wanted) = (lists("prompts")?, lists("next")?);
+    assert_eq!((prompts.len(), wanted.len()), (USERS, USERS));
+    let new = wanted[0].len();
+    let longest = prompts.iter().map(Vec::len).max().unwrap_or(0);
+    // The step whose streams the case holds: the last at which every user still reads its prompt.
+    let shown = prompts.iter().map(Vec::len).min().unwrap_or(1) - 1;
+
+    let mut own = vec![Vec::new(); USERS];
+    let mut steps = Vec::new();
+    for free in [false, true] {
+        first.reset(device).await?;
+        second.reset(&mut device2).await?;
+        let (mut same, mut compared) = (0, 0);
+        own.iter_mut().for_each(Vec::clear);
+        for step in 0..longest + new - 1 {
+            // A user done with its tokens repeats the last at its place, which nobody reads.
+            let place: [usize; USERS] = std::array::from_fn(|u| step.min(prompts[u].len() + new - 2));
+            let tokens = std::array::from_fn(|u| {
+                let said = if free { &own[u] } else { &wanted[u] };
+                (prompts[u].get(place[u])).copied().unwrap_or_else(|| said[place[u] - prompts[u].len()])
+            });
+            let started = std::time::Instant::now();
+            let mut times = Times::new();
+            let mut seen = (!free && step == shown).then(Vec::new);
+            let streams = embed(checkpoint, &tokens)?;
+            let streams = first.run(device, streams, &place, &mut times, seen.as_mut()).await?;
+            second.run(&mut device2, streams, &place, &mut times, seen.as_mut()).await?;
+            let logits = second.logits(&mut device2, &mut times).await?;
+            steps.push((started.elapsed().as_secs_f64() * 1e6, times));
+            for (user, logits) in logits.iter().enumerate() {
+                let at = (step + 1).checked_sub(prompts[user].len()).filter(|&at| at < new);
+                if let Some(at) = at {
+                    let token = best(logits);
+                    own[user].push(token);
+                    compared += 1;
+                    same += usize::from(token == wanted[user][at]);
+                }
+            }
+            if let Some(seen) = seen {
+                let want = floats(&std::fs::read(case.join("streams.f32"))?);
+                let size = USERS * STREAMS * HIDDEN;
+                for (block, (got, want)) in seen.iter().zip(want.chunks_exact(size)).enumerate() {
+                    let got: Vec<f32> = halves(got).into_iter().map(bf16::to_f32).collect();
+                    let worst = (got.chunks_exact(size / USERS).zip(want.chunks_exact(size / USERS)))
+                        .map(|(got, want)| {
+                            let error: f64 = got.iter().zip(want).map(|(g, w)| f64::from(g - w).powi(2)).sum();
+                            let error = (error / want.iter().map(|w| f64::from(*w).powi(2)).sum::<f64>()).sqrt();
+                            if error.is_nan() { f64::INFINITY } else { error }
+                        })
+                        .fold(0f64, f64::max);
+                    report.push((format!("text streams after block {block}: worst user's rms error over rms"), worst));
+                }
+            }
+        }
+        let what = if free { "its own tokens" } else { "the reference's tokens" };
+        report.push((format!("text next tokens as the reference's, of {compared}, after {what}"), same as f64));
+    }
+    std::fs::write(case.join("own.json"), serde_json::to_vec(&own).map_err(io::Error::other)?)?;
+
+    steps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (whole, times) = &steps[steps.len() / 2];
+    report.push(("text us, the median step".into(), *whole));
+    let mut kinds: Vec<(&str, f64, usize)> = Vec::new();
+    for &(name, time) in times {
+        match kinds.iter_mut().find(|kind| kind.0 == name) {
+            Some(kind) => (kind.1, kind.2) = (kind.1 + time, kind.2 + 1),
+            None => kinds.push((name, time, 1)),
+        }
+    }
+    report.extend(kinds.into_iter().map(|(name, time, count)| (format!("text us, {count} x {name}"), time)));
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mistral5_blocks_of_the_pattern() {
+        let shapes = shapes(b"M-M*EMEM").unwrap();
+        let told: Vec<_> = shapes.iter().map(|s| (s.attention, s.mixer, s.dense, s.moe)).collect();
+        assert_eq!(
+            told,
+            [
+                (false, 0, Some(1), false),
+                (false, 2, None, false),
+                (true, 3, None, true),
+                (false, 5, None, true),
+                (false, 7, None, false),
+            ]
+        );
+    }
+
+    /// Powers 2^k of live blocks become E4M3 scales times one gain; a block of zeros and one 17 binades down become 0.
+    #[test]
+    fn mistral5_scales_of_a_matrix() {
+        let mut codes = vec![0x11; 16 * 5];
+        codes[16..32].fill(0x80);
+        let (_, scales, gain) = chip_matrix(codes, &[127, 140, 121, 113, 110]);
+        assert_eq!(gain, 2f32.powi(-7));
+        // 2^7, 0, 2^1, 2^-7 (4 x 2^-9), 0
+        assert_eq!(scales, [112, 112, 0, 0, 64, 64, 4, 4, 0, 0]);
+    }
+}

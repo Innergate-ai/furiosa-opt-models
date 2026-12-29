@@ -42,6 +42,9 @@ pub type RowsWide = HbmTensor<bf16, Chip, m![Rows, Wide]>;
 /// One vector per row (`u`, the read kernel's output, `w`): `[Rows, Hidden]` BF16.
 pub type RowsHidden = HbmTensor<bf16, Chip, m![Rows, Hidden]>;
 
+/// The written streams, the bytes of [`RowsWide`].
+pub type Written = HbmTensor<bf16, Chip, m![Rows, Streams, Hidden]>;
+
 /// The 48 lines over two clusters: cluster `c` takes rows `8c..8c + 8`, and a slice holds one
 /// line -- `(row 8c + r, stream i)` at slice `r * 4 + i` -- the other slices padding. A
 /// line is 3072 BF16 (6 KB); a row's three lines are three consecutive slices of its cluster.
@@ -120,7 +123,8 @@ pub fn wide_read_rows16(
     coef: &RowsWide,
     w: &RowsHidden,
     streams: &RowsWide,
-) -> RowsHidden {
+    result: &mut RowsHidden,
+) {
     // --- the weighted lines: coef x streams per line, the products in FP32 ---
     let coef = lines_of(device, coef);
     let streams = lines_of(device, streams);
@@ -233,7 +237,7 @@ pub fn wide_read_rows16(
         drop(wv);
     }
     drop(inverse);
-    out.to_hbm(&mut device.tdma)
+    out.view().to_hbm_view(&mut device.tdma, result.view_mut());
 }
 
 /// `S'[r, i] = bf16(keep[r, i] * S[r, i] + put[r, i] * u[r])` for the 16 rows' 48 lines in one
@@ -245,7 +249,8 @@ pub fn wide_write_rows16(
     put: &RowsWide,
     streams: &RowsWide,
     u: &RowsHidden,
-) -> RowsWide {
+    result: &mut Written,
+) {
     let streams = lines_of(device, streams);
     let keep = lines_of(device, keep);
     let put = lines_of(device, put);
@@ -309,9 +314,7 @@ pub fn wide_write_rows16(
         drop(sv);
         drop(tv);
     }
-    let res: HbmTensor<bf16, Chip, m![Rows, Streams, Hidden]> = out.to_hbm(&mut device.tdma);
-    // SAFETY: [16, 3, 3072] is [16, 9216] in (row, stream, hidden) order.
-    unsafe { res.reshape::<Chip, m![Rows, Wide]>() }
+    out.view().to_hbm_view(&mut device.tdma, result.view_mut());
 }
 
 /// [`wide_read_rows16`] and [`wide_write_rows16`] against the host's FP64 of the same formulas
@@ -373,10 +376,12 @@ pub async fn check(device: &mut Device) -> std::io::Result<Vec<(String, f64)>> {
     let put_t = put::<m![Rows, Wide]>(device, put_v).await?;
     let w = put::<m![Rows, Hidden]>(device, w_v).await?;
     let u = put::<m![Rows, Hidden]>(device, u_v.clone()).await?;
-    let a: RowsHidden = launch(wide_read_rows16, (&mut *device, &coef, &w, &streams))
+    let mut a = put::<m![Rows, Hidden]>(device, vec![bf16::from_f32(0.0); Rows::SIZE * Hidden::SIZE]).await?;
+    let mut s2 = put::<m![Rows, Streams, Hidden]>(device, vec![bf16::from_f32(0.0); Rows::SIZE * Wide::SIZE]).await?;
+    launch(wide_read_rows16, (&mut *device, &coef, &w, &streams, &mut a))
         .await
         .map_err(other)?;
-    let s2: RowsWide = launch(wide_write_rows16, (&mut *device, &keep, &put_t, &streams, &u))
+    launch(wide_write_rows16, (&mut *device, &keep, &put_t, &streams, &u, &mut s2))
         .await
         .map_err(other)?;
     let a_h = a
@@ -385,7 +390,7 @@ pub async fn check(device: &mut Device) -> std::io::Result<Vec<(String, f64)>> {
         .map_err(other)?
         .into_vec();
     let s2_h = s2
-        .to_host::<m![Rows, Wide]>(&mut device.pdma)
+        .to_host::<m![Rows, Streams, Hidden]>(&mut device.pdma)
         .await
         .map_err(other)?
         .into_vec();
@@ -435,12 +440,12 @@ pub async fn check(device: &mut Device) -> std::io::Result<Vec<(String, f64)>> {
     }
     // The second launch of each kernel, timed (the first ran the comparison above).
     let t = Instant::now();
-    let _: RowsHidden = launch(wide_read_rows16, (&mut *device, &coef, &w, &streams))
+    launch(wide_read_rows16, (&mut *device, &coef, &w, &streams, &mut a))
         .await
         .map_err(other)?;
     let read_us = t.elapsed().as_secs_f64() * 1e6;
     let t = Instant::now();
-    let _: RowsWide = launch(wide_write_rows16, (&mut *device, &keep, &put_t, &streams, &u))
+    launch(wide_write_rows16, (&mut *device, &keep, &put_t, &streams, &u, &mut s2))
         .await
         .map_err(other)?;
     let write_us = t.elapsed().as_secs_f64() * 1e6;

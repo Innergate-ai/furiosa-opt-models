@@ -46,6 +46,7 @@ pub mod mistral5_attn_ends;
 pub mod mistral5_blocks;
 pub mod mistral5_dense;
 pub mod mistral5_expert;
+pub mod mistral5_engine;
 pub mod mistral5_experts;
 pub mod mistral5_front;
 pub mod mistral5_gdp;
