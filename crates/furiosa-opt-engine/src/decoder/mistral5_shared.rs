@@ -11,8 +11,8 @@
 //! group's `w1` contraction reduces all 3072 inputs inside the contraction, so the sums commit
 //! straight after the packet-level transpose. The two clusters each hold half of `w2`'s sum (over
 //! their 2048 middle values); the halves meet in an HBM scratch tensor with the cluster axis
-//! outermost, are read back with that axis inside the slice and added. No slice axis carries a factor of 3: 3072 = 12 x
-//! 256, `Out / 256` lies inside a slice.
+//! outermost, are read back with that axis inside the slice and added. A slice ends with 12 neighbouring outputs of
+//! every row, as `mistral5_join::join16` projects them.
 
 use super::qwen4_arena::tensor;
 use furiosa_opt_std::prelude::*;
@@ -33,13 +33,13 @@ pub type W1 = HbmTensor<bf16, Chip, m![Mid, In]>;
 pub type W2 = HbmTensor<bf16, Chip, m![Mid / 8, Out, Mid % 8]>;
 /// The 16 rows, two groups of 8.
 pub type RowsIn = HbmTensor<bf16, Chip, m![Grp, Row, In]>;
-/// The 16 rows' FP32 sums, 12 outputs of every row together: a slice stores 768 bytes in one run. The reader adds them
+/// The 16 rows' FP32 sums, 12 neighbouring outputs of every row together: a slice stores 768 bytes in one run. The reader adds them
 /// to the routed experts' before it rounds.
-pub type RowsOut = HbmTensor<f32, Chip, m![Out % 256, Grp, Row, Out / 256]>;
+pub type RowsOut = HbmTensor<f32, Chip, m![Out / 12, Grp, Out % 12, Row]>;
 /// The two clusters' half sums, the cluster axis outermost, each cluster's 256 slices in order.
-pub type Scratch = HbmTensor<f32, Chip, m![Mid / 2048, Out % 256, Grp, Row, Out / 256]>;
+pub type Scratch = HbmTensor<f32, Chip, m![Mid / 2048, Out / 12, Grp, Out % 12, Row]>;
 /// A cluster's half of the sums, 12 outputs a slice.
-type Sums = DmTensor<f32, Chip, Cl, m![Out % 256], m![Grp, Row, Out / 256]>;
+type Sums = DmTensor<f32, Chip, Cl, m![Out / 12], m![Grp, Out % 12, Row]>;
 
 /// The 16 rows in every slice's DM: loaded once, spread over a cluster's slices, then
 /// switch-broadcast to all 256 slices of each cluster, as `mistral5_experts::load_rows` does.
@@ -166,14 +166,13 @@ fn down_tile(
         .contract_time::<m![Out, 1]>()
         .contract_lane::<m![Out, 1], m![Row]>(LaneMode::Interleaved)
         .vector_init()
-        .vector_inter_slice_reduce::<m![Out % 256], m![Out / 256]>(InterSliceReduceOpF32::Add)
+        .vector_inter_slice_reduce::<m![Out / 12], m![Out % 12]>(InterSliceReduceOpF32::Add)
         .vector_final()
-        .transpose::<m![Out / 256 / 2, Row], m![Out / 256 % 2 # 8]>()
-        .commit_trim::<m![Out / 256 % 2]>()
+        .commit_trim::<m![Row]>()
         .commit_view(
             sums
                 .view_mut()
-                .tile::<m![Grp], 1, m![1 #{!} 2, Row, Out / 256]>(group),
+                .tile::<m![Grp], 1, m![1 #{!} 2, Out % 12, Row]>(group),
         );
 }
 
@@ -204,20 +203,20 @@ pub fn shared16(
     down_tile(device, &w2_dm, &a, &mut sums, 1);
     // The two clusters' halves meet in the scratch tensor, the cluster axis outermost.
     sums.view().to_hbm_view(&mut device.tdma, scratch.view_mut());
-    let halves: DmTensor<f32, Chip, m![1 # 2], m![Out % 256], m![Mid / 2048, Grp, Row, Out / 256]> =
+    let halves: DmTensor<f32, Chip, m![1 # 2], m![Out / 12], m![Mid / 2048, Grp, Out % 12, Row]> =
         scratch.to_dm(&mut device.tdma);
-    let summed: DmTensor<f32, Chip, m![1 # 2], m![Out % 256], m![Grp, Row, Out / 256]> = device
+    let summed: DmTensor<f32, Chip, m![1 # 2], m![Out / 12], m![Grp, Out % 12, Row]> = device
         .main
         .begin(halves.view())
-        .fetch::<m![Grp, Row, Out / 256 / 4, Mid / 2048], m![Out / 256 % 4]>()
-        .collect::<m![Grp, Row, Out / 256 / 4, Mid / 2048], m![Out / 256 % 4 # 8]>()
+        .fetch::<m![Grp, Out % 12, Mid / 2048], m![Row]>()
+        .collect::<m![Grp, Out % 12, Mid / 2048], m![Row]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_trim::<m![Out / 256 % 4]>()
-        .vector_intra_slice_reduce::<Mid, m![Grp, Row, Out / 256 / 4], m![Out / 256 % 4]>(IntraSliceReduceOpF32::Add)
-        .vector_widen_pad::<m![Out / 256 % 4 # 8]>()
+        .vector_narrow_split::<m![Grp, Out % 12, Mid / 2048, Row / 4], m![Row % 4]>()
+        .vector_intra_slice_reduce::<Mid, m![Grp, Out % 12, Row / 4], m![Row % 4]>(IntraSliceReduceOpF32::Add)
+        .vector_widen_concat::<m![Grp, Out % 12], m![Row]>()
         .vector_final()
-        .commit_trim::<m![Out / 256 % 4]>()
+        .commit_trim::<m![Row]>()
         .commit();
     summed.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
@@ -329,7 +328,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     for (r, want) in want.iter().enumerate() {
         let rms = (want.iter().map(|y| y * y).sum::<f64>() / outs as f64).sqrt();
         for (o, want) in want.iter().enumerate() {
-            let at = ((o % 256 * 16 + r) * 12 + o / 256) * 4;
+            let at = (((o / 12 * 2 + r / 8) * 12 + o % 12) * 8 + r % 8) * 4;
             let got = f64::from(f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]));
             let error = (got - want).abs();
             // A NaN counts as wrong.

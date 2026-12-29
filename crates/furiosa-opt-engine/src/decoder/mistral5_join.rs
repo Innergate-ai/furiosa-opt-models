@@ -3,7 +3,7 @@
 //! and the shared expert's FP32 result.
 //!
 //! The partial sums meet over the 8 innermost slices; from there on a user's values lie in one slice, for the norm and
-//! for the store, and only the up-projection spreads them: 192 slices with 16 outputs each. What moves between the two
+//! for the store, and only the up-projection spreads them: 256 slices with 12 outputs each, where the shared expert's result already lies. What moves between the two
 //! goes from data memory to data memory, in pieces of 16 bytes or more.
 
 use super::qwen4_arena::tensor;
@@ -17,8 +17,8 @@ type Chip = m![1];
 type One = m![1 # 8];
 /// A user a slice, eight a cluster.
 type Rows<D, E> = DmTensor<D, Chip, m![UGrp], m![User # 256], E>;
-/// 16 outputs a slice, one cluster.
-type Up<D, E> = DmTensor<D, Chip, m![1 # 2], m![Hidden / 16 # 256], E>;
+/// 12 neighbouring outputs a slice, one cluster.
+type Up<D, E> = DmTensor<D, Chip, m![1 # 2], m![Hidden / 12], E>;
 
 /// One expert launch's partial sums, `mistral5_experts::Partial`. 16 users pick up to 160 blocks, 64 a launch: three
 /// launches at most; the host passes a tensor of zeros for a launch it does not need.
@@ -27,7 +27,7 @@ pub type Partial = HbmTensor<f32, Chip, m![Blk % 16, Latent % 256 / 8, UGrp, Use
 pub type Norm = HbmTensor<bf16, Chip, m![UGrp, User, Latent]>;
 pub type UpWeights = HbmTensor<bf16, Chip, m![Hidden, Latent]>;
 /// `mistral5_shared::RowsOut`.
-pub type Shared = HbmTensor<f32, Chip, m![Hidden / 4 % 256, UGrp, User, Hidden / 1024, Hidden % 4]>;
+pub type Shared = HbmTensor<f32, Chip, m![Hidden / 12, UGrp, Hidden % 12, User]>;
 pub type Out = HbmTensor<bf16, Chip, m![UGrp, User, Hidden]>;
 
 /// The users' sums over all places, a user a slice.
@@ -143,7 +143,7 @@ fn spread(device: &mut Device, x: &Rows<bf16, m![Latent]>) -> Up<bf16, m![UGrp, 
         .main
         .begin(pieces.view())
         .fetch::<m![Latent / 256], m![Latent % 16]>()
-        .switch::<m![Hidden / 16 # 256], m![Latent / 256, UGrp, User, Latent / 16 % 16]>(SwitchConfig::Broadcast01 {
+        .switch::<m![Hidden / 12], m![Latent / 256, UGrp, User, Latent / 16 % 16]>(SwitchConfig::Broadcast01 {
             slice1: 256,
             slice0: 1,
             time0: 1,
@@ -153,62 +153,46 @@ fn spread(device: &mut Device, x: &Rows<bf16, m![Latent]>) -> Up<bf16, m![UGrp, 
         .commit()
 }
 
-/// Eight users' up-projection.
+/// Eight users' up-projection plus the shared expert's result, rounded.
 fn project(
     device: &mut Device,
-    weights: &Up<bf16, m![Hidden % 16, Latent]>,
+    weights: &Up<bf16, m![Hidden % 12, Latent]>,
     x: &Up<bf16, m![UGrp, User, Latent]>,
-    y: &mut Up<f32, m![UGrp, User, Hidden % 16]>,
+    shared: &Up<f32, m![UGrp, Hidden % 12, User]>,
+    u: &mut Up<bf16, m![UGrp, User, Hidden % 12]>,
     group: usize,
 ) {
-    let lanes: TrfTensor<bf16, Chip, m![1 # 2], m![Hidden / 16 # 256], m![User], m![Latent]> = device
+    let lanes: TrfTensor<bf16, Chip, m![1 # 2], m![Hidden / 12], m![User], m![Latent]> = device
         .sub
         .begin(x.view().tile::<m![UGrp], 1, m![1 # 2, User, Latent]>(group))
         .fetch::<m![User, Latent / 16], m![Latent % 16]>()
         .collect::<m![User, Latent / 16], m![Latent % 16]>()
         .to_trf();
-    device
-        .main
-        .begin(weights.view())
-        .fetch::<m![Hidden % 16, Latent / 16], m![Latent % 16]>()
-        .collect::<m![Hidden % 16, Latent / 16], m![Latent % 16]>()
-        .contract_outer::<m![Hidden % 16, Latent / 32], m![Latent % 32], _, _, _>(&lanes)
-        .contract_packet::<m![1]>()
-        .contract_time::<m![Hidden % 16]>()
-        .contract_lane::<m![Hidden % 16], m![User]>(LaneMode::Interleaved)
-        .transpose::<m![Hidden % 16 / 2, User], m![Hidden % 2 # 8]>()
-        .commit_trim::<m![Hidden % 2]>()
-        .commit_view(y.view_mut().tile::<m![UGrp], 1, m![1 #{!} 2, User, Hidden % 16]>(group));
-}
-
-/// `a + b` for a third of the outputs, rounded.
-fn add(
-    device: &mut Device,
-    a: &Rows<f32, m![Hidden]>,
-    b: &Rows<f32, m![Hidden]>,
-    out: &mut Rows<bf16, m![Hidden]>,
-    third: usize,
-) {
-    let b: VrfTensor<f32, Chip, m![UGrp], m![User # 256], m![Hidden % 1024]> = device
+    let shared: VrfTensor<f32, Chip, m![1 # 2], m![Hidden / 12], m![Hidden % 12, User]> = device
         .sub
-        .begin(b.view().tile::<m![Hidden / 1024], 1, m![Hidden % 1024 # Hidden]>(third))
-        .fetch::<m![Hidden % 1024 / 8], m![Hidden % 8]>()
-        .collect::<m![Hidden % 1024 / 8], m![Hidden % 8]>()
+        .begin(shared.view().tile::<m![UGrp], 1, m![1 # 2, Hidden % 12, User]>(group))
+        .fetch::<m![Hidden % 12], m![User]>()
+        .collect::<m![Hidden % 12], m![User]>()
         .to_vrf();
     device
         .main
-        .begin(a.view().tile::<m![Hidden / 1024], 1, m![Hidden % 1024 # Hidden]>(third))
-        .fetch::<m![Hidden % 1024 / 8], m![Hidden % 8]>()
-        .collect::<m![Hidden % 1024 / 8], m![Hidden % 8]>()
+        .begin(weights.view())
+        .fetch::<m![Hidden % 12, Latent / 16], m![Latent % 16]>()
+        .collect::<m![Hidden % 12, Latent / 16], m![Latent % 16]>()
+        .contract_outer::<m![Hidden % 12, Latent / 32], m![Latent % 32], _, _, _>(&lanes)
+        .contract_packet::<m![1]>()
+        .contract_time::<m![Hidden % 12]>()
+        .contract_lane::<m![Hidden % 12], m![User]>(LaneMode::Interleaved)
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Hidden % 1024 / 4], m![Hidden % 4]>()
-        .vector_fp_binary(FpBinaryOp::AddF, &b)
-        .vector_widen_concat::<m![Hidden % 1024 / 8], m![Hidden % 8]>()
+        .vector_narrow_split::<m![Hidden % 12, User / 4], m![User % 4]>()
+        .vector_fp_binary(FpBinaryOp::AddF, &shared)
+        .vector_widen_concat::<m![Hidden % 12], m![User]>()
         .vector_final()
-        .cast::<bf16, m![Hidden % 8 # 16]>()
-        .commit_trim::<m![Hidden % 8]>()
-        .commit_view(out.view_mut().tile::<m![Hidden / 1024], 1, m![Hidden % 1024 #{!} Hidden]>(third));
+        .cast::<bf16, m![User # 16]>()
+        .transpose::<m![Hidden % 12 / 4, User], m![Hidden % 4 # 16]>()
+        .commit_trim::<m![Hidden % 4]>()
+        .commit_view(u.view_mut().tile::<m![UGrp], 1, m![1 #{!} 2, User, Hidden % 12]>(group));
 }
 
 /// The end of a MoE block for 16 users.
@@ -223,28 +207,16 @@ pub fn join16(
     shared: &Shared,
     out: &mut Out,
 ) {
-    let weights: Up<bf16, m![Hidden % 16, Latent]> = up.to_dm(&mut device.tdma);
+    let weights: Up<bf16, m![Hidden % 12, Latent]> = up.to_dm(&mut device.tdma);
     let z = total(device, [first, second, third]);
     let x = normalise(device, &z, norm);
     let x = spread(device, &x);
-    let shared: DmTensor<
-        f32,
-        Chip,
-        m![1 # 2],
-        m![Hidden / 4 % 256],
-        m![UGrp, User, Hidden / 1024, Hidden % 4],
-    > = shared.to_dm(&mut device.tdma);
-    let mut shared_rows: Rows<f32, m![Hidden]> = DmTensor::new();
-    shared.view().to_dm_view(&mut device.tdma, shared_rows.view_mut());
-    let mut y: Up<f32, m![UGrp, User, Hidden % 16]> = DmTensor::new();
-    project(device, &weights, &x, &mut y, 0);
-    project(device, &weights, &x, &mut y, 1);
-    let mut y_rows: Rows<f32, m![Hidden]> = DmTensor::new();
-    y.view().to_dm_view(&mut device.tdma, y_rows.view_mut());
+    let shared: Up<f32, m![UGrp, Hidden % 12, User]> = shared.to_dm(&mut device.tdma);
+    let mut pieces: Up<bf16, m![UGrp, User, Hidden % 12]> = DmTensor::new();
+    project(device, &weights, &x, &shared, &mut pieces, 0);
+    project(device, &weights, &x, &shared, &mut pieces, 1);
     let mut u: Rows<bf16, m![Hidden]> = DmTensor::new();
-    add(device, &y_rows, &shared_rows, &mut u, 0);
-    add(device, &y_rows, &shared_rows, &mut u, 1);
-    add(device, &y_rows, &shared_rows, &mut u, 2);
+    pieces.view().to_dm_view(&mut device.tdma, u.view_mut());
     u.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
 
@@ -306,7 +278,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         (up.chunks_exact(latent).enumerate())
             .map(|(o, w)| {
                 let sum: f64 = w.iter().zip(&x).map(|(w, x)| f64::from(w.to_f32()) * x).sum();
-                sum + f64::from(shared[((o / 4 % 256 * users + u) * 3 + o / 1024) * 4 + o % 4])
+                sum + f64::from(shared[((o / 12 * 2 + u / 8) * 12 + o % 12) * 8 + u % 8])
             })
             .collect()
     };
