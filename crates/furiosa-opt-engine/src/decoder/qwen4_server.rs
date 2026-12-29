@@ -448,6 +448,12 @@ fn turn(
         let round = if users.len() >= 2 { share.meet(side, !prompts) } else { share.enter(side, Phase::Alone); None };
         tally.meeting += started.elapsed();
         let started = Instant::now();
+        if score_steps() > 0 {
+            let state = own.lock();
+            let target = |key| state.users.get(key).and_then(|user| user.rest.front()).map_or(-1, |&token| i64::from(token));
+            let rows = users.iter().map(|(key, number, _, at)| (target(key), format!("user={side}-{number} at={at}"))).collect();
+            super::qwen4_engine::SCORE_ROWS.set(rows);
+        }
         let kept: Vec<usize> = (0..users.len()).collect();
         let given = users.iter().enumerate().map(|(row, &(key, _, token, at))| Given {
             tokens: vec![i64::from(token)],
@@ -536,9 +542,17 @@ fn turn(
     Ok(true)
 }
 
+/// `QWEN4_SCORE_STEPS=N` (accuracy runs, with `QWEN4_LOGITS_LOG`): the last N tokens of every prompt go in as steps beside
+/// the other users', and the log has each one's loss: real text at full load through the pair's shared steps.
+fn score_steps() -> usize {
+    static STEPS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *STEPS.get_or_init(|| std::env::var("QWEN4_SCORE_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
 /// How many of a piece's `size` tokens from position `cached` a prompt run takes; the others go in as steps, beside the
 /// other users'. A run ends on a multiple of four rows and has at least 16 in its last chunk; a user's first has to run.
 fn runs(size: usize, cached: usize) -> usize {
+    let size = if size > score_steps() + 128 { size - score_steps() } else { size };
     let end = size % 128;
     let end = if end < 16 { 0 } else { end / 4 * 4 };
     match size / 128 * 128 + end {

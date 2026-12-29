@@ -64,6 +64,12 @@ static BATCHED_USERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 static BATCHED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The token after the one being run, for `QWEN4_LOGITS_LOG` to score; -1 for none.
 static SCORE_TARGET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+thread_local! {
+    /// The same for each row of a batched step in turn, with a name for the row's line; the pair's server fills it
+    /// ([`super::qwen4_server`], `QWEN4_SCORE_STEPS`). A chip's thread runs its own steps.
+    pub(super) static SCORE_ROWS: std::cell::RefCell<std::collections::VecDeque<(i64, String)>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
 /// Batched steps the `QWEN4_ROWS_CHECK` front comparison has run on (the check runs at most 4).
 static ROWS_CHECK_STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -7547,7 +7553,13 @@ largest difference {largest:e}, relative rms {rms:e}"
             let mut line: Vec<String> =
                 order.iter().map(|&t| format!("{t}:{}", logits[t])).collect();
             // The prompt's own next token (`QWEN4_STEP_BATCH=all`): its natural log-probability.
-            let target = SCORE_TARGET.swap(-1, std::sync::atomic::Ordering::Relaxed);
+            let row = SCORE_ROWS.with_borrow_mut(|rows| rows.pop_front());
+            let (target, name) = row.unwrap_or_else(|| {
+                (SCORE_TARGET.swap(-1, std::sync::atomic::Ordering::Relaxed), String::new())
+            });
+            if !name.is_empty() {
+                line.push(name);
+            }
             if let Some(&own) = usize::try_from(target).ok().and_then(|t| logits.get(t)) {
                 let top = f64::from(logits[order[0]]);
                 let sum: f64 = logits.iter().map(|&v| (f64::from(v) - top).exp()).sum();
