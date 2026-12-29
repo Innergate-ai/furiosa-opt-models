@@ -41,7 +41,10 @@ pub(crate) type Chip = m![1];
 pub(crate) type Cl = m![Hg];
 /// (User beside the user, head within its cluster, value chunk): `t`, `h % 12` and `vc`, 192 a
 /// cluster, padded to 256.
-pub(crate) type Sl = m![(Two, Hh, Vc) # 256];
+/// An axis with a factor of 3 inside another slice axis is laid out wrongly
+/// on the chip (compiler g7c347e1a, 2026-12-29; the CPU emulation is right), so 12 heads take
+/// the room of 16.
+pub(crate) type Sl = m![Two, Hh # 16, Vc];
 pub(crate) type Dm<E> = DmTensor<f32, Chip, Cl, Sl, E>;
 pub(crate) type Vrf<E> = VrfTensor<f32, Chip, Cl, Sl, E>;
 /// The state, every round's every slice's [Kd, Vr] in turn.
@@ -878,4 +881,22 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         ("state.max_rel".to_string(), s_max_rel),
         ("step16.us".to_string(), step16_us),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`check`] on the CPU emulation, its numbers printed.
+    #[test]
+    fn mistral5_gdp16_on_the_emulation() -> std::io::Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(async {
+            let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
+            for (name, value) in check(&mut device).await? {
+                println!("{name}: {value:.6e}");
+            }
+            Ok(())
+        })
+    }
 }
