@@ -564,6 +564,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "furiosa-opt-mixture"
+version = "0.1.0"
+dependencies = [
+ "furiosa-opt-std",
+ "half",
+]
+
+[[package]]
 name = "furiosa-opt-models"
 version = "0.1.0"
 dependencies = [
