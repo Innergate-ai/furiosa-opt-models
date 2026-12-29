@@ -18,11 +18,12 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.metrics.reader import Counter
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
-from furiosa_opt_vllm.additional import Section
-from furiosa_opt_vllm.admission import Draft, Refused, speculative
-from furiosa_opt_vllm.decoder import Decoder
-from furiosa_opt_vllm.drafting import Drafter, Drafting
-from furiosa_opt_vllm.runner import Runner
+import furiosa_opt_models as engine
+from furiosa_opt_vllm import Refused
+from furiosa_opt_vllm.decoder.inputs import State
+from furiosa_opt_vllm.decoder.runner import Active, Decoder
+from furiosa_opt_vllm.decoder.speculative import Draft, speculative
+from furiosa_opt_vllm.decoder.speculative.drafter import Drafter
 
 TARGET = "Qwen/Qwen3-1.7B"
 TEXT = "The quick brown fox jumps over the lazy dog. " * 8
@@ -69,7 +70,7 @@ def config() -> VllmConfig:
 
 @pytest.fixture(scope="module")
 def draft(config: VllmConfig) -> Draft:
-    draft = speculative(config, Section.parse(config))
+    draft = speculative(config)
     assert isinstance(draft, Draft)
     return draft
 
@@ -104,24 +105,27 @@ def test_proposes_greedy_drafts(
     """Drafts proposed together are each request's greedy drafts of its known tokens after rejected
     and accepted suffixes, retirement and reset with reassigned blocks, also when its known tokens
     take more than one call's rows."""
-    model = target.model
-    assert model.architecture == "Qwen3ForCausalLM"
-    block = model.cache.pools[0].block
-    # The runner's requests and batch, which a proposal reads and its sampled tokens extend.
-    runner = Runner(config)
-    runner.input_batch = InputBatch(
-        max_num_reqs=2,
-        max_model_len=2048,
-        max_num_batched_tokens=32,
-        device=torch.device("cpu"),
-        vocab_size=151936,
-        block_sizes=[block],
-        kernel_block_sizes=[block],
-        max_num_blocks_per_req=[128],
+    spec = target.model.spec
+    assert spec.architecture == "Qwen3ForCausalLM"
+    (cache,) = spec.cache
+    assert isinstance(cache, engine.decoder.cache.Spec.Paged)
+    block = cache.block_size
+    # The requests and batch of a runner, which a proposal reads and its sampled tokens extend.
+    state = State(
+        InputBatch(
+            max_num_reqs=2,
+            max_model_len=2048,
+            max_num_batched_tokens=32,
+            device=torch.device("cpu"),
+            vocab_size=151936,
+            block_sizes=[block],
+            kernel_block_sizes=[block],
+            max_num_blocks_per_req=[128],
+        )
     )
     drafter = Drafter.load(draft, target, config.model_config)
-    assert drafter.decoder.weights is not None
-    drafting = Drafting(drafter, 256, runner.requests)
+    assert isinstance(drafter.decoder.weights, Active)
+    drafter.allocate(256, state.requests)
     match AutoTokenizer.from_pretrained(
         "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]
     ):
@@ -131,11 +135,11 @@ def test_proposes_greedy_drafts(
             )
         case _:
             raise TypeError("tokenizer loading must return a pretrained tokenizer")
-    rows = drafter.decoder.model.rows
+    rows = drafter.decoder.model.spec.rows
     prompts = {"short": text, "long": (text * (rows // len(text) + 2))[: rows + 3]}
     tables = {"short": list(range(128)), "long": list(range(128, 256))}
     for req_id, prompt in prompts.items():
-        runner.requests[req_id] = CachedRequestState(
+        state.requests[req_id] = CachedRequestState(
             req_id=req_id,
             prompt_token_ids=prompt,
             mm_features=[],
@@ -145,7 +149,7 @@ def test_proposes_greedy_drafts(
             num_computed_tokens=0,
             output_token_ids=[],
         )
-        _ = runner.input_batch.add_request(runner.requests[req_id])
+        _ = state.batch.add_request(state.requests[req_id])
 
     proposed: dict[str, list[int]] = {req_id: [] for req_id in prompts}
     # A step's tokens reject a request's first draft, or accept all of its drafts and add one.
@@ -157,24 +161,24 @@ def test_proposes_greedy_drafts(
             for req_id in prompts
         }
         for req_id, tokens in sampled.items():
-            runner.extend(runner.requests[req_id], tokens)
+            state.extend(state.requests[req_id], tokens)
         if step == 1:
             # Reuse request IDs with the other requests' old cache blocks; retirement must force
             # the draft cache to rebuild each known prefix there.
             for req_id in prompts:
-                drafting.retire(req_id)
-            runner.requests["short"].block_ids = (tables["long"],)
-            runner.requests["long"].block_ids = (tables["short"],)
+                drafter.retire(req_id)
+            state.requests["short"].block_ids = (tables["long"],)
+            state.requests["long"].block_ids = (tables["short"],)
         elif step == 2:
             # Clearing the session must also invalidate prefixes before block tables move again.
-            assert drafting.session is not None
-            drafting.session.reset()
-            runner.requests["short"].block_ids = (tables["short"],)
-            runner.requests["long"].block_ids = (tables["long"],)
-        drafts = drafting.propose(runner.input_batch, list(sampled.values()), 3)
+            assert drafter.session is not None
+            drafter.session.reset()
+            state.requests["short"].block_ids = (tables["short"],)
+            state.requests["long"].block_ids = (tables["long"],)
+        drafts = drafter.propose(state.batch, list(sampled.values()), 3)
         proposed = dict(zip(prompts, drafts, strict=True))
         for req_id, prompt in prompts.items():
-            known = [*prompt, *runner.requests[req_id].output_token_ids]
+            known = [*prompt, *state.requests[req_id].output_token_ids]
             assert len(proposed[req_id]) == 3, (req_id, proposed[req_id])
             Reference.verify_greedy(reference, known, proposed[req_id])
 
@@ -183,20 +187,23 @@ def test_stops_at_request_block_table_end(
     config: VllmConfig, draft: Draft, target: Decoder, reference: CausalReference
 ) -> None:
     """Drafts stop when the request has no cache slots beyond its block table."""
-    model = target.model
-    assert model.architecture == "Qwen3ForCausalLM"
-    block = model.cache.pools[0].block
+    spec = target.model.spec
+    assert spec.architecture == "Qwen3ForCausalLM"
+    (cache,) = spec.cache
+    assert isinstance(cache, engine.decoder.cache.Spec.Paged)
+    block = cache.block_size
     capacity = 2 * block
-    runner = Runner(config)
-    runner.input_batch = InputBatch(
-        max_num_reqs=1,
-        max_model_len=capacity,
-        max_num_batched_tokens=32,
-        device=torch.device("cpu"),
-        vocab_size=151936,
-        block_sizes=[block],
-        kernel_block_sizes=[block],
-        max_num_blocks_per_req=[2],
+    state = State(
+        InputBatch(
+            max_num_reqs=1,
+            max_model_len=capacity,
+            max_num_batched_tokens=32,
+            device=torch.device("cpu"),
+            vocab_size=151936,
+            block_sizes=[block],
+            kernel_block_sizes=[block],
+            max_num_blocks_per_req=[2],
+        )
     )
     req_id = "near-block-boundary"
     request = CachedRequestState(
@@ -209,18 +216,19 @@ def test_stops_at_request_block_table_end(
         num_computed_tokens=0,
         output_token_ids=[],
     )
-    runner.requests[req_id] = request
-    _ = runner.input_batch.add_request(request)
-    drafting = Drafting(Drafter.load(draft, target, config.model_config), 2, runner.requests)
+    state.requests[req_id] = request
+    _ = state.batch.add_request(request)
+    drafter = Drafter.load(draft, target, config.model_config)
+    drafter.allocate(2, state.requests)
 
-    runner.extend(request, [13])
-    proposed = drafting.propose(runner.input_batch, [[13]], 3)[0]
+    state.extend(request, [13])
+    proposed = drafter.propose(state.batch, [[13]], 3)[0]
     assert len(proposed) == 2, proposed
     known = [*request.prompt_token_ids, *request.output_token_ids]
     Reference.verify_greedy(reference, known, proposed)
 
-    runner.extend(request, [13])
-    proposed = drafting.propose(runner.input_batch, [[13]], 3)[0]
+    state.extend(request, [13])
+    proposed = drafter.propose(state.batch, [[13]], 3)[0]
     assert len(proposed) == 1, proposed
     known = [*request.prompt_token_ids, *request.output_token_ids]
     Reference.verify_greedy(reference, known, proposed)
@@ -228,7 +236,7 @@ def test_stops_at_request_block_table_end(
 
 def test_refuses_shorter_window(config: VllmConfig, draft: Draft, target: Decoder) -> None:
     """A draft model must hold as long a context as the target serves."""
-    shorter = replace(draft, max_model_len=target.model.window + 1)
+    shorter = replace(draft, max_model_len=target.model.spec.window + 1)
     refused = refusal(lambda: Drafter.load(shorter, target, config.model_config))
     assert refused == "speculative_config.model"
 

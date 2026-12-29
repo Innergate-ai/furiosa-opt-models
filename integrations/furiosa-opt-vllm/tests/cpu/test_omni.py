@@ -7,8 +7,8 @@ import pytest
 from integrations.conftest import Inventory
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 
-from furiosa_opt_vllm.omni.components import construct
-from furiosa_opt_vllm.omni.pipeline import build, directory, fetch
+from furiosa_opt_vllm.diffusion.config import directory, fetch
+from furiosa_opt_vllm.diffusion.runner import build
 
 REVISION = Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
 
@@ -26,7 +26,8 @@ def remote_checkpoint(
     repository = tmp_path / "repository"
     snapshot = tmp_path / "hub" / "snapshots" / REVISION
     files = {
-        "model_index.json": json.dumps({"_class_name": "MiniMaxH3Pipeline"}),
+        "model_index.json": json.dumps({"_class_name": "MiniMaxH3ModularPipeline"}),
+        "modular_model_index.json": json.dumps({"_class_name": "MiniMaxH3ModularPipeline"}),
         "FL2VA/model_index.json": json.dumps({"_class_name": "MiniMaxH3Pipeline"}),
         "Ref2VA/model_index.json": json.dumps({"_class_name": "MiniMaxH3Pipeline"}),
         "FL2VA/transformer/model.safetensors.index.json": json.dumps(
@@ -143,7 +144,7 @@ def test_preserves_remote_architecture_refusal(
     )
     with pytest.raises(NotImplementedError) as refused:
         build(od_config=config)
-    assert str(refused.value) == "FluxPipeline: unsupported, no model type is implemented"
+    assert str(refused.value) == "FluxPipeline: unsupported, no model of this kind is implemented"
     assert transferred
 
 
@@ -154,7 +155,7 @@ def test_refuses_pipelines(tmp_path: Path) -> None:
     config = OmniDiffusionConfig(model=str(tmp_path), model_class_name="FluxPipeline")
     with pytest.raises(NotImplementedError) as refused:
         build(od_config=config)
-    assert str(refused.value) == "FluxPipeline: unsupported, no model type is implemented"
+    assert str(refused.value) == "FluxPipeline: unsupported, no model of this kind is implemented"
 
 
 @pytest.fixture
@@ -168,10 +169,12 @@ def moving_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[
     snapshots = {commit: tmp_path / "snapshots" / commit for commit in ("a" * 40, "b" * 40)}
     for snapshot in snapshots.values():
         (snapshot / "FL2VA").mkdir(parents=True)
-        for path in (snapshot, snapshot / "FL2VA"):
-            _ = (path / "model_index.json").write_text(
-                json.dumps({"_class_name": "MiniMaxH3Pipeline"})
-            )
+        for name, pipeline in {
+            "model_index.json": "MiniMaxH3ModularPipeline",
+            "modular_model_index.json": "MiniMaxH3ModularPipeline",
+            "FL2VA/model_index.json": "MiniMaxH3Pipeline",
+        }.items():
+            _ = (snapshot / name).write_text(json.dumps({"_class_name": pipeline}))
     head = "a" * 40
 
     def download(
@@ -193,6 +196,17 @@ def moving_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[
     return snapshots["a" * 40], snapshots["b" * 40]
 
 
+@pytest.mark.parametrize("selected", ["", "FL2VA"], ids=["repository", "partition"])
+def test_selects_the_partition_of_a_local_snapshot(
+    moving_checkpoint: tuple[Path, Path], selected: str
+) -> None:
+    snapshot, _ = moving_checkpoint
+    config = OmniDiffusionConfig(
+        model=str(snapshot / selected), model_class_name="MiniMaxH3Pipeline", task_type="t2va"
+    )
+    assert directory(config) == snapshot / "FL2VA"
+
+
 @pytest.mark.parametrize("revision", [None, "main", "release", "a" * 40])
 def test_downloads_weights_from_the_preflight_snapshot(
     moving_checkpoint: tuple[Path, Path], revision: str | None
@@ -211,103 +225,31 @@ def test_downloads_weights_from_the_preflight_snapshot(
     assert config.model == "test-org/checkpoint" and config.revision == revision
 
 
-@pytest.mark.parametrize("revision", [None, "main", "release", "a" * 40])
-def test_framework_uses_the_preflight_snapshot(
-    moving_checkpoint: tuple[Path, Path],
-    monkeypatch: pytest.MonkeyPatch,
-    revision: str | None,
-) -> None:
-    from torch import nn
-    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
-        resolve_minimax_h3_diffusion_model_path,
-    )
-
-    from furiosa_opt_vllm.omni import components
-
-    config = OmniDiffusionConfig(
-        model="test-org/checkpoint",
-        model_class_name="MiniMaxH3Pipeline",
-        revision=revision,
-        enforce_eager=True,
-    )
-    loaded: list[Path] = []
-
-    def initialize(resolved: OmniDiffusionConfig) -> nn.Module:
-        assert resolved.model is not None
-        loaded.append(
-            Path(
-                resolve_minimax_h3_diffusion_model_path(
-                    resolved.model, resolved.revision, resolved.task_type
-                )
-            )
-        )
-        return nn.Identity()
-
-    monkeypatch.setattr(components, "initialize_model", initialize)
-    _ = construct(config, directory(config), [])
-    first, _ = moving_checkpoint
-    assert loaded == [first / "FL2VA"]
-    assert config.model == "test-org/checkpoint" and config.revision == revision
-
-
-def test_chunked_video_uses_engine_backed_full_decode(monkeypatch: pytest.MonkeyPatch) -> None:
-    from types import SimpleNamespace
-
-    import numpy as np
+def test_text_encoder_refuses_media() -> None:
+    """The engine's text encoder takes token IDs alone, so images are never dropped."""
     import torch
     from torch import nn
 
-    from furiosa_opt_vllm.omni.components import ModuleDiscovery, compose
+    from furiosa_opt_vllm.diffusion.runner import TextEncoder
 
-    class Component:
-        def prepare(self, *_args: object, **_kwargs: object) -> "Component":
-            return self
+    # The refusal precedes any use of the component or its device.
+    encoder = TextEncoder(nn.Identity(), nn.Identity(), None)
+    with pytest.raises(NotImplementedError, match="image and video inputs are not served"):
+        _ = encoder.encode_ids(torch.tensor([3, 4]), pixel_values=torch.zeros(1))
 
-        def forward(self) -> "Component":
-            return self
 
-        def to_host(self) -> np.ndarray:
-            return np.full((1, 3, 20, 2, 2), 0.5, dtype=np.float32)
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32", "int32"])
+def test_torch_shares_engine_memory(dtype: str) -> None:
+    """PyTorch reads and writes a host tensor's own memory, in the engine's dtype."""
+    import torch
 
-    class Wrapper(nn.Module):
-        chunk_value_range = (0.0, 1.0)
+    import furiosa_opt_models as engine
 
-        def __init__(self) -> None:
-            super().__init__()
-            self.model = nn.Module()
-
-        def decode_latent(self, z: torch.Tensor) -> torch.Tensor:
-            return self.model.decode_base(z).clamp(0, 1)
-
-        def decode_with_chunks(self, *_args: object, **_kwargs: object) -> None:
-            raise AssertionError("unweighted skeleton chunk loop executed")
-
-    pipeline = nn.Module()
-    pipeline.video_vae = wrapper = Wrapper()
-    component = Component()
-    monkeypatch.setattr(
-        ModuleDiscovery,
-        "discover",
-        lambda _: SimpleNamespace(
-            dit_names=[],
-            dits=[],
-            encoder_names=[],
-            encoders=[],
-            vae_names=["video_vae"],
-            vaes=[wrapper],
-        ),
-    )
-    compose(pipeline, {"video_vae": component})
-    chunks: list[torch.Tensor] = []
-    pipeline.video_vae.decode_with_chunks(torch.zeros(1), on_chunk=chunks.append)
-    assert pipeline.video_vae.model.component is component
-    assert pipeline.video_vae.chunk_value_range == (0.0, 1.0)
-    assert [chunk.shape for chunk in chunks] == [(1, 3, 17, 2, 2), (1, 3, 3, 2, 2)]
-    frames = torch.cat(chunks, dim=2)
-    torch.testing.assert_close(frames, torch.full_like(frames, 0.5))
-
-    def fail(_chunk: torch.Tensor) -> None:
-        raise LookupError("consumer failed")
-
-    with pytest.raises(LookupError, match="consumer failed"):
-        pipeline.video_vae.decode_with_chunks(torch.zeros(1), on_chunk=fail)
+    values = torch.tensor([[1, -2], [3, 4]], dtype=getattr(torch, dtype))
+    host = engine.Tensor.from_dlpack(values)
+    shared = torch.from_dlpack(host)
+    assert shared.dtype == values.dtype and torch.equal(shared, values)
+    _ = shared.neg_()
+    assert host.numpy().tolist() == [[-1, 2], [-3, -4]]
+    memoryview(host).cast("B")[:] = bytes(values.nbytes)
+    assert not shared.any()

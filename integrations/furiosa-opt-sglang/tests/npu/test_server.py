@@ -641,7 +641,7 @@ def test_refuses_scored_requests(
         ),
         pytest.param(
             DEFAULT | {"flags": ["--tp-size", "2"]},
-            "chips: unsupported, every implementation runs on one chip",
+            "chips: unsupported, the Qwen3ForCausalLM 0.6B implementation runs on 1 chips, not 2",
             marks=pytest.mark.feature(
                 "Tensor parallelism over a compiled chip count", when="unsupported"
             ),
@@ -654,7 +654,7 @@ def test_refuses_scored_requests(
                 "revision": INVENTORY.revisions["hf-internal-testing/tiny-random-MambaForCausalLM"],
                 "task": "text",
             },
-            "MambaForCausalLM: unsupported, no model type is implemented",
+            "MambaForCausalLM: unsupported, no model of this kind is implemented",
             id="recurrent",
         ),
     ],
