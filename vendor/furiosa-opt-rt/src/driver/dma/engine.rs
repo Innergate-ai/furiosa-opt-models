@@ -67,6 +67,14 @@ impl Copy {
         }
     }
 
+    /// This copy on the mailbox `first` places on: a view's clusters start there among its pair's.
+    pub(crate) fn from_mailbox(self, first: usize) -> Self {
+        Self {
+            cluster: self.cluster + first,
+            ..self
+        }
+    }
+
     /// The request that has the cluster run this copy.
     fn request(&self) -> furiosa_opt_ipc::Copy {
         furiosa_opt_ipc::Copy {

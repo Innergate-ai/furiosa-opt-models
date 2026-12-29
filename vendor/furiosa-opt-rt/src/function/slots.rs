@@ -126,7 +126,12 @@ impl<F: Epilogue> Slots<F> {
         // Device memory a launch reaches is this device's, on every chip.
         let whole = |buffer: &crate::Buffer, covered: u32, what: &str| {
             if !buffer.belongs_to(&device.allocator) {
-                return Err(Error::ForeignBuffer);
+                // A pair's launch may take a view's buffer and the reverse: the same address on the launch's own chips.
+                return if buffer.reaches(&device.allocator) {
+                    Ok(())
+                } else {
+                    Err(Error::ForeignBuffer)
+                };
             }
             if covered != chips {
                 return Err(Error::Invalid(format!("{what} must cover every chip of the device")));

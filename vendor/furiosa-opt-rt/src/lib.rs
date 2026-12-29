@@ -255,15 +255,19 @@ mod test {
         };
         crate::driver::Driver {
             topology: (chips.len() as u8, pes).into(),
-            pdma: Some(crate::driver::chip::Pdma {
+            pdma: Some(Arc::new(crate::driver::chip::Pdma {
                 chips: chips.iter().map(dma).collect(),
-            }),
-            chips,
+            })),
+            chips: chips.into_iter().map(Arc::new).collect(),
             poison: Arc::clone(queue.poison()),
             dma: queue,
             mailboxes,
             allocatable: crate::buffer::Ranges::new(0..DRAM, DRAM),
             patience: furiosa_opt_ipc::DRIVER_DEADLINE,
+            first: 0,
+            owners: Arc::default(),
+            kept: None,
+            pair: None,
         }
     }
 

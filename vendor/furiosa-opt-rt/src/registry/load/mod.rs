@@ -87,7 +87,7 @@ pub async unsafe fn load(entry: &Entry, device: &Arc<Device>, profile: Option<su
     unsafe {
         Function::load(
             device,
-            executable.bytes(),
+            &device.driver.image(executable.bytes())?,
             sram_end as usize,
             capacity,
             move |args, arguments| binder.bind(args, arguments),

@@ -22,7 +22,8 @@ pub struct Allocator {
     /// Where device code addresses physical SRAM offset zero.
     sram_base: usize,
     /// How many ordered owners [`Allocator::owner`] has handed out.
-    owners: AtomicU64,
+    /// The views of a pair's chips and the pair itself count together (innergate), which also marks them as one family.
+    owners: Arc<AtomicU64>,
     /// How many allocations this allocator made, which numbers the next.
     made: AtomicU64,
 }
@@ -60,9 +61,19 @@ impl Allocator {
                 alignment: ranges.sram_alignment,
                 reserved: vec![None; IN_FLIGHT].into(),
             }),
-            owners: AtomicU64::new(0),
+            owners: Arc::default(),
             made: AtomicU64::new(0),
         }
+    }
+
+    /// This allocator, handing out owners of `owners`, which every device on the same chips shares.
+    pub(crate) fn counting(self, owners: Arc<AtomicU64>) -> Self {
+        Self { owners, ..self }
+    }
+
+    /// Whether `other` allocates for a device on the same opened chips: itself, a pair or a view of one.
+    pub(super) fn related(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.owners, &other.owners)
     }
 
     /// `layout`'s bytes of `kind` memory at one offset on every chip, starting on a multiple of its

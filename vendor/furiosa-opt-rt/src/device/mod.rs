@@ -1,5 +1,5 @@
 use std::os::fd::AsRawFd;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Poll, Waker};
 
 use crate::arch::rngd;
@@ -39,15 +39,23 @@ impl Device {
         let waker = Waker::from(Arc::clone(&unpark));
         let mut reserved = None;
         for placement in placements.to_placements()? {
-            let driver = match Driver::open(placement.clone(), waker.clone()) {
+            let driver = match Self::view_of(&placement, &waker).unwrap_or_else(|| Driver::open(placement.clone(), waker.clone())) {
                 Err(Error::Reserved(chip)) => {
                     reserved = Some(Error::Reserved(chip));
                     continue;
                 }
                 opened => opened?,
             };
-            let allocator = Arc::new(Allocator::over(driver.topology, driver.allocatable.clone()));
+            let mut ranges = driver.allocatable.clone();
+            if let Some(kept) = driver.kept {
+                ranges.dram.end = ranges.dram.start + kept;
+            }
+            let allocator = Allocator::over(driver.topology, ranges).counting(Arc::clone(&driver.owners));
+            let allocator = Arc::new(allocator);
             let driver = Arc::new(driver);
+            if driver.kept.is_some() {
+                *PAIR.lock().unwrap() = Arc::downgrade(&driver);
+            }
             let launches = Arc::<Launches>::default();
             let transfers = Arc::new(Transfers::new(waker.clone()));
             let work = Work {
@@ -65,6 +73,14 @@ impl Device {
             });
         }
         Err(reserved.unwrap_or_else(|| Error::Invalid("no placement candidates".into())))
+    }
+
+    /// The driver of `placement`'s one chip when this process holds it as part of a pair that leaves memory to its views.
+    fn view_of(placement: &Placement, waker: &Waker) -> Option<Result<Driver>> {
+        let &[chip] = &placement.chips[..] else { return None };
+        let pair = PAIR.lock().unwrap().upgrade()?;
+        let rank = pair.chips.iter().position(|member| member.index == chip)?;
+        (placement.pes == (0..rngd::PES)).then(|| pair.view(rank, waker.clone()))
     }
 
     /// Allocates `layout`'s bytes of `kind` memory at one address on every chip, a multiple of its
@@ -188,6 +204,9 @@ impl Device {
     }
 }
 
+/// The pair this process holds whose chips it also drives one by one (innergate).
+static PAIR: Mutex<Weak<Driver>> = Mutex::new(Weak::new());
+
 /// One cluster's ARM counter, read against the host's clock.
 pub struct Clock<'d> {
     device: &'d Device,
@@ -207,7 +226,7 @@ impl Clock<'_> {
             Ok(time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64)
         };
         let mut mailboxes = self.device.driver.mailboxes.lock().unwrap();
-        let mailbox = (mailboxes.get_mut(self.cluster)).ok_or_else(crate::driver::dma::stopped)?;
+        let mailbox = (mailboxes.get_mut(self.device.driver.first + self.cluster)).ok_or_else(crate::driver::dma::stopped)?;
         if !mailbox.idle() {
             return Ok(None);
         }

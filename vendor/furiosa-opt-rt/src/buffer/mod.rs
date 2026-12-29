@@ -158,6 +158,12 @@ impl Buffer {
         Arc::ptr_eq(&self.allocation.allocator, allocator)
     }
 
+    /// Whether a launch of `allocator`'s device may take this buffer: its own, or one of the pair's or a view's on the
+    /// same chips (innergate). A launch then reaches the buffer's address on its own chips, whichever device placed it.
+    pub(crate) fn reaches(&self, allocator: &Arc<Allocator>) -> bool {
+        self.allocation.allocator.related(allocator)
+    }
+
     /// The memory kind the buffer was allocated from.
     pub fn kind(&self) -> Kind {
         self.allocation.kind
