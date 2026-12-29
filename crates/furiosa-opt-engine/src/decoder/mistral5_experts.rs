@@ -524,27 +524,49 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let taken: Vec<bf16> = (0..Blk::SIZE * users * 32)
         .map(|_| bf16::from_f32(if next() % 2 == 0 { 0.0 } else { (next() % 1024) as f32 / 1024.0 }))
         .collect();
-    let places: PlaceWeights = put(device, taken.clone()).await?;
     let blocks: Vec<usize> = (0..Blk::SIZE).collect();
     let at_places: GainOffsets = offsets(device, &blocks, users * 32 * 2, Part::SIZE).await?;
     let size = Blk::SIZE * users * outs * 4;
     let buffer = HbmBuffer::alloc(device, size).map_err(other)?;
-    let mut out: Partial = tensor(&buffer)?;
     let pass = |p: usize| {
         let at = &tables[p];
         (&at.0, &at.1, &at.2, &at.3, &at.4, &on_chip[p])
     };
-    let mut us = Vec::new();
-    for _ in 0..10 {
-        let started = std::time::Instant::now();
-        launch(experts16x4, (&mut *device, &w1, &s1, &w2, &s2, &g, &latent, pass(0), pass(1), pass(2), pass(3), &places, &at_places, &mut out))
-            .await
+    // The kernels of 4, 2 and 1 passes: the weights they take, their bytes and microseconds.
+    let mut runs = Vec::new();
+    for passes in [4, 2, 1] {
+        let taken: Vec<bf16> = (taken.iter().enumerate())
+            .map(|(at, &w)| if at % 32 < passes * Row::SIZE { w } else { bf16::from_f32(0.0) })
+            .collect();
+        let places: PlaceWeights = put(device, taken.clone()).await?;
+        let mut out: Partial = tensor(&buffer)?;
+        let mut us = Vec::new();
+        for _ in 0..10 {
+            let started = std::time::Instant::now();
+            let (device, out) = (&mut *device, &mut out);
+            match passes {
+                1 => launch(experts16x1, (device, &w1, &s1, &w2, &s2, &g, &latent, pass(0), &places, &at_places, out)).await,
+                2 => {
+                    let args = (device, &w1, &s1, &w2, &s2, &g, &latent, pass(0), pass(1), &places, &at_places, out);
+                    launch(experts16x2, args).await
+                }
+                _ => {
+                    let args = (
+                        device, &w1, &s1, &w2, &s2, &g, &latent, pass(0), pass(1), pass(2), pass(3), &places, &at_places,
+                        out,
+                    );
+                    launch(experts16x4, args).await
+                }
+            }
             .map_err(other)?;
-        us.push(started.elapsed().as_secs_f64() * 1e6);
+            us.push(started.elapsed().as_secs_f64() * 1e6);
+        }
+        us.remove(0);
+        us.sort_by(f64::total_cmp);
+        let mut bytes = vec![0u8; size];
+        buffer.slice(0, ..).map_err(other)?.to_host(&mut device.pdma).output(&mut bytes).await.map_err(other)?;
+        runs.push((passes, taken, bytes, us[4]));
     }
-    us.remove(0);
-    us.sort_by(f64::total_cmp);
-    drop(out);
 
     // A block's 8 rows on the host.
     let block = |e: usize, x: &[bf16]| -> Vec<f64> {
@@ -569,13 +591,12 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
                     *want += a * f64::from(codes2[at].to_f32()) * f64::from(scales2[at / 16].to_f32());
                 }
             }
-            want.iter_mut().for_each(|y| *y *= f64::from(gains[e * 16 + 8]));
+            // The kernel rounds an expert's outputs before the users' sums.
+            want.iter_mut().for_each(|y| *y = f64::from(bf16::from_f32((*y * f64::from(gains[e * 16 + 8])) as f32).to_f32()));
         }
         want
     };
     let mut report = Vec::new();
-    let mut bytes = vec![0u8; size];
-    buffer.slice(0, ..).map_err(other)?.to_host(&mut device.pdma).output(&mut bytes).await.map_err(other)?;
     let block = &block;
     let want: Vec<Vec<f64>> = std::thread::scope(|scope| {
         let threads: Vec<_> = (picked.iter().flatten().zip(rows.iter().flat_map(|r| r.chunks_exact(Row::SIZE * inp))))
@@ -583,29 +604,31 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
             .collect();
         threads.into_iter().map(|t| t.join().expect("a host block")).collect()
     });
-    let (mut worst, mut off) = (0f64, 0f64);
-    for b in 0..Blk::SIZE {
-        for u in 0..users {
-            let mut sums = vec![0f64; outs];
-            for place in 0..32 {
-                let w = f64::from(taken[(b * users + u) * 32 + place].to_f32());
-                let y = &want[place / 8 * Blk::SIZE + b][place % 8 * outs..][..outs];
-                sums.iter_mut().zip(y).for_each(|(sum, y)| *sum += w * y);
-            }
-            let rms = (sums.iter().map(|y| y * y).sum::<f64>() / outs as f64).sqrt();
-            for (o, want) in sums.iter().enumerate() {
-                let at = ((((b * 32 + o % 256 / 8) * users + u) * 3 + o / 256) * 8 + o % 8) * 4;
-                let got = f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
-                let error = (f64::from(got) - want).abs();
-                // A NaN counts as wrong.
-                off += f64::from(u8::from(!(error <= rms / 100.0)));
-                worst = if error.is_nan() { f64::INFINITY } else { worst.max(error / rms) };
+    for (passes, taken, bytes, us) in runs {
+        let (mut worst, mut off) = (0f64, 0f64);
+        for b in 0..Blk::SIZE {
+            for u in 0..users {
+                let mut sums = vec![0f64; outs];
+                for place in 0..32 {
+                    let w = f64::from(taken[(b * users + u) * 32 + place].to_f32());
+                    let y = &want[place / 8 * Blk::SIZE + b][place % 8 * outs..][..outs];
+                    sums.iter_mut().zip(y).for_each(|(sum, y)| *sum += w * y);
+                }
+                let rms = (sums.iter().map(|y| y * y).sum::<f64>() / outs as f64).sqrt();
+                for (o, want) in sums.iter().enumerate() {
+                    let at = ((((b * 32 + o % 256 / 8) * users + u) * 3 + o / 256) * 8 + o % 8) * 4;
+                    let got = f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+                    let error = (f64::from(got) - want).abs();
+                    // A NaN counts as wrong.
+                    off += f64::from(u8::from(!(error <= rms / 200.0)));
+                    worst = if error.is_nan() { f64::INFINITY } else { worst.max(error / rms) };
+                }
             }
         }
+        report.push((format!("experts16x{passes} largest error over rms"), worst));
+        report.push((format!("experts16x{passes} sums off (of {})", Blk::SIZE * users * outs), off));
+        report.push((format!("experts16x{passes} us, median of 9"), us));
     }
-    report.push(("experts largest error over rms".into(), worst));
-    report.push((format!("experts sums off (of {})", Blk::SIZE * users * outs), off));
-    report.push(("experts16x4 us, median of 9".into(), us[4]));
     Ok(report)
 }
 
@@ -620,7 +643,7 @@ mod tests {
             let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
             let report = check(&mut device).await?;
             println!("{report:?}");
-            assert_eq!(report[1].1, 0.0, "{report:?}");
+            assert!([1, 4, 7].iter().all(|&i| report[i].1 == 0.0), "{report:?}");
             Ok(())
         })
     }
