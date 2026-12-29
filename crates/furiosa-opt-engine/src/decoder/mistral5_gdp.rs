@@ -19,8 +19,8 @@ use furiosa_opt_std::prelude::*;
 use std::io;
 
 axes![
-    H = 24,
-    Hc = 12,
+    Hg = 2,
+    Hh = 12,
     Vc = 8,
     Kd = 128,
     Vr = 8,
@@ -28,18 +28,18 @@ axes![
 ];
 
 pub(crate) type Chip = m![1];
-/// The head group within its 12: `h / Hc`, two clusters.
-pub(crate) type Cl = m![H / Hc];
-/// (Head within its cluster, value chunk): `h % Hc` and `vc`, 96 a cluster, padded to 256.
-pub(crate) type Sl = m![(H % Hc, Vc) # 256];
+/// The head group, `h / 12`: two clusters. Two axes, since the compiler (g7c347e1a) cannot split one of 24 over a cluster and slices.
+pub(crate) type Cl = m![Hg];
+/// (Head within its cluster, value chunk): `h % 12` and `vc`, 96 a cluster, padded to 256.
+pub(crate) type Sl = m![(Hh, Vc) # 256];
 pub(crate) type Dm<E> = DmTensor<f32, Chip, Cl, Sl, E>;
 pub(crate) type Vrf<E> = VrfTensor<f32, Chip, Cl, Sl, E>;
 /// The state, every slice's [Kd, Vr] in turn.
-pub type State = HbmTensor<f32, Chip, m![H, Vc, Kd, Vr]>;
+pub type State = HbmTensor<f32, Chip, m![Hg, Hh, Vc, Kd, Vr]>;
 /// A key-length vector per slice: the slice's head's Kd values, replicated over the value chunks.
-pub type KeyRows = HbmTensor<f32, Chip, m![H, Vc, Kd]>;
+pub type KeyRows = HbmTensor<f32, Chip, m![Hg, Hh, Vc, Kd]>;
 /// Eight values per slice: the slice's 8 channels, or a head scalar held in all 8.
-pub type Channels = HbmTensor<f32, Chip, m![H, Vc, Vr]>;
+pub type Channels = HbmTensor<f32, Chip, m![Hg, Hh, Vc, Vr]>;
 
 pub(crate) fn vrf_channels(device: &mut Device, x: &Dm<m![Vr]>) -> Vrf<m![Vr]> {
     device
@@ -225,7 +225,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     use furiosa_opt_std::runtime::launch;
     use std::time::Instant;
     let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
-    let nh = H::SIZE;
+    let nh = Hg::SIZE * Hh::SIZE;
     let nvc = Vc::SIZE;
     let nkd = Kd::SIZE;
     let nvr = Vr::SIZE;
@@ -394,56 +394,56 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let [v0_vec, v1_vec, v2_vec] = val_arr;
     let [b0_vec, b1_vec, b2_vec] = beta_arr;
 
-    let mut state_t: State = HostTensor::<f32, m![H, Vc, Kd, Vr]>::from_vec(state_vec)
-        .to_hbm::<Chip, m![H, Vc, Kd, Vr]>(&mut device.pdma)
+    let mut state_t: State = HostTensor::<f32, m![Hg, Hh, Vc, Kd, Vr]>::from_vec(state_vec)
+        .to_hbm::<Chip, m![Hg, Hh, Vc, Kd, Vr]>(&mut device.pdma)
         .await
         .map_err(other)?;
-    let query_t: KeyRows = HostTensor::<f32, m![H, Vc, Kd]>::from_vec(query_vec)
-        .to_hbm::<Chip, m![H, Vc, Kd]>(&mut device.pdma)
+    let query_t: KeyRows = HostTensor::<f32, m![Hg, Hh, Vc, Kd]>::from_vec(query_vec)
+        .to_hbm::<Chip, m![Hg, Hh, Vc, Kd]>(&mut device.pdma)
         .await
         .map_err(other)?;
-    let k0_t: KeyRows = HostTensor::<f32, m![H, Vc, Kd]>::from_vec(k0_vec)
-        .to_hbm::<Chip, m![H, Vc, Kd]>(&mut device.pdma)
+    let k0_t: KeyRows = HostTensor::<f32, m![Hg, Hh, Vc, Kd]>::from_vec(k0_vec)
+        .to_hbm::<Chip, m![Hg, Hh, Vc, Kd]>(&mut device.pdma)
         .await
         .map_err(other)?;
-    let k1_t: KeyRows = HostTensor::<f32, m![H, Vc, Kd]>::from_vec(k1_vec)
-        .to_hbm::<Chip, m![H, Vc, Kd]>(&mut device.pdma)
+    let k1_t: KeyRows = HostTensor::<f32, m![Hg, Hh, Vc, Kd]>::from_vec(k1_vec)
+        .to_hbm::<Chip, m![Hg, Hh, Vc, Kd]>(&mut device.pdma)
         .await
         .map_err(other)?;
-    let k2_t: KeyRows = HostTensor::<f32, m![H, Vc, Kd]>::from_vec(k2_vec)
-        .to_hbm::<Chip, m![H, Vc, Kd]>(&mut device.pdma)
+    let k2_t: KeyRows = HostTensor::<f32, m![Hg, Hh, Vc, Kd]>::from_vec(k2_vec)
+        .to_hbm::<Chip, m![Hg, Hh, Vc, Kd]>(&mut device.pdma)
         .await
         .map_err(other)?;
-    let v0_t: Channels = HostTensor::<f32, m![H, Vc, Vr]>::from_vec(v0_vec)
-        .to_hbm::<Chip, m![H, Vc, Vr]>(&mut device.pdma)
+    let v0_t: Channels = HostTensor::<f32, m![Hg, Hh, Vc, Vr]>::from_vec(v0_vec)
+        .to_hbm::<Chip, m![Hg, Hh, Vc, Vr]>(&mut device.pdma)
         .await
         .map_err(other)?;
-    let v1_t: Channels = HostTensor::<f32, m![H, Vc, Vr]>::from_vec(v1_vec)
-        .to_hbm::<Chip, m![H, Vc, Vr]>(&mut device.pdma)
+    let v1_t: Channels = HostTensor::<f32, m![Hg, Hh, Vc, Vr]>::from_vec(v1_vec)
+        .to_hbm::<Chip, m![Hg, Hh, Vc, Vr]>(&mut device.pdma)
         .await
         .map_err(other)?;
-    let v2_t: Channels = HostTensor::<f32, m![H, Vc, Vr]>::from_vec(v2_vec)
-        .to_hbm::<Chip, m![H, Vc, Vr]>(&mut device.pdma)
+    let v2_t: Channels = HostTensor::<f32, m![Hg, Hh, Vc, Vr]>::from_vec(v2_vec)
+        .to_hbm::<Chip, m![Hg, Hh, Vc, Vr]>(&mut device.pdma)
         .await
         .map_err(other)?;
-    let gate_t: Channels = HostTensor::<f32, m![H, Vc, Vr]>::from_vec(gate_vec)
-        .to_hbm::<Chip, m![H, Vc, Vr]>(&mut device.pdma)
+    let gate_t: Channels = HostTensor::<f32, m![Hg, Hh, Vc, Vr]>::from_vec(gate_vec)
+        .to_hbm::<Chip, m![Hg, Hh, Vc, Vr]>(&mut device.pdma)
         .await
         .map_err(other)?;
-    let b0_t: Channels = HostTensor::<f32, m![H, Vc, Vr]>::from_vec(b0_vec)
-        .to_hbm::<Chip, m![H, Vc, Vr]>(&mut device.pdma)
+    let b0_t: Channels = HostTensor::<f32, m![Hg, Hh, Vc, Vr]>::from_vec(b0_vec)
+        .to_hbm::<Chip, m![Hg, Hh, Vc, Vr]>(&mut device.pdma)
         .await
         .map_err(other)?;
-    let b1_t: Channels = HostTensor::<f32, m![H, Vc, Vr]>::from_vec(b1_vec)
-        .to_hbm::<Chip, m![H, Vc, Vr]>(&mut device.pdma)
+    let b1_t: Channels = HostTensor::<f32, m![Hg, Hh, Vc, Vr]>::from_vec(b1_vec)
+        .to_hbm::<Chip, m![Hg, Hh, Vc, Vr]>(&mut device.pdma)
         .await
         .map_err(other)?;
-    let b2_t: Channels = HostTensor::<f32, m![H, Vc, Vr]>::from_vec(b2_vec)
-        .to_hbm::<Chip, m![H, Vc, Vr]>(&mut device.pdma)
+    let b2_t: Channels = HostTensor::<f32, m![Hg, Hh, Vc, Vr]>::from_vec(b2_vec)
+        .to_hbm::<Chip, m![Hg, Hh, Vc, Vr]>(&mut device.pdma)
         .await
         .map_err(other)?;
-    let kq_t: Channels = HostTensor::<f32, m![H, Vc, Vr]>::from_vec(kq_vec)
-        .to_hbm::<Chip, m![H, Vc, Vr]>(&mut device.pdma)
+    let kq_t: Channels = HostTensor::<f32, m![Hg, Hh, Vc, Vr]>::from_vec(kq_vec)
+        .to_hbm::<Chip, m![Hg, Hh, Vc, Vr]>(&mut device.pdma)
         .await
         .map_err(other)?;
 
@@ -464,12 +464,12 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     .map_err(other)?;
 
     let o_vec = o_t
-        .to_host::<m![H, Vc, Vr]>(&mut device.pdma)
+        .to_host::<m![Hg, Hh, Vc, Vr]>(&mut device.pdma)
         .await
         .map_err(other)?
         .into_vec();
     let state_out = state_t
-        .to_host::<m![H, Vc, Kd, Vr]>(&mut device.pdma)
+        .to_host::<m![Hg, Hh, Vc, Kd, Vr]>(&mut device.pdma)
         .await
         .map_err(other)?
         .into_vec();
