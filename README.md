@@ -1,3 +1,5 @@
+> **Innergate's fork.** The `qwen4` branch adds Qwen4-35B-A3B, the `nemochonk` branch adds kernels for Mistral 5 Nano (in progress), and `main` is Furiosa's own code. **To build and test ours, see [TESTING.md](TESTING.md).** Everything below is Furiosa's text.
+
 <p align="center">
   <img src="docs/assets/furiosa.svg" alt="FuriosaAI" width="64">
 </p>
