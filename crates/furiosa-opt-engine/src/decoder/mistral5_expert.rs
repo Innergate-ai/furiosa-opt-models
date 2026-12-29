@@ -80,8 +80,8 @@ async fn matrix<I: AxisName, O: AxisName>(
     })
 }
 
-/// The largest error over its row's root mean square, and the values further off than 2^-7 of it (the BF16
-/// rounding of the output and the FP32 sums).
+/// The largest error over its row's root mean square, and the values further off than the output's one BF16
+/// rounding allows (|y| / 256, plus rms / 1024 for the FP32 sums).
 fn errors(got: &[bf16], weight: &[f64], input: &[bf16], inp: usize, out: usize) -> (f64, f64) {
     let (mut worst, mut beyond) = (0f64, 0f64);
     for (got, x) in got.chunks_exact(out).zip(input.chunks_exact(inp)) {
@@ -92,7 +92,7 @@ fn errors(got: &[bf16], weight: &[f64], input: &[bf16], inp: usize, out: usize) 
         for (got, want) in got.iter().zip(&want) {
             let error = (f64::from(got.to_f32()) - want).abs() / rms;
             // A NaN counts as wrong.
-            if !(error <= 1.0 / 128.0) {
+            if !(error <= want.abs() / rms / 256.0 + 1.0 / 1024.0) {
                 beyond += 1.0;
             }
             worst = if error.is_nan() { f64::INFINITY } else { worst.max(error) };
@@ -140,7 +140,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
                 .into_vec();
             let (worst, beyond) = errors(&got[..live * out], &weight, &input, inp, out);
             report.push((format!("expert {layer}/{expert} up, {live} rows: largest error / rms"), worst));
-            report.push((format!("expert {layer}/{expert} up, {live} rows: values beyond 2^-7"), beyond));
+            report.push((format!("expert {layer}/{expert} up, {live} rows: values beyond one rounding"), beyond));
         }
         let count: Value = upload(device, vec![sixteen as i32]).await?;
         let start = std::time::Instant::now();
@@ -172,7 +172,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         }
         let (worst, beyond) = errors(&got, &weight, &input, out, inp);
         report.push((format!("expert {layer}/{expert} down, 16 rows: largest error / rms"), worst));
-        report.push((format!("expert {layer}/{expert} down, 16 rows: values beyond 2^-7"), beyond));
+        report.push((format!("expert {layer}/{expert} down, 16 rows: values beyond one rounding"), beyond));
         let start = std::time::Instant::now();
         for at in 0..200 {
             drop(launch(expert_down1, (&mut *device, &down, &rows[at % sixteen])).await.map_err(other)?);
