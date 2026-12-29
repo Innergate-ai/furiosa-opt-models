@@ -21,14 +21,14 @@ axes![
     Groups = 16
 ];
 
-type Chip = m![1];
-type Cl = m![1 # 2];
+pub(crate) type Chip = m![1];
+pub(crate) type Cl = m![1 # 2];
 type Slices<H> = m![H # 256];
 type Heads<D, H> = DmTensor<D, Chip, Cl, Slices<H>, m![Hd]>;
 /// Helpers take any slice mapping `S`: a head's 256 values always lie in one slice.
-type HeadsS<D, S> = DmTensor<D, Chip, Cl, S, m![Hd]>;
-type ChunkS<D, S> = DmTensor<D, Chip, Cl, S, m![Hd % 32]>;
-type PerHeadS<S> = DmTensor<f32, Chip, Cl, S, m![1 # 8]>;
+pub(crate) type HeadsS<D, S> = DmTensor<D, Chip, Cl, S, m![Hd]>;
+pub(crate) type ChunkS<D, S> = DmTensor<D, Chip, Cl, S, m![Hd % 32]>;
+pub(crate) type PerHeadS<S> = DmTensor<f32, Chip, Cl, S, m![1 # 8]>;
 type GroupHeads<D, H> = DmTensor<D, Chip, Cl, Slices<H>, m![Group, Hd]>;
 type GroupAngles<H> = DmTensor<f32, Chip, Cl, Slices<H>, m![Group, Rot]>;
 
@@ -261,7 +261,7 @@ fn norm_rotate<H: AxisName>(
     rotate(device, h, cos, sin)
 }
 
-fn norm_rotate_views<S: M, E: M, A: M>(
+pub(crate) fn norm_rotate_views<S: M, E: M, A: M>(
     device: &mut Device,
     x: DmTensorView<'_, bf16, Chip, Cl, S, E>,
     w1: &HeadsS<f32, S>,
@@ -440,9 +440,9 @@ pub fn prologue_rows(
 
 axes![QPass = 16];
 /// Query slices of [`prologue_rows2`]: (row of the pass, head), every slice live.
-type QS = m![QPass, Qh];
+pub(crate) type QS = m![QPass, Qh];
 /// Key slices of [`prologue_rows2`]: (row, key head), all 128 rows at once.
-type KS = m![Rows, Kh];
+pub(crate) type KS = m![Rows, Kh];
 
 /// [`prologue_rows`] with rows on slices too (innergate 2026-12-16): each slice holds one (row, head) and runs the
 /// same per-head chains, so the queries take 8 passes of 16 rows and the keys one pass, instead of a pass a row on

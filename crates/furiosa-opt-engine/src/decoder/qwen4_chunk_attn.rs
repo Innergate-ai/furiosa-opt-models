@@ -1575,6 +1575,9 @@ type FState = (FProduct, FStat, FStat);
 
 /// One window's unnormalized state; `prefetch` is called ahead of its last three passes.
 #[allow(clippy::too_many_arguments)]
+/// [`flash_window`]'s prefetch step after the masked scores; the steps 0, 1 and 2 are around the products.
+pub(crate) const EARLY: usize = 9;
+
 fn flash_window(
     device: &mut Device,
     keys: &Cache,
@@ -1619,6 +1622,7 @@ fn flash_window(
     let values: FKey = values.to_dm(&mut device.tdma);
     let bias = flash_upcast(device, &bias);
     let masked = flash_mask(device, &scores, &bias);
+    prefetch(device, EARLY);
     // Dropping Hidden from the slice axes broadcasts one maximum across the
     // group's 32 key slices. Mass stays local until flash_stat sums the slices.
     let peak_shared = flash_reduce::<m![G, 32]>(
@@ -1728,11 +1732,12 @@ pub fn attn_window_merge(
                     unsafe { old_peak.view().reshape() };
                 v.to_dm_view(&mut device.tdma, peak0.view_mut());
             }
-            _ => {
+            2 => {
                 let v: HbmTensorView<'_, f32, Chip, m![Kv, G, Chunk, StatLanes]> =
                     unsafe { old_mass.view().reshape() };
                 v.to_dm_view(&mut device.tdma, mass0.view_mut());
             }
+            _ => {}
         }
     });
     // SAFETY: a statistic is lane 0 of its eight.
@@ -1886,6 +1891,22 @@ fn flash_finish(device: &mut Device, accum: &FProduct, mass: &FStat) -> FAttende
         .commit()
 }
 
+pub(crate) fn attn_chunk_v2_body(
+    device: &mut Device,
+    keys: &Cache,
+    values: &Cache,
+    queries: &Queries,
+    bias: &ChunkBias,
+    out: &mut ChunkAttended,
+    prefetch: impl FnMut(&mut Device, usize),
+) {
+    let (accum, _, mass) = flash_window(device, keys, values, queries, bias, prefetch);
+    let attended = flash_finish(device, &accum, &mass);
+    attended
+        .view()
+        .to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
 /// Dense chunk attention as one window of [`flash_window`], normalized at the end (innergate 2026-12-24); its
 /// reduction order differs from [`attn_chunk`]'s.
 #[device(chip = 1)]
@@ -1901,11 +1922,7 @@ pub fn attn_chunk_v2(
     zeros_d: &ZerosD,
     out: &mut ChunkAttended,
 ) {
-    let (accum, _, mass) = flash_window(device, keys, values, queries, bias, |_, _| {});
-    let attended = flash_finish(device, &accum, &mass);
-    attended
-        .view()
-        .to_hbm_view(&mut device.tdma, out.view_mut());
+    attn_chunk_v2_body(device, keys, values, queries, bias, out, |_, _| {});
 }
 
 /// [`attn_chunk`] and [`attn_chunk_v2`] on random rows against the same softmax in f64 on the host, for the chunks

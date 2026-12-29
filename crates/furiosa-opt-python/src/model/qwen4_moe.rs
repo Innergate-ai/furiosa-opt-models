@@ -40,6 +40,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(bank8_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(bank8h_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(combine_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(attn_joined_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(prep8_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(join_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(tokens4p_check, module)?)?;
@@ -1112,6 +1113,18 @@ fn combine_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(Strin
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
         runtime.block_on(engine::decoder::qwen4_prefill::combine_check(device, n))
+    })?)
+}
+
+/// The joined attention chunk kernels against the eight launches they replace, on their own copies
+/// of everything, three chunks in a row compared in bits (innergate).
+#[pyo3::pyfunction]
+fn attn_joined_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_attn_joined_check::attn_joined_check(device, n))
     })?)
 }
 

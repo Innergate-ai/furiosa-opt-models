@@ -35,7 +35,7 @@ type Token = m![Kv, D];
 type DecodeLocal<T> = DmTensor<T, Chip, Cl, m![DecodeRows # 256], Token>;
 type RowLocal<T> = DmTensor<T, Chip, Cl, m![1 # 256], Token>;
 type PagePayload = m![PageTokens, Kv, D];
-type PageOffsets = HbmTensor<i32, Chip, m![ChunkPages]>;
+pub(crate) type PageOffsets = HbmTensor<i32, Chip, m![ChunkPages]>;
 /// Byte offsets of a slot's 128 logical pages, with unheld pages naming the sink.
 pub type WindowOffsets = HbmTensor<i32, Chip, m![WindowPages]>;
 type DecodeChunk = HbmTensor<bf16, Chip, m![DecodeRows, Kv, D]>;
@@ -60,8 +60,7 @@ pub(crate) fn convert<C: M, S: M, E: M + 'static>(
 }
 
 /// Converts 128 key and value rows and writes their eight pages at `page_offsets`.
-#[device(chip = 1)]
-pub fn commit_chunk(
+pub(crate) fn commit_chunk_body(
     device: &mut Device,
     keys: &CacheChunk,
     values: &CacheChunk,
@@ -92,10 +91,22 @@ pub fn commit_chunk(
         .from_dm(&mut device.tdma, values);
 }
 
+/// Converts 128 key and value rows and writes their eight pages at `page_offsets`.
+#[device(chip = 1)]
+pub fn commit_chunk(
+    device: &mut Device,
+    keys: &CacheChunk,
+    values: &CacheChunk,
+    page_offsets: &PageOffsets,
+    key_pool: &mut HbmBuffer,
+    value_pool: &mut HbmBuffer,
+) {
+    commit_chunk_body(device, keys, values, page_offsets, key_pool, value_pool);
+}
+
 /// Gathers a slot's 2,048 positions from the FP8 pools and converts them into dense BF16 windows.
 /// Pages the slot does not hold name the zeroed sink. Each converted pool is stored as long runs.
-#[device(chip = 1)]
-pub fn gather_window(
+pub(crate) fn gather_window_body(
     device: &mut Device,
     key_pool: &HbmBuffer,
     value_pool: &HbmBuffer,
@@ -125,6 +136,20 @@ pub fn gather_window(
         .forward(device, gathered)
         .view()
         .to_hbm_view(&mut device.tdma, out);
+}
+
+/// Gathers a slot's 2,048 positions from the FP8 pools and converts them into dense BF16 windows.
+/// Pages the slot does not hold name the zeroed sink. Each converted pool is stored as long runs.
+#[device(chip = 1)]
+pub fn gather_window(
+    device: &mut Device,
+    key_pool: &HbmBuffer,
+    value_pool: &HbmBuffer,
+    page_offsets: &WindowOffsets,
+    keys: &mut Cache,
+    values: &mut Cache,
+) {
+    gather_window_body(device, key_pool, value_pool, page_offsets, keys, values);
 }
 
 /// Converts 64 key and value rows and writes each at its token byte offset; padding offsets name the sink.
@@ -512,7 +537,7 @@ impl KvPool {
     }
 
     /// A layer's key and value pools, to write in a launch submitted while the guards are held.
-    fn cache_writers(
+    pub(crate) fn cache_writers(
         &self,
         layer: usize,
     ) -> io::Result<(MutexGuard<'_, HbmBuffer>, MutexGuard<'_, HbmBuffer>)> {
@@ -561,6 +586,44 @@ impl KvPool {
         self.tables
             .get(slot)
             .ok_or_else(|| invalid("slot out of range"))
+    }
+
+    /// The offsets [`Self::submit_commit_chunk`] and [`Self::submit_gather_window`] write for the chunk at `start`,
+    /// into the same control buffers, for the kernel that does both.
+    pub(crate) async fn chunk_and_window_offsets(
+        &self,
+        device: &mut Device,
+        layer: usize,
+        slot: usize,
+        start: usize,
+        place: usize,
+    ) -> io::Result<(PageOffsets, WindowOffsets)> {
+        let table = self.table(slot)?;
+        if start % PAGE_TOKENS != 0
+            || start
+                .checked_add(128)
+                .is_none_or(|end| end > table.capacity())
+        {
+            return Err(invalid("cache chunk start out of range"));
+        }
+        let chunk = (0..8)
+            .map(|page| table.page_offset(start / PAGE_TOKENS + page))
+            .collect::<Vec<_>>();
+        let window = (0..WindowPages::SIZE)
+            .map(|page| {
+                table
+                    .pages()
+                    .get(page)
+                    .map_or(self.sink_offset, |_| table.page_offset(page))
+            })
+            .collect::<Vec<_>>();
+        let control = layer * BATCH_CHUNKS + place;
+        write_i32(device, &self.chunk_offsets[control], &chunk).await?;
+        write_i32(device, &self.window_offsets[control], &window).await?;
+        Ok((
+            super::qwen4_arena::tensor(&self.chunk_offsets[control])?,
+            super::qwen4_arena::tensor(&self.window_offsets[control])?,
+        ))
     }
 
     /// Submits a commit of the staged 128-row chunk at 16-row-aligned `start` of `slot` in `layer`.

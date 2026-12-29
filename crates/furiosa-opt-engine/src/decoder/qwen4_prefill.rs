@@ -1471,8 +1471,10 @@ fn load_stream_gates(device: &mut Device, gates: &Rows<Gates>) -> SGate {
     // SAFETY: 256 gates are 64 groups of 4 in order; the first group are the stream gates.
     let gv: HbmTensorView<'_, bf16, Chip, m![Chunk, G64, Streams]> =
         unsafe { gates.view().reshape() };
-    // The stream gates straight into their lines (an HBM-to-HBM copy first was 41.8k cycles at ~0 util).
-    gv.tile::<m![G64], 1, m![Chunk, G64 = 1 # 64, Streams]>(0).to_dm(&mut device.tdma)
+    // Padded to a packet a line first: a load takes no single value (compilers before g7c347e1a staged it unasked).
+    let mut lines: HbmTensor<bf16, Chip, m![Chunk, Streams, 1 # 8]> = HbmTensor::new();
+    gv.tile::<m![G64], 1, m![Chunk, G64 = 1 # 64, Streams]>(0).to_hbm_view(&mut device.tdma, lines.view_mut());
+    lines.to_dm(&mut device.tdma)
 }
 
 fn inject_loaded(device: &mut Device, h: &mut StreamRows, hs: SLine, ys: SLine, gd: SGate) {
@@ -2213,15 +2215,30 @@ pub fn gdn_front_rows_ref(
 
 /// A back's output projection of a chunk's core rows, landed as whole rows: its slices hold fewer inputs than a panel's
 /// 256.
-fn project_back(
+pub(crate) fn project_back(
     device: &mut Device,
     out: &Dense<Half, Hidden>,
     core: &Rows<Half>,
 ) -> Panel<Hidden, FrontKeptOutputs<Half, Hidden>> {
-    let w: FWeight<Half, Hidden> = out.to_dm(&mut device.tdma);
+    let w = load_back(device, out);
+    project_back_with(device, &w, core)
+}
+
+/// The weight of [`project_back`], for a kernel that loads it under earlier passes.
+pub(crate) type BackWeight = FWeight<Half, Hidden>;
+pub(crate) fn load_back(device: &mut Device, out: &Dense<Half, Hidden>) -> BackWeight {
+    out.to_dm(&mut device.tdma)
+}
+
+/// [`project_back`] with the weight loaded before.
+pub(crate) fn project_back_with(
+    device: &mut Device,
+    w: &BackWeight,
+    core: &Rows<Half>,
+) -> Panel<Hidden, FrontKeptOutputs<Half, Hidden>> {
     let landed = land_rows::<Half, Hidden>(device, core);
     let mut y = HbmTensor::new();
-    contract_landed_into(device, &w, &landed, &mut y);
+    contract_landed_into(device, w, &landed, &mut y);
     y
 }
 
@@ -4659,6 +4676,30 @@ fn index_angles(start: usize, rotary: &[f32]) -> [Vec<f32>; 6] {
     [q_cos, q_sin, k_cos, k_sin, row_k_cos, row_k_sin]
 }
 
+/// `QWEN4_ATTN_JOIN=0`: a dense attention chunk's eight launches; else one, unless a switch asks for one of the eight in
+/// another form or on its own. Read once.
+fn attn_join() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let zero = |v: &str| std::env::var(v).is_ok_and(|v| v == "0");
+        !zero("QWEN4_ATTN_JOIN")
+            && !zero("QWEN4_ATTN_CHUNK_V2")
+            && [
+                "QWEN4_PROLOGUE_PER_ROW",
+                "QWEN4_PROLOGUE_CHECK",
+                "QWEN4_PROLOGUE_GROUPS",
+                "QWEN4_ATTN_SPLIT",
+                "QWEN4_ATTN_CHECK",
+                "QWEN4_ATTN_REF",
+                "QWEN4_GATE_PER_ROW",
+                "QWEN4_GATE_CHECK",
+                "QWEN4_GATE_HEAD_SLICES",
+            ]
+            .iter()
+            .all(|v| std::env::var_os(v).is_none())
+    })
+}
+
 /// Submits QSA prep after the chunk front. Page-aligned chunks do not touch the ring: their end is
 /// four-aligned, so the next row starts a fresh ring slot and overwrites all four rows before a key
 /// completes. Other chunks run row prep, both for partial blocks and for block groups that cross
@@ -5658,6 +5699,74 @@ pub async fn attn_half(
         .find(|(at, _)| *at == start)
         .ok_or_else(|| io::Error::other("indexer chunk has no angle tables"))?
         .1;
+    let bias = consts.biases.iter().find(|(at, _)| *at == start).map(|(_, b)| b);
+    if let Some(bias) = bias.filter(|_| {
+        attn_join() && !per_row && !index_check && start % super::qwen4_kvpool::PAGE_TOKENS == 0
+    }) {
+        use super::qwen4_indexer as ix;
+        let control = &scratch.index_controls[place];
+        let (iq_cos, iq_sin): (ix::AngleRows, ix::AngleRows) = (tensor(&index_angles[0])?, tensor(&index_angles[1])?);
+        let (ik_cos, ik_sin): (ix::BlockAngles, ix::BlockAngles) =
+            (tensor(&index_angles[2])?, tensor(&index_angles[3])?);
+        let mut block_offsets: ix::PageOffsets = tensor(&control.0)?;
+        write_into(device, pool.block_key_chunk_offsets(slot, start)?, &mut block_offsets).await?;
+        let (page_offsets, window_offsets) =
+            pool.chunk_and_window_offsets(device, index, slot, start, place).await?;
+        let mut index_query: ix::QueryChunk = tensor(&index_state.query)?;
+        let (q, k): (super::qwen4_rope::QChunk, super::qwen4_rope::KChunk) = (tensor(&q_b)?, tensor(&k_b)?);
+        let v: super::qwen4_attn::CacheChunk = tensor(&v_b)?;
+        let (q_cos, q_sin): (super::qwen4_rope::AngleRows<Qh>, super::qwen4_rope::AngleRows<Qh>) =
+            (tensor(&q_cos_b)?, tensor(&q_sin_b)?);
+        let (k_cos, k_sin): (super::qwen4_rope::AngleRows<Kh>, super::qwen4_rope::AngleRows<Kh>) =
+            (tensor(&k_cos_b)?, tensor(&k_sin_b)?);
+        let mut query: super::qwen4_chunk_attn::Queries = tensor(&scratch.queries)?;
+        let (mut key, mut value): (super::qwen4_attn::CacheChunk, super::qwen4_attn::CacheChunk) =
+            (tensor(&keys_b)?, tensor(&values_b)?);
+        let (mut window_keys, mut window_values): (super::qwen4_attn::Cache, super::qwen4_attn::Cache) =
+            (tensor(&consts.window.0)?, tensor(&consts.window.1)?);
+        let mut attended: super::qwen4_chunk_attn::ChunkAttended = tensor(&att_b)?;
+        let mut core: Rows<Half> = tensor(&core_b)?;
+        let joined = {
+            let mut block_key_pool = pool.block_key_writer(index)?;
+            let (mut key_pool, mut value_pool) = pool.cache_writers(index)?;
+            super::qwen4_arena::pending(
+                launch(
+                    super::qwen4_attn_joined::attn_chunk_joined,
+                    (
+                        &mut *device,
+                        &packed_index,
+                        (parts.index_norms.q_norm(), parts.index_norms.k_norm()),
+                        (&iq_cos, &iq_sin),
+                        (&ik_cos, &ik_sin),
+                        (&mut index_query, &mut *block_key_pool),
+                        (&q, &k, &v),
+                        (parts.q_norm, parts.k_norm),
+                        (&q_cos, &q_sin),
+                        (&k_cos, &k_sin),
+                        (&mut query, &mut key, &mut value),
+                        (&block_offsets, &page_offsets, &window_offsets),
+                        (&mut *key_pool, &mut *value_pool),
+                        (&mut window_keys, &mut window_values),
+                        bias,
+                        (&mut attended, &mut core),
+                        (parts.out, &gates),
+                        &mut *input,
+                    ),
+                )
+                .submit(),
+            )
+        };
+        if let Some(defer) = defer {
+            defer.append(&mut front_work);
+            defer.push(joined);
+        } else {
+            for w in front_work {
+                w.await?;
+            }
+            joined.await?;
+        }
+        return Ok(());
+    }
     submit_index_chunk(
         device,
         parts,
@@ -7422,7 +7531,7 @@ pub fn experts_rows2(
 /// The combine's layout: a slice holds a quarter (512 features) of one row.
 type CCl = m![Chunk / 64];
 type CSl2 = m![Chunk % 64, Hidden / 512];
-type CDm<E = m![Hidden % 512]> = DmTensor<bf16, Chip, CCl, CSl2, E>;
+pub(crate) type CDm<E = m![Hidden % 512]> = DmTensor<bf16, Chip, CCl, CSl2, E>;
 
 /// `bf16(a op b)` of every value, `b` through the VRF.
 fn combine_op(device: &mut Device, a: &CDm, b: &CDm, op: FpBinaryOp) -> CDm {
@@ -7554,9 +7663,12 @@ pub fn moe_combine_rows(
     let t0 = term(device, 0);
     let t1 = term(device, 1);
     let mut acc = combine_op(device, &t0, &t1, FpBinaryOp::AddF);
-    for k in 2..8 {
-        let t = term(device, k);
-        acc = combine_op(device, &acc, &t, FpBinaryOp::AddF);
+    // Two terms a trip, still in order: a sum carried straight into itself would need a copy a trip.
+    for pair in 1..4 {
+        let a = term(device, 2 * pair);
+        let half = combine_op(device, &acc, &a, FpBinaryOp::AddF);
+        let b = term(device, 2 * pair + 1);
+        acc = combine_op(device, &half, &b, FpBinaryOp::AddF);
     }
     combine_tail(device, acc, shared, sgl, gates, h);
 }
@@ -7588,9 +7700,12 @@ pub fn moe_combine_batch(
     let t0 = term(device, 0);
     let t1 = term(device, 1);
     let mut acc = combine_op(device, &t0, &t1, FpBinaryOp::AddF);
-    for k in 2..8 {
-        let t = term(device, k);
-        acc = combine_op(device, &acc, &t, FpBinaryOp::AddF);
+    // Two terms a trip, still in order: a sum carried straight into itself would need a copy a trip.
+    for pair in 1..4 {
+        let a = term(device, 2 * pair);
+        let half = combine_op(device, &acc, &a, FpBinaryOp::AddF);
+        let b = term(device, 2 * pair + 1);
+        acc = combine_op(device, &half, &b, FpBinaryOp::AddF);
     }
     combine_tail(device, acc, shared, sgl, gates, h);
 }
@@ -7620,26 +7735,29 @@ pub fn moe_combine_wide(
     let t0 = term(device, 0);
     let t1 = term(device, 1);
     let mut acc = combine_op(device, &t0, &t1, FpBinaryOp::AddF);
-    for k in 2..8 {
-        let t = term(device, k);
-        acc = combine_op(device, &acc, &t, FpBinaryOp::AddF);
+    // Two terms a trip, still in order: a sum carried straight into itself would need a copy a trip.
+    for pair in 1..4 {
+        let a = term(device, 2 * pair);
+        let half = combine_op(device, &acc, &a, FpBinaryOp::AddF);
+        let b = term(device, 2 * pair + 1);
+        acc = combine_op(device, &half, &b, FpBinaryOp::AddF);
     }
     combine_tail(device, acc, shared, sgl, gates, h);
 }
 
 type CDm32<E> = DmTensor<f32, Chip, CCl, CSl2, E>;
 /// A row's four streams in [`CDm`]'s slices: a slice holds a quarter of every stream.
-type QLine = CDm<m![Streams, Hidden % 512]>;
+pub(crate) type QLine = CDm<m![Streams, Hidden % 512]>;
 
 /// The streams in quarters.
-fn load_quarters(device: &mut Device, h: &StreamRows) -> QLine {
+pub(crate) fn load_quarters(device: &mut Device, h: &StreamRows) -> QLine {
     // SAFETY: the 512 lines are [Chunk, Streams] in order.
     let v: HbmTensorView<'_, bf16, Chip, m![Chunk, Streams, Hidden]> = unsafe { h.view().reshape() };
     v.to_dm(&mut device.tdma)
 }
 
 /// The gate rows whole, as every slice of a row needs all four stream gates here.
-fn load_gate_rows(device: &mut Device, gates: &Rows<Gates>) -> CDm<m![G64, Streams]> {
+pub(crate) fn load_gate_rows(device: &mut Device, gates: &Rows<Gates>) -> CDm<m![G64, Streams]> {
     // SAFETY: 256 gates are 64 groups of 4 in order; the first group are the stream gates.
     let v: HbmTensorView<'_, bf16, Chip, m![Chunk, G64, Streams]> = unsafe { gates.view().reshape() };
     v.to_dm(&mut device.tdma)
@@ -7970,7 +8088,7 @@ macro_rules! inject_half {
 }
 
 /// [`inject_quarters`] with the two halves written out.
-fn inject_quarters_flat(device: &mut Device, h: &mut StreamRows, hs: &QLine, y: &CDm, gates: &CDm<m![G64, Streams]>) {
+pub(crate) fn inject_quarters_flat(device: &mut Device, h: &mut StreamRows, hs: &QLine, y: &CDm, gates: &CDm<m![G64, Streams]>) {
     type T8 = m![Streams, Hidden % 512 / 8];
     type T4 = m![Streams, Hidden % 512 / 4];
     // As FP32 first: a fetch takes one FP32 value a step, not one BF16.
