@@ -46,6 +46,7 @@ pub mod mistral5_experts;
 pub mod mistral5_gdp;
 pub mod mistral5_gdp16;
 pub mod mistral5_gdp_flat;
+pub mod mistral5_head;
 pub mod mistral5_loads;
 pub mod mistral5_route;
 pub mod qwen4_gdn_block;
