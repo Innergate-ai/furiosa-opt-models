@@ -40,6 +40,7 @@ pub mod qwen4_dense8;
 pub mod qwen4_engine;
 pub mod qwen4_fused;
 pub mod qwen4_gdn;
+pub mod mistral5_expert;
 pub mod mistral5_gdp;
 pub mod mistral5_gdp16;
 pub mod mistral5_route;
