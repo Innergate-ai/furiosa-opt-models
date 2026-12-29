@@ -5,7 +5,7 @@ import sys
 
 import furiosa_opt_engine as engine
 
-CHECKS = ("wide", "gdp", "gdp16", "gdpflat", "attend", "route", "experts")
+CHECKS = ("wide", "gdp", "gdp16", "gdpflat", "attend", "route", "experts", "shared", "head")
 
 
 def main():

@@ -42,6 +42,8 @@ FURIOSA_VISIBLE_CHIPS=0 python testing/check_kernels.py route gdp  # some
 | `gdp`, `gdp16`, `gdpflat` | the recurrence: for one group of users, for 16 users, and for 16 users in one round (the fast one) |
 | `attend` | attention over the context |
 | `route` | choosing each token's experts |
-| `experts` | the 4-bit experts, 32 blocks of 8 rows |
+| `experts` | the 4-bit experts, 64 blocks of 8 rows |
+| `shared` | the expert every token uses, 16 rows |
+| `head` | the output head, 32 rows (makes 1.6 GB of weights first) |
 
 A check prints its largest errors or the number of values that are off, and the microseconds of a second launch. The first launch of a kernel includes loading it.

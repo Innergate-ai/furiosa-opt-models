@@ -1,4 +1,4 @@
-//! NemoChonk (Mistral 5)'s 4-bit experts (innergate, 2026-12-29): one kernel, two passes of 16 blocks, a block being
+//! NemoChonk (Mistral 5)'s 4-bit experts (innergate, 2026-12-29): one kernel, four passes of 16 blocks, a block being
 //! 8 rows of one expert.
 //!
 //! An expert has `w1` [4096 out, 768 in] and `w2` [768 out, 4096 in], `f4e2m1` codes with one `f8e4m3` scale per 16
@@ -16,7 +16,7 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
 use std::io;
 
-axes![Blk = 16, Part = 32, Row = 8, In = 768, MidPart = 128, Out = 768, Two = 2, Eight = 8, Expert = 32];
+axes![Blk = 16, Part = 32, Row = 8, In = 768, MidPart = 128, Out = 768, Two = 2, Eight = 8, Pass = 4, Expert = 32];
 
 type Chip = m![1];
 type Cl = m![Blk / 8];
@@ -38,10 +38,10 @@ pub type Offsets = HbmTensor<i32, Chip, m![Blk]>;
 /// Every slice's byte offset into the gains.
 pub type GainOffsets = HbmTensor<i32, Chip, m![Blk, Part]>;
 pub type PassRows = HbmTensor<bf16, Chip, m![Blk, Row, In]>;
-/// Both passes' outputs, eight a slice, `Two` (the pass) and `Out / 256` inside: every slice writes 768 bytes in a row.
+/// All passes' outputs, eight a slice, `Pass` and `Out / 256` inside: every slice writes 1,536 bytes in a row.
 /// A store a pass counts 9,951 cycles each; padded to 512 bytes a pass, 37,575.
-pub type PassOut = HbmTensor<bf16, Chip, m![Blk, Out % 256 / 8, Two, Row, Out / 256, Out % 8]>;
-type Rounded = DmTensor<bf16, Chip, Cl, OutSl, m![Two, Row, Out / 256, Out % 8]>;
+pub type PassOut = HbmTensor<bf16, Chip, m![Blk, Out % 256 / 8, Pass, Row, Out / 256, Out % 8]>;
+type Rounded = DmTensor<bf16, Chip, Cl, OutSl, m![Pass, Row, Out / 256, Out % 8]>;
 
 type Sums = DmTensor<f32, Chip, Cl, OutSl, m![Row, Out / 256, Out % 8]>;
 
@@ -226,7 +226,7 @@ fn round(device: &mut Device, y: &Sums, gains: &Dm<f32, m![Two, Eight]>, out: &m
         .vector_final()
         .cast::<bf16, m![Out % 8 # 16]>()
         .commit_trim::<m![Out % 8]>()
-        .commit_view(out.view_mut().tile::<m![Two], 1, m![1 #{!} 2, Row, Out / 256, Out % 8]>(pass));
+        .commit_view(out.view_mut().tile::<m![Pass], 1, m![1 #{!} 4, Row, Out / 256, Out % 8]>(pass));
 }
 
 /// The bank.
@@ -265,71 +265,74 @@ fn down_codes(device: &mut Device, bank: &Bank<'_>, at: &Tables<'_>, tile: usize
         .to_dm(&mut device.tdma)
 }
 
-/// Two passes of 16 blocks. Each tile's codes load beside the tile before: a load overlaps only the pass written just
+/// A pass's offsets (`Tables`) and rows.
+type PassIn<'a> = (&'a Offsets, &'a Offsets, &'a Offsets, &'a Offsets, &'a GainOffsets, &'a PassRows);
+
+/// A pass from its first tile's codes on; `$next` is written before the last `w2` tile and `$first` after it: the next
+/// pass's scales and first codes.
+macro_rules! pass {
+    ($device:ident, $bank:ident, $at:ident, $rows:expr, $gain:ident, $scales:ident, $codes:ident, $rounded:ident, $i:literal, {$($next:tt)*}, {$($first:tt)*}) => {
+        let lanes = load_rows($device, $rows);
+        let mut h: Dm<f32, m![Row, MidPart]> = DmTensor::new();
+        up_tile($device, &$codes, &$scales, &lanes, &mut h, 0);
+        let u1 = up_codes($device, &$bank, &$at, 1);
+        let u2 = up_codes($device, &$bank, &$at, 2);
+        up_tile($device, &u1, &$scales, &lanes, &mut h, 1);
+        let u3 = up_codes($device, &$bank, &$at, 3);
+        up_tile($device, &u2, &$scales, &lanes, &mut h, 2);
+        let down = down_scales($device, &$bank, &$at);
+        up_tile($device, &u3, &$scales, &lanes, &mut h, 3);
+        let d0 = down_codes($device, &$bank, &$at, 0);
+        let a = activate($device, &h, &$gain);
+        let d1 = down_codes($device, &$bank, &$at, 1);
+        let mut y: Sums = DmTensor::new();
+        down_tile($device, &d0, &down, &a, &mut y, 0);
+        let d2 = down_codes($device, &$bank, &$at, 2);
+        down_tile($device, &d1, &down, &a, &mut y, 1);
+        $($next)*
+        down_tile($device, &d2, &down, &a, &mut y, 2);
+        $($first)*
+        round($device, &y, &$gain, &mut $rounded, $i);
+    };
+}
+
+fn gain(device: &mut Device, gains: &Gains, at: &GainOffsets) -> Dm<f32, m![Two, Eight]> {
+    gains.gather::<m![Expert], m![Two, Eight]>().by_byte_offsets(at).to_dm(&mut device.tdma)
+}
+
+/// Four passes of 16 blocks. Each tile's codes load beside the tile before: a load overlaps only the pass written just
 /// before it, so the loads are cut as the passes are.
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
-pub fn experts16x2(
+pub fn experts16x4(
     device: &mut Device,
     w1: &W1Codes,
     s1: &W1Scales,
     w2: &W2Codes,
     s2: &W2Scales,
     gains: &Gains,
-    at1: (&Offsets, &Offsets, &Offsets, &Offsets, &GainOffsets),
-    rows1: &PassRows,
-    at2: (&Offsets, &Offsets, &Offsets, &Offsets, &GainOffsets),
-    rows2: &PassRows,
+    p0: PassIn<'_>,
+    p1: PassIn<'_>,
+    p2: PassIn<'_>,
+    p3: PassIn<'_>,
     out: &mut PassOut,
 ) {
     let bank = (w1, s1, w2, s2, gains);
-    let g1: Dm<f32, m![Two, Eight]> =
-        gains.gather::<m![Expert], m![Two, Eight]>().by_byte_offsets(at1.4).to_dm(&mut device.tdma);
-    let g2: Dm<f32, m![Two, Eight]> =
-        gains.gather::<m![Expert], m![Two, Eight]>().by_byte_offsets(at2.4).to_dm(&mut device.tdma);
-    let us1 = up_scales(device, &bank, &at1);
-    let u10 = up_codes(device, &bank, &at1, 0);
-    let lanes1 = load_rows(device, rows1);
-    let mut h1: Dm<f32, m![Row, MidPart]> = DmTensor::new();
-    up_tile(device, &u10, &us1, &lanes1, &mut h1, 0);
-    let u11 = up_codes(device, &bank, &at1, 1);
-    let u12 = up_codes(device, &bank, &at1, 2);
-    up_tile(device, &u11, &us1, &lanes1, &mut h1, 1);
-    let u13 = up_codes(device, &bank, &at1, 3);
-    up_tile(device, &u12, &us1, &lanes1, &mut h1, 2);
-    let ds1 = down_scales(device, &bank, &at1);
-    up_tile(device, &u13, &us1, &lanes1, &mut h1, 3);
-    let d10 = down_codes(device, &bank, &at1, 0);
-    let a1 = activate(device, &h1, &g1);
-    let d11 = down_codes(device, &bank, &at1, 1);
-    let mut y1: Sums = DmTensor::new();
-    down_tile(device, &d10, &ds1, &a1, &mut y1, 0);
-    let d12 = down_codes(device, &bank, &at1, 2);
-    down_tile(device, &d11, &ds1, &a1, &mut y1, 1);
-    let us2 = up_scales(device, &bank, &at2);
-    down_tile(device, &d12, &ds1, &a1, &mut y1, 2);
-    let u20 = up_codes(device, &bank, &at2, 0);
+    let at0 = (p0.0, p0.1, p0.2, p0.3, p0.4);
+    let g0 = gain(device, gains, p0.4);
+    let at1 = (p1.0, p1.1, p1.2, p1.3, p1.4);
+    let g1 = gain(device, gains, p1.4);
+    let at2 = (p2.0, p2.1, p2.2, p2.3, p2.4);
+    let g2 = gain(device, gains, p2.4);
+    let at3 = (p3.0, p3.1, p3.2, p3.3, p3.4);
+    let g3 = gain(device, gains, p3.4);
     let mut rounded: Rounded = DmTensor::new();
-    round(device, &y1, &g1, &mut rounded, 0);
-    let lanes2 = load_rows(device, rows2);
-    let mut h2: Dm<f32, m![Row, MidPart]> = DmTensor::new();
-    up_tile(device, &u20, &us2, &lanes2, &mut h2, 0);
-    let u21 = up_codes(device, &bank, &at2, 1);
-    let u22 = up_codes(device, &bank, &at2, 2);
-    up_tile(device, &u21, &us2, &lanes2, &mut h2, 1);
-    let u23 = up_codes(device, &bank, &at2, 3);
-    up_tile(device, &u22, &us2, &lanes2, &mut h2, 2);
-    let ds2 = down_scales(device, &bank, &at2);
-    up_tile(device, &u23, &us2, &lanes2, &mut h2, 3);
-    let d20 = down_codes(device, &bank, &at2, 0);
-    let a2 = activate(device, &h2, &g2);
-    let d21 = down_codes(device, &bank, &at2, 1);
-    let mut y2: Sums = DmTensor::new();
-    down_tile(device, &d20, &ds2, &a2, &mut y2, 0);
-    let d22 = down_codes(device, &bank, &at2, 2);
-    down_tile(device, &d21, &ds2, &a2, &mut y2, 1);
-    down_tile(device, &d22, &ds2, &a2, &mut y2, 2);
-    round(device, &y2, &g2, &mut rounded, 1);
+    let us0 = up_scales(device, &bank, &at0);
+    let uc0 = up_codes(device, &bank, &at0, 0);
+    pass!(device, bank, at0, p0.5, g0, us0, uc0, rounded, 0, {let us1 = up_scales(device, &bank, &at1);}, {let uc1 = up_codes(device, &bank, &at1, 0);});
+    pass!(device, bank, at1, p1.5, g1, us1, uc1, rounded, 1, {let us2 = up_scales(device, &bank, &at2);}, {let uc2 = up_codes(device, &bank, &at2, 0);});
+    pass!(device, bank, at2, p2.5, g2, us2, uc2, rounded, 2, {let us3 = up_scales(device, &bank, &at3);}, {let uc3 = up_codes(device, &bank, &at3, 0);});
+    pass!(device, bank, at3, p3.5, g3, us3, uc3, rounded, 3, {}, {});
     rounded.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
 
@@ -353,9 +356,9 @@ fn lay<D: Copy>(values: &[D], piece: usize, run: usize) -> Vec<D> {
     laid
 }
 
-/// Random experts and rows, both passes against the host's f64 sums with the kernel's two BF16 roundings: the largest
-/// error over its row's root mean square, the values off by more than |y| / 128 + rms / 256, and the second launch's
-/// microseconds.
+/// Random experts and rows, all passes against the host's f64 sums with the kernel's two BF16 roundings: the largest
+/// error over its row's root mean square, the values off by more than |y| / 128 + rms / 256, and the median
+/// microseconds of launches 2 to 10.
 pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
     let (mid, inp, outs) = (Part::SIZE * MidPart::SIZE, In::SIZE, Out::SIZE);
@@ -377,10 +380,11 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         gains[e * 16..][..8].fill(0.5 + (next() % 1024) as f32 / 1024.0);
         gains[e * 16 + 8..][..8].fill(0.01 + (next() % 1024) as f32 / 65536.0);
     }
-    // Expert 7 twice in the first pass; the second in another order.
-    let mut picked: [Vec<usize>; 2] = [(0..16).map(|b| (b * 5 + 2) % 32).collect(), (0..16).map(|b| (31 - b * 3 % 32) % 32).collect()];
+    // Expert 7 twice in the first pass; every pass in another order.
+    let mut picked: [Vec<usize>; 4] =
+        std::array::from_fn(|p| (0..16).map(|b| (b * [5, 3, 7, 11][p] + [2, 31, 9, 20][p]) % 32).collect());
     (picked[0][3], picked[0][12]) = (7, 7);
-    let rows: [Vec<bf16>; 2] = std::array::from_fn(|_| {
+    let rows: [Vec<bf16>; 4] = std::array::from_fn(|_| {
         (0..Blk::SIZE * Row::SIZE * inp).map(|_| bf16::from_f32((next() % 65536) as f32 / 32768.0 - 1.0)).collect()
     });
 
@@ -401,34 +405,27 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
             offsets(device, experts, 64, Part::SIZE).await?,
         ));
     }
-    let on_chip: [PassRows; 2] = [put(device, rows[0].clone()).await?, put(device, rows[1].clone()).await?];
-    let size = 2 * Blk::SIZE * Row::SIZE * outs * 2;
+    let mut on_chip: Vec<PassRows> = Vec::new();
+    for rows in &rows {
+        on_chip.push(put(device, rows.clone()).await?);
+    }
+    let size = Pass::SIZE * Blk::SIZE * Row::SIZE * outs * 2;
     let buffer = HbmBuffer::alloc(device, size).map_err(other)?;
     let mut out: PassOut = tensor(&buffer)?;
-    let [at1, at2] = &tables[..] else { unreachable!("two passes") };
-    let mut us = 0f64;
-    for _ in 0..2 {
+    let pass = |p: usize| {
+        let at = &tables[p];
+        (&at.0, &at.1, &at.2, &at.3, &at.4, &on_chip[p])
+    };
+    let mut times = Vec::new();
+    for _ in 0..10 {
         let started = std::time::Instant::now();
-        launch(
-            experts16x2,
-            (
-                &mut *device,
-                &w1,
-                &s1,
-                &w2,
-                &s2,
-                &g,
-                (&at1.0, &at1.1, &at1.2, &at1.3, &at1.4),
-                &on_chip[0],
-                (&at2.0, &at2.1, &at2.2, &at2.3, &at2.4),
-                &on_chip[1],
-                &mut out,
-            ),
-        )
-        .await
-        .map_err(other)?;
-        us = started.elapsed().as_secs_f64() * 1e6;
+        launch(experts16x4, (&mut *device, &w1, &s1, &w2, &s2, &g, pass(0), pass(1), pass(2), pass(3), &mut out))
+            .await
+            .map_err(other)?;
+        times.push(started.elapsed().as_secs_f64() * 1e6);
     }
+    times.remove(0);
+    times.sort_by(f64::total_cmp);
     drop(out);
 
     // A block's 8 rows on the host.
@@ -460,9 +457,9 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let mut report = Vec::new();
     let mut bytes = vec![0u8; size];
     buffer.slice(0, ..).map_err(other)?.to_host(&mut device.pdma).output(&mut bytes).await.map_err(other)?;
-    for pass in 0..2 {
+    for pass in 0..Pass::SIZE {
         let got = |b: usize, r: usize, o: usize| {
-            let at = (((((b * 32 + o % 256 / 8) * 2 + pass) * 8 + r) * 3 + o / 256) * 8 + o % 8) * 2;
+            let at = (((((b * 32 + o % 256 / 8) * 4 + pass) * 8 + r) * 3 + o / 256) * 8 + o % 8) * 2;
             f64::from(bf16::from_bits(u16::from_le_bytes([bytes[at], bytes[at + 1]])).to_f32())
         };
         let block = &block;
@@ -487,7 +484,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         report.push((format!("experts pass {pass} largest error over rms"), worst));
         report.push((format!("experts pass {pass} values off (of {})", Blk::SIZE * Row::SIZE * outs), off));
     }
-    report.push(("experts16x2 us of the second launch".into(), us));
+    report.push(("experts16x4 us, median of 9".into(), times[4]));
     Ok(report)
 }
 
@@ -496,13 +493,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn experts16x2_matches_the_host() -> io::Result<()> {
+    fn experts16x4_matches_the_host() -> io::Result<()> {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         runtime.block_on(async {
             let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
             let report = check(&mut device).await?;
             println!("{report:?}");
-            assert_eq!((report[1].1, report[3].1), (0.0, 0.0), "{report:?}");
+            assert!([1, 3, 5, 7].iter().all(|&i| report[i].1 == 0.0), "{report:?}");
             Ok(())
         })
     }
