@@ -231,12 +231,7 @@ pub fn shared16(
     // destination must name the slice axis the sums are distributed over.
     let out_named: HbmTensorViewMut<'_, bf16, Chip, m![Grp, Row, Mid / 8 % 256, Out / 256]> =
         unsafe { out.view_mut().reshape() };
-    // The sums' 12 outputs a slice scatter over the result's rows in 24-byte pieces, which pay a
-    // read-modify-write each in HBM: regroup into whole runs first, as `qwen4_gemv` does.
-    let mut runs: DmTensor<bf16, Chip, Cl, m![Out / 96 # 256], m![Grp, Row, Out / 32]> =
-        DmTensor::new();
-    summed.view().to_dm_view(&mut device.tdma, runs.view_mut());
-    runs.view().to_hbm_view(&mut device.tdma, out_named);
+    summed.view().to_hbm_view(&mut device.tdma, out_named);
 }
 
 async fn put<D: MaterializableScalar, A: M>(
