@@ -42,18 +42,18 @@ pub type Scratch = HbmTensor<f32, Chip, m![Mid / 2048, Mid / 8 % 256, Grp, Row, 
 /// The 16 rows in every slice's DM: loaded once, spread over a cluster's slices, then
 /// switch-broadcast to all 256 slices of each cluster, as `mistral5_experts::load_rows` does.
 fn load_rows(device: &mut Device, rows: &RowsIn) -> Dm<bf16, m![Grp, Row, In]> {
-    let pieces: DmTensor<bf16, Chip, Cl, m![Grp, Row, In % 256 / 16], m![In / 256, In % 256 / 16]> =
+    let pieces: DmTensor<bf16, Chip, Cl, m![Grp, Row, In / 16 % 16], m![In / 256, In % 16]> =
         rows.to_dm(&mut device.tdma);
     let spread: Dm<bf16, m![Grp, Row, In]> = device
         .main
         .begin(pieces.view())
-        .fetch::<m![In / 256], m![In % 256 / 16]>()
-        .switch::<Sl, m![Grp, Row, In / 256, In % 256 / 16]>(SwitchConfig::Broadcast01 {
+        .fetch::<m![In / 256], m![In % 16]>()
+        .switch::<Sl, m![In / 256, Grp, Row, In / 16 % 16]>(SwitchConfig::Broadcast01 {
             slice1: 256,
             slice0: 1,
             time0: 1,
         })
-        .collect::<m![Grp, Row, In / 256, In % 256 / 16], m![In % 16]>()
+        .collect::<m![In / 256, Grp, Row, In / 16 % 16], m![In % 16]>()
         .commit_trim::<m![In % 16]>()
         .commit();
     spread
@@ -255,8 +255,9 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     // `w1` about +-0.02, `w2` about +-0.01, the rows about +-2: `h` spans tens, so `tanh` covers
     // its bend.
     let w1_v: Vec<bf16> = (0..mid * inp).map(|_| uniform(-0.02, 0.02)).collect();
-    // `w2` in its HBM order: [Mid / 8, Out, Mid % 8], the middle values grouped by 8.
-    let w2_v: Vec<bf16> = {
+    // `w2` in its HBM order: [Mid / 8, Out, Mid % 8], the middle values grouped by 8; the logical
+    // [Out, Mid] order stays for the host reference.
+    let (w2_v, w2_logical): (Vec<bf16>, Vec<bf16>) = {
         let logical: Vec<bf16> = (0..outs * mid).map(|_| uniform(-0.01, 0.01)).collect();
         let mut laid = vec![bf16::from_f32(0.0); outs * mid];
         for g in 0..mid / 8 {
@@ -266,7 +267,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
                 }
             }
         }
-        laid
+        (laid, logical)
     };
     let rows_v: Vec<bf16> = (0..Grp::SIZE * Row::SIZE * inp).map(|_| uniform(-2.0, 2.0)).collect();
     let w1 = put(device, w1_v.clone()).await?;
@@ -297,7 +298,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
 
     // A row's reference: the FP32-summed `h`, the two BF16 roundings, the FP32-summed `y`.
     let w1_ref = &w1_v;
-    let w2_ref = &w2_v;
+    let w2_ref = &w2_logical;
     let row = |x: &[bf16]| -> Vec<f64> {
         let x: Vec<f64> = x.iter().map(|x| f64::from(x.to_f32())).collect();
         let mut a = vec![0f64; mid];
