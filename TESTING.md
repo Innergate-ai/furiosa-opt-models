@@ -17,7 +17,7 @@ export PATH=$(dirname "$(find "$PWD" -name furiosa-opt-driver -type f | head -1)
 
 ## Build
 
-The build compiles every kernel and takes several minutes.
+The build compiles every kernel: 15 minutes with 48 cores.
 
 ```bash
 git clone -b qwen4 https://github.com/Innergate-ai/furiosa-opt-models && cd furiosa-opt-models
@@ -34,6 +34,8 @@ These need no model. Each runs one kernel on the card and compares it with a ref
 ```bash
 for check in rows16 dense8 attend_g8 indexer_prep; do FURIOSA_VISIBLE_CHIPS=0 python box_checks/q4_${check}_check.py; done
 ```
+
+Look at the counts of differing values, which should be 0. The exception is `indexer_prep`, where a few values may differ in their last bit (3 in our run). `us` is the time of a launch in microseconds.
 
 ## Serve the model
 
