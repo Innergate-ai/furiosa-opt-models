@@ -34,7 +34,8 @@ pub type Gains = HbmTensor<f32, Chip, m![Expert, Two, Eight]>;
 /// Every slice's byte offset into one of the bank's tensors.
 pub type Offsets = HbmTensor<i32, Chip, m![Blk, Part]>;
 pub type PassRows = HbmTensor<bf16, Chip, m![Blk, Row, In]>;
-/// Eight outputs a slice, `Out / 256` inside: every slice writes 384 bytes in a row.
+/// Eight outputs a slice, `Out / 256` inside: every slice writes 384 bytes in a row (padded to 512, the store writes
+/// 48-byte pieces around the holes: 37,575 cycles, not 9,951).
 pub type PassOut = HbmTensor<bf16, Chip, m![Blk, Out % 256 / 8, Row, Out / 256, Out % 8]>;
 
 type Sums = DmTensor<f32, Chip, Cl, OutSl, m![Row, Out / 256, Out % 8]>;
@@ -224,46 +225,26 @@ fn store(device: &mut Device, y: &Sums, gains: &Dm<f32, m![Two, Eight]>, out: &m
     rounded.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
 
-/// One pass: gathers, `w1`, the activation, `w2`, the store.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn pass(
-    device: &mut Device,
-    w1: &W1Codes,
-    s1: &W1Scales,
-    w2: &W2Codes,
-    s2: &W2Scales,
-    gains: &Gains,
-    at: (&Offsets, &Offsets, &Offsets, &Offsets, &Offsets),
-    rows: &PassRows,
-    out: &mut PassOut,
-) {
-    let g: Dm<f32, m![Two, Eight]> =
-        gains.gather::<m![Expert], m![Two, Eight]>().by_byte_offsets(at.4).to_dm(&mut device.tdma);
-    let scales: Dm<f8e4m3, m![MidPart, In / 16]> =
-        s1.gather::<m![Expert, Part], m![MidPart, In / 16]>().by_byte_offsets(at.1).to_dm(&mut device.tdma);
-    let codes: Dm<f4e2m1, m![MidPart, In]> =
-        w1.gather::<m![Expert, Part], m![MidPart, In]>().by_byte_offsets(at.0).to_dm(&mut device.tdma);
-    let lanes = load_rows(device, rows);
-    let mut h: Dm<f32, m![Row, MidPart]> = DmTensor::new();
-    up_tile(device, &codes, &scales, &lanes, &mut h, 0);
-    up_tile(device, &codes, &scales, &lanes, &mut h, 1);
-    up_tile(device, &codes, &scales, &lanes, &mut h, 2);
-    up_tile(device, &codes, &scales, &lanes, &mut h, 3);
-    let a = activate(device, &h, &g);
-    let scales: Dm<f8e4m3, m![Out, MidPart / 16]> =
-        s2.gather::<m![Expert, Part], m![Out, MidPart / 16]>().by_byte_offsets(at.3).to_dm(&mut device.tdma);
-    let codes: Dm<f4e2m1, m![Out, MidPart]> =
-        w2.gather::<m![Expert, Part], m![Out, MidPart]>().by_byte_offsets(at.2).to_dm(&mut device.tdma);
-    let mut y: Sums = DmTensor::new();
-    down_tile(device, &codes, &scales, &a, &mut y, 0);
-    down_tile(device, &codes, &scales, &a, &mut y, 1);
-    down_tile(device, &codes, &scales, &a, &mut y, 2);
-    store(device, &y, &g, out);
+/// The bank.
+type Bank<'a> = (&'a W1Codes, &'a W1Scales, &'a W2Codes, &'a W2Scales, &'a Gains);
+/// A pass's byte offsets in `w1`, its scales, `w2`, its scales and the gains.
+type Tables<'a> = (&'a Offsets, &'a Offsets, &'a Offsets, &'a Offsets, &'a Offsets);
+type Up = (Dm<f4e2m1, m![MidPart, In]>, Dm<f8e4m3, m![MidPart, In / 16]>);
+type Down = (Dm<f4e2m1, m![Out, MidPart]>, Dm<f8e4m3, m![Out, MidPart / 16]>);
+
+fn load_up(device: &mut Device, bank: &Bank<'_>, at: &Tables<'_>) -> Up {
+    let scales = bank.1.gather::<m![Expert, Part], m![MidPart, In / 16]>().by_byte_offsets(at.1).to_dm(&mut device.tdma);
+    let codes = bank.0.gather::<m![Expert, Part], m![MidPart, In]>().by_byte_offsets(at.0).to_dm(&mut device.tdma);
+    (codes, scales)
 }
 
-/// Two passes of 16 blocks. `at1`, `at2`: the byte offsets of a pass's experts in `w1`, its scales, `w2`, its scales
-/// and the gains.
+fn load_down(device: &mut Device, bank: &Bank<'_>, at: &Tables<'_>) -> Down {
+    let scales = bank.3.gather::<m![Expert, Part], m![Out, MidPart / 16]>().by_byte_offsets(at.3).to_dm(&mut device.tdma);
+    let codes = bank.2.gather::<m![Expert, Part], m![Out, MidPart]>().by_byte_offsets(at.2).to_dm(&mut device.tdma);
+    (codes, scales)
+}
+
+/// Two passes of 16 blocks. The next matrix loads beside the one that computes.
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
 pub fn experts16x2(
@@ -280,8 +261,39 @@ pub fn experts16x2(
     rows2: &PassRows,
     out2: &mut PassOut,
 ) {
-    pass(device, w1, s1, w2, s2, gains, at1, rows1, out1);
-    pass(device, w1, s1, w2, s2, gains, at2, rows2, out2);
+    let bank = (w1, s1, w2, s2, gains);
+    let g1: Dm<f32, m![Two, Eight]> =
+        gains.gather::<m![Expert], m![Two, Eight]>().by_byte_offsets(at1.4).to_dm(&mut device.tdma);
+    let g2: Dm<f32, m![Two, Eight]> =
+        gains.gather::<m![Expert], m![Two, Eight]>().by_byte_offsets(at2.4).to_dm(&mut device.tdma);
+    let up1 = load_up(device, &bank, &at1);
+    let lanes1 = load_rows(device, rows1);
+    let mut h1: Dm<f32, m![Row, MidPart]> = DmTensor::new();
+    up_tile(device, &up1.0, &up1.1, &lanes1, &mut h1, 0);
+    let down1 = load_down(device, &bank, &at1);
+    up_tile(device, &up1.0, &up1.1, &lanes1, &mut h1, 1);
+    up_tile(device, &up1.0, &up1.1, &lanes1, &mut h1, 2);
+    up_tile(device, &up1.0, &up1.1, &lanes1, &mut h1, 3);
+    let a1 = activate(device, &h1, &g1);
+    let mut y1: Sums = DmTensor::new();
+    down_tile(device, &down1.0, &down1.1, &a1, &mut y1, 0);
+    let up2 = load_up(device, &bank, &at2);
+    down_tile(device, &down1.0, &down1.1, &a1, &mut y1, 1);
+    down_tile(device, &down1.0, &down1.1, &a1, &mut y1, 2);
+    store(device, &y1, &g1, out1);
+    let lanes2 = load_rows(device, rows2);
+    let mut h2: Dm<f32, m![Row, MidPart]> = DmTensor::new();
+    up_tile(device, &up2.0, &up2.1, &lanes2, &mut h2, 0);
+    let down2 = load_down(device, &bank, &at2);
+    up_tile(device, &up2.0, &up2.1, &lanes2, &mut h2, 1);
+    up_tile(device, &up2.0, &up2.1, &lanes2, &mut h2, 2);
+    up_tile(device, &up2.0, &up2.1, &lanes2, &mut h2, 3);
+    let a2 = activate(device, &h2, &g2);
+    let mut y2: Sums = DmTensor::new();
+    down_tile(device, &down2.0, &down2.1, &a2, &mut y2, 0);
+    down_tile(device, &down2.0, &down2.1, &a2, &mut y2, 1);
+    down_tile(device, &down2.0, &down2.1, &a2, &mut y2, 2);
+    store(device, &y2, &g2, out2);
 }
 
 async fn put<D: MaterializableScalar, A: M>(device: &mut Device, values: Vec<D>) -> io::Result<HbmTensor<D, Chip, A>> {
@@ -428,7 +440,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
             }
         }
         report.push((format!("experts pass {pass} largest error over rms"), worst));
-        report.push((format!("experts pass {pass} values off (of {})", size / 2), off));
+        report.push((format!("experts pass {pass} values off (of {})", Blk::SIZE * Row::SIZE * outs), off));
     }
     report.push(("experts16x2 us of the second launch".into(), us));
     Ok(report)
