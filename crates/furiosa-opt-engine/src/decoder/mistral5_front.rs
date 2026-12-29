@@ -62,11 +62,12 @@ type Hg = DmTensor<f32, Chip, Cl, SlG, m![Grp, Row, Gate % 2]>;
 /// The down-projection's sums, rounded once to BF16 by the cast at the contraction's end.
 type Hd = DmTensor<bf16, Chip, Cl, SlD, m![Grp, Row, Latent % 4]>;
 
+/// The 16 rows' pieces in DM, loaded once for both switches.
+type Pieces = DmTensor<bf16, Chip, Cl, m![Grp, Row, In / 16 % 16], m![In / 256, In % 16]>;
+
 /// The 16 rows in every slice's DM: loaded once, spread over the cluster's slices, then
 /// switch-broadcast to all of them, as `mistral5_shared::load_rows` does.
-fn load_rows_g(device: &mut Device, rows: &RowsIn) -> SpreadG {
-    let pieces: DmTensor<bf16, Chip, Cl, m![Grp, Row, In / 16 % 16], m![In / 256, In % 16]> =
-        rows.to_dm(&mut device.tdma);
+fn load_rows_g(device: &mut Device, pieces: &Pieces) -> SpreadG {
     device
         .main
         .begin(pieces.view())
@@ -82,9 +83,7 @@ fn load_rows_g(device: &mut Device, rows: &RowsIn) -> SpreadG {
 }
 
 /// The same over the down-projection's slices.
-fn load_rows_d(device: &mut Device, rows: &RowsIn) -> SpreadD {
-    let pieces: DmTensor<bf16, Chip, Cl, m![Grp, Row, In / 16 % 16], m![In / 256, In % 16]> =
-        rows.to_dm(&mut device.tdma);
+fn load_rows_d(device: &mut Device, pieces: &Pieces) -> SpreadD {
     device
         .main
         .begin(pieces.view())
@@ -165,7 +164,8 @@ pub fn front16(
     latent: &mut LatentOut,
 ) {
     let w_g: Wg = gate.to_dm(&mut device.tdma);
-    let spread = load_rows_g(device, rows);
+    let pieces: Pieces = rows.to_dm(&mut device.tdma);
+    let spread = load_rows_g(device, &pieces);
     let mut h_g: Hg = DmTensor::new();
     let lanes0 = rows_trf_g(device, &spread, 0);
     front_tile_g(device, &w_g, &lanes0, &mut h_g, 0);
@@ -174,7 +174,7 @@ pub fn front16(
     let w_d: Wd = down.to_dm(&mut device.tdma);
     let lanes1 = rows_trf_g(device, &spread, 1);
     front_tile_g(device, &w_g, &lanes1, &mut h_g, 1);
-    let spread_d = load_rows_d(device, rows);
+    let spread_d = load_rows_d(device, &pieces);
     let mut h_d: Hd = DmTensor::new();
     let lanes_d0 = rows_trf_d(device, &spread_d, 0);
     down_tile_d(device, &w_d, &lanes_d0, &mut h_d, 0);
