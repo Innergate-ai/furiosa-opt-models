@@ -1087,15 +1087,17 @@ type PartReply = tokio::sync::oneshot::Sender<io::Result<Vec<i32>>>;
 struct Partner {
     /// `None` once dropped.
     jobs: Option<std::sync::mpsc::SyncSender<(Part, PartReply)>>,
-    /// Each user's chip, and the last call that had it.
-    chips: std::sync::Mutex<HashMap<u32, (usize, u64)>>,
+    /// Each user's chip, the last call that had it, and whether that call left it inside its prompt.
+    chips: std::sync::Mutex<HashMap<u32, (usize, u64, bool)>>,
     calls: std::sync::atomic::AtomicU64,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Partner {
-    /// A user no call had for this many is taken as gone.
+    /// A user no call had for this many surely gave its slot up.
     const GONE: u64 = 64;
+    /// A user inside its prompt may wait for its turn longer; after this many calls it was cancelled.
+    const WAITS: u64 = 4096;
 
     fn start(mut device: Device, engine: Qwen4) -> Result<Self, LoadError> {
         let (jobs, queue) = std::sync::mpsc::sync_channel::<(Part, PartReply)>(1);
@@ -1115,10 +1117,13 @@ impl Partner {
         })
     }
 
-    /// Each request's chip: a known user's own, a new one the chip with fewer users.
-    fn route(&self, call: u64, sequences: &[Given]) -> io::Result<Vec<usize>> {
+    /// Each request's chip: a known user's own, a new one the chip with fewer users. Every running user is in every call
+    /// but those that wait inside their prompt, so a user that this call does not have ended: counted on, it would send
+    /// the next prompts all to one chip. Only a chip that might still hold 16 is passed over.
+    fn route(&self, call: u64, kept: &[usize], sequences: &[Given]) -> io::Result<Vec<usize>> {
         let mut chips = self.chips.lock().map_err(other)?;
         let mut sides = vec![0; sequences.len()];
+        let inside = |s: &Given| !kept.iter().any(|row| s.rows.contains(row));
         // The known first: they count when the new ones choose.
         for (sequence, side) in sequences.iter().zip(&mut sides) {
             let key = sequence.key()?;
@@ -1127,16 +1132,24 @@ impl Partner {
                 continue;
             }
             let user = chips.get_mut(&key).ok_or_else(|| io::Error::other("a continued user runs on no chip"))?;
-            user.1 = call;
+            (user.1, user.2) = (call, inside(sequence));
             *side = user.0;
         }
+        let mut tokens = [0; 2];
+        for (sequence, &side) in sequences.iter().zip(&sides).filter(|(s, _)| s.cached > 0) {
+            tokens[side] += sequence.tokens.len();
+        }
         for (sequence, side) in sequences.iter().zip(&mut sides).filter(|(s, _)| s.cached == 0) {
-            let mut users = [0usize; 2];
-            for &(chip, last) in chips.values() {
-                users[chip] += usize::from(call - last < Self::GONE);
-            }
-            *side = usize::from(users[1] < users[0]);
-            chips.insert(sequence.key()?, (*side, call));
+            let load = |chip: usize| {
+                let waits = |user: &&(usize, u64, bool)| user.2 && call - user.1 < Self::WAITS;
+                let here = || chips.values().filter(move |user| user.0 == chip);
+                let users = here().filter(|user| user.1 == call || waits(user)).count();
+                let recent = here().filter(|user| call - user.1 < Self::GONE || waits(user)).count();
+                (recent >= SLOTS, users, tokens[chip])
+            };
+            *side = usize::from(load(1) < load(0));
+            tokens[*side] += sequence.tokens.len();
+            chips.insert(sequence.key()?, (*side, call, inside(sequence)));
         }
         Ok(sides)
     }
@@ -1151,7 +1164,7 @@ impl Partner {
     ) -> io::Result<Vec<i32>> {
         let gone = || io::Error::other("the partner's thread ended");
         let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let sides = self.route(call, &sequences)?;
+        let sides = self.route(call, kept, &sequences)?;
         let mut parts: [Vec<Given>; 2] = Default::default();
         for (sequence, side) in sequences.into_iter().zip(sides) {
             parts[side].push(sequence);
@@ -1160,6 +1173,10 @@ impl Partner {
             (kept.iter().copied()).filter(|row| part.iter().any(|s| s.rows.contains(row))).collect()
         };
         let rows = [of(&parts[0]), of(&parts[1])];
+        let log = std::env::var_os("QWEN4_SHARE_LOG").map(|_| {
+            let part = |p: &[Given]| (p.len(), p.iter().map(|s| s.tokens.len()).sum::<usize>());
+            (Instant::now(), part(&parts[0]), part(&parts[1]))
+        });
         let [own, theirs] = parts;
         let paired = !own.is_empty() && !theirs.is_empty();
         let answer = if theirs.is_empty() {
@@ -1174,11 +1191,15 @@ impl Partner {
             true => Ok(Vec::new()),
             false => engine.run(device, &rows[0], own, engine.turn(call, paired)).await,
         };
+        let alone = log.as_ref().map(|(start, ..)| start.elapsed());
         // The partner ends its part before an error of this chip goes out: the next call finds it idle.
         let theirs = match answer {
             Some(answer) => answer.await.map_err(|_| gone())?,
             None => Ok(Vec::new()),
         };
+        if let (Some((start, a, b)), Some(alone)) = (log, alone) {
+            eprintln!("share: call {call}, users and tokens {a:?} {b:?}, own part {alone:.1?}, both {:.1?}", start.elapsed());
+        }
         let mut tokens = vec![0; kept.len()];
         for (rows, part) in rows.iter().zip([own?, theirs?]) {
             for (row, token) in rows.iter().zip(part) {
