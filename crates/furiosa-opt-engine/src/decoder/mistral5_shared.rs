@@ -211,7 +211,9 @@ pub fn shared16(
         Sl,
         m![Grp, Row, Out / 256 / 4, Mid / 2048, Out / 256 % 4],
     > = scratch.to_dm(&mut device.tdma);
-    let summed: DmTensor<bf16, Chip, m![1 # 2], Sl, m![Grp, Row, Out / 256]> = device
+    let mut summed: DmTensor<bf16, Chip, m![1 # 2], m![Out % 256], m![Grp, Row, Out / 256]> =
+        DmTensor::new();
+    device
         .main
         .begin(readback.view())
         .fetch::<m![Grp, Row, Out / 256 / 4], m![Mid / 2048, Out / 256 % 4]>()
@@ -226,12 +228,17 @@ pub fn shared16(
         .vector_final()
         .cast::<bf16, m![Out / 256 % 4 # 16]>()
         .commit_trim::<m![Out / 256 % 4]>()
-        .commit();
-    // SAFETY: [Grp, Row, Out] is [Grp, Row, Mid / 8 % 256, Out / 256] in order, and the store's
-    // destination must name the slice axis the sums are distributed over.
-    let out_named: HbmTensorViewMut<'_, bf16, Chip, m![Grp, Row, Mid / 8 % 256, Out / 256]> =
+        .commit_view(summed.view_mut());
+    // SAFETY: [Grp, Row, Out] is [Grp, Row, Out / 96, Out / 32] in order.
+    let out_named: HbmTensorViewMut<'_, bf16, Chip, m![Grp, Row, Out / 96, Out / 32]> =
         unsafe { out.view_mut().reshape() };
-    summed.view().to_hbm_view(&mut device.tdma, out_named);
+    // The sums' 12 outputs a slice scatter over the result's rows in 24-byte pieces, which pay a
+    // read-modify-write each in HBM: regroup 8 slices' outputs into whole runs first, as
+    // `qwen4_gemv` does.
+    let mut runs: DmTensor<bf16, Chip, m![1 # 2], m![Out / 96 # 256], m![Grp, Row, Out / 32]> =
+        DmTensor::new();
+    summed.view().to_dm_view(&mut device.tdma, runs.view_mut());
+    runs.view().to_hbm_view(&mut device.tdma, out_named);
 }
 
 async fn put<D: MaterializableScalar, A: M>(
