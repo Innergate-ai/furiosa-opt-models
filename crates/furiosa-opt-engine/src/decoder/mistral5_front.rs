@@ -188,3 +188,142 @@ pub fn front16(
     h_d.view().to_dm_view(&mut device.tdma, runs_x.view_mut());
     runs_x.view().to_hbm_view(&mut device.tdma, latent.view_mut());
 }
+async fn put<D: MaterializableScalar, A: M>(
+    device: &mut Device,
+    values: Vec<D>,
+) -> io::Result<HbmTensor<D, Chip, A>> {
+    (HostTensor::<D, A>::from_vec(values).to_hbm::<Chip, A>(&mut device.pdma))
+        .await
+        .map_err(io::Error::other)
+}
+
+/// The expert fronts against the host's f64 of the same products: for the logits and for `x`, the
+/// largest error over the row's root mean square and the values off by more than a 1000th of it
+/// (the logits) or a 200th (the BF16 `x`), and the median microseconds of launches 2 to 10. The
+/// weights are about +-0.02 and the rows about +-2.
+pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    use super::qwen4_arena::tensor;
+    let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+    let (inp, gate_n, lat_n) = (In::SIZE, Gate::SIZE, Latent::SIZE);
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state >> 32
+    };
+    let mut uniform = |lo: f32, hi: f32| bf16::from_f32(lo + (hi - lo) * ((next() % 65536) as f32 / 65536.0));
+    let gate_v: Vec<bf16> = (0..gate_n * inp).map(|_| uniform(-0.02, 0.02)).collect();
+    let down_v: Vec<bf16> = (0..lat_n * inp).map(|_| uniform(-0.02, 0.02)).collect();
+    let rows_v: Vec<bf16> = (0..Grp::SIZE * Row::SIZE * inp).map(|_| uniform(-2.0, 2.0)).collect();
+    let gate = put(device, gate_v.clone()).await?;
+    let down = put(device, down_v.clone()).await?;
+    let rows = put(device, rows_v.clone()).await?;
+    let logit_size = Grp::SIZE * Row::SIZE * gate_n * 4;
+    let latent_size = Grp::SIZE * Row::SIZE * lat_n * 2;
+    let logit_buffer = HbmBuffer::alloc(device, logit_size).map_err(other)?;
+    let mut logits: Logits = tensor(&logit_buffer)?;
+    let latent_buffer = HbmBuffer::alloc(device, latent_size).map_err(other)?;
+    let mut latent: LatentOut = tensor(&latent_buffer)?;
+    let mut us = Vec::new();
+    for n in 0..10 {
+        let started = std::time::Instant::now();
+        launch(front16, (&mut *device, &gate, &down, &rows, &mut logits, &mut latent))
+            .await
+            .map_err(other)?;
+        if n >= 1 {
+            us.push(started.elapsed().as_secs_f64() * 1e6);
+        }
+    }
+    drop(logits);
+    drop(latent);
+    let mut logit_bytes = vec![0u8; logit_size];
+    logit_buffer
+        .slice(0, ..)
+        .map_err(other)?
+        .to_host(&mut device.pdma)
+        .output(&mut logit_bytes)
+        .await
+        .map_err(other)?;
+    let mut latent_bytes = vec![0u8; latent_size];
+    latent_buffer
+        .slice(0, ..)
+        .map_err(other)?
+        .to_host(&mut device.pdma)
+        .output(&mut latent_bytes)
+        .await
+        .map_err(other)?;
+
+    // A row's reference: the FP32-summed logits, and `x` with its one BF16 rounding.
+    let gate_ref = &gate_v;
+    let down_ref = &down_v;
+    let row = |x: &[bf16]| -> (Vec<f64>, Vec<f64>) {
+        let x: Vec<f64> = x.iter().map(|x| f64::from(x.to_f32())).collect();
+        let mut logits = vec![0f64; gate_n];
+        for o in 0..gate_n {
+            logits[o] = (0..inp)
+                .map(|i| f64::from(gate_ref[o * inp + i].to_f32()) * x[i])
+                .sum();
+        }
+        let mut latent = vec![0f64; lat_n];
+        for o in 0..lat_n {
+            let s: f64 = (0..inp)
+                .map(|i| f64::from(down_ref[o * inp + i].to_f32()) * x[i])
+                .sum();
+            latent[o] = f64::from(bf16::from_f32(s as f32).to_f32());
+        }
+        (logits, latent)
+    };
+    let want: Vec<(Vec<f64>, Vec<f64>)> = std::thread::scope(|scope| {
+        let threads: Vec<_> = rows_v
+            .chunks_exact(inp)
+            .map(|x| scope.spawn(move || row(x)))
+            .collect();
+        threads
+            .into_iter()
+            .map(|t| t.join().expect("a host row"))
+            .collect()
+    });
+    let (mut worst_l, mut off_l, mut worst_x, mut off_x) = (0f64, 0f64, 0f64, 0f64);
+    for (r, (want_l, want_x)) in want.iter().enumerate() {
+        let rms_l = (want_l.iter().map(|y| y * y).sum::<f64>() / gate_n as f64).sqrt();
+        let rms_x = (want_x.iter().map(|y| y * y).sum::<f64>() / lat_n as f64).sqrt();
+        for (o, want) in want_l.iter().enumerate() {
+            let at = (r * gate_n + o) * 4;
+            let got = f64::from(f32::from_le_bytes([
+                logit_bytes[at],
+                logit_bytes[at + 1],
+                logit_bytes[at + 2],
+                logit_bytes[at + 3],
+            ]));
+            let error = (got - want).abs();
+            // A NaN counts as wrong.
+            off_l += f64::from(u8::from(!(error <= rms_l / 1000.0)));
+            worst_l = if error.is_nan() { f64::INFINITY } else { worst_l.max(error / rms_l) };
+        }
+        for (o, want) in want_x.iter().enumerate() {
+            let at = (r * lat_n + o) * 2;
+            let got = f64::from(
+                bf16::from_bits(u16::from_le_bytes([latent_bytes[at], latent_bytes[at + 1]])).to_f32(),
+            );
+            let error = (got - want).abs();
+            off_x += f64::from(u8::from(!(error <= rms_x / 200.0)));
+            worst_x = if error.is_nan() { f64::INFINITY } else { worst_x.max(error / rms_x) };
+        }
+    }
+    us.sort_by(f64::total_cmp);
+    let median = us[us.len() / 2];
+    Ok(vec![
+        ("front logits largest error over rms".into(), worst_l),
+        (
+            format!("front logits off (of {})", Grp::SIZE * Row::SIZE * gate_n),
+            off_l,
+        ),
+        ("front x largest error over rms".into(), worst_x),
+        (
+            format!("front x off (of {})", Grp::SIZE * Row::SIZE * lat_n),
+            off_x,
+        ),
+        ("front16 us of launches 2 to 10, median".into(), median),
+    ])
+}
