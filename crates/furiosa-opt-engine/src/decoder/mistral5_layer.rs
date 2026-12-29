@@ -11,7 +11,7 @@ use super::mistral5_route::{self as route, route10_rows16};
 use super::mistral5_shared::{self as shared, shared16};
 use super::qwen4_arena::tensor;
 use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::{HbmBuffer, launch};
+use furiosa_opt_std::runtime::{HbmBuffer, HostBuffer, launch};
 use std::io;
 use std::time::Instant;
 
@@ -25,6 +25,43 @@ const PIECE: usize = MID / PARTS * LATENT;
 const PASS_BLOCKS: usize = 16;
 const PASSES: usize = LAUNCH_BLOCKS / PASS_BLOCKS;
 const PLACES: usize = PASSES * BLOCK_ROWS;
+
+/// The bytes of 16 rows' picks, one value in 8.
+const CHOICE: usize = ROWS * PICKS * 32;
+/// A pass's tables: the offsets of its codes, scales, gains (a slice each) and rows, 256-byte steps; then a launch's:
+/// four passes and the weights of the places.
+const PASS_TABLES: usize = 256 + 256 + PASS_BLOCKS * PARTS * 4 + PASS_BLOCKS * BLOCK_ROWS * 4;
+const LAUNCH_TABLES: usize = PASSES * PASS_TABLES + PASS_BLOCKS * ROWS * PLACES * 2;
+
+/// The tables of every launch, for one transfer.
+fn tables(blocks: &Blocks, shares: &[f32], out: &mut Vec<u8>) {
+    out.clear();
+    out.resize(blocks.launches * LAUNCH_TABLES, 0);
+    let codes = PARTS * PIECE / 2;
+    let mut put = |at: usize, value: usize| out[at..at + 4].copy_from_slice(&(value as i32).to_le_bytes());
+    for i in 0..blocks.launches * LAUNCH_BLOCKS {
+        let (l, p, b) = (i / LAUNCH_BLOCKS, i % LAUNCH_BLOCKS / PASS_BLOCKS, i % PASS_BLOCKS);
+        let at = l * LAUNCH_TABLES + p * PASS_TABLES;
+        let e = usize::from(blocks.expert[i]);
+        put(at + b * 4, e * codes);
+        put(at + 256 + b * 4, e * codes / 8);
+        (0..PARTS).for_each(|part| put(at + 512 + (b * PARTS + part) * 4, e * 64));
+        for (place, &row) in blocks.row[i].iter().enumerate() {
+            let at = at + 512 + PASS_BLOCKS * PARTS * 4 + (b * BLOCK_ROWS + place) * 4;
+            put(at, usize::from(row) * LATENT * 2);
+        }
+    }
+    for (row, places) in blocks.place.iter().enumerate() {
+        for (pick, &place) in places.iter().enumerate() {
+            let (i, inside) = (usize::from(place) / BLOCK_ROWS, usize::from(place) % BLOCK_ROWS);
+            let inside = i % LAUNCH_BLOCKS / PASS_BLOCKS * BLOCK_ROWS + inside;
+            let at = i / LAUNCH_BLOCKS * LAUNCH_TABLES
+                + PASSES * PASS_TABLES
+                + ((i % PASS_BLOCKS * ROWS + row) * PLACES + inside) * 2;
+            out[at..at + 2].copy_from_slice(&bf16::from_f32(shares[row * PICKS + pick]).to_bits().to_le_bytes());
+        }
+    }
+}
 
 fn other(e: furiosa_opt_std::Error) -> io::Error {
     io::Error::other(e.to_string())
@@ -123,8 +160,10 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let alloc = |device: &mut Device, size: usize| HbmBuffer::alloc(device, size).map_err(other);
     let logits = alloc(device, ROWS * EXPERTS * 4)?;
     let latent = alloc(device, ROWS * LATENT * 2)?;
-    let picks = alloc(device, ROWS * PICKS * 32)?;
-    let weights = alloc(device, ROWS * PICKS * 32)?;
+    // The picks and their weights behind each other: one read.
+    let choice = alloc(device, 2 * CHOICE)?;
+    let picks = choice.alias(..CHOICE).map_err(other)?;
+    let weights = choice.alias(CHOICE..).map_err(other)?;
     let shared_out = alloc(device, ROWS * HIDDEN * 4)?;
     let scratch = alloc(device, 2 * ROWS * HIDDEN * 4)?;
     let out = alloc(device, ROWS * HIDDEN * 2)?;
@@ -165,62 +204,52 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
 
         let started = Instant::now();
         // One value in 8 a pick.
-        let fetched = ints(&read(device, &picks).await?);
-        for (row, fetched) in chosen.iter_mut().zip(fetched.chunks_exact(PICKS * 8)) {
+        let fetched = read(device, &choice).await?;
+        for (row, fetched) in chosen.iter_mut().zip(ints(&fetched[..CHOICE]).chunks_exact(PICKS * 8)) {
             row.iter_mut().zip(fetched.iter().step_by(8)).for_each(|(pick, &e)| *pick = e);
         }
-        shares = floats(&read(device, &weights).await?).into_iter().step_by(8).collect::<Vec<f32>>();
-        let x = halves(&read(device, &latent).await?);
+        shares = floats(&fetched[CHOICE..]).into_iter().step_by(8).collect::<Vec<f32>>();
         us.push(("host fetch", started.elapsed()));
 
         let started = Instant::now();
         mistral5_blocks::sort(&chosen, ROWS, &mut blocks);
-        us.push(("host sort", started.elapsed()));
+        let mut bytes = Vec::new();
+        tables(&blocks, &shares, &mut bytes);
+        us.push(("host sort and tables", started.elapsed()));
 
         let started = Instant::now();
-        let mut launches = Vec::new();
-        for l in 0..blocks.launches {
+        let uploaded: HbmBuffer =
+            HostBuffer::from_vec(bytes).slice(..).map_err(other)?.to_hbm(&mut device.pdma).await.map_err(other)?;
+        us.push(("host upload", started.elapsed()));
+
+        let started = Instant::now();
+        let latent_in: experts::Latent = tensor(&latent)?;
+        for (l, part) in parts[..blocks.launches].iter().enumerate() {
+            let base = l * LAUNCH_TABLES;
+            let part_of = |at: usize, size: usize| uploaded.alias(base + at..base + at + size).map_err(other);
             let mut passes = Vec::new();
             for p in 0..PASSES {
-                let first = l * LAUNCH_BLOCKS + p * PASS_BLOCKS;
-                let of: Vec<usize> = blocks.expert[first..][..PASS_BLOCKS].iter().map(|&e| e.into()).collect();
-                let rows: Vec<bf16> = (blocks.row[first..][..PASS_BLOCKS].iter().flatten())
-                    .flat_map(|&row| &x[usize::from(row) * LATENT..][..LATENT])
-                    .copied()
-                    .collect();
-                let codes = PARTS * PIECE / 2;
-                let at: [experts::Offsets; 2] =
-                    [offsets(device, &of, codes, 1).await?, offsets(device, &of, codes / 8, 1).await?];
-                let at_gains: experts::GainOffsets = offsets(device, &of, 64, PARTS).await?;
-                let rows: experts::PassRows = put(device, rows).await?;
-                passes.push((at, at_gains, rows));
+                let at = p * PASS_TABLES;
+                let gains = PASS_BLOCKS * PARTS * 4;
+                let codes: experts::Offsets = tensor(&part_of(at, PASS_BLOCKS * 4)?)?;
+                let scales: experts::Offsets = tensor(&part_of(at + 256, PASS_BLOCKS * 4)?)?;
+                let of_gains: experts::GainOffsets = tensor(&part_of(at + 512, gains)?)?;
+                let rows: experts::RowOffsets = tensor(&part_of(at + 512 + gains, PASS_BLOCKS * BLOCK_ROWS * 4)?)?;
+                passes.push((codes, scales, of_gains, rows));
             }
-            let mut taken = vec![bf16::from_f32(0.0); PASS_BLOCKS * ROWS * PLACES];
-            for (row, places) in blocks.place.iter().enumerate() {
-                for (pick, &place) in places.iter().enumerate() {
-                    let (block, inside) = (usize::from(place) / BLOCK_ROWS, usize::from(place) % BLOCK_ROWS);
-                    if block / LAUNCH_BLOCKS == l {
-                        let pass = block % LAUNCH_BLOCKS / PASS_BLOCKS;
-                        taken[(block % PASS_BLOCKS * ROWS + row) * PLACES + pass * BLOCK_ROWS + inside] =
-                            bf16::from_f32(shares[row * PICKS + pick]);
-                    }
-                }
-            }
-            let taken: experts::PlaceWeights = put(device, taken).await?;
-            launches.push((passes, taken));
-        }
-        us.push(("host tables and upload", started.elapsed()));
-
-        let started = Instant::now();
-        for ((passes, taken), part) in launches.iter().zip(&parts) {
+            let taken: experts::PlaceWeights =
+                tensor(&part_of(PASSES * PASS_TABLES, PASS_BLOCKS * ROWS * PLACES * 2)?)?;
             let pass = |p: usize| {
-                let (at, gains, rows) = &passes[p];
-                (&at[0], &at[1], &at[0], &at[1], gains, rows)
+                let (codes, scales, gains, rows) = &passes[p];
+                (codes, scales, codes, scales, gains, rows)
             };
             let mut sums: experts::Partial = tensor(part)?;
             launch(
                 experts16x4,
-                (&mut *device, &w1, &s1, &w2, &s2, &gains, pass(0), pass(1), pass(2), pass(3), taken, &at_places, &mut sums),
+                (
+                    &mut *device, &w1, &s1, &w2, &s2, &gains, &latent_in, pass(0), pass(1), pass(2), pass(3), &taken,
+                    &at_places, &mut sums,
+                ),
             )
             .await
             .map_err(other)?;
