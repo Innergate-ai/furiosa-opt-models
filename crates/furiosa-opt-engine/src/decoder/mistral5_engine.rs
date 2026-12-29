@@ -23,6 +23,8 @@ use std::time::Instant;
 
 /// Users a step.
 pub const USERS: usize = 16;
+/// Groups of users: while one chip runs a group, the other runs the other.
+pub const GROUPS: usize = 2;
 const HIDDEN: usize = 3072;
 const STREAMS: usize = 3;
 const VOCAB: usize = 262_144;
@@ -202,9 +204,10 @@ impl Writer {
     }
 }
 
+/// A mixer's weights, and what it remembers of every group's users.
 enum Mixer {
-    Gdp(Gdp, gdp::Memory),
-    Attention(Attention, attn::Cache),
+    Gdp(Gdp, Vec<gdp::Memory>),
+    Attention(Attention, Vec<attn::Cache>),
 }
 
 enum Forward {
@@ -262,7 +265,12 @@ impl Block {
         // The names of `gdp_case.py`, `attn_case.py` and `layer_case.py`.
         let mixer = if shape.attention {
             let read: Read<'_> = &|name| weight(&format!("attention.{}", name.trim_end_matches(".bf16")));
-            Mixer::Attention(Attention::load(device, read).await?, attn::Cache::empty(device).await?)
+            let weights = Attention::load(device, read).await?;
+            let mut caches = Vec::new();
+            for _ in 0..GROUPS {
+                caches.push(attn::Cache::empty(device).await?);
+            }
+            Mixer::Attention(weights, caches)
         } else {
             let read: Read<'_> = &|name| match name {
                 "taps.f32" => {
@@ -281,7 +289,12 @@ impl Block {
                 "norm.bf16" => weight("attention.o_norm"),
                 name => weight(&format!("attention.{}", name.trim_end_matches(".bf16"))),
             };
-            Mixer::Gdp(Gdp::load(device, read).await?.0, gdp::Memory::empty(device).await?)
+            let weights = Gdp::load(device, read).await?.0;
+            let mut memories = Vec::new();
+            for _ in 0..GROUPS {
+                memories.push(gdp::Memory::empty(device).await?);
+            }
+            Mixer::Gdp(weights, memories)
         };
         let forward = if let Some(layer) = shape.dense {
             let q = format!("layers.{layer}");
@@ -408,18 +421,27 @@ impl Stage {
     pub async fn reset(&mut self, device: &mut Device) -> io::Result<()> {
         for block in &mut self.blocks {
             match &mut block.mixer {
-                Mixer::Gdp(_, memory) => *memory = gdp::Memory::empty(device).await?,
-                Mixer::Attention(_, cache) => *cache = attn::Cache::empty(device).await?,
+                Mixer::Gdp(_, memories) => {
+                    for memory in memories {
+                        *memory = gdp::Memory::empty(device).await?;
+                    }
+                }
+                Mixer::Attention(_, caches) => {
+                    for cache in caches {
+                        *cache = attn::Cache::empty(device).await?;
+                    }
+                }
             }
         }
         Ok(())
     }
 
-    /// One token of each user, its `at[u]`th: the streams `[user, stream, value]` in BF16 through the stage's blocks.
+    /// One token of each user of `group`, its `at[u]`th: the streams `[user, stream, value]` in BF16 through the stage's blocks.
     /// `seen` takes the streams after every block.
     pub async fn run(
         &mut self,
         device: &mut Device,
+        group: usize,
         streams: Vec<u8>,
         at: &[usize; USERS],
         times: &mut Times,
@@ -439,9 +461,9 @@ impl Stage {
                 weights.route(device, moe, routed, times).await?;
             }
             match &mut block.mixer {
-                Mixer::Gdp(weights, memory) => weights.run(device, gdp, memory, rows, result, times).await?,
-                Mixer::Attention(weights, cache) => {
-                    weights.run(device, attention, cache, &positions, rows, result, times).await?
+                Mixer::Gdp(weights, memories) => weights.run(device, gdp, &memories[group], rows, result, times).await?,
+                Mixer::Attention(weights, caches) => {
+                    weights.run(device, attention, &mut caches[group], &positions, rows, result, times).await?
                 }
             }
             block.writer.run(device, held, result, times).await?;
@@ -515,6 +537,86 @@ fn best(logits: &[f32]) -> usize {
     (0..logits.len()).fold(0, |best, at| if logits[at] > logits[best] { at } else { best })
 }
 
+/// The prompt that `user` of `group` has in [`pipeline`].
+fn place(group: usize, user: usize) -> usize {
+    (user + 5 * group) % USERS
+}
+
+/// Every group's texts, greedy, both chips at work: the first runs a group's step while the second runs the other's.
+/// Also the seconds and the number of the steps a group took between the first and the last.
+#[allow(clippy::type_complexity)]
+fn pipeline(
+    device: &mut Device,
+    first: &mut Stage,
+    device2: &mut Device,
+    second: &mut Stage,
+    checkpoint: &Checkpoint,
+    prompts: &[Vec<usize>],
+    new: usize,
+) -> io::Result<(Vec<Vec<Vec<usize>>>, f64, f64)> {
+    let steps = prompts.iter().map(Vec::len).max().unwrap_or(0) + new - 1;
+    let (to_second, streams) = std::sync::mpsc::channel::<(usize, [usize; USERS], Vec<u8>)>();
+    let (to_first, tokens) = std::sync::mpsc::channel::<io::Result<(usize, [usize; USERS])>>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            for (group, at, streams) in streams {
+                let step = futures_executor::block_on(async {
+                    let mut times = Times::queued();
+                    second.run(device2, group, streams, &at, &mut times, None).await?;
+                    Ok((group, second.best(device2, &mut times).await?))
+                });
+                let failed = step.is_err();
+                if to_first.send(step).is_err() || failed {
+                    return;
+                }
+            }
+        });
+        let mut own = vec![vec![Vec::new(); USERS]; GROUPS];
+        let mut done = [0; GROUPS];
+        let mut started = Instant::now();
+        let mut ended = started;
+        let mut ready: std::collections::VecDeque<usize> = (0..GROUPS).collect();
+        while done.iter().any(|&done| done < steps) {
+            let Some(group) = ready.pop_front() else {
+                let (group, best) = tokens.recv().map_err(io::Error::other)??;
+                for (user, token) in best.into_iter().enumerate() {
+                    let read = prompts[place(group, user)].len();
+                    if (read..read + new).contains(&(done[group] + 1)) {
+                        own[group][user].push(token);
+                    }
+                }
+                done[group] += 1;
+                if done[group] < steps {
+                    ready.push_back(group);
+                }
+                if group == 0 {
+                    ended = Instant::now();
+                    if done[0] == 1 {
+                        started = ended;
+                    }
+                }
+                continue;
+            };
+            // A user done with its tokens repeats the last at its place, which nobody reads.
+            let prompt = |user: usize| &prompts[place(group, user)];
+            let at: [usize; USERS] = std::array::from_fn(|user| done[group].min(prompt(user).len() + new - 2));
+            let said = std::array::from_fn(|user| {
+                let prompt = prompt(user);
+                prompt.get(at[user]).copied().unwrap_or_else(|| own[group][user][at[user] - prompt.len()])
+            });
+            let streams = embed(checkpoint, &said)?;
+            let mut times = Times::queued();
+            let streams = futures_executor::block_on(first.run(device, group, streams, &at, &mut times, None))?;
+            // A second chip that failed has said why.
+            if to_second.send((group, at, streams)).is_err() {
+                tokens.recv().map_err(io::Error::other)??;
+            }
+        }
+        drop(to_second);
+        Ok((own, (ended - started).as_secs_f64(), (steps - 1) as f64))
+    })
+}
+
 /// The whole model on this device and chip NEMO_SECOND_CHIP, with the checkpoint in NEMO_MODEL and the case that
 /// `furiosa/nemochonk/tools/text_case.py` of our kernels repository made in NEMO_TEXT: the streams after every block at
 /// one step, the reference's next tokens with its own tokens fed back, and then the model's own text, written to
@@ -567,10 +669,10 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         own.iter_mut().for_each(Vec::clear);
         for step in 0..longest + new - 1 {
             // A user done with its tokens repeats the last at its place, which nobody reads.
-            let place: [usize; USERS] = std::array::from_fn(|u| step.min(prompts[u].len() + new - 2));
+            let at: [usize; USERS] = std::array::from_fn(|u| step.min(prompts[u].len() + new - 2));
             let tokens = std::array::from_fn(|u| {
                 let said = if free { &own[u] } else { &wanted[u] };
-                (prompts[u].get(place[u])).copied().unwrap_or_else(|| said[place[u] - prompts[u].len()])
+                (prompts[u].get(at[u])).copied().unwrap_or_else(|| said[at[u] - prompts[u].len()])
             });
             let started = Instant::now();
             let mut times = if queue { Times::queued() } else { Times::new() };
@@ -578,8 +680,8 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
             let embedding = Instant::now();
             let streams = embed(checkpoint, &tokens)?;
             times.push(("embedding on the host", embedding.elapsed().as_secs_f64() * 1e6));
-            let streams = first.run(device, streams, &place, &mut times, seen.as_mut()).await?;
-            second.run(&mut device2, streams, &place, &mut times, seen.as_mut()).await?;
+            let streams = first.run(device, 0, streams, &at, &mut times, seen.as_mut()).await?;
+            second.run(&mut device2, 0, streams, &at, &mut times, seen.as_mut()).await?;
             let tokens = second.best(&mut device2, &mut times).await?;
             passed.push((started.elapsed().as_secs_f64() * 1e6, times.spans));
             for (user, &token) in tokens.iter().enumerate() {
@@ -624,6 +726,18 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
             steps = median;
         }
     }
+
+    first.reset(device).await?;
+    second.reset(&mut device2).await?;
+    let (own2, seconds, rounds) = pipeline(device, &mut first, &mut device2, &mut second, checkpoint, &prompts, new)?;
+    // Group 1 has the prompts in another order.
+    let unlike = (own2.iter().enumerate())
+        .flat_map(|(group, texts)| texts.iter().enumerate().map(move |(user, text)| (group, user, text)))
+        .flat_map(|(group, user, text)| text.iter().zip(&own[place(group, user)]))
+        .filter(|(a, b)| a != b)
+        .count();
+    report.push((format!("text tokens of {} users that differ from the 16 users'", GROUPS * USERS), unlike as f64));
+    report.push((format!("text tokens/s, {} users, both chips at work", GROUPS * USERS), (GROUPS * USERS) as f64 * rounds / seconds));
 
     let (whole, times) = &steps;
     report.push(("text us, the median step".into(), *whole));
