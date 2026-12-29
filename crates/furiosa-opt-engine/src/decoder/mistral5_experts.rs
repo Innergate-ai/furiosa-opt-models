@@ -16,7 +16,7 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
 use std::io;
 
-axes![Blk = 16, Part = 32, Row = 8, In = 768, MidPart = 128, Out = 768, Two = 2, Eight = 8, Pass = 4, UGrp = 2, User = 8, Expert = 32];
+axes![Blk = 16, Part = 32, Row = 8, In = 768, MidPart = 128, Out = 768, Two = 2, Eight = 8, Pass = 4, UGrp = 2, User = 8, Expert = 512];
 
 type Chip = m![1];
 type Cl = m![Blk / 8];
@@ -373,17 +373,17 @@ pub fn experts16x4(
     sums.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
 
-async fn put<D: MaterializableScalar, A: M>(device: &mut Device, values: Vec<D>) -> io::Result<HbmTensor<D, Chip, A>> {
+pub(super) async fn put<D: MaterializableScalar, A: M>(device: &mut Device, values: Vec<D>) -> io::Result<HbmTensor<D, Chip, A>> {
     (HostTensor::<D, A>::from_vec(values).to_hbm::<Chip, A>(&mut device.pdma)).await.map_err(io::Error::other)
 }
 
 /// The byte offsets of a pass's `experts` of `bytes` each, for `copies` readers a block.
-async fn offsets<A: M>(device: &mut Device, experts: &[usize], bytes: usize, copies: usize) -> io::Result<HbmTensor<i32, Chip, A>> {
+pub(super) async fn offsets<A: M>(device: &mut Device, experts: &[usize], bytes: usize, copies: usize) -> io::Result<HbmTensor<i32, Chip, A>> {
     put(device, experts.iter().flat_map(|&e| std::iter::repeat_n((e * bytes) as i32, copies)).collect()).await
 }
 
 /// `values` of [expert, part, `piece`] as the bank holds them: [expert, run, part, `run`].
-fn lay<D: Copy>(values: &[D], piece: usize, run: usize) -> Vec<D> {
+pub(super) fn lay<D: Copy>(values: &[D], piece: usize, run: usize) -> Vec<D> {
     let mut laid = Vec::with_capacity(values.len());
     for expert in values.chunks_exact(Part::SIZE * piece) {
         for at in (0..piece).step_by(run) {
@@ -406,31 +406,34 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         state ^= state << 17;
         state >> 32
     };
-    let count = Expert::SIZE * mid * inp;
+    // 32 random experts, 16 times over; a block's expert comes from anywhere in the bank.
+    const MADE: usize = 32;
+    let times = Expert::SIZE / MADE;
+    let count = MADE * mid * inp;
     let codes1: Vec<f4e2m1> = (0..count).map(|_| f4e2m1::from_bits(next() as u8 & 15)).collect();
     let codes2: Vec<f4e2m1> = (0..count).map(|_| f4e2m1::from_bits(next() as u8 & 15)).collect();
     let mut scale = || f8e4m3::from_f32(1.0 / (1u32 << (next() % 7)) as f32);
     let scales1: Vec<f8e4m3> = (0..count / 16).map(|_| scale()).collect();
     let scales2: Vec<f8e4m3> = (0..count / 16).map(|_| scale()).collect();
-    let mut gains = vec![0f32; Expert::SIZE * 16];
-    for e in 0..Expert::SIZE {
+    let mut gains = vec![0f32; MADE * 16];
+    for e in 0..MADE {
         gains[e * 16..][..8].fill(0.5 + (next() % 1024) as f32 / 1024.0);
         gains[e * 16 + 8..][..8].fill(0.01 + (next() % 1024) as f32 / 65536.0);
     }
     // Expert 7 twice in the first pass; every pass in another order.
     let mut picked: [Vec<usize>; 4] =
-        std::array::from_fn(|p| (0..16).map(|b| (b * [5, 3, 7, 11][p] + [2, 31, 9, 20][p]) % 32).collect());
+        std::array::from_fn(|p| (0..16).map(|b| (b * [5, 3, 7, 11][p] + [2, 31, 9, 20][p]) % MADE + (b * 7 + p) % times * MADE).collect());
     (picked[0][3], picked[0][12]) = (7, 7);
     let rows: [Vec<bf16>; 4] = std::array::from_fn(|_| {
         (0..Blk::SIZE * Row::SIZE * inp).map(|_| bf16::from_f32((next() % 65536) as f32 / 32768.0 - 1.0)).collect()
     });
 
     let piece = MidPart::SIZE * inp;
-    let w1: W1Codes = put(device, lay(&codes1, piece, 8 * inp)).await?;
-    let s1: W1Scales = put(device, lay(&scales1, piece / 16, 64 * inp / 16)).await?;
-    let w2: W2Codes = put(device, lay(&codes2, piece, 64 * MidPart::SIZE)).await?;
-    let s2: W2Scales = put(device, lay(&scales2, piece / 16, 384 * MidPart::SIZE / 16)).await?;
-    let g: Gains = put(device, gains.clone()).await?;
+    let w1: W1Codes = put(device, lay(&codes1, piece, 8 * inp).repeat(times)).await?;
+    let s1: W1Scales = put(device, lay(&scales1, piece / 16, 64 * inp / 16).repeat(times)).await?;
+    let w2: W2Codes = put(device, lay(&codes2, piece, 64 * MidPart::SIZE).repeat(times)).await?;
+    let s2: W2Scales = put(device, lay(&scales2, piece / 16, 384 * MidPart::SIZE / 16).repeat(times)).await?;
+    let g: Gains = put(device, gains.repeat(times)).await?;
     let mut tables = Vec::new();
     for experts in &picked {
         let codes = Part::SIZE * piece / 2;
@@ -461,20 +464,21 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         let at = &tables[p];
         (&at.0, &at.1, &at.2, &at.3, &at.4, &on_chip[p])
     };
-    let mut times = Vec::new();
+    let mut us = Vec::new();
     for _ in 0..10 {
         let started = std::time::Instant::now();
         launch(experts16x4, (&mut *device, &w1, &s1, &w2, &s2, &g, pass(0), pass(1), pass(2), pass(3), &places, &at_places, &mut out))
             .await
             .map_err(other)?;
-        times.push(started.elapsed().as_secs_f64() * 1e6);
+        us.push(started.elapsed().as_secs_f64() * 1e6);
     }
-    times.remove(0);
-    times.sort_by(f64::total_cmp);
+    us.remove(0);
+    us.sort_by(f64::total_cmp);
     drop(out);
 
     // A block's 8 rows on the host.
     let block = |e: usize, x: &[bf16]| -> Vec<f64> {
+        let e = e % MADE;
         let mut want = vec![0f64; Row::SIZE * outs];
         for (x, want) in x.chunks_exact(inp).zip(want.chunks_exact_mut(outs)) {
             let x: Vec<f64> = x.iter().map(|x| f64::from(x.to_f32())).collect();
@@ -531,7 +535,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     }
     report.push(("experts largest error over rms".into(), worst));
     report.push((format!("experts sums off (of {})", Blk::SIZE * users * outs), off));
-    report.push(("experts16x4 us, median of 9".into(), times[4]));
+    report.push(("experts16x4 us, median of 9".into(), us[4]));
     Ok(report)
 }
 
