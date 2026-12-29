@@ -19,6 +19,7 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::time::Instant;
 
 /// Users a step.
 pub const USERS: usize = 16;
@@ -350,6 +351,7 @@ struct Head {
     weights: HbmBuffer,
     rows: HbmBuffer,
     logits: HbmBuffer,
+    largest: HbmBuffer,
 }
 
 /// A chip's blocks, and the head on the last chip.
@@ -377,7 +379,7 @@ impl Stage {
         let last = range.end == shapes.len();
         let mut blocks = Vec::new();
         for i in range {
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             blocks.push(Block::load(device, checkpoint, &shapes[i]).await?);
             eprintln!("nemochonk: block {i} loaded in {:.1} s", started.elapsed().as_secs_f64());
         }
@@ -394,6 +396,7 @@ impl Stage {
                 weights: upload(device, weights).await?,
                 rows: upload(device, vec![0; 2 * USERS * HIDDEN * 2]).await?,
                 logits: alloc(device, 2 * USERS * VOCAB * 4)?,
+                largest: alloc(device, 2 * USERS * 512 * 8)?,
             })
         } else {
             None
@@ -423,8 +426,12 @@ impl Stage {
         mut seen: Option<&mut Vec<Vec<u8>>>,
     ) -> io::Result<Vec<u8>> {
         let Room { streams: held, rows, routed, result, scratch, gdp, attention, moe } = &mut self.room;
+        let started = Instant::now();
         held.0 = upload(device, streams).await?;
+        times.push(("streams to the chip", started.elapsed().as_secs_f64() * 1e6));
+        let started = Instant::now();
         let positions = attn::Positions::new(device, at).await?;
+        times.push(("positions to the chip", started.elapsed().as_secs_f64() * 1e6));
         for block in &mut self.blocks {
             block.reader.run(device, &held.0, rows, times).await?;
             if let Forward::Moe(_, shortcut, ..) = &block.forward {
@@ -457,23 +464,33 @@ impl Stage {
                 seen.push(read(device, &held.0).await?);
             }
         }
-        read(device, &held.0).await
+        let started = Instant::now();
+        let streams = read(device, &held.0).await?;
+        times.push(("streams to the host", started.elapsed().as_secs_f64() * 1e6));
+        Ok(streams)
     }
 
-    /// The logits of the streams the last [`Stage::run`] left, `[user][token]`.
-    pub async fn logits(&mut self, device: &mut Device, times: &mut Times) -> io::Result<Vec<Vec<f32>>> {
+    /// The best next token of each user, the lowest of equals, after the last [`Stage::run`].
+    pub async fn best(&mut self, device: &mut Device, times: &mut Times) -> io::Result<[usize; USERS]> {
         let head = self.head.as_ref().ok_or_else(|| io::Error::other("this stage has no head"))?;
         let first = head.rows.alias(..USERS * HIDDEN * 2).map_err(other)?;
         head.reader.run(device, &self.room.streams.0, &first, times).await?;
         let (weights, rows): (head::Weights, head::HeadRows) = (tensor(&head.weights)?, tensor(&head.rows)?);
-        let mut out: head::HeadLogits = tensor(&head.logits)?;
-        timed!(times, "head", head32, (&mut *device, &weights, &rows, &mut out));
-        // [token / 512, row, token % 512]
-        let all = floats(&read(device, &head.logits).await?);
-        Ok((0..USERS)
-            .into_par_iter()
-            .map(|user| (0..512).flat_map(|high| &all[(high * 2 * USERS + user) * 512..][..512]).copied().collect())
-            .collect())
+        let (mut out, mut largest): (head::HeadLogits, head::HeadBest) = (tensor(&head.logits)?, tensor(&head.largest)?);
+        timed!(times, "head", head32, (&mut *device, &weights, &rows, &mut out, &mut largest));
+        let started = Instant::now();
+        // [token / 512, row], one value in two
+        let all = floats(&read(device, &head.largest).await?);
+        let mut tokens = [0; USERS];
+        for (user, token) in tokens.iter_mut().enumerate() {
+            let slices: Vec<f32> = (0..512).map(|high| all[(high * 2 * USERS + user) * 2]).collect();
+            let high = best(&slices);
+            let run = (high * 2 * USERS + user) * 512 * 4;
+            let run = head.logits.alias(run..run + 512 * 4).map_err(other)?;
+            *token = high * 512 + best(&floats(&read(device, &run).await?));
+        }
+        times.push(("host's best tokens", started.elapsed().as_secs_f64() * 1e6));
+        Ok(tokens)
     }
 }
 
@@ -490,6 +507,7 @@ fn embed(checkpoint: &Checkpoint, tokens: &[usize; USERS]) -> io::Result<Vec<u8>
     Ok(streams)
 }
 
+/// The place of the largest value, the first of equals.
 fn best(logits: &[f32]) -> usize {
     (0..logits.len()).fold(0, |best, at| if logits[at] > logits[best] { at } else { best })
 }
@@ -505,7 +523,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let (model, case) = (Path::new(&model), Path::new(&case));
     let checkpoint = &Checkpoint::open(model)?;
     let count = shapes(&checkpoint.pattern)?.len();
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let (first, second) = std::thread::scope(|scope| {
         let second = scope.spawn(move || -> io::Result<(Device, Stage)> {
             let placement = furiosa_opt_std::Placement { chips: vec![chip], pes: 0..8 };
@@ -549,18 +567,19 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
                 let said = if free { &own[u] } else { &wanted[u] };
                 (prompts[u].get(place[u])).copied().unwrap_or_else(|| said[place[u] - prompts[u].len()])
             });
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             let mut times = Times::new();
             let mut seen = (!free && step == shown).then(Vec::new);
+            let embedding = Instant::now();
             let streams = embed(checkpoint, &tokens)?;
+            times.push(("embedding on the host", embedding.elapsed().as_secs_f64() * 1e6));
             let streams = first.run(device, streams, &place, &mut times, seen.as_mut()).await?;
             second.run(&mut device2, streams, &place, &mut times, seen.as_mut()).await?;
-            let logits = second.logits(&mut device2, &mut times).await?;
+            let tokens = second.best(&mut device2, &mut times).await?;
             steps.push((started.elapsed().as_secs_f64() * 1e6, times));
-            for (user, logits) in logits.iter().enumerate() {
+            for (user, &token) in tokens.iter().enumerate() {
                 let at = (step + 1).checked_sub(prompts[user].len()).filter(|&at| at < new);
                 if let Some(at) = at {
-                    let token = best(logits);
                     own[user].push(token);
                     compared += 1;
                     same += usize::from(token == wanted[user][at]);
