@@ -17,7 +17,7 @@ export PATH=$(dirname "$(find "$PWD" -name furiosa-opt-driver -type f | head -1)
 
 ## Build
 
-The build compiles every kernel and takes several minutes.
+The build compiles every kernel: 15 minutes with 48 cores.
 
 ```bash
 git clone -b nemochonk https://github.com/Innergate-ai/furiosa-opt-models && cd furiosa-opt-models
