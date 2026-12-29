@@ -76,6 +76,7 @@ pub mod qwen4_back_lap;
 pub mod qwen4_prep8;
 pub mod qwen4_gdn_join;
 pub mod qwen4_front16;
+pub mod mistral5_wide;
 pub mod qwen4_front16_lap;
 pub mod qwen4_final_mix;
 pub mod qwen4_back16;
