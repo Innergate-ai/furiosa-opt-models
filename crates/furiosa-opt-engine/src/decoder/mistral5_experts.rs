@@ -16,7 +16,7 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
 use std::io;
 
-axes![Blk = 16, Part = 32, Row = 8, In = 768, MidPart = 128, Out = 768, Two = 2, Eight = 8, Pass = 4, Expert = 32];
+axes![Blk = 16, Part = 32, Row = 8, In = 768, MidPart = 128, Out = 768, Two = 2, Eight = 8, Pass = 4, UGrp = 2, User = 8, Expert = 32];
 
 type Chip = m![1];
 type Cl = m![Blk / 8];
@@ -38,12 +38,13 @@ pub type Offsets = HbmTensor<i32, Chip, m![Blk]>;
 /// Every slice's byte offset into the gains.
 pub type GainOffsets = HbmTensor<i32, Chip, m![Blk, Part]>;
 pub type PassRows = HbmTensor<bf16, Chip, m![Blk, Row, In]>;
-/// All passes' outputs, eight a slice, `Pass` and `Out / 256` inside: every slice writes 1,536 bytes in a row.
-/// A store a pass counts 9,951 cycles each; padded to 512 bytes a pass, 37,575.
-pub type PassOut = HbmTensor<bf16, Chip, m![Blk, Out % 256 / 8, Pass, Row, Out / 256, Out % 8]>;
-type Rounded = DmTensor<bf16, Chip, Cl, OutSl, m![Pass, Row, Out / 256, Out % 8]>;
-
-type Sums = DmTensor<f32, Chip, Cl, OutSl, m![Row, Out / 256, Out % 8]>;
+/// What each of 16 users takes of each place (a pass and a row) of a block: its pick's weight, or 0.
+pub type PlaceWeights = HbmTensor<bf16, Chip, m![Blk, UGrp, User, Pass, Row]>;
+/// The users' sums over the places of `Blk`, FP32: a launch's result is their sum over the 16 of `Blk`. A slice writes
+/// 1,536 bytes in a row.
+pub type Partial = HbmTensor<f32, Chip, m![Blk, Out % 256 / 8, UGrp, Out / 256, Out % 8, User]>;
+type Rounded = DmTensor<bf16, Chip, Cl, OutSl, m![Out / 256, Out % 8, Pass, Row]>;
+type Sums = DmTensor<f32, Chip, Cl, OutSl, m![Out / 256, Out % 8, Row]>;
 
 /// A block's 8 rows in all its 32 slices, a row a lane.
 fn load_rows(device: &mut Device, rows: &PassRows) -> TrfTensor<bf16, Chip, Cl, Sl, m![Row], m![In]> {
@@ -197,9 +198,8 @@ fn down_tile(
         .vector_widen_concat::<m![Out % 256], m![Row]>()
         .vector_inter_slice_reduce::<OutSl, m![Out % 8]>(InterSliceReduceOpF32::Add)
         .vector_final()
-        .transpose::<m![Out % 8 / 2, Row], m![Out % 2 # 8]>()
-        .commit_trim::<m![Out % 2]>()
-        .commit_view(y.view_mut().tile::<m![Out / 256], 1, m![Row, 1 #{!} 3, Out % 8]>(tile));
+        .commit_trim::<m![Row]>()
+        .commit_view(y.view_mut().tile::<m![Out / 256], 1, m![1 #{!} 3, Out % 8, Row]>(tile));
 }
 
 /// The gain and the one rounding.
@@ -216,17 +216,46 @@ fn round(device: &mut Device, y: &Sums, gains: &Dm<f32, m![Two, Eight]>, out: &m
     device
         .main
         .begin(y.view())
-        .fetch::<m![Row, Out / 256], m![Out % 8]>()
-        .collect::<m![Row, Out / 256], m![Out % 8]>()
+        .fetch::<m![Out / 256, Out % 8], m![Row]>()
+        .collect::<m![Out / 256, Out % 8], m![Row]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Row, Out / 256, Out % 8 / 4], m![Out % 4]>()
+        .vector_narrow_split::<m![Out / 256, Out % 8, Row / 4], m![Row % 4]>()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &gain)
-        .vector_widen_concat::<m![Row, Out / 256], m![Out % 8]>()
+        .vector_widen_concat::<m![Out / 256, Out % 8], m![Row]>()
         .vector_final()
-        .cast::<bf16, m![Out % 8 # 16]>()
-        .commit_trim::<m![Out % 8]>()
-        .commit_view(out.view_mut().tile::<m![Pass], 1, m![1 #{!} 4, Row, Out / 256, Out % 8]>(pass));
+        .cast::<bf16, m![Row # 16]>()
+        .commit_trim::<m![Row]>()
+        .commit_view(out.view_mut().tile::<m![Pass], 1, m![Out / 256, Out % 8, 1 #{!} 4, Row]>(pass));
+}
+
+/// Eight users' sums over a slice's 32 places.
+fn combine(
+    device: &mut Device,
+    y: &Rounded,
+    weights: &Dm<bf16, m![UGrp, User, Pass, Row]>,
+    out: &mut DmTensor<f32, Chip, Cl, OutSl, m![UGrp, Out / 256, Out % 8, User]>,
+    group: usize,
+) {
+    // SAFETY: a block's 32 slices hold the same weights: the slice axis changes its name.
+    let weights = unsafe { weights.view().reshape::<Chip, Cl, OutSl, m![UGrp, User, Pass, Row]>() };
+    let lanes: TrfTensor<bf16, Chip, Cl, OutSl, m![User], m![Pass, Row]> = device
+        .sub
+        .begin(weights.tile::<m![UGrp], 1, m![1 # 2, User, Pass, Row]>(group))
+        .fetch::<m![User, Pass / 2], m![Pass % 2, Row]>()
+        .collect::<m![User, Pass / 2], m![Pass % 2, Row]>()
+        .to_trf();
+    device
+        .main
+        .begin(y.view())
+        .fetch::<m![Out / 256, Out % 8, Pass / 2], m![Pass % 2, Row]>()
+        .collect::<m![Out / 256, Out % 8, Pass / 2], m![Pass % 2, Row]>()
+        .contract_outer::<m![Out / 256, Out % 8], m![Pass, Row], _, _, _>(&lanes)
+        .contract_packet::<m![1]>()
+        .contract_time::<m![Out / 256, Out % 8]>()
+        .contract_lane::<m![Out / 256, Out % 8], m![User]>(LaneMode::Interleaved)
+        .commit_trim::<m![User]>()
+        .commit_view(out.view_mut().tile::<m![UGrp], 1, m![1 #{!} 2, Out / 256, Out % 8, User]>(group));
 }
 
 /// The bank.
@@ -315,7 +344,9 @@ pub fn experts16x4(
     p1: PassIn<'_>,
     p2: PassIn<'_>,
     p3: PassIn<'_>,
-    out: &mut PassOut,
+    places: &PlaceWeights,
+    at_places: &GainOffsets,
+    out: &mut Partial,
 ) {
     let bank = (w1, s1, w2, s2, gains);
     let at0 = (p0.0, p0.1, p0.2, p0.3, p0.4);
@@ -333,7 +364,12 @@ pub fn experts16x4(
     pass!(device, bank, at1, p1.5, g1, us1, uc1, rounded, 1, {let us2 = up_scales(device, &bank, &at2);}, {let uc2 = up_codes(device, &bank, &at2, 0);});
     pass!(device, bank, at2, p2.5, g2, us2, uc2, rounded, 2, {let us3 = up_scales(device, &bank, &at3);}, {let uc3 = up_codes(device, &bank, &at3, 0);});
     pass!(device, bank, at3, p3.5, g3, us3, uc3, rounded, 3, {}, {});
-    rounded.view().to_hbm_view(&mut device.tdma, out.view_mut());
+    let weights: Dm<bf16, m![UGrp, User, Pass, Row]> =
+        places.gather::<m![Blk], m![UGrp, User, Pass, Row]>().by_byte_offsets(at_places).to_dm(&mut device.tdma);
+    let mut sums: DmTensor<f32, Chip, Cl, OutSl, m![UGrp, Out / 256, Out % 8, User]> = DmTensor::new();
+    combine(device, &rounded, &weights, &mut sums, 0);
+    combine(device, &rounded, &weights, &mut sums, 1);
+    sums.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
 
 async fn put<D: MaterializableScalar, A: M>(device: &mut Device, values: Vec<D>) -> io::Result<HbmTensor<D, Chip, A>> {
@@ -409,9 +445,17 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     for rows in &rows {
         on_chip.push(put(device, rows.clone()).await?);
     }
-    let size = Pass::SIZE * Blk::SIZE * Row::SIZE * outs * 2;
+    let users = UGrp::SIZE * User::SIZE;
+    // Every user takes about half of the places.
+    let taken: Vec<bf16> = (0..Blk::SIZE * users * 32)
+        .map(|_| bf16::from_f32(if next() % 2 == 0 { 0.0 } else { (next() % 1024) as f32 / 1024.0 }))
+        .collect();
+    let places: PlaceWeights = put(device, taken.clone()).await?;
+    let blocks: Vec<usize> = (0..Blk::SIZE).collect();
+    let at_places: GainOffsets = offsets(device, &blocks, users * 32 * 2, Part::SIZE).await?;
+    let size = Blk::SIZE * users * outs * 4;
     let buffer = HbmBuffer::alloc(device, size).map_err(other)?;
-    let mut out: PassOut = tensor(&buffer)?;
+    let mut out: Partial = tensor(&buffer)?;
     let pass = |p: usize| {
         let at = &tables[p];
         (&at.0, &at.1, &at.2, &at.3, &at.4, &on_chip[p])
@@ -419,7 +463,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let mut times = Vec::new();
     for _ in 0..10 {
         let started = std::time::Instant::now();
-        launch(experts16x4, (&mut *device, &w1, &s1, &w2, &s2, &g, pass(0), pass(1), pass(2), pass(3), &mut out))
+        launch(experts16x4, (&mut *device, &w1, &s1, &w2, &s2, &g, pass(0), pass(1), pass(2), pass(3), &places, &at_places, &mut out))
             .await
             .map_err(other)?;
         times.push(started.elapsed().as_secs_f64() * 1e6);
@@ -457,33 +501,35 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let mut report = Vec::new();
     let mut bytes = vec![0u8; size];
     buffer.slice(0, ..).map_err(other)?.to_host(&mut device.pdma).output(&mut bytes).await.map_err(other)?;
-    for pass in 0..Pass::SIZE {
-        let got = |b: usize, r: usize, o: usize| {
-            let at = (((((b * 32 + o % 256 / 8) * 4 + pass) * 8 + r) * 3 + o / 256) * 8 + o % 8) * 2;
-            f64::from(bf16::from_bits(u16::from_le_bytes([bytes[at], bytes[at + 1]])).to_f32())
-        };
-        let block = &block;
-        let want: Vec<Vec<f64>> = std::thread::scope(|scope| {
-            let threads: Vec<_> = (picked[pass].iter().zip(rows[pass].chunks_exact(Row::SIZE * inp)))
-                .map(|(&e, x)| scope.spawn(move || block(e, x)))
-                .collect();
-            threads.into_iter().map(|t| t.join().expect("a host block")).collect()
-        });
-        let (mut worst, mut off) = (0f64, 0f64);
-        for (b, want) in want.iter().enumerate() {
-            for (r, want) in want.chunks_exact(outs).enumerate() {
-                let rms = (want.iter().map(|y| y * y).sum::<f64>() / outs as f64).sqrt();
-                for (o, want) in want.iter().enumerate() {
-                    let error = (got(b, r, o) - want).abs();
-                    // A NaN counts as wrong.
-                    off += f64::from(u8::from(!(error <= want.abs() / 128.0 + rms / 256.0)));
-                    worst = if error.is_nan() { f64::INFINITY } else { worst.max(error / rms) };
-                }
+    let block = &block;
+    let want: Vec<Vec<f64>> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (picked.iter().flatten().zip(rows.iter().flat_map(|r| r.chunks_exact(Row::SIZE * inp))))
+            .map(|(&e, x)| scope.spawn(move || block(e, x)))
+            .collect();
+        threads.into_iter().map(|t| t.join().expect("a host block")).collect()
+    });
+    let (mut worst, mut off) = (0f64, 0f64);
+    for b in 0..Blk::SIZE {
+        for u in 0..users {
+            let mut sums = vec![0f64; outs];
+            for place in 0..32 {
+                let w = f64::from(taken[(b * users + u) * 32 + place].to_f32());
+                let y = &want[place / 8 * Blk::SIZE + b][place % 8 * outs..][..outs];
+                sums.iter_mut().zip(y).for_each(|(sum, y)| *sum += w * y);
+            }
+            let rms = (sums.iter().map(|y| y * y).sum::<f64>() / outs as f64).sqrt();
+            for (o, want) in sums.iter().enumerate() {
+                let at = (((((b * 32 + o % 256 / 8) * 2 + u / 8) * 3 + o / 256) * 8 + o % 8) * 8 + u % 8) * 4;
+                let got = f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+                let error = (f64::from(got) - want).abs();
+                // A NaN counts as wrong.
+                off += f64::from(u8::from(!(error <= rms / 100.0)));
+                worst = if error.is_nan() { f64::INFINITY } else { worst.max(error / rms) };
             }
         }
-        report.push((format!("experts pass {pass} largest error over rms"), worst));
-        report.push((format!("experts pass {pass} values off (of {})", Blk::SIZE * Row::SIZE * outs), off));
     }
+    report.push(("experts largest error over rms".into(), worst));
+    report.push((format!("experts sums off (of {})", Blk::SIZE * users * outs), off));
     report.push(("experts16x4 us, median of 9".into(), times[4]));
     Ok(report)
 }
@@ -499,7 +545,7 @@ mod tests {
             let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
             let report = check(&mut device).await?;
             println!("{report:?}");
-            assert!([1, 3, 5, 7].iter().all(|&i| report[i].1 == 0.0), "{report:?}");
+            assert_eq!(report[1].1, 0.0, "{report:?}");
             Ok(())
         })
     }
