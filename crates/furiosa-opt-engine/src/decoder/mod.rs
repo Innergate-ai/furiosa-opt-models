@@ -44,6 +44,7 @@ pub mod mistral5_attend;
 pub mod mistral5_blocks;
 pub mod mistral5_expert;
 pub mod mistral5_experts;
+pub mod mistral5_front;
 pub mod mistral5_gdp;
 pub mod mistral5_gdp16;
 pub mod mistral5_gdp_flat;
