@@ -3,14 +3,15 @@
 //! Each chip keeps its own engine, users and streams. In a decode step both mix their streams
 //! ([`super::qwen4_front16_lap::moe_mix_rows16`]), then one launch over both chips trades the mixed rows and runs the
 //! experts that any of the 32 users picked, half of each expert a chip ([`share_experts32`]), and each chip adds its own
-//! rows back ([`super::qwen4_back16::inject_rows16_kernel`]). A chip whose partner does not decode runs its layers alone.
+//! rows back ([`share_back16`]). A chip whose partner does not decode runs its layers alone.
 //!
 //! The process opens the chips as shares of one pair (`FURIOSA_PAIR`, see `vendor/furiosa-opt-rt`): each engine's device is
 //! one chip, [`Share`]'s is both. All three submit to the same queues, so launches run in the order they are submitted:
 //! the joint launch of a layer goes in after both fronts and before both backs ([`Share::layer`]).
 
 use super::qwen4_arena::{Pending, pending};
-use super::qwen4_front16::Rows;
+use super::qwen4_front16::{Rows, StreamRows};
+use super::qwen4_hc::Gates;
 use super::qwen4_project::{EXPERT_STRIDE, Hidden as Width};
 use super::qwen4_share_weights::{Ordered, Raw, order};
 use furiosa_opt_mixture::models::decoder::qwen4_35b::layers::count::*;
@@ -32,8 +33,8 @@ type Bases = HbmTensor<i32, C2, m![Parts, Copies]>;
 const HALF: usize = 16 * 2048 * 2;
 
 /// The routed and shared experts of 32 rows. Each chip wrote its own 16 rows of `rows`, and the others are zero.
-/// Generic only so that a library builds for the host: the mixture's own functions do not evaluate there, and a function
-/// that is not generic is always generated.
+/// Generic only so that `cargo furiosa-opt build` takes it in a library: the mixture does not evaluate on the host (plain
+/// `cargo build` still fails), and a function that is not generic is always generated.
 #[device(chip = 2)]
 pub fn share_experts32<R: AxisName>(
     device: &mut Device,
@@ -44,6 +45,12 @@ pub fn share_experts32<R: AxisName>(
     bases: &Bases,
 ) -> WaveHbm<Once, R> {
     exchanged_mixture::<Once, R, m![4 # 16], 8>(device, rows, mlp, numbers, ExpertBank { codes, bases })
+}
+
+/// Adds a chip's rows `y` of the joint launch, times their stream gates, to its streams.
+#[device(chip = 1)]
+pub fn share_back16(device: &mut Device, h: &mut StreamRows, y: &Rows<Width>, gates: &Rows<Gates>) {
+    super::qwen4_back16::inject_rows16(device, h, y, gates)
 }
 
 /// Whether the server shares its experts between the two chips of `FURIOSA_PAIR`.

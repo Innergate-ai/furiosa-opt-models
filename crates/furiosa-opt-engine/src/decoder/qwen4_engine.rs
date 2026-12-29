@@ -1034,7 +1034,7 @@ impl Qwen4 {
         let (_, y) = share.rows(*side)?;
         let gates = moe.0.gates16()?;
         let args = (&mut *device, &mut first(&*rows)?, &y, &gates);
-        work.push(qwen4_arena::pending(launch(super::qwen4_back16::inject_rows16_kernel, args).submit()));
+        work.push(qwen4_arena::pending(launch(super::qwen4_share::share_back16, args).submit()));
         Ok(())
     }
 }
