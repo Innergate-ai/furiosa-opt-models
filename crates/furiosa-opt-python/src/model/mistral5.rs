@@ -24,7 +24,7 @@ pub(super) const CLASSES: &[(&str, Constructor)] = &[];
 fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f64)>, Error> {
     use engine::decoder::{
         mistral5_attend, mistral5_expert, mistral5_experts, mistral5_gdp, mistral5_gdp16, mistral5_gdp_flat, mistral5_head,
-        mistral5_loads, mistral5_route, mistral5_shared, mistral5_wide,
+        mistral5_join, mistral5_loads, mistral5_route, mistral5_shared, mistral5_wide,
     };
     let context = device.0.clone();
     Ok(py.detach(|| {
@@ -43,6 +43,7 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
                 "head" => mistral5_head::check(device).await,
                 "route" => mistral5_route::check(device).await,
                 "shared" => mistral5_shared::check(device).await,
+                "join" => mistral5_join::check(device).await,
                 other => Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("no check named {other}"),

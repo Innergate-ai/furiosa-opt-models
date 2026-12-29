@@ -48,6 +48,7 @@ pub mod mistral5_gdp;
 pub mod mistral5_gdp16;
 pub mod mistral5_gdp_flat;
 pub mod mistral5_head;
+pub mod mistral5_join;
 pub mod mistral5_loads;
 pub mod mistral5_route;
 pub mod mistral5_shared;

@@ -42,7 +42,7 @@ pub type PassRows = HbmTensor<bf16, Chip, m![Blk, Row, In]>;
 pub type PlaceWeights = HbmTensor<bf16, Chip, m![Blk, UGrp, User, Pass, Row]>;
 /// The users' sums over the places of `Blk`, FP32: a launch's result is their sum over the 16 of `Blk`. A slice writes
 /// 1,536 bytes in a row.
-pub type Partial = HbmTensor<f32, Chip, m![Blk, Out % 256 / 8, UGrp, Out / 256, Out % 8, User]>;
+pub type Partial = HbmTensor<f32, Chip, m![Blk, Out % 256 / 8, UGrp, User, Out / 256, Out % 8]>;
 type Rounded = DmTensor<bf16, Chip, Cl, OutSl, m![Out / 256, Out % 8, Pass, Row]>;
 type Sums = DmTensor<f32, Chip, Cl, OutSl, m![Out / 256, Out % 8, Row]>;
 
@@ -234,7 +234,7 @@ fn combine(
     device: &mut Device,
     y: &Rounded,
     weights: &Dm<bf16, m![UGrp, User, Pass, Row]>,
-    out: &mut DmTensor<f32, Chip, Cl, OutSl, m![UGrp, Out / 256, Out % 8, User]>,
+    out: &mut DmTensor<f32, Chip, Cl, OutSl, m![UGrp, User, Out / 256, Out % 8]>,
     group: usize,
 ) {
     // SAFETY: a block's 32 slices hold the same weights: the slice axis changes its name.
@@ -254,8 +254,9 @@ fn combine(
         .contract_packet::<m![1]>()
         .contract_time::<m![Out / 256, Out % 8]>()
         .contract_lane::<m![Out / 256, Out % 8], m![User]>(LaneMode::Interleaved)
-        .commit_trim::<m![User]>()
-        .commit_view(out.view_mut().tile::<m![UGrp], 1, m![1 #{!} 2, Out / 256, Out % 8, User]>(group));
+        .transpose::<m![Out / 256, Out % 8 / 2, User], m![Out % 2 # 8]>()
+        .commit_trim::<m![Out % 2]>()
+        .commit_view(out.view_mut().tile::<m![UGrp], 1, m![1 #{!} 2, User, Out / 256, Out % 8]>(group));
 }
 
 /// The bank.
@@ -366,7 +367,7 @@ pub fn experts16x4(
     pass!(device, bank, at3, p3.5, g3, us3, uc3, rounded, 3, {}, {});
     let weights: Dm<bf16, m![UGrp, User, Pass, Row]> =
         places.gather::<m![Blk], m![UGrp, User, Pass, Row]>().by_byte_offsets(at_places).to_dm(&mut device.tdma);
-    let mut sums: DmTensor<f32, Chip, Cl, OutSl, m![UGrp, Out / 256, Out % 8, User]> = DmTensor::new();
+    let mut sums: DmTensor<f32, Chip, Cl, OutSl, m![UGrp, User, Out / 256, Out % 8]> = DmTensor::new();
     combine(device, &rounded, &weights, &mut sums, 0);
     combine(device, &rounded, &weights, &mut sums, 1);
     sums.view().to_hbm_view(&mut device.tdma, out.view_mut());
@@ -519,7 +520,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
             }
             let rms = (sums.iter().map(|y| y * y).sum::<f64>() / outs as f64).sqrt();
             for (o, want) in sums.iter().enumerate() {
-                let at = (((((b * 32 + o % 256 / 8) * 2 + u / 8) * 3 + o / 256) * 8 + o % 8) * 8 + u % 8) * 4;
+                let at = ((((b * 32 + o % 256 / 8) * users + u) * 3 + o / 256) * 8 + o % 8) * 4;
                 let got = f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
                 let error = (f64::from(got) - want).abs();
                 // A NaN counts as wrong.
