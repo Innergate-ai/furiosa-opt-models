@@ -23,7 +23,7 @@ pub(super) const CLASSES: &[(&str, Constructor)] = &[];
 #[pyo3::pyfunction]
 fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f64)>, Error> {
     use engine::decoder::{
-        mistral5_attend, mistral5_expert, mistral5_experts, mistral5_front, mistral5_gdp, mistral5_gdp16,
+        mistral5_attend, mistral5_attn_block, mistral5_expert, mistral5_experts, mistral5_front, mistral5_gdp, mistral5_gdp16,
         mistral5_gdp_flat, mistral5_head, mistral5_join, mistral5_layer, mistral5_loads, mistral5_route, mistral5_shared,
         mistral5_wide,
     };
@@ -34,6 +34,7 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
         runtime.block_on(async {
             match kernel {
                 "attend" => mistral5_attend::check(device).await,
+                "attnblock" => mistral5_attn_block::check(device).await,
                 "expert" => mistral5_expert::check(device).await,
                 "experts" => mistral5_experts::check(device).await,
                 "front" => mistral5_front::check(device).await,

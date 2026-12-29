@@ -63,7 +63,7 @@ fn tables(blocks: &Blocks, shares: &[f32], out: &mut Vec<u8>) {
     }
 }
 
-fn other(e: furiosa_opt_std::Error) -> io::Error {
+pub(super) fn other(e: furiosa_opt_std::Error) -> io::Error {
     io::Error::other(e.to_string())
 }
 
@@ -72,13 +72,13 @@ fn bytes(name: &str) -> io::Result<Vec<u8>> {
     let path = std::path::Path::new(&folder).join(name);
     std::fs::read(&path).map_err(|e| io::Error::other(format!("{}: {e}", path.display())))
 }
-fn floats(bytes: &[u8]) -> Vec<f32> {
+pub(super) fn floats(bytes: &[u8]) -> Vec<f32> {
     bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
 }
 fn ints(bytes: &[u8]) -> Vec<i32> {
     bytes.chunks_exact(4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
 }
-fn halves(bytes: &[u8]) -> Vec<bf16> {
+pub(super) fn halves(bytes: &[u8]) -> Vec<bf16> {
     bytes.chunks_exact(2).map(|b| bf16::from_bits(u16::from_le_bytes([b[0], b[1]]))).collect()
 }
 
@@ -99,7 +99,7 @@ fn bank(codes: &str, scales: &str, picked: &[i32], run: [usize; 2]) -> io::Resul
     Ok((all, all_scales))
 }
 
-async fn read(device: &mut Device, buffer: &HbmBuffer) -> io::Result<Vec<u8>> {
+pub(super) async fn read(device: &mut Device, buffer: &HbmBuffer) -> io::Result<Vec<u8>> {
     let mut bytes = vec![0u8; buffer.size()];
     buffer.slice(0, ..).map_err(other)?.to_host(&mut device.pdma).output(&mut bytes).await.map_err(other)?;
     Ok(bytes)
@@ -107,7 +107,7 @@ async fn read(device: &mut Device, buffer: &HbmBuffer) -> io::Result<Vec<u8>> {
 
 /// The error of `got` against `want`, rows of `width`: a row's root mean square error over its root mean square, and
 /// its largest error over the same; the worst row of each.
-fn compare(report: &mut Vec<(String, f64)>, name: &str, got: &[f32], want: &[f32], width: usize) {
+pub(super) fn compare(report: &mut Vec<(String, f64)>, name: &str, got: &[f32], want: &[f32], width: usize) {
     assert_eq!(got.len(), want.len(), "{name}");
     let (mut worst, mut largest) = (0f64, 0f64);
     for (got, want) in got.chunks_exact(width).zip(want.chunks_exact(width)) {
