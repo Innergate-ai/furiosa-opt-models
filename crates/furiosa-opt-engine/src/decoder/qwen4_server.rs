@@ -33,6 +33,9 @@ const SLOTS: usize = super::qwen4_engine::SLOTS;
 const AHEAD: usize = 3;
 /// Users with this many wait for the others.
 const FARTHEST: usize = 6;
+/// How long a chip waits after a prompt for its last token. It comes with the scheduler's next call; missed, it waits for
+/// the whole next run, and the call with it.
+const LAST: Duration = Duration::from_millis(10);
 /// Prompt tokens a chip runs between two decode steps.
 const PROMPT: usize = 2048;
 
@@ -410,6 +413,12 @@ fn turn(
         loop {
             if state.closing {
                 return Ok(false);
+            }
+            let left = LAST.saturating_sub(started.elapsed());
+            let waits = |state: &State| state.users.values().any(|user| user.next.is_none() && !state.busy(user.number));
+            if !left.is_zero() && waits(&state) {
+                state = own.changed.wait_timeout(state, left).unwrap_or_else(PoisonError::into_inner).0;
+                continue;
             }
             let window = engine.window();
             let step = state.users.values().any(|user| user.steps(window, AHEAD));
