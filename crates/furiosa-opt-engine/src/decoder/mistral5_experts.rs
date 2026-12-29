@@ -565,7 +565,19 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         us.sort_by(f64::total_cmp);
         let mut bytes = vec![0u8; size];
         buffer.slice(0, ..).map_err(other)?.to_host(&mut device.pdma).output(&mut bytes).await.map_err(other)?;
-        runs.push((passes, taken, bytes, us[4]));
+        // The full kernel with the same weights must give the same bits.
+        let mut out: Partial = tensor(&buffer)?;
+        let args = (
+            &mut *device, &w1, &s1, &w2, &s2, &g, &latent, pass(0), pass(1), pass(2), pass(3), &places, &at_places,
+            &mut out,
+        );
+        launch(experts16x4, args).await.map_err(other)?;
+        let mut full = vec![0u8; size];
+        buffer.slice(0, ..).map_err(other)?.to_host(&mut device.pdma).output(&mut full).await.map_err(other)?;
+        // -0 and 0 are the same value.
+        let value = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let differ = bytes.chunks_exact(4).zip(full.chunks_exact(4)).filter(|(a, b)| value(a) != value(b)).count();
+        runs.push((passes, taken, bytes, us[4], differ));
     }
 
     // A block's 8 rows on the host.
@@ -604,7 +616,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
             .collect();
         threads.into_iter().map(|t| t.join().expect("a host block")).collect()
     });
-    for (passes, taken, bytes, us) in runs {
+    for (passes, taken, bytes, us, differ) in runs {
         let (mut worst, mut off) = (0f64, 0f64);
         for b in 0..Blk::SIZE {
             for u in 0..users {
@@ -627,6 +639,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         }
         report.push((format!("experts16x{passes} largest error over rms"), worst));
         report.push((format!("experts16x{passes} sums off (of {})", Blk::SIZE * users * outs), off));
+        report.push((format!("experts16x{passes} values other than experts16x4's"), differ as f64));
         report.push((format!("experts16x{passes} us, median of 9"), us));
     }
     Ok(report)
@@ -643,7 +656,7 @@ mod tests {
             let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
             let report = check(&mut device).await?;
             println!("{report:?}");
-            assert!([1, 4, 7].iter().all(|&i| report[i].1 == 0.0), "{report:?}");
+            assert!([1, 2, 5, 6, 9, 10].iter().all(|&i| report[i].1 == 0.0), "{report:?}");
             Ok(())
         })
     }
