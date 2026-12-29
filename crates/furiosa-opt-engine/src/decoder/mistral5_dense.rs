@@ -35,8 +35,8 @@ pub type W1 = HbmTensor<bf16, Chip, m![Mid, In]>;
 pub type W2 = HbmTensor<bf16, Chip, m![Mid / 24, Out, Mid % 24]>;
 /// The 16 rows, two groups of 8.
 pub type RowsIn = HbmTensor<bf16, Chip, m![Grp, Row, In]>;
-/// The 16 rows' FP32 sums, 12 neighbouring outputs of every row together: a slice stores 768 bytes in one run.
-pub type RowsOut = HbmTensor<f32, Chip, m![Out / 12, Grp, Out % 12, Row]>;
+/// The 16 rows' results, a row a run.
+pub type RowsOut = HbmTensor<bf16, Chip, m![Grp, Row, Out]>;
 /// The two clusters' half sums, the cluster axis outermost, each cluster's 256 slices in order.
 pub type Scratch = HbmTensor<f32, Chip, m![Mid / 6144, Out / 12, Grp, Out % 12, Row]>;
 /// A cluster's half of the sums, 12 outputs a slice.
@@ -207,7 +207,7 @@ pub fn dense16(
     sums.view().to_hbm_view(&mut device.tdma, scratch.view_mut());
     let halves: DmTensor<f32, Chip, m![1 # 2], m![Out / 12], m![Mid / 6144, Grp, Out % 12, Row]> =
         scratch.to_dm(&mut device.tdma);
-    let summed: DmTensor<f32, Chip, m![1 # 2], m![Out / 12], m![Grp, Out % 12, Row]> = device
+    let pieces: DmTensor<bf16, Chip, m![1 # 2], m![Out / 12], m![Grp, Row, Out % 12]> = device
         .main
         .begin(halves.view())
         .fetch::<m![Grp, Out % 12, Mid / 6144], m![Row]>()
@@ -218,9 +218,13 @@ pub fn dense16(
         .vector_intra_slice_reduce::<Mid, m![Grp, Out % 12, Row / 4], m![Row % 4]>(IntraSliceReduceOpF32::Add)
         .vector_widen_concat::<m![Grp, Out % 12], m![Row]>()
         .vector_final()
-        .commit_trim::<m![Row]>()
+        .cast::<bf16, m![Row # 16]>()
+        .transpose::<m![Grp, Out % 12 / 4, Row], m![Out % 4 # 16]>()
+        .commit_trim::<m![Out % 4]>()
         .commit();
-    summed.view().to_hbm_view(&mut device.tdma, out.view_mut());
+    let mut whole: DmTensor<bf16, Chip, m![Grp], m![Row # 256], m![Out]> = DmTensor::new();
+    pieces.view().to_dm_view(&mut device.tdma, whole.view_mut());
+    whole.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
 
 async fn put<D: MaterializableScalar, A: M>(
@@ -232,9 +236,8 @@ async fn put<D: MaterializableScalar, A: M>(
         .map_err(io::Error::other)
 }
 
-/// The shared expert against the host's f64 of the same formula with its two BF16 roundings: the
-/// largest error over the row's root mean square, the values off by more than a 256th
-/// of it, and the median microseconds of launches 2 to 9.
+/// `dense16` against the host's f64 of the same formula with the first two of its three BF16 roundings: the largest
+/// error over the row's root mean square, the values off by more than the last rounding and a 256th of it, and the median microseconds of launches 2 to 9.
 pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
     let (mid, inp, outs) = (Mid::SIZE, In::SIZE, Out::SIZE);
@@ -267,11 +270,10 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let w1 = put(device, w1_v.clone()).await?;
     let w2 = put(device, w2_v.clone()).await?;
     let rows = put(device, rows_v.clone()).await?;
-    let size = Grp::SIZE * Row::SIZE * outs * 4;
+    let size = Grp::SIZE * Row::SIZE * outs * 2;
     let out_buffer = HbmBuffer::alloc(device, size).map_err(other)?;
     let mut out: RowsOut = tensor(&out_buffer)?;
-    let scratch_size =
-        (Mid::SIZE / 6144) * (Out::SIZE / 12) * Grp::SIZE * (Out::SIZE % 12) * Row::SIZE * 4;
+    let scratch_size = 2 * Grp::SIZE * Row::SIZE * outs * 4;
     let scratch_buffer = HbmBuffer::alloc(device, scratch_size).map_err(other)?;
     let mut scratch: Scratch = tensor(&scratch_buffer)?;
     let mut us = Vec::new();
@@ -330,22 +332,22 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     for (r, want) in want.iter().enumerate() {
         let rms = (want.iter().map(|y| y * y).sum::<f64>() / outs as f64).sqrt();
         for (o, want) in want.iter().enumerate() {
-            let at = (((o / 12 * 2 + r / 8) * 12 + o % 12) * 8 + r % 8) * 4;
-            let got = f64::from(f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]));
+            let at = (r * outs + o) * 2;
+            let got = f64::from(bf16::from_bits(u16::from_le_bytes([bytes[at], bytes[at + 1]])).to_f32());
             let error = (got - want).abs();
             // A NaN counts as wrong.
-            off += f64::from(u8::from(!(error <= rms / 256.0)));
+            off += f64::from(u8::from(!(error <= want.abs() / 256.0 + rms / 256.0)));
             worst = if error.is_nan() { f64::INFINITY } else { worst.max(error / rms) };
         }
     }
     us.sort_by(f64::total_cmp);
     let median = (us[us.len() / 2 - 1] + us[us.len() / 2]) / 2.0;
     Ok(vec![
-        ("shared largest error over rms".into(), worst),
+        ("dense largest error over rms".into(), worst),
         (
-            format!("shared values off (of {})", Grp::SIZE * Row::SIZE * outs),
+            format!("dense values off (of {})", Grp::SIZE * Row::SIZE * outs),
             off,
         ),
-        ("shared16 us of launches 2 to 9, median".into(), median),
+        ("dense16 us of launches 2 to 9, median".into(), median),
     ])
 }
