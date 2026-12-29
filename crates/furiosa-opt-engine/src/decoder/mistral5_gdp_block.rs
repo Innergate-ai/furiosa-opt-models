@@ -1,0 +1,288 @@
+//! NemoChonk (Mistral 5)'s recurrence on real weights (innergate, 2026-12-29): both halves of its front, the core and
+//! its back chained for 16 users, every step against the original model's values.
+//!
+//! The case comes from `furiosa/nemochonk/tools/gdp_case.py` of our kernels repository, in the folder NEMO_GDP.
+
+use super::mistral5_gdp::{Hg, Hh, Kd, Vc, Vr};
+use super::mistral5_gdp_back::{self as back, gdp_back16};
+use super::mistral5_gdp_flat::{ChannelsAll, KeysAll, Many, OutputAll, gdp_flat16};
+use super::mistral5_gdp_front::{self as front, gdp_front16};
+use super::mistral5_gdp_prep::{self as prep, gdp_prep16};
+use super::mistral5_gdp16::{Round, State, Two};
+use super::mistral5_layer::{compare, floats, halves, other, read};
+use super::qwen4_arena::tensor;
+use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::{HbmBuffer, HostBuffer, launch};
+use std::io;
+use std::time::Instant;
+
+const ROWS: usize = 16;
+const HIDDEN: usize = 3072;
+const HEADS: usize = 24;
+const KEY: usize = 128;
+const VALUE: usize = 64;
+/// q, k and v of all heads: what the convolution takes.
+const MIXED: usize = HEADS * 4 * KEY + HEADS * 3 * VALUE;
+/// The slices of both clusters, and a slice's outputs.
+const PARTS: usize = 512;
+const COLS: usize = 40;
+/// Slices a head has of a cluster's first 192, and slices four heads have of its last 64.
+const PIECES: usize = 16;
+
+/// One of the six projections, in the order of the outputs: `[q, k, v]`, then z, d and b.
+#[derive(Clone, Copy)]
+enum Output {
+    Mixed(usize),
+    Gate(usize),
+    Decay(usize),
+    Beta(usize),
+}
+
+/// The output a slice's column holds, as `mistral5_gdp_prep` describes; `None` where nothing lies.
+fn output(part: usize, col: usize) -> Option<Output> {
+    let (cluster, slice, block, lane) = (part / 256, part % 256, col / 8, col % 8);
+    let first = cluster * 12;
+    let value = |step: usize, head: usize, chunk: usize| {
+        Output::Mixed(HEADS * 4 * KEY + (head * 3 + step) * VALUE + chunk * 8 + lane)
+    };
+    if slice < 12 * PIECES {
+        let (head, piece) = (first + slice / PIECES, slice % PIECES);
+        if block == 4 {
+            return Some(value(piece / 8, head, piece % 8));
+        }
+        let inside = piece % 4 * 32 + block * 8 + lane;
+        return Some(Output::Mixed(match piece / 4 {
+            0 => head * KEY + inside,
+            step => HEADS * KEY + (head * 3 + step - 1) * KEY + inside,
+        }));
+    }
+    let slice = slice - 12 * PIECES;
+    if slice >= 48 {
+        return None;
+    }
+    if block == 4 {
+        let head = first + slice / 4;
+        return Some(match slice % 4 {
+            0 => Output::Decay(head),
+            step => Output::Beta(head * 3 + step - 1),
+        });
+    }
+    let (head, chunk) = (first + slice / PIECES * 4 + block, slice % 8);
+    Some(match slice / 8 % 2 {
+        0 => value(2, head, chunk),
+        _ => Output::Gate(head * VALUE + chunk * 8 + lane),
+    })
+}
+
+fn bytes(name: &str) -> io::Result<Vec<u8>> {
+    let folder = std::env::var("NEMO_GDP").map_err(|_| io::Error::other("NEMO_GDP names no folder"))?;
+    let path = std::path::Path::new(&folder).join(name);
+    std::fs::read(&path).map_err(|e| io::Error::other(format!("{}: {e}", path.display())))
+}
+
+async fn upload(device: &mut Device, bytes: Vec<u8>) -> io::Result<HbmBuffer> {
+    HostBuffer::from_vec(bytes).slice(..).map_err(other)?.to_hbm(&mut device.pdma).await.map_err(other)
+}
+
+fn le(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
+    values.into_iter().flat_map(f32::to_le_bytes).collect()
+}
+
+/// The projections' weights, the taps and the last three tokens as `gdp_front16` reads them.
+fn front_tables() -> io::Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let mut mixed = bytes("wq.bf16")?;
+    mixed.extend(bytes("wk.bf16")?);
+    mixed.extend(bytes("wv.bf16")?);
+    let (gate, decay, beta) = (bytes("wo_gate.bf16")?, bytes("w_decay.bf16")?, bytes("w_beta.bf16")?);
+    let (taps, tail) = (floats(&bytes("taps.f32")?), bytes("tail.bf16")?);
+    let run = HIDDEN * 2;
+    let mut weights = vec![0u8; PARTS * COLS * run];
+    let mut all_taps = vec![0f32; PARTS * 4 * COLS * 8];
+    let mut window = vec![0u8; PARTS * 3 * ROWS * COLS * 2];
+    for part in 0..PARTS {
+        for col in 0..COLS {
+            let found = output(part, col);
+            let (matrix, row) = match found {
+                None => continue,
+                Some(Output::Mixed(row)) => (&mixed, row),
+                Some(Output::Gate(row)) => (&gate, row),
+                Some(Output::Decay(row)) => (&decay, row),
+                Some(Output::Beta(row)) => (&beta, row),
+            };
+            weights[(part * COLS + col) * run..][..run].copy_from_slice(&matrix[row * run..][..run]);
+            for tap in 0..4 {
+                let value = match found {
+                    Some(Output::Mixed(row)) => taps[row * 4 + tap],
+                    _ => f32::from(u8::from(tap == 3)),
+                };
+                all_taps[((part * 4 + tap) * COLS + col) * 8..][..8].fill(value);
+            }
+            if let Some(Output::Mixed(row)) = found {
+                for (tap, user) in (0..3).flat_map(|tap| (0..ROWS).map(move |user| (tap, user))) {
+                    // [Part, Tap, Grp, Col, Row]
+                    let at = (((part * 3 + tap) * 2 + user / 8) * COLS + col) * 8 + user % 8;
+                    let from = (user * 3 + tap) * MIXED + row;
+                    window[at * 2..][..2].copy_from_slice(&tail[from * 2..][..2]);
+                }
+            }
+        }
+    }
+    Ok((weights, le(all_taps), window))
+}
+
+/// The recurrence ten times from the same state: the last time's values, the first time's result, and the median
+/// microseconds of times 2 to 10.
+pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    let (weights, taps, window) = front_tables()?;
+    let weights = upload(device, weights).await?;
+    let taps = upload(device, taps).await?;
+    let rows = upload(device, bytes("a.bf16")?).await?;
+    // [Hg, Two, Hh # 16, Round, ...]: the same for every user.
+    let users = 2 * 2 * 16 * 8;
+    let scales = (0..users).flat_map(|_| [KEY as f32, 1.0, 1.0, 1.0]).flat_map(|v| [v; 8]);
+    let scales = upload(device, le(scales)).await?;
+    let (bias, rate) = (floats(&bytes("bias.f32")?), floats(&bytes("rate.f32")?));
+    let of = |values: &[f32], at: usize| if at / 8 % 16 < 12 { values[at / 256 * 12 + at / 8 % 16] } else { 0.0 };
+    let decays = (0..users).flat_map(|at| [of(&bias, at), of(&rate, at)]).flat_map(|v| [v; 8]);
+    let decays = upload(device, le(decays)).await?;
+    // [Hg, Two, Hh # 16, Vc, Vr]
+    let file = bytes("norm.bf16")?;
+    let mut norm = vec![0u8; 2 * 2 * 16 * VALUE * 2];
+    for (at, run) in norm.chunks_exact_mut(VALUE * 2).enumerate().filter(|(at, _)| at % 16 < 12) {
+        run.copy_from_slice(&file[(at / 32 * 12 + at % 16) * VALUE * 2..][..VALUE * 2]);
+    }
+    let norm = upload(device, norm).await?;
+    let wo = upload(device, bytes("wo.bf16")?).await?;
+    // The state: [user, head, value, key] in the file, [user, head, value / 8, key, value % 8] on the chip.
+    let file = floats(&bytes("state.f32")?);
+    let mut start = Vec::with_capacity(file.len() * 4);
+    for chunk in file.chunks_exact(8 * KEY) {
+        start.extend((0..8 * KEY).flat_map(|at| chunk[at % 8 * KEY + at / 8].to_le_bytes()));
+    }
+
+    let alloc = |device: &mut Device, size: usize| HbmBuffer::alloc(device, size).map_err(other);
+    let activated = alloc(device, PARTS * ROWS * COLS * 4)?;
+    let plain = alloc(device, PARTS * ROWS * 8 * 4)?;
+    let keys = alloc(device, ROWS * HEADS * 8 * 4 * KEY * 4)?;
+    let channels = alloc(device, ROWS * HEADS * 8 * Many::SIZE * 8 * 4)?;
+    let gate = alloc(device, ROWS * HEADS * VALUE * 4)?;
+    let o = alloc(device, ROWS * HEADS * VALUE * 4)?;
+    let out = alloc(device, ROWS * HIDDEN * 2)?;
+
+    let mut us: [Vec<f64>; 4] = Default::default();
+    let mut first = Vec::new();
+    let mut state = upload(device, start.clone()).await?;
+    for time in 0..10 {
+        state = if time == 0 { state } else { upload(device, start.clone()).await? };
+        let tail = upload(device, window.clone()).await?;
+
+        let started = Instant::now();
+        let mut tail: front::Tail = tensor(&tail)?;
+        let (mut a, mut p): (front::Activated, front::Plain) = (tensor(&activated)?, tensor(&plain)?);
+        let args = (&mut *device, &tensor(&weights)?, &tensor(&taps)?, &tensor(&rows)?, &mut tail, &mut a, &mut p);
+        launch(gdp_front16, args).await.map_err(other)?;
+        us[0].push(started.elapsed().as_secs_f64() * 1e6);
+
+        let started = Instant::now();
+        let (heads, rest): (prep::Heads, prep::Rest) = (tensor(&activated)?, tensor(&activated)?);
+        let p: prep::Scalars = tensor(&plain)?;
+        let (scales, decays): (prep::Scales, prep::Decays) = (tensor(&scales)?, tensor(&decays)?);
+        let (mut k, mut c): (KeysAll, ChannelsAll) = (tensor(&keys)?, tensor(&channels)?);
+        let mut z: OutputAll = tensor(&gate)?;
+        let args = (&mut *device, &heads, &rest, &p, &scales, &decays, &mut k, &mut c, &mut z);
+        launch(gdp_prep16, args).await.map_err(other)?;
+        us[1].push(started.elapsed().as_secs_f64() * 1e6);
+
+        let started = Instant::now();
+        let mut s: State = tensor(&state)?;
+        let mut o_out: OutputAll = tensor(&o)?;
+        launch(gdp_flat16, (&mut *device, &mut s, &k, &c, &mut o_out)).await.map_err(other)?;
+        us[2].push(started.elapsed().as_secs_f64() * 1e6);
+
+        let started = Instant::now();
+        let (norm, wo): (back::Norm, back::Weights) = (tensor(&norm)?, tensor(&wo)?);
+        let mut y: back::RowsOut = tensor(&out)?;
+        launch(gdp_back16, (&mut *device, &o_out, &z, &norm, &wo, &mut y)).await.map_err(other)?;
+        us[3].push(started.elapsed().as_secs_f64() * 1e6);
+        if time == 0 {
+            first = read(device, &out).await?;
+        }
+    }
+
+    // --- against the original model's values ---
+    let mut report = Vec::new();
+    let want = |name: &str| bytes(name).map(|b| floats(&b));
+    let slices = HEADS * Vc::SIZE;
+    // Part `part` of `parts` of [Two, slice, part, Round, len] as [user, slice, len].
+    let part = |all: &[f32], parts: usize, part: usize, len: usize| -> Vec<f32> {
+        let mut out = Vec::with_capacity(ROWS * slices * len);
+        for user in 0..ROWS {
+            for slice in 0..slices {
+                let at = (((user % 2 * slices + slice) * parts + part) * 8 + user / 2) * len;
+                out.extend_from_slice(&all[at..at + len]);
+            }
+        }
+        out
+    };
+    let every = |all: Vec<f32>, step: usize, len: usize| -> Vec<f32> {
+        all.chunks_exact(step).flat_map(|c| c[..len].to_vec()).collect()
+    };
+    let k = floats(&read(device, &keys).await?);
+    compare(&mut report, "q", &every(part(&k, 4, 0, KEY), 8 * KEY, KEY), &want("want_q")?, KEY);
+    // [user, head, step, ...] of the file, one step.
+    let step = |file: &[f32], step: usize, len: usize| -> Vec<f32> {
+        file.chunks_exact(3 * len).flat_map(|c| c[step * len..][..len].to_vec()).collect()
+    };
+    let c = floats(&read(device, &channels).await?);
+    let (want_k, want_v, want_beta) = (want("want_k")?, want("want_v")?, want("want_beta")?);
+    for s in 0..3 {
+        let got = every(part(&k, 4, 1 + s, KEY), 8 * KEY, KEY);
+        compare(&mut report, &format!("k{s}"), &got, &step(&want_k, s, KEY), KEY);
+        compare(&mut report, &format!("v{s}"), &part(&c, 8, s, 8), &step(&want_v, s, VALUE), VALUE);
+        let got = every(part(&c, 8, 4 + s, 8), VALUE, 1);
+        compare(&mut report, &format!("beta{s}"), &got, &step(&want_beta, s, 1), HEADS);
+    }
+    compare(&mut report, "gate", &every(part(&c, 8, 3, 8), VALUE, 1), &want("want_gate")?, HEADS);
+    compare(&mut report, "o", &part(&floats(&read(device, &o).await?), 1, 0, 8), &want("want_o")?, HEADS * VALUE);
+    let got = floats(&read(device, &state).await?);
+    let mut plainly = Vec::with_capacity(got.len());
+    for chunk in got.chunks_exact(8 * KEY) {
+        plainly.extend((0..8 * KEY).map(|at| chunk[at % KEY * 8 + at / KEY]));
+    }
+    compare(&mut report, "state", &plainly, &want("want_state")?, HEADS * VALUE * KEY);
+    let last = read(device, &out).await?;
+    let got: Vec<f32> = halves(&last).into_iter().map(bf16::to_f32).collect();
+    compare(&mut report, "result", &got, &want("want_y")?, HIDDEN);
+    let differ = first.chunks_exact(2).zip(last.chunks_exact(2)).filter(|(a, b)| a != b).count();
+    report.push(("values of the first result that differ from the last".into(), differ as f64));
+    for (what, times) in ["front 1", "front 2", "core", "back"].iter().zip(&mut us) {
+        times.remove(0);
+        times.sort_by(f64::total_cmp);
+        report.push((format!("us, {what}"), times[times.len() / 2]));
+    }
+    debug_assert_eq!((Hg::SIZE * Hh::SIZE, Round::SIZE * Two::SIZE, Kd::SIZE, Vr::SIZE), (HEADS, ROWS, KEY, 8));
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every output lies in exactly one place, d and b in eight.
+    #[test]
+    fn mistral5_gdp_block_outputs_lie_once() {
+        let mut seen = [vec![0; MIXED], vec![0; HEADS * VALUE], vec![0; HEADS], vec![0; HEADS * 3]];
+        for at in 0..PARTS * COLS {
+            match output(at / COLS, at % COLS) {
+                None => (),
+                Some(Output::Mixed(i)) => seen[0][i] += 1,
+                Some(Output::Gate(i)) => seen[1][i] += 1,
+                Some(Output::Decay(i)) => seen[2][i] += 1,
+                Some(Output::Beta(i)) => seen[3][i] += 1,
+            }
+        }
+        for (seen, times) in seen.iter().zip([1, 1, 8, 8]) {
+            assert!(seen.iter().all(|&n| n == times));
+        }
+    }
+}
