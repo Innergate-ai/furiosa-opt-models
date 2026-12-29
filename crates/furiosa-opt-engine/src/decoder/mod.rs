@@ -78,6 +78,8 @@ pub mod qwen4_prep8;
 pub mod qwen4_gdn_join;
 pub mod qwen4_front16;
 pub mod qwen4_front16_lap;
+pub mod qwen4_share;
+mod qwen4_share_weights;
 pub mod qwen4_final_mix;
 pub mod qwen4_back16;
 pub mod qwen4_ple16;

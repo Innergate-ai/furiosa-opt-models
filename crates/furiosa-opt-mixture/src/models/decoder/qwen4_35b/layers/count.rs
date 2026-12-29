@@ -35,3 +35,18 @@ pub fn mixture<W: AxisName, R: AxisName, Fan: ConstMapping, const B: usize>(
     let landed = (blocks::Heads::<R>::land(device, mlp), blocks::Down::<Fan>::land(device, mlp));
     blocks::mix::<W, W, R, _, _, B>(device, rows, 1, mlp, landed, &tables, bank)
 }
+
+/// [`mixture`] of rows of which each chip wrote only its own, the others zero.
+#[inline]
+pub fn exchanged_mixture<W: AxisName, R: AxisName, Fan: ConstMapping, const B: usize>(
+    device: &mut Device,
+    rows: &HbmTensor<bf16, C2, m![R, Hidden]>,
+    mlp: &SparseExperts,
+    numbers: &Numbers,
+    bank: ExpertBank<'_>,
+) -> WaveHbm<W, R> {
+    let rows = super::experts::exchange(device, rows);
+    // SAFETY: `W` has one place, so the values lie in the same order.
+    let rows: WaveHbm<W, R> = unsafe { rows.reshape() };
+    mixture::<W, R, Fan, B>(device, rows, mlp, numbers, bank)
+}

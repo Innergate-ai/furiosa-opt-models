@@ -12,6 +12,7 @@ pub(super) use mapping::*;
 
 pub mod blocks;
 mod combine;
+pub(super) use combine::exchange;
 
 pub(super) mod mapping {
     use super::*;

@@ -430,6 +430,11 @@ impl Projections {
         Ok(())
     }
 
+    /// Each layer's routed experts in one buffer.
+    pub fn banks(&self) -> &[HbmBuffer] {
+        &self.banks
+    }
+
     /// Layer `layer`'s `qwen4_batch` scale tables (gate/up, down).
     pub fn scale_tables(&self, layer: usize) -> Option<(&HbmBuffer, &HbmBuffer)> {
         self.scale_tables.get(layer).map(|(g, d)| (g, d))

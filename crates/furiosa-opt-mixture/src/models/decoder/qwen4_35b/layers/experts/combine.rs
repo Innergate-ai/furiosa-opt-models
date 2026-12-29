@@ -122,3 +122,15 @@ fn sum<P: AxisName>(device: &mut Device, landed: Landed<P>) -> SumRows<P> {
     let shared = Hold::<SumVrf<P, InSlice<P>>>::new().forward(device, &landed.shared);
     WeightedSum::<TopK, SumRows<P>>::new().forward(device, (&landed.outs, &weights, &shared))
 }
+
+/// All `R` rows on both chips from a buffer in which each chip wrote only its own and left the others zero (innergate).
+#[inline]
+pub(in super::super) fn exchange<R: AxisName>(
+    device: &mut Device,
+    rows: &HbmTensor<bf16, C2, m![R, Hidden]>,
+) -> HbmTensor<bf16, C2, m![R, Hidden]> {
+    let own = Move::<SumRows<R>>::new().forward(device, rows);
+    let peer = Peer::<Swap2, SumRows<R>, Tdma>::new().forward(device, &own);
+    let all = Target::<Add, SumRows<R>>::new(Add).forward(device, (&own, &peer));
+    Move::<SentHbm<R>>::new().forward(device, &all)
+}
