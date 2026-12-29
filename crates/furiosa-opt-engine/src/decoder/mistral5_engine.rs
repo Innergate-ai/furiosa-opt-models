@@ -434,8 +434,9 @@ impl Stage {
         times.push(("positions to the chip", started.elapsed().as_secs_f64() * 1e6));
         for block in &mut self.blocks {
             block.reader.run(device, &held.0, rows, times).await?;
-            if let Forward::Moe(_, shortcut, ..) = &block.forward {
+            if let Forward::Moe(weights, shortcut, ..) = &block.forward {
                 shortcut.run(device, &held.0, routed, times).await?;
+                weights.route(device, moe, routed, times).await?;
             }
             match &mut block.mixer {
                 Mixer::Gdp(weights, memory) => weights.run(device, gdp, memory, rows, result, times).await?,
@@ -456,7 +457,7 @@ impl Stage {
                 }
                 Forward::Moe(weights, _, reader, writer) => {
                     reader.run(device, &held.0, rows, times).await?;
-                    weights.run(device, moe, routed, rows, result, times).await?;
+                    weights.run(device, moe, rows, result, times).await?;
                     writer.run(device, held, result, times).await?;
                 }
             }
@@ -466,6 +467,7 @@ impl Stage {
         }
         let started = Instant::now();
         let streams = read(device, &held.0).await?;
+        times.finish().await?;
         times.push(("streams to the host", started.elapsed().as_secs_f64() * 1e6));
         Ok(streams)
     }
@@ -481,6 +483,7 @@ impl Stage {
         let started = Instant::now();
         // [token / 512, row], one value in two
         let all = floats(&read(device, &head.largest).await?);
+        times.finish().await?;
         let mut tokens = [0; USERS];
         for (user, token) in tokens.iter_mut().enumerate() {
             let slices: Vec<f32> = (0..512).map(|high| all[(high * 2 * USERS + user) * 2]).collect();
@@ -554,8 +557,10 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let shown = prompts.iter().map(Vec::len).min().unwrap_or(1) - 1;
 
     let mut own = vec![Vec::new(); USERS];
-    let mut steps = Vec::new();
-    for free in [false, true] {
+    let mut steps = (0.0, Vec::new());
+    // The third pass queues its launches and must say what the second said.
+    for (free, queue) in [(false, false), (true, false), (true, true)] {
+        let mut passed = Vec::new();
         first.reset(device).await?;
         second.reset(&mut device2).await?;
         let (mut same, mut compared) = (0, 0);
@@ -568,7 +573,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
                 (prompts[u].get(place[u])).copied().unwrap_or_else(|| said[place[u] - prompts[u].len()])
             });
             let started = Instant::now();
-            let mut times = Times::new();
+            let mut times = if queue { Times::queued() } else { Times::new() };
             let mut seen = (!free && step == shown).then(Vec::new);
             let embedding = Instant::now();
             let streams = embed(checkpoint, &tokens)?;
@@ -576,7 +581,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
             let streams = first.run(device, streams, &place, &mut times, seen.as_mut()).await?;
             second.run(&mut device2, streams, &place, &mut times, seen.as_mut()).await?;
             let tokens = second.best(&mut device2, &mut times).await?;
-            steps.push((started.elapsed().as_secs_f64() * 1e6, times));
+            passed.push((started.elapsed().as_secs_f64() * 1e6, times.spans));
             for (user, &token) in tokens.iter().enumerate() {
                 let at = (step + 1).checked_sub(prompts[user].len()).filter(|&at| at < new);
                 if let Some(at) = at {
@@ -603,11 +608,24 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         }
         let what = if free { "its own tokens" } else { "the reference's tokens" };
         report.push((format!("text next tokens as the reference's, of {compared}, after {what}"), same as f64));
+        passed.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let median = passed.swap_remove(passed.len() / 2);
+        if queue {
+            let file: Vec<Vec<usize>> =
+                serde_json::from_slice(&std::fs::read(case.join("own.json"))?).map_err(io::Error::other)?;
+            let unlike = own.iter().flatten().zip(file.iter().flatten()).filter(|(a, b)| a != b).count();
+            report.push(("text tokens queued that differ from awaited".into(), unlike as f64));
+            report.push(("text us, the median step queued".into(), median.0));
+            for (name, time) in median.1 {
+                report.push((format!("text us, queued: {name}"), time));
+            }
+        } else {
+            std::fs::write(case.join("own.json"), serde_json::to_vec(&own).map_err(io::Error::other)?)?;
+            steps = median;
+        }
     }
-    std::fs::write(case.join("own.json"), serde_json::to_vec(&own).map_err(io::Error::other)?)?;
 
-    steps.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let (whole, times) = &steps[steps.len() / 2];
+    let (whole, times) = &steps;
     report.push(("text us, the median step".into(), *whole));
     let mut kinds: Vec<(&str, f64, usize)> = Vec::new();
     for &(name, time) in times {

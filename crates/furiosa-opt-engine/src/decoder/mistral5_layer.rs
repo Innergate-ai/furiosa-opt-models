@@ -242,17 +242,15 @@ impl Moe {
         })
     }
 
-    /// One token of each user: the router's rows `r` and the experts' rows `f` to the block's result.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn run(
+    /// The router's rows `r` to every user's choice in `room`. It needs nothing of the mixer beside it, so it goes
+    /// first, and the host sorts the choice while the mixer runs.
+    pub(super) async fn route(
         &self,
         device: &mut Device,
         room: &Room,
         r: &HbmBuffer,
-        f: &HbmBuffer,
-        out: &HbmBuffer,
         times: &mut Times,
-    ) -> io::Result<Choice> {
+    ) -> io::Result<()> {
         let (gate, down): (front::GateW, front::DownW) = (tensor(&self.gate)?, tensor(&self.down)?);
         let r: front::RowsIn = tensor(r)?;
         let (mut logits, mut latent): (front::Logits, front::LatentOut) = (tensor(&room.logits)?, tensor(&room.latent)?);
@@ -263,7 +261,18 @@ impl Moe {
         let mut picks: route::RoutePicked = tensor(&room.choice.alias(..CHOICE).map_err(other)?)?;
         let mut weights: route::RouteWeights = tensor(&room.choice.alias(CHOICE..).map_err(other)?)?;
         timed!(times, "choice", route10_rows16, (&mut *device, &logits, &bias, &ranks, &mut picks, &mut weights));
+        Ok(())
+    }
 
+    /// The experts' rows `f` to the block's result, after [`Moe::route`]: one token of each user.
+    pub(super) async fn run(
+        &self,
+        device: &mut Device,
+        room: &Room,
+        f: &HbmBuffer,
+        out: &HbmBuffer,
+        times: &mut Times,
+    ) -> io::Result<Choice> {
         let started = Instant::now();
         // One value in 8 a pick.
         let fetched = read(device, &room.choice).await?;
@@ -357,9 +366,11 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let (r, f) = (upload(device, bytes("r.bf16")?).await?, upload(device, bytes("f.bf16")?).await?);
     let room = Room::new(device).await?;
     let out = alloc(device, ROWS * HIDDEN * 2)?;
-    moe.run(device, &room, &r, &f, &out, &mut Times::new()).await?;
+    moe.route(device, &room, &r, &mut Times::new()).await?;
+    moe.run(device, &room, &f, &out, &mut Times::new()).await?;
     let mut us = Times::new();
-    let Choice { chosen, shares, blocks } = moe.run(device, &room, &r, &f, &out, &mut us).await?;
+    moe.route(device, &room, &r, &mut us).await?;
+    let Choice { chosen, shares, blocks } = moe.run(device, &room, &f, &out, &mut us).await?;
     let (logits, latent, parts, shared_out) = (&room.logits, &room.latent, &room.parts, &room.shared_out);
 
     // --- against the original model's values ---
@@ -403,7 +414,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     compare(&mut report, "result", &wide(halves(&read(device, &out).await?)), &want("want_u")?, HIDDEN);
     report.push(("layer expert blocks".into(), blocks.live as f64));
     report.push(("layer expert launches".into(), blocks.launches as f64));
-    for (what, time) in us {
+    for (what, time) in us.spans {
         report.push((format!("layer us, {what}"), time));
     }
     Ok(report)

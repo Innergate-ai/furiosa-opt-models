@@ -170,6 +170,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         cache = Cache { keys: upload(device, pool(&keys)).await?, values: upload(device, pool(&values)).await? };
         let mut times = Times::new();
         attention.run(device, &room, &mut cache, &positions, &rows, &out, &mut times).await?;
+        let times = times.spans;
         us[0].push(times[0].1);
         us[1].push(times[1..5].iter().map(|(_, time)| time).sum());
         us[2].push(times[5].1);

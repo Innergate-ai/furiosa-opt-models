@@ -10,7 +10,7 @@ use super::mistral5_gdp_front::{self as front, gdp_front16};
 use super::mistral5_gdp_prep::{self as prep, gdp_prep16};
 use super::mistral5_gdp16::{Round, State, Two};
 use super::mistral5_layer::{compare, floats, halves, other, read};
-use super::qwen4_arena::tensor;
+use super::qwen4_arena::{Pending, tensor};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, HostBuffer};
 use std::io;
@@ -81,8 +81,45 @@ fn bytes(name: &str) -> io::Result<Vec<u8>> {
 
 /// Reads a block's file by the name `gdp_case.py` gives it.
 pub(super) type Read<'a> = &'a (dyn Fn(&str) -> io::Result<Vec<u8>> + Sync);
-/// What a run took, by kernel.
-pub(super) type Times = Vec<(&'static str, f64)>;
+/// What a run took, by kernel and by the host's parts; or, queued, the kernels still to come.
+pub(super) struct Times {
+    pub(super) spans: Vec<(&'static str, f64)>,
+    /// `None`: every launch is awaited and timed. Otherwise the launches follow each other on the chip, the runtime
+    /// keeping those that share memory in order, and [`Times::finish`] awaits them.
+    queue: Option<Vec<Pending>>,
+}
+
+impl Times {
+    pub(super) fn new() -> Self {
+        Self { spans: Vec::new(), queue: None }
+    }
+
+    pub(super) fn queued() -> Self {
+        Self { spans: Vec::new(), queue: Some(Vec::new()) }
+    }
+
+    pub(super) fn push(&mut self, span: (&'static str, f64)) {
+        self.spans.push(span);
+    }
+
+    /// Whether `work` was taken into the queue; it comes back when it must be awaited.
+    pub(super) fn enqueue(&mut self, work: Pending) -> Option<Pending> {
+        match &mut self.queue {
+            Some(queue) => {
+                queue.push(work);
+                None
+            }
+            None => Some(work),
+        }
+    }
+
+    pub(super) async fn finish(&mut self) -> io::Result<()> {
+        for work in self.queue.iter_mut().flat_map(|queue| queue.drain(..)) {
+            work.await?;
+        }
+        Ok(())
+    }
+}
 
 pub(super) async fn upload(device: &mut Device, bytes: Vec<u8>) -> io::Result<HbmBuffer> {
     HostBuffer::from_vec(bytes).slice(..).map_err(other)?.to_hbm(&mut device.pdma).await.map_err(other)
@@ -142,8 +179,11 @@ pub(super) fn alloc(device: &mut Device, size: usize) -> io::Result<HbmBuffer> {
 macro_rules! timed {
     ($times:expr, $name:expr, $kernel:expr, $args:expr) => {{
         let started = std::time::Instant::now();
-        furiosa_opt_std::runtime::launch($kernel, $args).await.map_err(super::mistral5_layer::other)?;
-        $times.push(($name, started.elapsed().as_secs_f64() * 1e6));
+        let work = super::qwen4_arena::pending(furiosa_opt_std::runtime::launch($kernel, $args).submit());
+        if let Some(work) = $times.enqueue(work) {
+            work.await?;
+            $times.push(($name, started.elapsed().as_secs_f64() * 1e6));
+        }
     }};
 }
 pub(super) use timed;
@@ -276,7 +316,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         memory = Memory { state: upload(device, start.clone()).await?, tail: upload(device, window.clone()).await? };
         let mut times = Times::new();
         gdp.run(device, &room, &memory, &rows, &out, &mut times).await?;
-        us.iter_mut().zip(times).for_each(|(us, (_, time))| us.push(time));
+        us.iter_mut().zip(times.spans).for_each(|(us, (_, time))| us.push(time));
         if time == 0 {
             first = read(device, &out).await?;
         }
