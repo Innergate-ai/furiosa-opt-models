@@ -35,10 +35,12 @@ def ask(name, content, expected, **options):
         print(f"WRONG {name}: HTTP {error.code} {error.read().decode()[:300]}", flush=True)
         return False
     message, usage = reply["choices"][0]["message"], reply["usage"]
-    answer = message.get("content") or json.dumps([c["function"] for c in message.get("tool_calls") or []])
+    # A tool call may come with a sentence before it.
+    calls = [json.dumps(call["function"]) for call in message.get("tool_calls") or []]
+    answer = " ".join([(message.get("content") or "").strip(), *calls]).strip()
     right = expected in answer
     print(
-        f"{'ok   ' if right else 'WRONG'} {name}: {answer.strip()[:120]!r}, {usage['prompt_tokens']} + "
+        f"{'ok   ' if right else 'WRONG'} {name}: {answer[:150]!r}, {usage['prompt_tokens']} + "
         f"{usage['completion_tokens']} tokens, {time.time() - start:.1f} s",
         flush=True,
     )
@@ -50,7 +52,7 @@ def main():
     results = [
         ask("with thinking", "What is 17 * 23? Answer with the number only.", "391", max_tokens=2000),
         ask("without thinking", "What is the capital of Portugal? One word.", "Lisbon", max_tokens=50, **direct),
-        ask("tool call", "What is the weather in Lisbon?", "get_weather", max_tokens=2000, tools=[WEATHER]),
+        ask("tool call", "What is the weather in Lisbon?", '"name": "get_weather"', max_tokens=2000, tools=[WEATHER]),
     ]
     if LONG:
         # One line is about 20 tokens; the reply's token count says exactly how long the prompt was.
