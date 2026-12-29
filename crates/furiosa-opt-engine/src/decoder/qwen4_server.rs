@@ -414,8 +414,8 @@ fn turn(
 ) -> io::Result<bool> {
     let own = &sides[side];
     let started = Instant::now();
-    // The users that step now, with their next input.
-    let users: Vec<(u32, u64, i32, usize)> = {
+    // The users that step now, with their next input, and those that left since the last step.
+    let (users, gone): (Vec<(u32, u64, i32, usize)>, _) = {
         let mut state = own.lock();
         loop {
             if state.closing {
@@ -431,16 +431,19 @@ fn turn(
             let step = state.users.values().any(|user| user.steps(window, AHEAD));
             if step || !state.pieces.is_empty() {
                 let users = state.users.iter().filter(|(_, user)| step && user.steps(window, FARTHEST));
-                break users.map(|(&key, user)| {
+                let users = users.map(|(&key, user)| {
                     let (token, at) = user.next.expect("checked");
                     (key, user.number, token, at)
                 }).collect();
+                break (users, std::mem::take(&mut state.left));
             }
             share.enter(side, Phase::Away);
             state = own.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
     };
     tally.idle += started.elapsed();
+    // Before the steps: they may need the pages.
+    block_on(engine.forget(&gone))?;
     if !users.is_empty() {
         let started = Instant::now();
         // Meeting the other chip saves both a fourth of a step, waiting for it costs up to one: not with a prompt near.
@@ -513,7 +516,7 @@ fn turn(
         given.push(one);
     }
     let tokens = block_on(async {
-        engine.forget(&gone).await;
+        engine.forget(&gone).await?;
         if given.is_empty() {
             return Ok(Vec::new());
         }
