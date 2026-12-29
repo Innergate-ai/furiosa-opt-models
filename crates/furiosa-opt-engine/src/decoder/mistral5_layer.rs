@@ -4,7 +4,7 @@
 //! The case comes from `furiosa/nemochonk/tools/layer_case.py` of our kernels repository, in the folder NEMO_LAYER.
 
 use super::mistral5_blocks::{self, BLOCK_ROWS, Blocks, EXPERTS, LAUNCH_BLOCKS, MAX_BLOCKS, PICKS, ROWS};
-use super::mistral5_experts::{self as experts, experts16x4, lay, offsets, put};
+use super::mistral5_experts::{self as experts, experts16x1, experts16x2, experts16x4, lay, offsets, put};
 use super::mistral5_front::{self as front, front16};
 use super::mistral5_join::{self as join, join16};
 use super::mistral5_route::{self as route, route10_rows16};
@@ -244,14 +244,28 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
                 (codes, scales, codes, scales, gains, rows)
             };
             let mut sums: experts::Partial = tensor(part)?;
-            launch(
-                experts16x4,
-                (
-                    &mut *device, &w1, &s1, &w2, &s2, &gains, &latent_in, pass(0), pass(1), pass(2), pass(3), &taken,
-                    &at_places, &mut sums,
-                ),
-            )
-            .await
+            // The last launch may hold few blocks.
+            let device = &mut *device;
+            match blocks.live - l * LAUNCH_BLOCKS {
+                0..=16 => {
+                    let args =
+                        (device, &w1, &s1, &w2, &s2, &gains, &latent_in, pass(0), &taken, &at_places, &mut sums);
+                    launch(experts16x1, args).await
+                }
+                17..=32 => {
+                    let args = (
+                        device, &w1, &s1, &w2, &s2, &gains, &latent_in, pass(0), pass(1), &taken, &at_places, &mut sums,
+                    );
+                    launch(experts16x2, args).await
+                }
+                _ => {
+                    let args = (
+                        device, &w1, &s1, &w2, &s2, &gains, &latent_in, pass(0), pass(1), pass(2), pass(3), &taken,
+                        &at_places, &mut sums,
+                    );
+                    launch(experts16x4, args).await
+                }
+            }
             .map_err(other)?;
         }
         us.push(("experts", started.elapsed()));

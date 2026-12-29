@@ -304,7 +304,7 @@ type PassIn<'a> = (&'a Offsets, &'a Offsets, &'a Offsets, &'a Offsets, &'a GainO
 /// A pass from its first tile's codes on; `$next` is written before the last `w2` tile and `$first` after it: the next
 /// pass's scales and first codes.
 macro_rules! pass {
-    ($device:ident, $bank:ident, $at:ident, $latent:ident, $rows:expr, $gain:ident, $scales:ident, $codes:ident, $rounded:ident, $i:literal, {$($next:tt)*}, {$($first:tt)*}) => {
+    ($device:ident, $bank:ident, $at:ident, $latent:ident, $rows:expr, $gain:ident, $scales:ident, $codes:ident, $rounded:ident, $($i:literal)+, {$($next:tt)*}, {$($first:tt)*}) => {
         let lanes = load_rows($device, $latent, $rows);
         let mut h: Dm<f32, m![Row, MidPart]> = DmTensor::new();
         up_tile($device, &$codes, &$scales, &lanes, &mut h, 0);
@@ -325,12 +325,22 @@ macro_rules! pass {
         $($next)*
         down_tile($device, &d2, &down, &a, &mut y, 2);
         $($first)*
-        round($device, &y, &$gain, &mut $rounded, $i);
+        $(round($device, &y, &$gain, &mut $rounded, $i);)+
     };
 }
 
 fn gain(device: &mut Device, gains: &Gains, at: &GainOffsets) -> Dm<f32, m![Two, Eight]> {
     gains.gather::<m![Expert], m![Two, Eight]>().by_byte_offsets(at).to_dm(&mut device.tdma)
+}
+
+/// The users' sums over the places, stored.
+fn finish(device: &mut Device, rounded: &Rounded, places: &PlaceWeights, at_places: &GainOffsets, out: &mut Partial) {
+    let weights: Dm<bf16, m![UGrp, User, Pass, Row]> =
+        places.gather::<m![Blk], m![UGrp, User, Pass, Row]>().by_byte_offsets(at_places).to_dm(&mut device.tdma);
+    let mut sums: DmTensor<f32, Chip, Cl, OutSl, m![UGrp, User, Out / 256, Out % 8]> = DmTensor::new();
+    combine(device, rounded, &weights, &mut sums, 0);
+    combine(device, rounded, &weights, &mut sums, 1);
+    sums.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
 
 /// Four passes of 16 blocks. Each tile's codes load beside the tile before: a load overlaps only the pass written just
@@ -369,12 +379,64 @@ pub fn experts16x4(
     pass!(device, bank, at1, latent, p1.5, g1, us1, uc1, rounded, 1, {let us2 = up_scales(device, &bank, &at2);}, {let uc2 = up_codes(device, &bank, &at2, 0);});
     pass!(device, bank, at2, latent, p2.5, g2, us2, uc2, rounded, 2, {let us3 = up_scales(device, &bank, &at3);}, {let uc3 = up_codes(device, &bank, &at3, 0);});
     pass!(device, bank, at3, latent, p3.5, g3, us3, uc3, rounded, 3, {}, {});
-    let weights: Dm<bf16, m![UGrp, User, Pass, Row]> =
-        places.gather::<m![Blk], m![UGrp, User, Pass, Row]>().by_byte_offsets(at_places).to_dm(&mut device.tdma);
-    let mut sums: DmTensor<f32, Chip, Cl, OutSl, m![UGrp, User, Out / 256, Out % 8]> = DmTensor::new();
-    combine(device, &rounded, &weights, &mut sums, 0);
-    combine(device, &rounded, &weights, &mut sums, 1);
-    sums.view().to_hbm_view(&mut device.tdma, out.view_mut());
+    finish(device, &rounded, places, at_places, out);
+}
+
+/// `experts16x4` for a launch's first 16 blocks alone. The other passes' places take this pass's values, which are
+/// finite; the host's weights there are 0.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn experts16x1(
+    device: &mut Device,
+    w1: &W1Codes,
+    s1: &W1Scales,
+    w2: &W2Codes,
+    s2: &W2Scales,
+    gains: &Gains,
+    latent: &Latent,
+    p0: PassIn<'_>,
+    places: &PlaceWeights,
+    at_places: &GainOffsets,
+    out: &mut Partial,
+) {
+    let bank = (w1, s1, w2, s2, gains);
+    let at0 = (p0.0, p0.1, p0.2, p0.3, p0.4);
+    let g0 = gain(device, gains, p0.4);
+    let mut rounded: Rounded = DmTensor::new();
+    let us0 = up_scales(device, &bank, &at0);
+    let uc0 = up_codes(device, &bank, &at0, 0);
+    pass!(device, bank, at0, latent, p0.5, g0, us0, uc0, rounded, 0 1 2 3, {}, {});
+    finish(device, &rounded, places, at_places, out);
+}
+
+/// As `experts16x1` for 32 blocks.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn experts16x2(
+    device: &mut Device,
+    w1: &W1Codes,
+    s1: &W1Scales,
+    w2: &W2Codes,
+    s2: &W2Scales,
+    gains: &Gains,
+    latent: &Latent,
+    p0: PassIn<'_>,
+    p1: PassIn<'_>,
+    places: &PlaceWeights,
+    at_places: &GainOffsets,
+    out: &mut Partial,
+) {
+    let bank = (w1, s1, w2, s2, gains);
+    let at0 = (p0.0, p0.1, p0.2, p0.3, p0.4);
+    let g0 = gain(device, gains, p0.4);
+    let at1 = (p1.0, p1.1, p1.2, p1.3, p1.4);
+    let g1 = gain(device, gains, p1.4);
+    let mut rounded: Rounded = DmTensor::new();
+    let us0 = up_scales(device, &bank, &at0);
+    let uc0 = up_codes(device, &bank, &at0, 0);
+    pass!(device, bank, at0, latent, p0.5, g0, us0, uc0, rounded, 0 2, {let us1 = up_scales(device, &bank, &at1);}, {let uc1 = up_codes(device, &bank, &at1, 0);});
+    pass!(device, bank, at1, latent, p1.5, g1, us1, uc1, rounded, 1 3, {}, {});
+    finish(device, &rounded, places, at_places, out);
 }
 
 pub(super) async fn put<D: MaterializableScalar, A: M>(device: &mut Device, values: Vec<D>) -> io::Result<HbmTensor<D, Chip, A>> {
