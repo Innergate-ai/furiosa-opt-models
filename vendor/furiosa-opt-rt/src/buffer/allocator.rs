@@ -10,6 +10,28 @@ use crate::driver::mailbox::IN_FLIGHT;
 use crate::memory::{Kind, Layout, Usage};
 use crate::{Error, Result, Topology};
 
+thread_local! {
+    /// Where this thread's next allocations lie: see [`at_address`].
+    static NAMED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `alloc`, whose allocations on a device of a pair name the memory at `address` that another of the pair's devices
+/// placed, instead of taking free memory (innergate). Dropping them frees nothing.
+///
+/// # Safety
+/// The memory stays allocated while a buffer names it, and the work that reaches it through different devices is ordered:
+/// launches run in the order they were submitted, but a transfer does not wait for another device's launch.
+pub unsafe fn at_address<T>(address: usize, alloc: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NAMED.set(self.0);
+        }
+    }
+    let _restore = Restore(NAMED.replace(Some(address)));
+    alloc()
+}
+
 /// One device's memory allocator, over its DRAM and SRAM. DRAM grows up, shared inside the peer aperture and
 /// chip-local from its end, so back-to-back buffers ascend; SRAM residents grow down. A
 /// [`Device`](crate::Device) allocates over the ranges its boot leaves free.
@@ -83,6 +105,13 @@ impl Allocator {
     pub fn alloc(self: &Arc<Self>, kind: Kind, layout: impl Into<Layout>) -> Result<Buffer> {
         let layout = layout.into();
         let requested = layout.size();
+        if let Some(at) = NAMED.get() {
+            // Only a family of devices has memory that several of them reach.
+            if Arc::strong_count(&self.owners) < 2 || kind == Kind::Sram || !at.is_multiple_of(DRAM_ALIGNMENT) {
+                return Err(Error::Invalid(format!("{at:#x} is not memory a pair's devices share")));
+            }
+            return Ok(self.buffer(kind, at, requested, true));
+        }
         let full = Error::OutOfMemory { kind, requested };
         let at = match kind {
             Kind::Dram | Kind::DramShared => {
@@ -129,20 +158,25 @@ impl Allocator {
                 at
             }
         };
-        Ok(Buffer {
+        Ok(self.buffer(kind, at, requested, false))
+    }
+
+    fn buffer(self: &Arc<Self>, kind: Kind, at: usize, len: usize, named: bool) -> Buffer {
+        Buffer {
             launch_blocks: None,
             launch_reads: None,
             offset: 0,
-            len: requested,
+            len,
             allocation: Arc::new(Allocation {
                 at,
+                named,
                 generation: self.made.fetch_add(1, Ordering::Relaxed),
                 kind,
                 allocator: Arc::clone(self),
                 active: Mutex::default(),
                 partitioned: AtomicBool::new(false),
             }),
-        })
+        }
     }
 
     /// Bytes per chip `kind` allocations can occupy in all, live or free.

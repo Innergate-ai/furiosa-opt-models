@@ -12,7 +12,7 @@ mod pinned;
 mod placement;
 pub mod registry;
 
-pub use buffer::{Access, Blocks, Buffer, BufferSlice, BufferSliceMut, Hold, Lease};
+pub use buffer::{Access, Blocks, Buffer, BufferSlice, BufferSliceMut, Hold, Lease, at_address};
 pub use device::{Clock, ClockReading, Device, Transfer};
 pub use function::{Argument, Arguments, Each, Epilogue, Function, Launch, Supplied, Supply};
 pub use pinned::{Bytes, BytesMut, HostBufferSlice, HostBufferSliceMut, Pinned};
@@ -266,8 +266,8 @@ mod test {
             patience: furiosa_opt_ipc::DRIVER_DEADLINE,
             first: 0,
             owners: Arc::default(),
-            kept: None,
-            pair: None,
+            seats: Default::default(),
+            seat: None,
         }
     }
 

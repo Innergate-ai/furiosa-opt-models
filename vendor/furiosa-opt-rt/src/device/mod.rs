@@ -1,5 +1,5 @@
 use std::os::fd::AsRawFd;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Poll, Waker};
 
 use crate::arch::rngd;
@@ -39,23 +39,16 @@ impl Device {
         let waker = Waker::from(Arc::clone(&unpark));
         let mut reserved = None;
         for placement in placements.to_placements()? {
-            let driver = match Self::view_of(&placement, &waker).unwrap_or_else(|| Driver::open(placement.clone(), waker.clone())) {
+            let driver = match Self::share_of(&placement, &waker).unwrap_or_else(|| Driver::open(placement.clone(), waker.clone())) {
                 Err(Error::Reserved(chip)) => {
                     reserved = Some(Error::Reserved(chip));
                     continue;
                 }
                 opened => opened?,
             };
-            let mut ranges = driver.allocatable.clone();
-            if let Some(kept) = driver.kept {
-                ranges.dram.end = ranges.dram.start + kept;
-            }
-            let allocator = Allocator::over(driver.topology, ranges).counting(Arc::clone(&driver.owners));
+            let allocator = Allocator::over(driver.topology, driver.allocatable.clone()).counting(Arc::clone(&driver.owners));
             let allocator = Arc::new(allocator);
             let driver = Arc::new(driver);
-            if driver.kept.is_some() {
-                *PAIR.lock().unwrap() = Arc::downgrade(&driver);
-            }
             let launches = Arc::<Launches>::default();
             let transfers = Arc::new(Transfers::new(waker.clone()));
             let work = Work {
@@ -75,12 +68,34 @@ impl Device {
         Err(reserved.unwrap_or_else(|| Error::Invalid("no placement candidates".into())))
     }
 
-    /// The driver of `placement`'s one chip when this process holds it as part of a pair that leaves memory to its views.
-    fn view_of(placement: &Placement, waker: &Waker) -> Option<Result<Driver>> {
-        let &[chip] = &placement.chips[..] else { return None };
-        let pair = PAIR.lock().unwrap().upgrade()?;
-        let rank = pair.chips.iter().position(|member| member.index == chip)?;
-        (placement.pes == (0..rngd::PES)).then(|| pair.view(rank, waker.clone()))
+    /// With `FURIOSA_PAIR` naming several chips ("4,5"), the driver of all or one of them as a share of one opened pair:
+    /// the first share opens it. The pair's own memory is the first `FURIOSA_PAIR_BYTES` of each chip.
+    fn share_of(placement: &Placement, waker: &Waker) -> Option<Result<Driver>> {
+        let chips = std::env::var("FURIOSA_PAIR").ok()?;
+        let chips: Vec<u8> = chips.split(',').map(|chip| chip.trim().parse().ok()).collect::<Option<_>>()?;
+        let rank = chips.iter().position(|chip| placement.chips.first() == Some(chip))?;
+        let whole = placement.chips == chips;
+        if chips.len() < 2 || placement.pes != (0..rngd::PES) || !(whole || placement.chips.len() == 1) {
+            return None;
+        }
+        let kept = std::env::var("FURIOSA_PAIR_BYTES").ok().and_then(|bytes| bytes.parse().ok()).unwrap_or(1 << 30);
+        let mut open = PAIR.lock().unwrap_or_else(PoisonError::into_inner);
+        let pair = match open.upgrade() {
+            Some(pair) => pair,
+            None => {
+                let whole = Placement { chips, pes: 0..rngd::PES };
+                match Driver::open(whole, Waker::noop().clone()) {
+                    Ok(pair) => {
+                        let pair = Arc::new(pair);
+                        *open = Arc::downgrade(&pair);
+                        pair
+                    }
+                    Err(error) => return Some(Err(error)),
+                }
+            }
+        };
+        let ranks = if whole { 0..pair.chips.len() } else { rank..rank + 1 };
+        Some(pair.share(ranks, kept, waker.clone()))
     }
 
     /// Allocates `layout`'s bytes of `kind` memory at one address on every chip, a multiple of its
@@ -204,7 +219,7 @@ impl Device {
     }
 }
 
-/// The pair this process holds whose chips it also drives one by one (innergate).
+/// The pair this process holds, whose shares are its devices (innergate).
 static PAIR: Mutex<Weak<Driver>> = Mutex::new(Weak::new());
 
 /// One cluster's ARM counter, read against the host's clock.

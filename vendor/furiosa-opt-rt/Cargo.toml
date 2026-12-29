@@ -2,11 +2,10 @@
 # 2026-12-27; src/function/slots.rs and src/function/completion.rs): a function counts its launches in flight, and
 # collecting finished work passes over functions with none. Every host transfer walks all loaded functions, 16 slots
 # each, so with the hundreds of kernels a server holds a 4 KB read took ~85 us instead of ~27.
-# Second change (2026-12-29; driver, device, allocator, transfer): with FURIOSA_PAIR_BYTES=N set, a device of two chips keeps
-# the first N bytes of each chip and leaves the rest to one-chip devices the same process opens on its chips ("views").
-# All three share the clusters' mailboxes, so their launches run in the order they were submitted. A launch may take
-# memory another of the three placed, at the same address on its own chips; a transfer may not. An HbmBuffer that two
-# of them launch with must be placed by the pair, and each launches through an alias of its own.
+# Second change (2026-12-29; driver, device, allocator, transfer): with FURIOSA_PAIR=4,5 every device this process opens on
+# those chips is a share of one pair: both chips together, over the first FURIOSA_PAIR_BYTES of each, or either alone, over
+# the rest. The shares use the same mailboxes, so their launches run in the order they were submitted, and
+# buffer::at_address lets one share name memory another placed, at the same address on its own chips.
 # When the pinned revision of furiosa-opt-preview moves, take its furiosa-opt-rt and put this change on it again, or
 # drop this copy and the [patch] in the workspace's Cargo.toml if the walk is gone.
 [package]

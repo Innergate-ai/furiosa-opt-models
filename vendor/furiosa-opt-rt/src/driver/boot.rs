@@ -106,11 +106,6 @@ impl Driver {
             .map(|dram| dram.free.clone())
             .fold(0..usize::MAX, |all, one| all.start.max(one.start)..all.end.min(one.end));
         let window = chips.iter().map(|chip| chip.base - DRAM_BASE).max().unwrap_or(0);
-        // A pair whose chips are also driven one by one keeps the bottom of its memory, where peers reach (innergate).
-        let kept = (members.len() > 1)
-            .then(|| std::env::var("FURIOSA_PAIR_BYTES").ok()?.parse::<usize>().ok())
-            .flatten()
-            .filter(|&kept| kept > 0 && kept < free.len());
         let end = if members.len() == 1 {
             free.end
         } else {
@@ -130,8 +125,8 @@ impl Driver {
             patience,
             first: 0,
             owners: Arc::default(),
-            kept,
-            pair: None,
+            seats: Default::default(),
+            seat: None,
         })
     }
 

@@ -8,7 +8,7 @@ pub(crate) mod access;
 mod allocator;
 pub(crate) use access::{Active, Admission, Owner, Request, Waiters};
 pub use access::{Blocks, Hold, Lease};
-pub use allocator::Allocator;
+pub use allocator::{Allocator, at_address};
 pub(crate) use allocator::{Ranges, Reservation};
 
 use crate::memory::Kind;
@@ -368,6 +368,8 @@ struct Allocation {
     /// address.
     generation: u64,
     kind: Kind,
+    /// Whether another device's allocation owns these bytes ([`at_address`]).
+    named: bool,
     allocator: Arc<Allocator>,
     active: Mutex<access::Active>,
     /// Whether its owner keeps the views of one launch apart, so a launch may hold overlapping ones.
@@ -376,7 +378,9 @@ struct Allocation {
 
 impl Drop for Allocation {
     fn drop(&mut self) {
-        self.allocator.release(self.kind, self.at);
+        if !self.named {
+            self.allocator.release(self.kind, self.at);
+        }
     }
 }
 

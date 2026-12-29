@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::os::fd::RawFd;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Waker;
 use std::time::{Duration, Instant};
@@ -45,14 +45,37 @@ pub(crate) struct Driver {
     pub(crate) allocatable: Ranges,
     /// How long the host waits for a launch's answers: the kernel driver's IPC deadline.
     pub(crate) patience: Duration,
-    /// Where this driver's clusters start among `mailboxes`: past zero only on a view of a later chip.
+    /// Where this driver's clusters start among `mailboxes`: past zero only on a share of a later chip.
     pub(crate) first: usize,
     /// Counts the ordered owners of every device on these chips.
     pub(crate) owners: Arc<AtomicU64>,
-    /// Set on a pair that keeps only this much memory a chip and leaves the rest to views of its chips.
-    pub(crate) kept: Option<usize>,
-    /// The pair a view belongs to, released last.
-    pub(crate) pair: Option<Arc<Driver>>,
+    /// A bit for each share of this pair that is out, by rank, and the last for the whole.
+    pub(crate) seats: AtomicU8,
+    /// On a share: the pair it belongs to, released last.
+    pub(crate) seat: Option<Seat>,
+}
+
+/// One share of a pair, given back when dropped.
+pub(crate) struct Seat {
+    pair: Arc<Driver>,
+    bit: u8,
+}
+
+impl Seat {
+    fn take(pair: &Arc<Driver>, bit: u32) -> Option<Self> {
+        let bit = 1 << bit;
+        let before = pair.seats.fetch_or(bit, Ordering::AcqRel);
+        (before & bit == 0).then(|| Self {
+            pair: Arc::clone(pair),
+            bit,
+        })
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.pair.seats.fetch_and(!self.bit, Ordering::AcqRel);
+    }
 }
 
 impl Driver {
@@ -145,34 +168,45 @@ impl Driver {
 
     /// Closes every cluster, which stops its task code.
     pub(crate) fn stop(&self) {
-        // Views and their pair share the clusters, which close with the last of them.
-        if self.pair.is_none() && self.kept.is_none() {
+        // The shares of a pair share its clusters, which close with the last of them.
+        if self.seat.is_none() {
             self.mailboxes.lock().unwrap().clear();
         }
     }
 
-    /// A driver of this pair's chip ranked `rank` alone, with the memory the pair leaves.
-    pub(crate) fn view(self: &Arc<Self>, rank: usize, worker: Waker) -> Result<Self> {
-        let kept = self.kept.ok_or_else(|| Error::Invalid("the pair keeps all its memory".into()))?;
-        let chip = Arc::clone(&self.chips[rank]);
-        let dma = dma::DmaQueue::open([chip.index], Arc::clone(&self.mailboxes), worker)?;
-        let whole = &self.allocatable.dram;
+    /// A driver of `ranks` of this pair's chips: all of them, over the first `kept` bytes of each, or one, over the rest.
+    /// Each share is out once at a time.
+    pub(crate) fn share(self: &Arc<Self>, ranks: std::ops::Range<usize>, kept: usize, worker: Waker) -> Result<Self> {
+        let whole = ranks.len() == self.chips.len();
+        let seat = Seat::take(self, if whole { u8::MAX.count_ones() - 1 } else { ranks.start as u32 })
+            .ok_or(Error::Reserved(self.chips[ranks.start].index))?;
+        let chips = self.chips[ranks.clone()].to_vec();
+        let dma = dma::DmaQueue::open(chips.iter().map(|chip| chip.index), Arc::clone(&self.mailboxes), worker)?;
+        let Ranges { dram, shared_end, .. } = self.allocatable.clone();
+        let split = dram.start + kept;
+        if split >= dram.end {
+            return Err(Error::Invalid(format!("a pair cannot keep {kept} bytes of {}", dram.len())));
+        }
         Ok(Self {
             poison: Arc::clone(dma.poison()),
             dma,
             mailboxes: Arc::clone(&self.mailboxes),
             pdma: self.pdma.clone(),
-            chips: vec![chip],
             topology: Topology {
-                chips: 1,
+                chips: chips.len() as u8,
                 ..self.topology
             },
-            allocatable: Ranges::new(whole.start + kept..whole.end, whole.end),
+            chips,
+            allocatable: if whole {
+                Ranges::new(dram.start..split, shared_end)
+            } else {
+                Ranges::new(split..dram.end, dram.end)
+            },
             patience: self.patience,
-            first: rank * self.columns(),
+            first: ranks.start * self.columns(),
             owners: Arc::clone(&self.owners),
-            kept: None,
-            pair: Some(Arc::clone(self)),
+            seats: Default::default(),
+            seat: Some(seat),
         })
     }
 
