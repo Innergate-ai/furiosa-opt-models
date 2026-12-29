@@ -459,7 +459,8 @@ impl TransferContext {
                                 window,
                                 address + start as u64,
                                 len,
-                            )));
+                            )
+                            .from_mailbox(self.driver.first)));
                         }
                     }
                     // The slot's driver commands move every chunked piece.
@@ -657,7 +658,8 @@ impl TransferContext {
                     src + start as u64,
                     dst + start as u64,
                     len,
-                )));
+                )
+                .from_mailbox(self.driver.first)));
             }
         }
         transfer.submit().await

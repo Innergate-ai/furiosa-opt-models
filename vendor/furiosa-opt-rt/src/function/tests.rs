@@ -888,7 +888,7 @@ fn waits_for_earlier_conflicting_work() {
     let bar4 = tempfile::tempfile().unwrap();
     bar4.set_len(crate::driver::kernel::BAR4_DRAM + 4096).unwrap();
     let driver = Arc::get_mut(&mut Arc::get_mut(&mut device).unwrap().driver).unwrap();
-    driver.chips[0].window = crate::driver::kernel::window::Window::new(bar4.try_clone().unwrap());
+    Arc::get_mut(&mut driver.chips[0]).unwrap().window = crate::driver::kernel::window::Window::new(bar4.try_clone().unwrap());
     let function = function(&device);
     let mut buffer = device.alloc(Kind::Dram, 256).unwrap();
     let at = crate::driver::kernel::BAR4_DRAM + buffer.addr() as u64;
@@ -1225,7 +1225,7 @@ impl Drop for Holding {
 #[test]
 fn drops_the_last_device_with_an_epilogue() {
     let mut device = crate::test::device(&[0], 1);
-    device.worker = crate::device::Worker::spawn(device.work(), Arc::default());
+    device.worker = Arc::new(crate::device::Worker::spawn(device.work(), Arc::default()));
     let device = Arc::new(device);
     let weak = Arc::downgrade(&device);
     let (send, receive) = std::sync::mpsc::channel();

@@ -8,7 +8,7 @@ pub(crate) mod access;
 mod allocator;
 pub(crate) use access::{Active, Admission, Owner, Request, Waiters};
 pub use access::{Blocks, Hold, Lease};
-pub use allocator::Allocator;
+pub use allocator::{Allocator, at_address};
 pub(crate) use allocator::{Ranges, Reservation};
 
 use crate::memory::Kind;
@@ -156,6 +156,12 @@ impl Buffer {
     /// [`Error::ForeignBuffer`].
     pub fn belongs_to(&self, allocator: &Arc<Allocator>) -> bool {
         Arc::ptr_eq(&self.allocation.allocator, allocator)
+    }
+
+    /// Whether a launch of `allocator`'s device may take this buffer: its own, or one of the pair's or a view's on the
+    /// same chips (innergate). A launch then reaches the buffer's address on its own chips, whichever device placed it.
+    pub(crate) fn reaches(&self, allocator: &Arc<Allocator>) -> bool {
+        self.allocation.allocator.related(allocator)
     }
 
     /// The memory kind the buffer was allocated from.
@@ -362,6 +368,8 @@ struct Allocation {
     /// address.
     generation: u64,
     kind: Kind,
+    /// Whether another device's allocation owns these bytes ([`at_address`]).
+    named: bool,
     allocator: Arc<Allocator>,
     active: Mutex<access::Active>,
     /// Whether its owner keeps the views of one launch apart, so a launch may hold overlapping ones.
@@ -370,7 +378,9 @@ struct Allocation {
 
 impl Drop for Allocation {
     fn drop(&mut self) {
-        self.allocator.release(self.kind, self.at);
+        if !self.named {
+            self.allocator.release(self.kind, self.at);
+        }
     }
 }
 

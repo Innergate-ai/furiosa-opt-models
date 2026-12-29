@@ -4,10 +4,15 @@ The engine runs a prompt in chunks of 128 tokens and every other token alone, a 
 vLLM cuts a prompt wherever a step's token budget ends, so a cut inside a chunk would leave the
 prompt's following tokens to single steps. These schedulers end every unfinished piece of a prompt
 on a chunk boundary.
+
+With `QWEN4_SHARE=1` the engine's chips step ahead of the scheduler, each at its own pace. A step then
+has only the users whose token is made, and a prompt goes over without its last token, which follows
+once the prompt ran: no step waits for a prompt.
 """
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -26,17 +31,56 @@ def aligned(total: int, computed: int, new: int) -> int:
     return new if end >= total else max(end - end % CHUNK - computed, 0)
 
 
-class ChunkedScheduler(Scheduler):
+def held_back(total: int, computed: int, new: int) -> int:
+    """[`aligned`], but a prompt's last token waits for a step of its own."""
+    new = aligned(total, computed, new)
+    return new - 1 if new > 1 and computed + new >= total else new
+
+
+class _Chunked:
+    """What both schedulers change of vLLM's."""
+
+    ahead = os.environ.get("QWEN4_SHARE") == "1"
+    # The running users whose token is not made yet, as the step began.
+    _waiting_for: frozenset[str] = frozenset()
+
+    def schedule(self, *args, **kwargs):
+        if self.ahead:
+            self._waiting_for = self._not_ready()
+        return super().schedule(*args, **kwargs)
+
+    def _not_ready(self) -> frozenset[str]:
+        from furiosa_opt_engine.qwen4_moe import ready
+
+        users = [(request, self._key(request)) for request in self.running]
+        users = [(request, key) for request, key in users if key is not None]
+        last = [r.num_prompt_tokens - r.num_computed_tokens == 1 for r, _ in users]
+        # A new request can start at once if a place is free: no waiting for the others then.
+        full = len(self.running) >= self.max_num_running_reqs
+        patience = 0.0 if len(users) < len(self.running) or (self.waiting and not full) else 0.002
+        # The engine drops every user that is not in this list.
+        made = ready([key for _, key in users], last, patience)
+        return frozenset(r.request_id for (r, _), made in zip(users, made, strict=True) if not made)
+
+    def _key(self, request: Request) -> int | None:
+        """The block the engine knows a user by: the first of its first recurrent group."""
+        blocks = self.kv_cache_manager.get_block_ids(request.request_id)
+        return blocks[1][0] if len(blocks) > 1 and blocks[1] else None
+
     def _reserve_prefill_lookahead(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
     ) -> int:
         new = super()._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
-        return aligned(request.num_tokens, num_computed_tokens, new)
+        if not self.ahead:
+            return aligned(request.num_tokens, num_computed_tokens, new)
+        if request.request_id in self._waiting_for:
+            return 0
+        return held_back(request.num_tokens, num_computed_tokens, new)
 
 
-class AsyncChunkedScheduler(AsyncScheduler):
-    def _reserve_prefill_lookahead(
-        self, request: Request, num_computed_tokens: int, num_new_tokens: int
-    ) -> int:
-        new = super()._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
-        return aligned(request.num_tokens, num_computed_tokens, new)
+class ChunkedScheduler(_Chunked, Scheduler):
+    pass
+
+
+class AsyncChunkedScheduler(_Chunked, AsyncScheduler):
+    pass

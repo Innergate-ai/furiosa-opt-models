@@ -12,8 +12,8 @@ mod pinned;
 mod placement;
 pub mod registry;
 
-pub use buffer::{Access, Blocks, Buffer, BufferSlice, BufferSliceMut, Hold, Lease};
-pub use device::{Clock, ClockReading, Device, Transfer};
+pub use buffer::{Access, Blocks, Buffer, BufferSlice, BufferSliceMut, Hold, Lease, at_address};
+pub use device::{Clock, ClockReading, Device, Transfer, twin};
 pub use function::{Argument, Arguments, Each, Epilogue, Function, Launch, Supplied, Supply};
 pub use pinned::{Bytes, BytesMut, HostBufferSlice, HostBufferSliceMut, Pinned};
 pub use placement::{Placement, ToPlacements, Topology};
@@ -255,15 +255,19 @@ mod test {
         };
         crate::driver::Driver {
             topology: (chips.len() as u8, pes).into(),
-            pdma: Some(crate::driver::chip::Pdma {
+            pdma: Some(Arc::new(crate::driver::chip::Pdma {
                 chips: chips.iter().map(dma).collect(),
-            }),
-            chips,
+            })),
+            chips: chips.into_iter().map(Arc::new).collect(),
             poison: Arc::clone(queue.poison()),
             dma: queue,
             mailboxes,
             allocatable: crate::buffer::Ranges::new(0..DRAM, DRAM),
             patience: furiosa_opt_ipc::DRIVER_DEADLINE,
+            first: 0,
+            owners: Arc::default(),
+            seats: Default::default(),
+            seat: None,
         }
     }
 
@@ -330,7 +334,7 @@ mod test {
         let allocator = Arc::new(Allocator::over(driver.topology, driver.allocatable.clone()));
         let driver = Arc::new(driver);
         crate::Device {
-            worker: crate::device::Worker::new(),
+            worker: Arc::new(crate::device::Worker::new()),
             launches: Arc::default(),
             transfers: Arc::new(crate::device::Transfers::new(Waker::noop().clone())),
             allocator,

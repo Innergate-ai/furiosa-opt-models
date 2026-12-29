@@ -455,6 +455,105 @@ pub(super) fn moe_front_rows16_lap_body(
     mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
 }
 
+/// The first part of [`moe_front_rows16_lap`]: the streams mixed into the experts' input `x`, and the gates of their
+/// output, for a step whose router, experts and shared expert run in another launch ([`super::qwen4_share`]).
+#[device(chip = 1)]
+pub fn moe_mix_rows16(
+    device: &mut Device,
+    offsets: &Rows<Wide>,
+    mixer: (&Dense<Wide, Rank>, &Dense<Rank, Wide>, &Dense<Wide, Gates>),
+    input: &StreamRows,
+    (x, gates): (&mut Rows<Hidden>, &mut Rows<Gates>),
+) {
+    let (down, up, inject) = mixer;
+    // The input load and the offsets load, before the norm's passes.
+    let xin: Line = input.to_dm(&mut device.tdma);
+    let off = lines_of(device, offsets);
+    // The mixer's slab, before the norm's passes.
+    let mixer_slab: FWeightSplit<Wide, FrontPair<Rank, Gates>> =
+        pair_slab_split(device, (down, inject));
+    let sum = lap_norm_passes(device, &xin, &off);
+    let sum_rows: StreamRows = sum.to_hbm(&mut device.tdma);
+    // SAFETY: 64 lines of 2048 are 16 rows of 8192 in order.
+    let normed: Rows<Wide> = unsafe { sum_rows.reshape::<Chip, m![Chunk, Wide]>() };
+    // The normed rows land for the mixer's contraction.
+    let mixer_landed: FInRowsSplit<Wide, FrontPair<Rank, Gates>> =
+        land_rows_split(device, &normed);
+    // The `up` slab, before the mixer's register load and contraction.
+    let up_rows = load_up_rows(device, up);
+    let kept = contract_landed_split_dm(device, &mixer_slab, &mixer_landed);
+    let low = activate_split_lap!(device, kept, Wide, FrontPair<Rank, Gates>, |x| x
+        .vector_stash()
+        .vector_fp_unary(FpUnaryOp::Sigmoid)
+        .vector_fp_binary_with_mode(
+            FpBinaryOp::MulF(FpMulAlu::Mul0),
+            BinaryArgMode::Mode10,
+            Stash,
+        ));
+    let g = activate_split_lap!(device, kept, Wide, FrontPair<Rank, Gates>, |x| {
+        x.vector_fp_unary(FpUnaryOp::Sigmoid)
+    });
+    // The Silu'd low rows go to HBM in the panel layout `up`'s landing reads in whole blocks. The
+    // store must name the joint axis the kept result carries, so it goes through a view of the
+    // same bytes under that name; the landing reads the panel as `Rank` always has.
+    let mut low_panel: Panel<Rank, SplitKeptOutputs<Wide, FrontPair<Rank, Gates>>> =
+        HbmTensor::new();
+    // SAFETY: the panel is 32 blocks of 16 rows of 8 values in order; the joint-named view covers
+    // the same 4,096 values in the same order.
+    let low_store: HbmTensorViewMut<
+        '_,
+        bf16,
+        Chip,
+        m![
+            { FJoint<Rank, Gates> } % ({ FJoint<Rank, Gates> } / 2) /
+                ({ FSR<Wide, FrontPair<Rank, Gates>> }),
+            Chunk,
+            { FJoint<Rank, Gates> } % ({ FSR<Wide, FrontPair<Rank, Gates>> })
+        ],
+    > = unsafe { low_panel.view_mut().reshape() };
+    low
+        .view()
+        .cluster_tile::<
+            FClSplit<FrontPair<Rank, Gates>>,
+            1,
+            m![{ FClSplit<FrontPair<Rank, Gates>> } = 1 # 2]
+        >(0)
+        .to_hbm_view(&mut device.tdma, low_store);
+    let landed_up: FInSplit<
+        Rank,
+        Wide,
+        SplitKeptOutputs<Wide, FrontPair<Rank, Gates>>,
+    > = land_panel_split(device, &low_panel);
+    // `up`'s contraction, over the rows loaded above.
+    let up_slab = turn_up_rows(device, &up_rows);
+    let mut weights: Rows<Wide> = HbmTensor::new();
+    contract_landed_split(device, &up_slab, &landed_up, &mut weights);
+    // The mix's weight and normed lines, as [`moe_front_rows16_lap_body`].
+    let w = lines_of(device, &weights);
+    let n = lines_of(device, &normed);
+    let mixed = lap_mix_tail(device, &w, &n);
+    // The gates store reads whole rows of the second output half, where the Sigmoid'd inject
+    // results lie; only that cluster's tile is stored.
+    let g_rows = kept_split_rows(device, g);
+    // SAFETY: `Rows<Gates>` is 16 rows of 256 values in order: the same bytes as the joint axis'
+    // second half.
+    let gates_half: HbmTensorViewMut<
+        '_,
+        bf16,
+        Chip,
+        m![Chunk, { FJoint<Rank, Gates> } % ({ FJoint<Rank, Gates> } / 2)],
+    > = unsafe { gates.view_mut().reshape() };
+    g_rows
+        .view()
+        .cluster_tile::<
+            FClSplit<FrontPair<Rank, Gates>>,
+            1,
+            m![{ FClSplit<FrontPair<Rank, Gates>> } = 1 # 2]
+        >(1)
+        .to_hbm_view(&mut device.tdma, gates_half);
+    mixed.view().to_hbm_view(&mut device.tdma, x.view_mut());
+}
+
 /// [`super::qwen4_front16::gdn_front_rows16_x_split`] with each weight load its own statement
 /// before the contraction that reads it: the same arithmetic and the same order per value.
 #[device(chip = 1)]

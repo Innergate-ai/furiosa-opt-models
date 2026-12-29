@@ -1,5 +1,5 @@
 use std::os::fd::AsRawFd;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Poll, Waker};
 
 use crate::arch::rngd;
@@ -20,7 +20,7 @@ pub(crate) use worker::Worker;
 /// allocation and host transfer.
 pub struct Device {
     /// Joined first, so admitted work drains before the driver it drives closes.
-    pub(crate) worker: Worker,
+    pub(crate) worker: Arc<Worker>,
     /// Every function's launch slots, so launches nobody polls still complete and run their
     /// epilogues.
     pub(crate) launches: Arc<Launches>,
@@ -35,18 +35,23 @@ pub struct Device {
 impl Device {
     /// Opens candidates in order, skipping only [`Error::Reserved`]; empty candidates are invalid.
     pub fn new(placements: impl ToPlacements) -> Result<Self> {
+        if TWIN.get() {
+            return placements.to_placements()?.into_iter().find_map(|placement| Self::twin_of(&placement))
+                .ok_or_else(|| Error::Invalid("no open share of a pair has this placement".into()));
+        }
         let unpark = Arc::new(worker::Unpark::default());
         let waker = Waker::from(Arc::clone(&unpark));
         let mut reserved = None;
         for placement in placements.to_placements()? {
-            let driver = match Driver::open(placement.clone(), waker.clone()) {
+            let driver = match Self::share_of(&placement, &waker).unwrap_or_else(|| Driver::open(placement.clone(), waker.clone())) {
                 Err(Error::Reserved(chip)) => {
                     reserved = Some(Error::Reserved(chip));
                     continue;
                 }
                 opened => opened?,
             };
-            let allocator = Arc::new(Allocator::over(driver.topology, driver.allocatable.clone()));
+            let allocator = Allocator::over(driver.topology, driver.allocatable.clone()).counting(Arc::clone(&driver.owners));
+            let allocator = Arc::new(allocator);
             let driver = Arc::new(driver);
             let launches = Arc::<Launches>::default();
             let transfers = Arc::new(Transfers::new(waker.clone()));
@@ -55,16 +60,78 @@ impl Device {
                 transfers: Arc::clone(&transfers),
                 driver: Arc::clone(&driver),
             };
-            return Ok(Self {
-                worker: Worker::spawn(work, unpark),
+            let device = Self {
+                worker: Arc::new(Worker::spawn(work, unpark)),
                 launches,
                 transfers,
                 driver,
                 allocator,
                 placement,
-            });
+            };
+            device.open_to_twins();
+            return Ok(device);
         }
         Err(reserved.unwrap_or_else(|| Error::Invalid("no placement candidates".into())))
+    }
+
+    /// Notes a share of a pair for [`twin`].
+    fn open_to_twins(&self) {
+        if std::env::var_os("FURIOSA_PAIR").is_some() {
+            let mut open = SHARES.lock().unwrap_or_else(PoisonError::into_inner);
+            open.retain(|share| share.driver.strong_count() > 0);
+            open.push(Share {
+                worker: Arc::downgrade(&self.worker),
+                launches: Arc::downgrade(&self.launches),
+                transfers: Arc::downgrade(&self.transfers),
+                driver: Arc::downgrade(&self.driver),
+                allocator: Arc::downgrade(&self.allocator),
+                placement: self.placement.clone(),
+            });
+        }
+    }
+
+    fn twin_of(placement: &Placement) -> Option<Self> {
+        let open = SHARES.lock().unwrap_or_else(PoisonError::into_inner);
+        open.iter().filter(|share| share.placement == *placement).find_map(|share| {
+            Some(Self {
+                worker: share.worker.upgrade()?,
+                launches: share.launches.upgrade()?,
+                transfers: share.transfers.upgrade()?,
+                driver: share.driver.upgrade()?,
+                allocator: share.allocator.upgrade()?,
+                placement: placement.clone(),
+            })
+        })
+    }
+
+    /// With `FURIOSA_PAIR` naming several chips ("4,5"), the driver of all or one of them as a share of one opened pair:
+    /// the first share opens it. The pair's own memory is the first `FURIOSA_PAIR_BYTES` of each chip.
+    fn share_of(placement: &Placement, waker: &Waker) -> Option<Result<Driver>> {
+        let chips = std::env::var("FURIOSA_PAIR").ok()?;
+        let chips: Vec<u8> = chips.split(',').map(|chip| chip.trim().parse().ok()).collect::<Option<_>>()?;
+        let rank = chips.iter().position(|chip| placement.chips.first() == Some(chip))?;
+        let whole = placement.chips == chips;
+        if chips.len() < 2 || placement.pes != (0..rngd::PES) || !(whole || placement.chips.len() == 1) {
+            return None;
+        }
+        let kept = std::env::var("FURIOSA_PAIR_BYTES").ok().and_then(|bytes| bytes.parse().ok()).unwrap_or(1 << 30);
+        let mut open = PAIR.lock().unwrap_or_else(PoisonError::into_inner);
+        let pair = match open.upgrade() {
+            Some(pair) => pair,
+            None => {
+                let whole = Placement { chips, pes: 0..rngd::PES };
+                match Driver::open(whole, Waker::noop().clone()) {
+                    Ok(pair) => {
+                        let pair = Arc::new(pair);
+                        *open = Arc::downgrade(&pair);
+                        pair
+                    }
+                    Err(error) => return Some(Err(error)),
+                }
+            }
+        };
+        let ranks = if whole { 0..pair.chips.len() } else { rank..rank + 1 };
+        Some(pair.share(ranks, kept, waker.clone()))
     }
 
     /// Allocates `layout`'s bytes of `kind` memory at one address on every chip, a multiple of its
@@ -188,6 +255,39 @@ impl Device {
     }
 }
 
+/// An open device's parts, as [`twin`] finds them.
+struct Share {
+    worker: Weak<Worker>,
+    launches: Weak<Launches>,
+    transfers: Weak<Transfers>,
+    driver: Weak<Driver>,
+    allocator: Weak<Allocator>,
+    placement: Placement,
+}
+
+static SHARES: Mutex<Vec<Share>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static TWIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `open`, in which [`Device::new`] with the placement of a share of a pair that is open returns another handle of
+/// the same device: the same memory, queues and launch slots, for a second thread to drive (innergate). The device closes
+/// with its last handle.
+pub fn twin<T>(open: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TWIN.set(self.0);
+        }
+    }
+    let _restore = Restore(TWIN.replace(true));
+    open()
+}
+
+/// The pair this process holds, whose shares are its devices (innergate).
+static PAIR: Mutex<Weak<Driver>> = Mutex::new(Weak::new());
+
 /// One cluster's ARM counter, read against the host's clock.
 pub struct Clock<'d> {
     device: &'d Device,
@@ -207,7 +307,7 @@ impl Clock<'_> {
             Ok(time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64)
         };
         let mut mailboxes = self.device.driver.mailboxes.lock().unwrap();
-        let mailbox = (mailboxes.get_mut(self.cluster)).ok_or_else(crate::driver::dma::stopped)?;
+        let mailbox = (mailboxes.get_mut(self.device.driver.first + self.cluster)).ok_or_else(crate::driver::dma::stopped)?;
         if !mailbox.idle() {
             return Ok(None);
         }

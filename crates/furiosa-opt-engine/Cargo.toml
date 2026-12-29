@@ -19,7 +19,9 @@ tracing = "0.1"
 bytemuck = { version = "1.25.2", features = ["extern_crate_alloc"] }
 futures-executor = "0.3"
 safetensors = "=0.4.5"
+furiosa-opt-mixture = { path = "../furiosa-opt-mixture" }
 furiosa-opt-models = { path = "../furiosa-opt-models", version = "0.1.0" }
+furiosa-opt-rt = { workspace = true }
 furiosa-opt-std = { workspace = true }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 tokio = { version = "1", features = ["rt", "sync"] }

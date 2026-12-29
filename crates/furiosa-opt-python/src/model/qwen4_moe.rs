@@ -27,6 +27,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<KvAttention>()?;
     module.add_class::<KvDecodeAttention>()?;
     module.add_function(pyo3::wrap_pyfunction!(bench_transfers, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(ready, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(trace_start, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(tail_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(gemv_check, module)?)?;
@@ -41,6 +42,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(bank8h_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(combine_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(attn_joined_check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(half_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(prep8_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(join_check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(tokens4p_check, module)?)?;
@@ -1116,6 +1118,17 @@ fn combine_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(Strin
     })?)
 }
 
+/// Halves of experts read by two chips from the one-chip bank, on a device of two chips (innergate).
+#[pyo3::pyfunction]
+fn half_check(py: Python<'_>, device: &Device, n: usize) -> Result<Vec<(String, f64)>, Error> {
+    let context = device.0.clone();
+    Ok(py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(engine::decoder::qwen4_half_check::half_check(device, n))
+    })?)
+}
+
 /// The joined attention chunk kernels against the eight launches they replace, on their own copies
 /// of everything, three chunks in a row compared in bits (innergate).
 #[pyo3::pyfunction]
@@ -1534,6 +1547,18 @@ fn route_check(py: Python<'_>, device: &Device) -> Result<Vec<(String, f64)>, Er
 
 static TRACE: std::sync::Mutex<Option<tracing_chrometrace::Trace<std::fs::File>>> =
     std::sync::Mutex::new(None);
+
+/// Whether each user of `keys` (the first block of its first delta-net group) can be in a call that waits for nothing, on
+/// a server whose chips step ahead of the calls (`QWEN4_SHARE=1`). With none ready, waits up to `seconds` for the first.
+/// `last`: the users of whose prompt one token is missing.
+#[pyo3::pyfunction]
+fn ready(py: Python<'_>, keys: Vec<u32>, last: Vec<bool>, seconds: f64) -> PyResult<Vec<bool>> {
+    if last.len() != keys.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err("`last` must have an entry a key"));
+    }
+    let patience = std::time::Duration::from_secs_f64(seconds.clamp(0.0, 1.0));
+    Ok(py.detach(|| furiosa_opt_engine::decoder::qwen4_server::ready(&keys, &last, patience)))
+}
 
 /// Records device spans (with `FURIOSA_OPT_PROFILE=info`) as a Chrome trace in `path` until
 /// `trace_stop`; call before the first launch of any function (innergate profiling).

@@ -8463,6 +8463,11 @@ pub struct MoeUsersScratch {
 }
 
 impl MoeUsersScratch {
+    /// The first 16 rows' output gates.
+    pub fn gates16(&self) -> io::Result<super::qwen4_front16::Rows<Gates>> {
+        tensor(&self.gates.alias(..super::qwen4_front16::Rows::<Gates>::size()).map_err(other)?)
+    }
+
     pub async fn new(device: &mut Device) -> io::Result<Self> {
         const ROW: usize = 2048 * 2;
         let routed = buffer(device, 128 * ROW)?;

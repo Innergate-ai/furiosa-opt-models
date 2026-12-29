@@ -10,6 +10,28 @@ use crate::driver::mailbox::IN_FLIGHT;
 use crate::memory::{Kind, Layout, Usage};
 use crate::{Error, Result, Topology};
 
+thread_local! {
+    /// Where this thread's next allocations lie: see [`at_address`].
+    static NAMED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `alloc`, whose allocations on a device of a pair name the memory at `address` that another of the pair's devices
+/// placed, instead of taking free memory (innergate). Dropping them frees nothing.
+///
+/// # Safety
+/// The memory stays allocated while a buffer names it, and the work that reaches it through different devices is ordered:
+/// launches run in the order they were submitted, but a transfer does not wait for another device's launch.
+pub unsafe fn at_address<T>(address: usize, alloc: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NAMED.set(self.0);
+        }
+    }
+    let _restore = Restore(NAMED.replace(Some(address)));
+    alloc()
+}
+
 /// One device's memory allocator, over its DRAM and SRAM. DRAM grows up, shared inside the peer aperture and
 /// chip-local from its end, so back-to-back buffers ascend; SRAM residents grow down. A
 /// [`Device`](crate::Device) allocates over the ranges its boot leaves free.
@@ -22,7 +44,8 @@ pub struct Allocator {
     /// Where device code addresses physical SRAM offset zero.
     sram_base: usize,
     /// How many ordered owners [`Allocator::owner`] has handed out.
-    owners: AtomicU64,
+    /// The views of a pair's chips and the pair itself count together (innergate), which also marks them as one family.
+    owners: Arc<AtomicU64>,
     /// How many allocations this allocator made, which numbers the next.
     made: AtomicU64,
 }
@@ -60,9 +83,19 @@ impl Allocator {
                 alignment: ranges.sram_alignment,
                 reserved: vec![None; IN_FLIGHT].into(),
             }),
-            owners: AtomicU64::new(0),
+            owners: Arc::default(),
             made: AtomicU64::new(0),
         }
+    }
+
+    /// This allocator, handing out owners of `owners`, which every device on the same chips shares.
+    pub(crate) fn counting(self, owners: Arc<AtomicU64>) -> Self {
+        Self { owners, ..self }
+    }
+
+    /// Whether `other` allocates for a device on the same opened chips: itself, a pair or a view of one.
+    pub(super) fn related(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.owners, &other.owners)
     }
 
     /// `layout`'s bytes of `kind` memory at one offset on every chip, starting on a multiple of its
@@ -72,6 +105,13 @@ impl Allocator {
     pub fn alloc(self: &Arc<Self>, kind: Kind, layout: impl Into<Layout>) -> Result<Buffer> {
         let layout = layout.into();
         let requested = layout.size();
+        if let Some(at) = NAMED.get() {
+            // Only a family of devices has memory that several of them reach.
+            if Arc::strong_count(&self.owners) < 2 || kind == Kind::Sram || !at.is_multiple_of(DRAM_ALIGNMENT) {
+                return Err(Error::Invalid(format!("{at:#x} is not memory a pair's devices share")));
+            }
+            return Ok(self.buffer(kind, at, requested, true));
+        }
         let full = Error::OutOfMemory { kind, requested };
         let at = match kind {
             Kind::Dram | Kind::DramShared => {
@@ -118,20 +158,25 @@ impl Allocator {
                 at
             }
         };
-        Ok(Buffer {
+        Ok(self.buffer(kind, at, requested, false))
+    }
+
+    fn buffer(self: &Arc<Self>, kind: Kind, at: usize, len: usize, named: bool) -> Buffer {
+        Buffer {
             launch_blocks: None,
             launch_reads: None,
             offset: 0,
-            len: requested,
+            len,
             allocation: Arc::new(Allocation {
                 at,
+                named,
                 generation: self.made.fetch_add(1, Ordering::Relaxed),
                 kind,
                 allocator: Arc::clone(self),
                 active: Mutex::default(),
                 partitioned: AtomicBool::new(false),
             }),
-        })
+        }
     }
 
     /// Bytes per chip `kind` allocations can occupy in all, live or free.

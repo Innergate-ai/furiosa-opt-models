@@ -3,7 +3,7 @@ stay in full chunks instead of falling to single steps."""
 
 import pytest
 
-from furiosa_opt_vllm.scheduling import CHUNK, aligned
+from furiosa_opt_vllm.scheduling import CHUNK, aligned, held_back
 
 
 @pytest.mark.parametrize(
@@ -36,3 +36,12 @@ def test_repeated_aligned_finishes_a_long_prompt() -> None:
         ends.append(computed)
     assert computed == total
     assert all(end % CHUNK == 0 for end in ends[:-1])
+
+
+@pytest.mark.parametrize(
+    ("total", "computed", "new", "expected"),
+    [(200, 0, 200, 199), (200, 199, 1, 1), (1, 0, 1, 1), (1000, 0, 900, 896), (1000, 896, 104, 103), (301, 300, 1, 1)],
+    ids=["whole", "last", "one-token", "cut", "finishes", "decode"],
+)
+def test_held_back(total: int, computed: int, new: int, expected: int) -> None:
+    assert held_back(total, computed, new) == expected

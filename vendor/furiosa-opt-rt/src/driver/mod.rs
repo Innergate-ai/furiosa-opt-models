@@ -1,7 +1,10 @@
 //! The layer that touches the kernel driver and the device's memory.
 
+use std::borrow::Cow;
 use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use arrayvec::ArrayVec;
@@ -31,9 +34,9 @@ pub(crate) struct Driver {
     /// the clusters run too. Closed before the chips it runs on.
     pub(crate) mailboxes: Arc<Mutex<Vec<Mailbox>>>,
     /// Released after the clusters that run on it and before the chips it reserved.
-    pub(crate) pdma: Option<Pdma>,
+    pub(crate) pdma: Option<Arc<Pdma>>,
     /// In rank order: a view's chip index is an index here.
-    pub(crate) chips: Vec<Chip>,
+    pub(crate) chips: Vec<Arc<Chip>>,
     pub(crate) dma: dma::DmaQueue,
     /// Set once a launch or transfer fails; shared with the transfers.
     pub(crate) poison: Arc<Poison>,
@@ -42,6 +45,37 @@ pub(crate) struct Driver {
     pub(crate) allocatable: Ranges,
     /// How long the host waits for a launch's answers: the kernel driver's IPC deadline.
     pub(crate) patience: Duration,
+    /// Where this driver's clusters start among `mailboxes`: past zero only on a share of a later chip.
+    pub(crate) first: usize,
+    /// Counts the ordered owners of every device on these chips.
+    pub(crate) owners: Arc<AtomicU64>,
+    /// A bit for each share of this pair that is out, by rank, and the last for the whole.
+    pub(crate) seats: AtomicU8,
+    /// On a share: the pair it belongs to, released last.
+    pub(crate) seat: Option<Seat>,
+}
+
+/// One share of a pair, given back when dropped.
+pub(crate) struct Seat {
+    pair: Arc<Driver>,
+    bit: u8,
+}
+
+impl Seat {
+    fn take(pair: &Arc<Driver>, bit: u32) -> Option<Self> {
+        let bit = 1 << bit;
+        let before = pair.seats.fetch_or(bit, Ordering::AcqRel);
+        (before & bit == 0).then(|| Self {
+            pair: Arc::clone(pair),
+            bit,
+        })
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.pair.seats.fetch_and(!self.bit, Ordering::AcqRel);
+    }
 }
 
 impl Driver {
@@ -63,7 +97,8 @@ impl Driver {
         let mut args = [0; furiosa_opt_ipc::MAX_SUBMISSION_WORDS];
         let clusters = mailboxes.len();
         let mut submissions = ArrayVec::<_, MAX_CLUSTERS>::new();
-        for (cluster, mailbox) in mailboxes.iter_mut().enumerate() {
+        let clusters = clusters.saturating_sub(self.first).min(self.topology.clusters());
+        for (cluster, mailbox) in mailboxes.iter_mut().skip(self.first).take(clusters).enumerate() {
             let window = self.chip(cluster).base - DRAM_BASE;
             let args = prepared.encode(window, cluster, &mut args);
             let Some(submission) = mailbox
@@ -121,31 +156,79 @@ impl Driver {
     pub(crate) fn register(&self, fd: RawFd) -> Result<Vec<Vec<rngd::dma::Segment>>> {
         let pdma = self.pdma()?;
         let mailboxes = self.mailboxes.lock().unwrap();
-        (mailboxes.iter().enumerate())
+        (mailboxes.iter().skip(self.first).take(self.topology.clusters()).enumerate())
             .map(|(cluster, mailbox)| {
                 let (rank, column) = self.place(cluster);
                 mailbox
                     .cluster()
-                    .register(fd, pdma.channels(rank, column, self.columns()))
+                    .register(fd, pdma.channels(rank + self.first / self.columns(), column, self.columns()))
             })
             .collect()
     }
 
     /// Closes every cluster, which stops its task code.
     pub(crate) fn stop(&self) {
-        self.mailboxes.lock().unwrap().clear();
+        // The shares of a pair share its clusters, which close with the last of them.
+        if self.seat.is_none() {
+            self.mailboxes.lock().unwrap().clear();
+        }
+    }
+
+    /// A driver of `ranks` of this pair's chips: all of them, over the first `kept` bytes of each, or one, over the rest.
+    /// Each share is out once at a time.
+    pub(crate) fn share(self: &Arc<Self>, ranks: std::ops::Range<usize>, kept: usize, worker: Waker) -> Result<Self> {
+        let whole = ranks.len() == self.chips.len();
+        let seat = Seat::take(self, if whole { u8::MAX.count_ones() - 1 } else { ranks.start as u32 })
+            .ok_or(Error::Reserved(self.chips[ranks.start].index))?;
+        let chips = self.chips[ranks.clone()].to_vec();
+        let dma = dma::DmaQueue::open(chips.iter().map(|chip| chip.index), Arc::clone(&self.mailboxes), worker)?;
+        let Ranges { dram, shared_end, .. } = self.allocatable.clone();
+        let split = dram.start + kept;
+        if split >= dram.end {
+            return Err(Error::Invalid(format!("a pair cannot keep {kept} bytes of {}", dram.len())));
+        }
+        Ok(Self {
+            poison: Arc::clone(dma.poison()),
+            dma,
+            mailboxes: Arc::clone(&self.mailboxes),
+            pdma: self.pdma.clone(),
+            topology: Topology {
+                chips: chips.len() as u8,
+                ..self.topology
+            },
+            chips,
+            allocatable: if whole {
+                Ranges::new(dram.start..split, shared_end)
+            } else {
+                Ranges::new(split..dram.end, dram.end)
+            },
+            patience: self.patience,
+            first: ranks.start * self.columns(),
+            owners: Arc::clone(&self.owners),
+            seats: Default::default(),
+            seat: Some(seat),
+        })
+    }
+
+    /// What a cluster of this driver must be handed for an `executable` of its topology: a cluster picks its code by its
+    /// number on the pair, so a later chip's image names the code under those numbers too.
+    pub(crate) fn image<'a>(&self, executable: &'a [u8]) -> Result<Cow<'a, [u8]>> {
+        if self.first == 0 {
+            return Ok(Cow::Borrowed(executable));
+        }
+        renumbered(executable, self.first / self.columns() + 1).map(Cow::Owned)
     }
 
     /// The firmware's DMA, or [`Error::Unsupported`] without it.
     pub(crate) fn pdma(&self) -> Result<&Pdma> {
         self.pdma
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| Error::Unsupported(NO_FIRMWARE_DMA.into()))
     }
 
     fn answers(&self, mailboxes: &mut [Mailbox], ticket: &mut Ticket) -> Result<bool> {
         let timed_out = Instant::now() >= ticket.deadline;
-        for (cluster, mailbox) in mailboxes.iter_mut().enumerate() {
+        for (cluster, mailbox) in mailboxes.iter_mut().skip(self.first).take(self.topology.clusters()).enumerate() {
             let Some(sent) = ticket.ids[cluster] else { continue };
             let answer = mailbox
                 .receive(sent)
@@ -191,6 +274,43 @@ impl Driver {
         }
         .clusters()
     }
+}
+
+/// `executable` with its clusters' code listed `times` times over, in the format of `furiosa_opt_abi::executable`.
+fn renumbered(executable: &[u8], times: usize) -> Result<Vec<u8>> {
+    use furiosa_opt_abi::executable::{ALIGNMENT, Executable};
+    const HEADER: usize = 16;
+    const ENTRY: usize = 16;
+    let invalid = |_| Error::Invalid("the image's executable cannot be read".into());
+    let parsed = Executable::parse(executable).map_err(invalid)?;
+    let clusters = parsed.clusters();
+    let codes = (0..clusters)
+        .map(|cluster| Ok(parsed.code(cluster).map_err(invalid)?.collect::<Vec<_>>()))
+        .collect::<Result<Vec<_>>>()?;
+    let count = parsed.chunks() * clusters * times;
+    let mut bytes = Vec::with_capacity(executable.len() * times);
+    bytes.extend_from_slice(b"FOE1");
+    bytes.extend_from_slice(&(HEADER as u16).to_le_bytes());
+    bytes.extend_from_slice(&(ENTRY as u16).to_le_bytes());
+    bytes.extend_from_slice(&(parsed.chunks() as u32).to_le_bytes());
+    bytes.extend_from_slice(&((clusters * times) as u32).to_le_bytes());
+    bytes.resize(HEADER + count * ENTRY, 0);
+    let mut at = HEADER;
+    for chunk in 0..parsed.chunks() {
+        for cluster in 0..clusters * times {
+            let part = &codes[cluster % clusters][chunk];
+            bytes.resize(bytes.len().next_multiple_of(ALIGNMENT), 0);
+            let start = bytes.len() as u64;
+            bytes.extend_from_slice(&executable[part.code.clone()]);
+            bytes[at..at + 8].copy_from_slice(&start.to_le_bytes());
+            bytes[at + 8..at + 12].copy_from_slice(&(part.code.len() as u32).to_le_bytes());
+            bytes[at + 12..at + 16].copy_from_slice(&(part.entry as u32).to_le_bytes());
+            at += ENTRY;
+        }
+    }
+    bytes.resize(bytes.len().next_multiple_of(ALIGNMENT), 0);
+    Executable::parse(&bytes).map_err(invalid)?;
+    Ok(bytes)
 }
 
 /// One submitted launch: the request id every cluster answers it under, what the clusters that
@@ -246,6 +366,26 @@ mod tests {
 
     use super::{Executable, Prepared};
     use crate::test::{chip, driver, mailbox};
+
+    /// A later chip's image names each cluster's code and entry under its number on the pair too.
+    #[test]
+    fn renumbers_the_code_of_a_later_chip() {
+        use furiosa_opt_abi::executable::Executable;
+        let chunks = vec![vec![&b"abcd"[..], &b"efghijkl"[..]], vec![&b"mnop"[..], &b"qrst"[..]]];
+        let mut bytes = Executable::encode(&chunks).unwrap();
+        // The second cluster enters its first chunk at byte 4.
+        bytes[16 + 16 + 12] = 4;
+        let twice = super::renumbered(&bytes, 2).unwrap();
+        let read = |bytes: &[u8], cluster| {
+            let code = Executable::parse(bytes).unwrap().code(cluster).unwrap();
+            code.map(|chunk| (bytes[chunk.code].to_vec(), chunk.entry)).collect::<Vec<_>>()
+        };
+        for cluster in 0..4 {
+            assert_eq!(read(&twice, cluster), read(&bytes, cluster % 2));
+        }
+        assert_eq!(read(&twice, 3)[0].1, 4);
+        assert!(super::renumbered(&bytes[..20], 2).is_err());
+    }
 
     /// A launch is admitted on every cluster or on none.
     #[test]

@@ -568,7 +568,7 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     // Text only; the vision tower and the MTP layer are not loaded.
     (
         "Qwen4MoeForConditionalGeneration",
-        &[Implementation::of::<crate::decoder::qwen4_engine::Qwen4>()],
+        &[Implementation::of::<crate::decoder::qwen4_server::Server>()],
     ),
     ("RForConditionalGeneration", &[]),
     ("Sarashina2VisionForCausalLM", &[]),

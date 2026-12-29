@@ -118,11 +118,15 @@ impl Driver {
             poison: Arc::clone(dma.poison()),
             dma,
             mailboxes,
-            pdma,
+            pdma: pdma.map(Arc::new),
             topology: (members.len() as u8, pes.len() as u8).into(),
-            chips,
+            chips: chips.into_iter().map(Arc::new).collect(),
             allocatable: Ranges::new(free, end),
             patience,
+            first: 0,
+            owners: Arc::default(),
+            seats: Default::default(),
+            seat: None,
         })
     }
 
