@@ -25,14 +25,18 @@ type Sl = m![Blk % 8, Part];
 type OutSl = m![Blk % 8, Out % 256 / 8];
 type Dm<D, E> = DmTensor<D, Chip, Cl, Sl, E>;
 
-pub type W1Codes = HbmTensor<f4e2m1, Chip, m![Expert, Part, MidPart, In]>;
-pub type W1Scales = HbmTensor<f8e4m3, Chip, m![Expert, Part, MidPart, In / 16]>;
-pub type W2Codes = HbmTensor<f4e2m1, Chip, m![Expert, Part, Out, MidPart]>;
-pub type W2Scales = HbmTensor<f8e4m3, Chip, m![Expert, Part, Out, MidPart / 16]>;
+/// An expert's bytes lie across its 32 slices in runs of 3 to 4 KB, one offset an expert: a gather with an offset a
+/// slice and its 48 KB in one run counts 42,267 cycles, this 25,000 (`mistral5_loads.rs`).
+pub type W1Codes = HbmTensor<f4e2m1, Chip, m![Expert, MidPart / 8, Part, MidPart % 8, In]>;
+pub type W1Scales = HbmTensor<f8e4m3, Chip, m![Expert, MidPart / 64, Part, MidPart % 64, In / 16]>;
+pub type W2Codes = HbmTensor<f4e2m1, Chip, m![Expert, Out / 64, Part, Out % 64, MidPart]>;
+pub type W2Scales = HbmTensor<f8e4m3, Chip, m![Expert, Out / 384, Part, Out % 384, MidPart / 16]>;
 /// `g1` and `g2`, each eight times.
 pub type Gains = HbmTensor<f32, Chip, m![Expert, Two, Eight]>;
-/// Every slice's byte offset into one of the bank's tensors.
-pub type Offsets = HbmTensor<i32, Chip, m![Blk, Part]>;
+/// Every block's byte offset into one of the bank's tensors.
+pub type Offsets = HbmTensor<i32, Chip, m![Blk]>;
+/// Every slice's byte offset into the gains.
+pub type GainOffsets = HbmTensor<i32, Chip, m![Blk, Part]>;
 pub type PassRows = HbmTensor<bf16, Chip, m![Blk, Row, In]>;
 /// Eight outputs a slice, `Out / 256` inside: every slice writes 384 bytes in a row (padded to 512, the store writes
 /// 48-byte pieces around the holes: 37,575 cycles, not 9,951).
@@ -228,19 +232,19 @@ fn store(device: &mut Device, y: &Sums, gains: &Dm<f32, m![Two, Eight]>, out: &m
 /// The bank.
 type Bank<'a> = (&'a W1Codes, &'a W1Scales, &'a W2Codes, &'a W2Scales, &'a Gains);
 /// A pass's byte offsets in `w1`, its scales, `w2`, its scales and the gains.
-type Tables<'a> = (&'a Offsets, &'a Offsets, &'a Offsets, &'a Offsets, &'a Offsets);
+type Tables<'a> = (&'a Offsets, &'a Offsets, &'a Offsets, &'a Offsets, &'a GainOffsets);
 type Up = (Dm<f4e2m1, m![MidPart, In]>, Dm<f8e4m3, m![MidPart, In / 16]>);
 type Down = (Dm<f4e2m1, m![Out, MidPart]>, Dm<f8e4m3, m![Out, MidPart / 16]>);
 
 fn load_up(device: &mut Device, bank: &Bank<'_>, at: &Tables<'_>) -> Up {
-    let scales = bank.1.gather::<m![Expert, Part], m![MidPart, In / 16]>().by_byte_offsets(at.1).to_dm(&mut device.tdma);
-    let codes = bank.0.gather::<m![Expert, Part], m![MidPart, In]>().by_byte_offsets(at.0).to_dm(&mut device.tdma);
+    let scales = bank.1.gather::<m![Expert], m![MidPart / 64, Part, MidPart % 64, In / 16]>().by_byte_offsets(at.1).to_dm(&mut device.tdma);
+    let codes = bank.0.gather::<m![Expert], m![MidPart / 8, Part, MidPart % 8, In]>().by_byte_offsets(at.0).to_dm(&mut device.tdma);
     (codes, scales)
 }
 
 fn load_down(device: &mut Device, bank: &Bank<'_>, at: &Tables<'_>) -> Down {
-    let scales = bank.3.gather::<m![Expert, Part], m![Out, MidPart / 16]>().by_byte_offsets(at.3).to_dm(&mut device.tdma);
-    let codes = bank.2.gather::<m![Expert, Part], m![Out, MidPart]>().by_byte_offsets(at.2).to_dm(&mut device.tdma);
+    let scales = bank.3.gather::<m![Expert], m![Out / 384, Part, Out % 384, MidPart / 16]>().by_byte_offsets(at.3).to_dm(&mut device.tdma);
+    let codes = bank.2.gather::<m![Expert], m![Out / 64, Part, Out % 64, MidPart]>().by_byte_offsets(at.2).to_dm(&mut device.tdma);
     (codes, scales)
 }
 
@@ -254,10 +258,10 @@ pub fn experts16x2(
     w2: &W2Codes,
     s2: &W2Scales,
     gains: &Gains,
-    at1: (&Offsets, &Offsets, &Offsets, &Offsets, &Offsets),
+    at1: (&Offsets, &Offsets, &Offsets, &Offsets, &GainOffsets),
     rows1: &PassRows,
     out1: &mut PassOut,
-    at2: (&Offsets, &Offsets, &Offsets, &Offsets, &Offsets),
+    at2: (&Offsets, &Offsets, &Offsets, &Offsets, &GainOffsets),
     rows2: &PassRows,
     out2: &mut PassOut,
 ) {
@@ -300,12 +304,20 @@ async fn put<D: MaterializableScalar, A: M>(device: &mut Device, values: Vec<D>)
     (HostTensor::<D, A>::from_vec(values).to_hbm::<Chip, A>(&mut device.pdma)).await.map_err(io::Error::other)
 }
 
-/// The byte offsets of a pass's `experts`, a slice's piece of a tensor being `piece` bytes; `shared`: every slice of a
-/// block reads the same piece, one an expert.
-async fn offsets(device: &mut Device, experts: &[usize], piece: usize, shared: bool) -> io::Result<Offsets> {
-    let at = |e: usize, p: usize| if shared { e * piece } else { (e * Part::SIZE + p) * piece };
-    let values = experts.iter().flat_map(|&e| (0..Part::SIZE).map(move |p| at(e, p) as i32)).collect();
-    put(device, values).await
+/// The byte offsets of a pass's `experts` of `bytes` each, for `copies` readers a block.
+async fn offsets<A: M>(device: &mut Device, experts: &[usize], bytes: usize, copies: usize) -> io::Result<HbmTensor<i32, Chip, A>> {
+    put(device, experts.iter().flat_map(|&e| std::iter::repeat_n((e * bytes) as i32, copies)).collect()).await
+}
+
+/// `values` of [expert, part, `piece`] as the bank holds them: [expert, run, part, `run`].
+fn lay<D: Copy>(values: &[D], piece: usize, run: usize) -> Vec<D> {
+    let mut laid = Vec::with_capacity(values.len());
+    for expert in values.chunks_exact(Part::SIZE * piece) {
+        for at in (0..piece).step_by(run) {
+            expert.chunks_exact(piece).for_each(|part| laid.extend_from_slice(&part[at..at + run]));
+        }
+    }
+    laid
 }
 
 /// Random experts and rows, both passes against the host's f64 sums with the kernel's two BF16 roundings: the largest
@@ -339,21 +351,22 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         (0..Blk::SIZE * Row::SIZE * inp).map(|_| bf16::from_f32((next() % 65536) as f32 / 32768.0 - 1.0)).collect()
     });
 
-    let w1: W1Codes = put(device, codes1.clone()).await?;
-    let s1: W1Scales = put(device, scales1.clone()).await?;
-    let w2: W2Codes = put(device, codes2.clone()).await?;
-    let s2: W2Scales = put(device, scales2.clone()).await?;
+    let piece = MidPart::SIZE * inp;
+    let w1: W1Codes = put(device, lay(&codes1, piece, 8 * inp)).await?;
+    let s1: W1Scales = put(device, lay(&scales1, piece / 16, 64 * inp / 16)).await?;
+    let w2: W2Codes = put(device, lay(&codes2, piece, 64 * MidPart::SIZE)).await?;
+    let s2: W2Scales = put(device, lay(&scales2, piece / 16, 384 * MidPart::SIZE / 16)).await?;
     let g: Gains = put(device, gains.clone()).await?;
     let mut tables = Vec::new();
     for experts in &picked {
-        let codes = MidPart::SIZE * inp / 2;
-        tables.push([
-            offsets(device, experts, codes, false).await?,
-            offsets(device, experts, codes / 8, false).await?,
-            offsets(device, experts, codes, false).await?,
-            offsets(device, experts, codes / 8, false).await?,
-            offsets(device, experts, 64, true).await?,
-        ]);
+        let codes = Part::SIZE * piece / 2;
+        tables.push((
+            offsets(device, experts, codes, 1).await?,
+            offsets(device, experts, codes / 8, 1).await?,
+            offsets(device, experts, codes, 1).await?,
+            offsets(device, experts, codes / 8, 1).await?,
+            offsets(device, experts, 64, Part::SIZE).await?,
+        ));
     }
     let on_chip: [PassRows; 2] = [put(device, rows[0].clone()).await?, put(device, rows[1].clone()).await?];
     let size = Blk::SIZE * Row::SIZE * outs * 2;
@@ -372,10 +385,10 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
                 &w2,
                 &s2,
                 &g,
-                (&at1[0], &at1[1], &at1[2], &at1[3], &at1[4]),
+                (&at1.0, &at1.1, &at1.2, &at1.3, &at1.4),
                 &on_chip[0],
                 &mut out1,
-                (&at2[0], &at2[1], &at2[2], &at2[3], &at2[4]),
+                (&at2.0, &at2.1, &at2.2, &at2.3, &at2.4),
                 &on_chip[1],
                 &mut out2,
             ),
