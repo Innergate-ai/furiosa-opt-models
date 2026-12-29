@@ -7755,6 +7755,19 @@ impl Qwen4 {
                     let mut users = super::qwen4_gdn_ring::keep_rows(users, |(_, slot, _)| {
                         slot.deltas.first().and_then(|delta| delta.away).map(|away| away.row())
                     });
+                    // The scored rows came in the call's order, the step takes its users by slot.
+                    SCORE_ROWS.with_borrow_mut(|rows| {
+                        if !rows.is_empty() {
+                            assert_eq!(rows.len(), users.len(), "a scored step has every user of the call");
+                            *rows = users
+                                .iter()
+                                .map(|&(a, _, _)| {
+                                    let (si, _, _) = group.iter().find(|&&(_, at, _)| at == a).expect("the slot's user");
+                                    rows[sequences[*si].rows.start].clone()
+                                })
+                                .collect();
+                        }
+                    });
                     let next = self.step_batch(device, pool, &mut users, turn.as_mut()).await?;
                     for &(si, at, _) in &group {
                         let u = users
