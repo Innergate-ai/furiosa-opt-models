@@ -7,11 +7,16 @@ pub const BLOCK_ROWS: usize = 8;
 pub const LAUNCH_BLOCKS: usize = 64;
 pub const MAX_BLOCKS: usize = 192;
 
+/// A layer's picks as blocks.
 pub struct Blocks {
+    /// Launches of `LAUNCH_BLOCKS` blocks.
     pub launches: usize,
+    /// Blocks that hold a row; the ones after them, to the end of the last launch, repeat them.
     pub live: usize,
     pub expert: [u16; MAX_BLOCKS],
+    /// The row at each place of a block; places without one repeat the first.
     pub row: [[u8; BLOCK_ROWS]; MAX_BLOCKS],
+    /// Where a row's pick is computed: block * `BLOCK_ROWS` + place.
     pub place: [[u16; PICKS]; ROWS],
 }
 
@@ -40,9 +45,9 @@ pub fn sort(picks: &[[i32; PICKS]; ROWS], live: usize, out: &mut Blocks) {
         start[e] = acc;
         acc += ((count[e] as usize + BLOCK_ROWS - 1) / BLOCK_ROWS) as u16;
     }
-    let nblocks = acc as usize; // <= 16 * ceil(10/8)... at most 160
+    let nblocks = acc as usize; // at most ROWS * PICKS
 
-    out.live = live;
+    out.live = nblocks;
     out.launches = nblocks.div_ceil(LAUNCH_BLOCKS).max(1);
     for r in live..ROWS {
         out.place[r] = [0; PICKS];
@@ -150,7 +155,7 @@ mod tests {
             acc += n;
             expected += n;
         }
-        assert_eq!(out.live, live);
+        assert_eq!(out.live, expected);
         assert_eq!(out.launches, expected.div_ceil(LAUNCH_BLOCKS).max(1));
 
         // Expected placement: expert e's k-th row (ascending) -> block start+k/8, place k%8.
