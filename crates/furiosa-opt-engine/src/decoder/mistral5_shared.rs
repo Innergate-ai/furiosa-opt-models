@@ -226,7 +226,11 @@ pub fn shared16(
         .cast::<bf16, m![Out / 256 % 4 # 16]>()
         .commit_trim::<m![Out / 256 % 4]>()
         .commit();
-    summed.view().to_hbm_view(&mut device.tdma, out.view_mut());
+    // SAFETY: [Grp, Row, Out] is [Grp, Row, Mid / 8 % 256, Out / 256] in order, and the store's
+    // destination must name the slice axis the sums are distributed over.
+    let out_named: HbmTensorViewMut<'_, bf16, Chip, m![Grp, Row, Mid / 8 % 256, Out / 256]> =
+        unsafe { out.view_mut().reshape() };
+    summed.view().to_hbm_view(&mut device.tdma, out_named);
 }
 
 async fn put<D: MaterializableScalar, A: M>(
