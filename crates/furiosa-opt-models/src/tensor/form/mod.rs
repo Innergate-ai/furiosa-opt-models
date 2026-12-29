@@ -14,6 +14,7 @@ use crate::tensor::parallel::Chip;
 
 pub mod fp8;
 pub mod grouped;
+pub mod mxfp4;
 pub mod nvfp4;
 pub mod rounded;
 pub mod sharded;

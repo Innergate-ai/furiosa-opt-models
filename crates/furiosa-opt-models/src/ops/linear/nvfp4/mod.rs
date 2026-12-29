@@ -16,6 +16,8 @@ use crate::tensor::form::nvfp4::{Held, Late, Scale, Scales, W4A4, W4A16};
 use crate::tensor::memory::Memory;
 use core::borrow::Borrow;
 
+#[cfg(test)]
+mod mxfp4_probe;
 mod rows;
 mod summed;
 pub mod tiled;
