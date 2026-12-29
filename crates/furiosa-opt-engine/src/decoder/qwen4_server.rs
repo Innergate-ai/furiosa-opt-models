@@ -80,6 +80,8 @@ struct User {
     rest: VecDeque<i32>,
     /// Whether a call takes the token after `rest`: not before the prompt's last.
     keeps: bool,
+    /// Whether a call waits for the token of the prompt's last, with everyone in it.
+    urgent: bool,
     /// Tokens no call has asked for yet.
     made: VecDeque<i32>,
     /// The last token a call took, and the position a call brings it back with.
@@ -105,6 +107,7 @@ impl User {
 
     /// Takes the token a step made.
     fn stepped(&mut self, token: i32, at: usize) {
+        self.urgent = false;
         self.next = match self.rest.pop_front() {
             Some(given) => Some((given, at + 1)),
             None if self.keeps => {
@@ -143,12 +146,13 @@ struct Side {
 }
 
 impl State {
-    /// Whether a call can have the user `key` without waiting: `None` for one this chip does not have.
-    fn ready(&self, key: u32) -> Option<bool> {
+    /// Whether a call can have the user `key` without waiting: `None` for one this chip does not have. `last`: the call
+    /// would bring its prompt's last token, whose step cannot start while the chip runs prompts.
+    fn ready(&self, key: u32, last: bool) -> Option<bool> {
         let user = self.users.get(&key)?;
         Some(self.failed.is_some() || match user.next {
             Some(_) => user.keeps && !user.made.is_empty(),
-            None => !self.busy(user.number),
+            None => !self.busy(user.number) && !(last && !self.running.is_empty()),
         })
     }
 
@@ -173,8 +177,8 @@ static BELL: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 /// Whether each of the users `keys` (its delta-net block) can be in a call that does not wait. With none ready, waits up
 /// to `patience` for the first. A user no chip has is ready: it is new. `keys` are all the users the scheduler runs: the
-/// others the chips have ended, however they did, and are dropped.
-pub fn ready(keys: &[u32], patience: Duration) -> Vec<bool> {
+/// others the chips have ended, however they did, and are dropped. `last`: those of whose prompt one token is missing.
+pub fn ready(keys: &[u32], last: &[bool], patience: Duration) -> Vec<bool> {
     let Some(sides) = OPEN.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
         return vec![true; keys.len()];
     };
@@ -187,8 +191,9 @@ pub fn ready(keys: &[u32], patience: Duration) -> Vec<bool> {
     let mut bell = BELL.0.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
         let states = sides.each_ref().map(|side| side.lock());
-        let ready: Vec<bool> =
-            keys.iter().map(|&key| states.iter().find_map(|state| state.ready(key)).unwrap_or(true)).collect();
+        let ready: Vec<bool> = (keys.iter().zip(last))
+            .map(|(&key, &last)| states.iter().find_map(|state| state.ready(key, last)).unwrap_or(true))
+            .collect();
         drop(states);
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() || ready.contains(&true) {
@@ -286,6 +291,7 @@ impl Pair {
                     next: None,
                     rest: VecDeque::new(),
                     keeps: false,
+                    urgent: false,
                     made: VecDeque::new(),
                     taken: (0, 0),
                 };
@@ -304,6 +310,7 @@ impl Pair {
             } else if given.cached > 0 && given.tokens.len() == 1 && keep && !busy && user.next.is_none() {
                 // The prompt's last token.
                 user.go_on(&given.tokens, given.cached, true);
+                user.urgent = true;
             } else {
                 state.pieces.push_back(Piece { user: number, keep, given });
             }
@@ -464,6 +471,10 @@ fn turn(
     }
     let (pieces, gone) = {
         let mut state = own.lock();
+        if state.users.values().any(|user| user.urgent) {
+            // It came during the step: another step first, or its call waits for the whole prompt run.
+            return Ok(true);
+        }
         let pieces = batch(&mut state.pieces);
         state.running = pieces.iter().map(|piece| piece.user).collect();
         // The new users need the slots of those that left.

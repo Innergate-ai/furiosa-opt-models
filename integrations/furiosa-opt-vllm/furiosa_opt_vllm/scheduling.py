@@ -52,14 +52,15 @@ class _Chunked:
     def _not_ready(self) -> frozenset[str]:
         from furiosa_opt_engine.qwen4_moe import ready
 
-        users = [(request.request_id, self._key(request)) for request in self.running]
+        users = [(request, self._key(request)) for request in self.running]
         users = [(request, key) for request, key in users if key is not None]
+        last = [r.num_prompt_tokens - r.num_computed_tokens == 1 for r, _ in users]
         # A new request can start at once if a place is free: no waiting for the others then.
         full = len(self.running) >= self.max_num_running_reqs
         patience = 0.0 if len(users) < len(self.running) or (self.waiting and not full) else 0.002
         # The engine drops every user that is not in this list.
-        made = ready([key for _, key in users], patience)
-        return frozenset(request for (request, _), made in zip(users, made, strict=True) if not made)
+        made = ready([key for _, key in users], last, patience)
+        return frozenset(r.request_id for (r, _), made in zip(users, made, strict=True) if not made)
 
     def _key(self, request: Request) -> int | None:
         """The block the engine knows a user by: the first of its first recurrent group."""

@@ -1550,10 +1550,14 @@ static TRACE: std::sync::Mutex<Option<tracing_chrometrace::Trace<std::fs::File>>
 
 /// Whether each user of `keys` (the first block of its first delta-net group) can be in a call that waits for nothing, on
 /// a server whose chips step ahead of the calls (`QWEN4_SHARE=1`). With none ready, waits up to `seconds` for the first.
+/// `last`: the users of whose prompt one token is missing.
 #[pyo3::pyfunction]
-fn ready(py: Python<'_>, keys: Vec<u32>, seconds: f64) -> Vec<bool> {
+fn ready(py: Python<'_>, keys: Vec<u32>, last: Vec<bool>, seconds: f64) -> PyResult<Vec<bool>> {
+    if last.len() != keys.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err("`last` must have an entry a key"));
+    }
     let patience = std::time::Duration::from_secs_f64(seconds.clamp(0.0, 1.0));
-    py.detach(|| furiosa_opt_engine::decoder::qwen4_server::ready(&keys, patience))
+    Ok(py.detach(|| furiosa_opt_engine::decoder::qwen4_server::ready(&keys, &last, patience)))
 }
 
 /// Records device spans (with `FURIOSA_OPT_PROFILE=info`) as a Chrome trace in `path` until
