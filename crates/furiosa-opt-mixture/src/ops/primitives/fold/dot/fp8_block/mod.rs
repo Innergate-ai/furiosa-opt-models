@@ -7,6 +7,8 @@ use crate::tensor::quant::scaled::{Fp8Block, ScaleFormat};
 
 mod act;
 
+pub use act::As;
+
 pub(super) const FP8_BYTES: usize = 1;
 
 pub(super) const GROUP: usize = Fp8Block::GROUP;

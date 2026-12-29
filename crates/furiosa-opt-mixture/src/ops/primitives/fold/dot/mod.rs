@@ -9,6 +9,7 @@ use crate::ops::primitives::method::{ContractMethod, VRF};
 use crate::tensor::map::{AxisFactor, ConstMapping};
 
 mod fp8_block;
+pub use fp8_block::As;
 mod layout;
 mod native;
 pub mod products;

@@ -10,7 +10,7 @@ use super::{mapping::*, *};
 use crate::Module;
 pub(super) use mapping::*;
 
-pub(super) mod blocks;
+pub mod blocks;
 mod combine;
 
 pub(super) mod mapping {

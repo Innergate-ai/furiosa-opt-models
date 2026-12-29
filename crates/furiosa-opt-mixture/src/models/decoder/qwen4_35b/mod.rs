@@ -36,13 +36,17 @@ pub type SharedDnWeight<X = Hbm> = BlockWeight<Hidden, Local, X>;
 
 type Tensor<X, D, E> = <X as Memory>::Tensor<D, C2, E>;
 
+/// The routed experts' output scales; their codes stay in the bank (innergate).
+pub type ExpGuScalesHbm = HbmTensor<f32, C2, ExpGuScales>;
+pub type ExpDnScalesHbm = HbmTensor<f32, C2, ExpDnScales>;
+
 /// Top-8 of 256 experts, and one expert every row uses.
 #[derive(DeviceSend)]
 pub struct SparseExperts<X: Memory = Hbm> {
     pub gate: Tensor<X, bf16, RouterCodes>,
-    pub gate_proj: ExpGuWeight<X>,
-    pub up_proj: ExpGuWeight<X>,
-    pub down_proj: ExpDnWeight<X>,
+    pub gate_proj: ExpGuScalesHbm,
+    pub up_proj: ExpGuScalesHbm,
+    pub down_proj: ExpDnScalesHbm,
     pub shared_gate_proj: Tensor<X, bf16, SharedGuCodes>,
     pub shared_up_proj: Tensor<X, bf16, SharedGuCodes>,
     pub shared_down_proj: SharedDnWeight<X>,

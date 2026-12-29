@@ -1,6 +1,7 @@
 //! Device functions to count and time parts of a step on their own (innergate, test only).
 
 use super::experts::{Tables, blocks};
+pub use super::experts::blocks::{BankCodes, ExpertBank, Parts, STRIDE};
 use crate::tensor::map::ConstMapping;
 use super::*;
 
@@ -25,11 +26,12 @@ pub fn mixture<W: AxisName, R: AxisName, Fan: ConstMapping, const B: usize>(
     rows: WaveHbm<W, R>,
     mlp: &SparseExperts,
     numbers: &Numbers,
+    bank: ExpertBank<'_>,
 ) -> WaveHbm<W, R> {
     let tables = Tables::land_numbers(
         device,
         (&numbers.exp_tgt, &numbers.zeros_tgt, &numbers.blocks, &numbers.run_starts, &numbers.unrouted),
     );
     let landed = (blocks::Heads::<R>::land(device, mlp), blocks::Down::<Fan>::land(device, mlp));
-    blocks::mix::<W, W, R, _, _, B>(device, rows, 1, mlp, landed, &tables)
+    blocks::mix::<W, W, R, _, _, B>(device, rows, 1, mlp, landed, &tables, bank)
 }

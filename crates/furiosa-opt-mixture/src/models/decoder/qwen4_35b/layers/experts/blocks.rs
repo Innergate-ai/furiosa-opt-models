@@ -29,6 +29,7 @@ use crate::tensor::map::ConstMapping;
 use crate::tensor::quant::scaled::Fp8Block;
 use core::marker::PhantomData;
 use mapping::*;
+use crate::ops::primitives::fold::dot::As;
 
 pub(super) mod mapping {
     use super::*;
@@ -303,7 +304,8 @@ pub(super) mod mapping {
     pub(super) type TwoScales<Fill> = m![Hidden % 256 / 128, { Fill }];
     /// An expert's gate or up projection.
     pub(super) type WideWeight = (
-        WideDm<f8e4m3, m![Local % 128, Hidden % 256]>,
+        // In pairs of rows, as the bank has them: 512 bytes in a row a slice (innergate).
+        WideDm<f8e4m3, m![Local % 128 / 2, Hidden % 256 / 128, Local % 2, Hidden % 128]>,
         WideDm<f32, TwoScales<m![Copies]>>,
     );
     pub(super) type NarrowWeight = (
@@ -421,10 +423,30 @@ struct Counted {
     /// Live blocks of each group on each PE.
     lengths: LengthsHbm,
     blocks: usize,
+    /// Each block's gate, up and down codes in the bank.
+    codes_at: [OwnersDm; 3],
 }
 
-/// The experts of one group's blocks, and how many a PE holds.
-type Located = (OwnersSpm, HbmTensor<i32, C2, m![Pe]>);
+/// The experts of one group's blocks, how many a PE holds, and where this chip's halves of their gate, up and down codes
+/// lie in the bank.
+type Located = (OwnersSpm, HbmTensor<i32, C2, m![Pe]>, [HbmTensor<i32, C2, m![Pe, Slot8]>; 3]);
+
+/// Every expert's codes, whole on each chip (innergate): expert `e`'s gate, up and down codes at `e * STRIDE` and
+/// [`PARTS`] on, rows in pairs. A chip reads the half of the inner features that `bases` names: byte offsets of the
+/// three parts of expert 0, its own on each chip.
+#[derive(Clone, Copy)]
+pub struct ExpertBank<'a> {
+    pub codes: &'a BankCodes,
+    pub bases: &'a HbmTensor<i32, C2, m![Parts, Copies]>,
+}
+
+/// The bank in steps of a gate's half.
+pub type BankCodes = HbmTensor<f8e4m3, C2, m![StepsWide, Local / 2, Hidden / 128, Local % 2, Hidden % 128]>;
+
+/// Bytes from one expert to the next.
+pub const STRIDE: usize = 3 * ((1 << 20) + (8 << 10));
+axes![Parts = 3, StepsWide = 1548, StepsNarrow = 774, Halves = 2];
+const _: () = assert!(StepsWide::SIZE << 19 == Expert::SIZE * STRIDE && StepsNarrow::SIZE << 20 == Expert::SIZE * STRIDE);
 
 impl Counted {
     fn new<N: AxisName, const B: usize>(
@@ -432,6 +454,7 @@ impl Counted {
         chosen: &OnExperts<i32, m![{ Symbol<N> }, TopK]>,
         expert: &CellVrf,
         tables: &Tables,
+        bank: ExpertBank<'_>,
     ) -> Self {
         let picks = Histogram::<Expert, ExpertCell>::new().forward(device, (chosen, expert));
         let count = BlockCount::<B, ExpertCell>::new().forward(device, &picks);
@@ -453,9 +476,12 @@ impl Counted {
         drop(held);
         let lengths = Move::<LengthsHbm>::new().forward(device, &lengths);
         let total = Move::<HbmTensor<i32, C2, m![1]>>::new().forward(device, &total);
+        let owners: OwnersDm = relabel(owners);
+        let codes_at = [0, 1, 2].map(|part| codes_at(device, &owners, bank, part));
         Self {
             first,
-            owners: relabel(owners),
+            codes_at,
+            owners,
             lengths,
             blocks: Extent::<m![{ Symbol<BlocksOf<N>> }]>::new().forward(device, &total),
         }
@@ -466,8 +492,36 @@ impl Counted {
         (
             Move::<OwnersSpm>::new().forward(device, (&self.owners, group)),
             Move::<HbmTensor<i32, C2, m![Pe]>>::new().forward(device, (&self.lengths, group)),
+            [0, 1, 2].map(|part: usize| {
+                let mut at: HbmTensor<i32, C2, m![Pe, Slot8]> = HbmTensor::new();
+                self.codes_at[part]
+                    .view()
+                    .tile::<Symbol<Grp16>, 1, Pair<m![1 # 16], Pair<m![Pe], m![Slot8]>>>(group)
+                    .to_hbm_view(&mut device.tdma, at.view_mut());
+                at
+            }),
         )
     }
+}
+
+/// `owner * STRIDE + base` of every block.
+fn codes_at(device: &mut Device, owners: &OwnersDm, bank: ExpertBank<'_>, part: usize) -> OwnersDm {
+    let base: Lone<i32, m![Copies]> = bank.bases.view().tile::<m![Parts], 1, m![1 # 3, Copies]>(part).to_dm(&mut device.tdma);
+    // One number, a copy a lane.
+    let base: Lone<i32, m![1 # 8]> = relabel(base);
+    let base = Hold::<LoneVrf<i32, m![1 # 8]>>::new().forward(device, &base);
+    device
+        .main
+        .begin(owners.view())
+        .fetch::<Pair<Symbol<Grp16>, m![Pe]>, m![Slot8]>()
+        .collect::<Pair<Symbol<Grp16>, m![Pe]>, m![Slot8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_fxp(FxpBinaryOp::MulInt, const { STRIDE as i32 })
+        .vector_fxp(FxpBinaryOp::AddFxp, &base)
+        .vector_final()
+        .commit_trim::<m![Slot8]>()
+        .commit()
 }
 
 /// A group's rows in registers.
@@ -481,7 +535,7 @@ impl<const B: usize> GroupHeld<B> {
         let scales: WideDm<f32, TwoScales<m![1 # 8]>> = relabel(scales);
         let scales = Hold::<WideVrf<TwoScales<m![1 # 8]>>>::new().forward(device, &scales);
         Contract::<WideOuts<B>, Direct<Main>, Fp8Block>::new()
-            .forward(device, ((&self.codes, &self.scales), (&codes, &scales)))
+            .forward(device, ((&self.codes, &self.scales), (As::<_, m![Local % 128, Hidden % 256]>::new(&codes), &scales)))
     }
 }
 
@@ -501,6 +555,7 @@ pub(in super::super) fn mix<
     mlp: &SparseExperts,
     (heads, down): (Heads<At>, Down<Fan>),
     tables: &Tables,
+    bank: ExpertBank<'_>,
 ) -> RowsHbm<W, R> {
     const { assert!(RouteOuts::<R>::SIZE == RouteOuts::<At>::SIZE) };
     let router: OutsHeld<R> = relabel(heads.router);
@@ -568,13 +623,13 @@ pub(in super::super) fn mix<
         )
     });
 
-    let counted = Counted::new::<Plan<J, R>, B>(device, &chosen, &expert, tables);
+    let counted = Counted::new::<Plan<J, R>, B>(device, &chosen, &expert, tables, bank);
 
     // The first group's experts are known here.
     let at = counted.locate(device, 0);
-    let mut gate = gather_wide(device, &mlp.gate_proj, &at);
-    let mut up = gather_wide(device, &mlp.up_proj, &at);
-    let mut narrow = gather_narrow(device, &mlp.down_proj, &at);
+    let mut gate = gather_wide(device, bank, 0, &mlp.gate_proj, &at);
+    let mut up = gather_wide(device, bank, 1, &mlp.up_proj, &at);
+    let mut narrow = gather_narrow(device, bank, &mlp.down_proj, &at);
 
     // The rest of the plan runs beside the first group's gathers.
     let rank = rank::<Plan<J, R>>(device, &chosen, (&expert, &zeros), tables);
@@ -635,15 +690,15 @@ pub(in super::super) fn mix<
         let gated = held.project(device, gate);
         let at = counted.locate(device, g + 1);
         group = load.forward(device, (&blocks, g + 1));
-        gate = gather_wide(device, &mlp.gate_proj, &at);
+        gate = gather_wide(device, bank, 0, &mlp.gate_proj, &at);
         let raised = held.project(device, up);
         drop(held);
         let act = narrow_input(device, gated, raised);
         // Behind the activations' move, so the down projection runs while the next `up` lands.
-        up = gather_wide(device, &mlp.up_proj, &at);
+        up = gather_wide(device, bank, 1, &mlp.up_proj, &at);
         let out = project_narrow(device, act, narrow);
         outs = Move::<GroupsHbm<Plan<J, R>, B>>::new().forward(device, (outs, g, &out));
-        narrow = gather_narrow(device, &mlp.down_proj, &at);
+        narrow = gather_narrow(device, bank, &mlp.down_proj, &at);
     }
     let held = hold_group::<B>(device, group);
     let gated = held.project(device, gate);
@@ -774,21 +829,32 @@ fn rank<N: AxisName>(
 
 // # Routed experts
 
+/// The codes of a group's experts from the bank, this chip's half of their inner features; their scales from a table.
 #[inline]
-fn gather_wide(device: &mut Device, weight: &ExpGuWeight, at: &Located) -> WideWeight {
-    let codes =
-        Target::<Gather, _, Tdma>::new(Gather).forward(device, (&weight.codes, &at.0, &at.1));
-    let scales =
-        Target::<Gather, _, Tdma>::new(Gather).forward(device, (&weight.scales, &at.0, &at.1));
+fn gather_wide(device: &mut Device, bank: ExpertBank<'_>, part: usize, scales: &ExpGuScalesHbm, at: &Located) -> WideWeight {
+    let codes = bank.codes
+        .gather::<m![StepsWide], m![Local / 2, Hidden / 128, Local % 2, Hidden % 128]>()
+        .by_byte_offsets(&at.2[part])
+        .prefix::<m![Slot8], _>(&at.1, 0)
+        .overfetch()
+        .to_dm(&mut device.tdma);
+    let scales = Target::<Gather, _, Tdma>::new(Gather).forward(device, (scales, &at.0, &at.1));
     (codes, scales)
 }
 
 #[inline]
-fn gather_narrow(device: &mut Device, weight: &ExpDnWeight, at: &Located) -> NarrowWeight {
-    let codes =
-        Target::<Gather, _, Tdma>::new(Gather).forward(device, (&weight.codes, &at.0, &at.1));
-    let scales =
-        Target::<Gather, _, Tdma>::new(Gather).forward(device, (&weight.scales, &at.0, &at.1));
+fn gather_narrow(device: &mut Device, bank: ExpertBank<'_>, scales: &ExpDnScalesHbm, at: &Located) -> NarrowWeight {
+    // SAFETY: the same bytes, named as the down projections lie.
+    let table: HbmTensorView<'_, f8e4m3, C2, m![StepsNarrow, Hidden / 2, Halves, Local / 128, Hidden % 2, Local % 128]> =
+        unsafe { bank.codes.view().reshape() };
+    let codes = table
+        .tile::<m![Halves], 1, m![StepsNarrow, Hidden / 2, 1 # 2, Local / 128, Hidden % 2, Local % 128]>(0)
+        .gather::<m![StepsNarrow], m![Hidden / 2, 1 # 2, Local / 128, Hidden % 2, Local % 128]>()
+        .by_byte_offsets(&at.2[2])
+        .prefix::<m![Slot8], _>(&at.1, 0)
+        .overfetch()
+        .to_dm(&mut device.tdma);
+    let scales = Target::<Gather, _, Tdma>::new(Gather).forward(device, (scales, &at.0, &at.1));
     (codes, scales)
 }
 

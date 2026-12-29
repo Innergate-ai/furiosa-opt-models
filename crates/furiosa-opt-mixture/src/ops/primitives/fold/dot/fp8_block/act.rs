@@ -151,7 +151,7 @@ where
             ),
         ),
     ) -> Self::Output {
-        act_direct(
+        act_direct::<_, _, _, _, _, _, _, _, WeightElem, WeightElem, _, _>(
             device,
             ScaledView {
                 codes: act_codes,
@@ -159,6 +159,83 @@ where
             },
             ScaledView {
                 codes: wt_codes.view(),
+                scales: wt_scales,
+            },
+        )
+    }
+}
+
+/// Weights that lie in another order than the product's `Order`: its fetches put them in order (innergate).
+pub struct As<'a, T, Order>(&'a T, PhantomData<fn() -> Order>);
+
+impl<'a, T, Order> As<'a, T, Order> {
+    pub fn new(stored: &'a T) -> Self {
+        Self(stored, PhantomData)
+    }
+}
+
+impl<
+    DstD,
+    Chips,
+    Cluster,
+    Slice,
+    DstSlice,
+    Lane,
+    TrfElem,
+    ActScale,
+    WeightElem,
+    Stored,
+    WeightScale,
+    DstElem,
+>
+    Module<(
+        (
+            &TrfTensor<f8e4m3, Chips, Cluster, Slice, Lane, TrfElem>,
+            &VrfTensor<f32, Chips, Cluster, Slice, ActScale>,
+        ),
+        (
+            As<'_, DmTensor<f8e4m3, Chips, Cluster, Slice, Stored>, WeightElem>,
+            &VrfTensor<f32, Chips, Cluster, Slice, WeightScale>,
+        ),
+    )> for Contract<DmTensor<DstD, Chips, Cluster, DstSlice, DstElem>, Direct<Main>, Fp8Block>
+where
+    DstD: ContractScalar,
+    Chips: M,
+    Cluster: M,
+    Slice: ConstMapping,
+    DstSlice: ConstMapping,
+    Lane: ConstMapping + 'static,
+    TrfElem: ActTrfElem,
+    ActScale: M,
+    WeightElem: WeightDmElem,
+    Stored: M,
+    WeightScale: M,
+    DstElem: ConstMapping + 'static,
+{
+    type Output = DmTensor<DstD, Chips, Cluster, DstSlice, DstElem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        ((act_codes, act_scales), (wt_codes, wt_scales)): (
+            (
+                &TrfTensor<f8e4m3, Chips, Cluster, Slice, Lane, TrfElem>,
+                &VrfTensor<f32, Chips, Cluster, Slice, ActScale>,
+            ),
+            (
+                As<'_, DmTensor<f8e4m3, Chips, Cluster, Slice, Stored>, WeightElem>,
+                &VrfTensor<f32, Chips, Cluster, Slice, WeightScale>,
+            ),
+        ),
+    ) -> Self::Output {
+        act_direct::<_, _, _, _, _, _, _, _, WeightElem, Stored, _, _>(
+            device,
+            ScaledView {
+                codes: act_codes,
+                scales: act_scales,
+            },
+            ScaledView {
+                codes: wt_codes.0.view(),
                 scales: wt_scales,
             },
         )
@@ -175,6 +252,7 @@ fn act_direct<
     TrfElem,
     ActScale,
     WeightElem,
+    Stored,
     WeightScale,
     DstElem,
 >(
@@ -184,7 +262,7 @@ fn act_direct<
         &TrfTensor<f8e4m3, Chips, Cluster, Slice, Lane, TrfElem>,
         VrfTensor<f32, Chips, Cluster, Slice, ActScale>,
     >,
-    weight: DmView<'_, Chips, Cluster, Slice, WeightElem, WeightScale>,
+    weight: DmView<'_, Chips, Cluster, Slice, Stored, WeightScale>,
 ) -> DmTensor<DstD, Chips, Cluster, DstSlice, DstElem>
 where
     DstD: ContractScalar,
@@ -196,6 +274,7 @@ where
     TrfElem: ActTrfElem,
     ActScale: M,
     WeightElem: WeightDmElem,
+    Stored: M,
     WeightScale: M,
     DstElem: ConstMapping + 'static,
 {
