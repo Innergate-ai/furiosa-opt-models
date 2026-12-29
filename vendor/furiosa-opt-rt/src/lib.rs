@@ -13,7 +13,7 @@ mod placement;
 pub mod registry;
 
 pub use buffer::{Access, Blocks, Buffer, BufferSlice, BufferSliceMut, Hold, Lease, at_address};
-pub use device::{Clock, ClockReading, Device, Transfer};
+pub use device::{Clock, ClockReading, Device, Transfer, twin};
 pub use function::{Argument, Arguments, Each, Epilogue, Function, Launch, Supplied, Supply};
 pub use pinned::{Bytes, BytesMut, HostBufferSlice, HostBufferSliceMut, Pinned};
 pub use placement::{Placement, ToPlacements, Topology};
@@ -334,7 +334,7 @@ mod test {
         let allocator = Arc::new(Allocator::over(driver.topology, driver.allocatable.clone()));
         let driver = Arc::new(driver);
         crate::Device {
-            worker: crate::device::Worker::new(),
+            worker: Arc::new(crate::device::Worker::new()),
             launches: Arc::default(),
             transfers: Arc::new(crate::device::Transfers::new(Waker::noop().clone())),
             allocator,

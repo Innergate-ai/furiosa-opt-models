@@ -1225,7 +1225,7 @@ impl Drop for Holding {
 #[test]
 fn drops_the_last_device_with_an_epilogue() {
     let mut device = crate::test::device(&[0], 1);
-    device.worker = crate::device::Worker::spawn(device.work(), Arc::default());
+    device.worker = Arc::new(crate::device::Worker::spawn(device.work(), Arc::default()));
     let device = Arc::new(device);
     let weak = Arc::downgrade(&device);
     let (send, receive) = std::sync::mpsc::channel();

@@ -20,7 +20,7 @@ pub(crate) use worker::Worker;
 /// allocation and host transfer.
 pub struct Device {
     /// Joined first, so admitted work drains before the driver it drives closes.
-    pub(crate) worker: Worker,
+    pub(crate) worker: Arc<Worker>,
     /// Every function's launch slots, so launches nobody polls still complete and run their
     /// epilogues.
     pub(crate) launches: Arc<Launches>,
@@ -35,6 +35,10 @@ pub struct Device {
 impl Device {
     /// Opens candidates in order, skipping only [`Error::Reserved`]; empty candidates are invalid.
     pub fn new(placements: impl ToPlacements) -> Result<Self> {
+        if TWIN.get() {
+            return placements.to_placements()?.into_iter().find_map(|placement| Self::twin_of(&placement))
+                .ok_or_else(|| Error::Invalid("no open share of a pair has this placement".into()));
+        }
         let unpark = Arc::new(worker::Unpark::default());
         let waker = Waker::from(Arc::clone(&unpark));
         let mut reserved = None;
@@ -56,16 +60,48 @@ impl Device {
                 transfers: Arc::clone(&transfers),
                 driver: Arc::clone(&driver),
             };
-            return Ok(Self {
-                worker: Worker::spawn(work, unpark),
+            let device = Self {
+                worker: Arc::new(Worker::spawn(work, unpark)),
                 launches,
                 transfers,
                 driver,
                 allocator,
                 placement,
-            });
+            };
+            device.open_to_twins();
+            return Ok(device);
         }
         Err(reserved.unwrap_or_else(|| Error::Invalid("no placement candidates".into())))
+    }
+
+    /// Notes a share of a pair for [`twin`].
+    fn open_to_twins(&self) {
+        if std::env::var_os("FURIOSA_PAIR").is_some() {
+            let mut open = SHARES.lock().unwrap_or_else(PoisonError::into_inner);
+            open.retain(|share| share.driver.strong_count() > 0);
+            open.push(Share {
+                worker: Arc::downgrade(&self.worker),
+                launches: Arc::downgrade(&self.launches),
+                transfers: Arc::downgrade(&self.transfers),
+                driver: Arc::downgrade(&self.driver),
+                allocator: Arc::downgrade(&self.allocator),
+                placement: self.placement.clone(),
+            });
+        }
+    }
+
+    fn twin_of(placement: &Placement) -> Option<Self> {
+        let open = SHARES.lock().unwrap_or_else(PoisonError::into_inner);
+        open.iter().filter(|share| share.placement == *placement).find_map(|share| {
+            Some(Self {
+                worker: share.worker.upgrade()?,
+                launches: share.launches.upgrade()?,
+                transfers: share.transfers.upgrade()?,
+                driver: share.driver.upgrade()?,
+                allocator: share.allocator.upgrade()?,
+                placement: placement.clone(),
+            })
+        })
     }
 
     /// With `FURIOSA_PAIR` naming several chips ("4,5"), the driver of all or one of them as a share of one opened pair:
@@ -217,6 +253,36 @@ impl Device {
             result => result,
         }
     }
+}
+
+/// An open device's parts, as [`twin`] finds them.
+struct Share {
+    worker: Weak<Worker>,
+    launches: Weak<Launches>,
+    transfers: Weak<Transfers>,
+    driver: Weak<Driver>,
+    allocator: Weak<Allocator>,
+    placement: Placement,
+}
+
+static SHARES: Mutex<Vec<Share>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static TWIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `open`, in which [`Device::new`] with the placement of a share of a pair that is open returns another handle of
+/// the same device: the same memory, queues and launch slots, for a second thread to drive (innergate). The device closes
+/// with its last handle.
+pub fn twin<T>(open: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TWIN.set(self.0);
+        }
+    }
+    let _restore = Restore(TWIN.replace(true));
+    open()
 }
 
 /// The pair this process holds, whose shares are its devices (innergate).

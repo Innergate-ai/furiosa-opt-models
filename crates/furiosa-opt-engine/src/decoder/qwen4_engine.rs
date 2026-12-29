@@ -37,7 +37,6 @@ use super::qwen4_tail::{self, Rows16};
 use super::{Batch, Decoder, Limits, Output, Rows};
 use crate::residency::block_on;
 use furiosa_opt_models::load::{Checkpoint, Context, Held, Load, LoadError};
-use furiosa_opt_models::models::{Class, Implements};
 use furiosa_opt_models::ops::attention::full::paged::Tiling;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
@@ -118,6 +117,8 @@ const CONV_TAPS: usize = 4;
 // Rows one call runs at most: up to 16 prompt chunks of 128 batch-prefill together.
 // Rows of a call: a whole prefill batch (qwen4_prefill::BATCH_CHUNKS * 128). A longer step is cut there, inside a chunk.
 axes![Calls = 4096];
+/// The most rows of a call.
+pub(super) const CALL_ROWS: usize = Calls::SIZE;
 const _: () = assert!(Calls::SIZE == super::qwen4_prefill::BATCH_CHUNKS * 128);
 
 fn is_attention(layer: usize) -> bool {
@@ -142,7 +143,7 @@ fn sigmoid(x: f32) -> f32 {
 static BATCH_ENDED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
 /// Bytes of a decode call's token buffer: up to 64 kept rows.
-const TOKEN_BYTES: usize = 256;
+pub(super) const TOKEN_BYTES: usize = 256;
 
 fn write_bf16(values: &[bf16], bytes: &mut [u8]) {
     for (value, to) in values.iter().zip(bytes.chunks_exact_mut(2)) {
@@ -703,7 +704,7 @@ pub struct Qwen4 {
     /// rows past [`SLOTS`] are always zero.
     batch_staging: std::sync::Mutex<Option<super::qwen4_hugebuf::HugeBuf>>,
     /// The next call's token buffer, allocated while the chip still runs a step.
-    token_spare: std::sync::Mutex<Option<HbmBuffer>>,
+    pub(super) token_spare: std::sync::Mutex<Option<HbmBuffer>>,
     /// The batched step's n-gram history on the chip, made at its first use.
     ple_ring: tokio::sync::Mutex<Option<super::qwen4_ple16::PleRing>>,
     /// The users' row buffers of a batched step's attention layers.
@@ -728,8 +729,6 @@ pub struct Qwen4 {
     second: Option<SecondChip>,
     /// What the joint launches of two chips use, and which of the two this engine is.
     share: Option<(std::sync::Arc<super::qwen4_share::Share>, usize)>,
-    /// The engine on the pair's other chip, if this one is the server's.
-    partner: Option<Partner>,
     /// The RMS norm (no weight, epsilon `EPS`) the gated norm kernel applies.
     tail_norm: qwen4_tail::Norm,
 }
@@ -872,28 +871,11 @@ impl Scratch {
     }
 }
 
-impl Implements for Qwen4 {
-    const SIZE: &'static str = "35B-A3B";
-    const CLASS: Class = Class {
-        family: "qwen4_moe",
-        name: "ForConditionalGeneration",
-    };
-
-    fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
-        <furiosa_opt_models::models::decoder::hybrid::qwen4_moe::Weights as Implements>::scope(
-            source,
-        )
-    }
-}
-
 impl<'a> Load<&'a Checkpoint> for Qwen4 {
     /// With `QWEN4_SECOND_CHIP=N`, chip N loads the model too, at the same time, and runs the layers
     /// from `QWEN4_SPLIT_LAYER` (default: the middle) and the head for this one ([`SecondChip`]).
     fn load(context: &mut Context<'_>, checkpoint: &'a Checkpoint) -> Result<Self, LoadError> {
         profile::trace_start();
-        if super::qwen4_share::sharing() {
-            return Self::load_pair(context, checkpoint);
-        }
         let Some(chip) = std::env::var("QWEN4_SECOND_CHIP").ok() else {
             return Self::load_one(context, checkpoint);
         };
@@ -920,13 +902,16 @@ impl<'a> Load<&'a Checkpoint> for Qwen4 {
 
 impl Qwen4 {
     /// Two engines, one on each chip of `FURIOSA_PAIR`, whose decode steps share one run of the experts
-    /// ([`super::qwen4_share`]). This one is the server's; the other runs on its own thread ([`Partner`]).
-    fn load_pair(context: &mut Context<'_>, checkpoint: &Checkpoint) -> Result<Self, LoadError> {
+    /// ([`super::qwen4_share`]), each with the device its thread drives. The first chip is the server's too.
+    pub(super) fn load_pair(
+        context: &mut Context<'_>,
+        checkpoint: &Checkpoint,
+    ) -> Result<[(Device, Self); 2], LoadError> {
         let fail = |error: io::Error| invalid("QWEN4_SHARE", error.to_string());
         let pair = std::env::var("FURIOSA_PAIR").unwrap_or_default();
         let chips: Vec<u8> = pair.split(',').filter_map(|chip| chip.trim().parse().ok()).collect();
         let own = context.device().placement().chips[0];
-        let &[first, other] = chips.as_slice() else {
+        let &[first, second] = chips.as_slice() else {
             return Err(invalid("QWEN4_SHARE", "FURIOSA_PAIR names the two chips, as 4,5"));
         };
         if first != own {
@@ -934,7 +919,7 @@ impl Qwen4 {
         }
         let (engine, partner) = std::thread::scope(|scope| {
             let partner = scope.spawn(move || -> Result<(Device, Self), LoadError> {
-                let placement = furiosa_opt_std::Placement { chips: vec![other], pes: 0..8 };
+                let placement = furiosa_opt_std::Placement { chips: vec![second], pes: 0..8 };
                 let mut device = Device::new(placement).map_err(|e| invalid("QWEN4_SHARE", e.to_string()))?;
                 let engine = Self::load_one(&mut Context::new(&mut device), checkpoint)?;
                 Ok((device, engine))
@@ -942,9 +927,6 @@ impl Qwen4 {
             (Self::load_one(context, checkpoint), partner.join().expect("the partner's load"))
         });
         let (mut engine, (mut device, mut partner)) = (engine?, partner?);
-        use std::sync::atomic::Ordering::Relaxed;
-        // Users go to either chip, so a request may count only on what one chip holds.
-        engine.cache_blocks.fetch_min(partner.cache_blocks.load(Relaxed), Relaxed);
         let banks = (engine.projections.banks().iter().zip(partner.projections.banks()))
             .map(|(a, b)| [a, b])
             .collect();
@@ -970,9 +952,10 @@ impl Qwen4 {
         partner.share = Some((share, 1));
         block_on(engine.warm_share(context.device())).map_err(fail)?;
         block_on(partner.warm_share(&mut device)).map_err(fail)?;
-        eprintln!("qwen4: chips {own} and {other} share their experts, {} users", 2 * SLOTS);
-        engine.partner = Some(Partner::start(device, partner)?);
-        Ok(engine)
+        eprintln!("qwen4: chips {own} and {second} share their experts, {} users", 2 * SLOTS);
+        let placement = context.device().placement().clone();
+        let own = furiosa_opt_rt::twin(|| Device::new(placement)).map_err(|e| fail(other(e)))?;
+        Ok([(own, engine), (device, partner)])
     }
 
     /// The first runs of the images that only a shared step launches.
@@ -1064,158 +1047,18 @@ type MoeBuffers = (
 );
 
 /// One request of a call with its tokens on the host.
-struct Given {
-    tokens: Vec<i64>,
-    rows: std::ops::Range<usize>,
-    cached: usize,
-    blocks: Vec<Vec<u32>>,
+pub(super) struct Given {
+    pub tokens: Vec<i64>,
+    pub rows: std::ops::Range<usize>,
+    pub cached: usize,
+    pub blocks: Vec<Vec<u32>>,
 }
 
 impl Given {
     /// The block that names the user for as long as it runs.
-    fn key(&self) -> io::Result<u32> {
+    pub fn key(&self) -> io::Result<u32> {
         (self.blocks.get(1).and_then(|ids| ids.first()).copied())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a request holds a delta-net block"))
-    }
-}
-
-/// The partner's part of a call: its number, whether the server's chip has a part too, the kept rows and the requests.
-type Part = (u64, bool, Vec<usize>, Vec<Given>);
-type PartReply = tokio::sync::oneshot::Sender<io::Result<Vec<i32>>>;
-
-/// The engine on the pair's other chip, on a thread that owns its device, and which chip runs which user.
-struct Partner {
-    /// `None` once dropped.
-    jobs: Option<std::sync::mpsc::SyncSender<(Part, PartReply)>>,
-    /// Each user's chip, the last call that had it, and whether that call left it inside its prompt.
-    chips: std::sync::Mutex<HashMap<u32, (usize, u64, bool)>>,
-    calls: std::sync::atomic::AtomicU64,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Partner {
-    /// A user no call had for this many surely gave its slot up.
-    const GONE: u64 = 64;
-    /// A user inside its prompt may wait for its turn longer; after this many calls it was cancelled.
-    const WAITS: u64 = 4096;
-
-    fn start(mut device: Device, engine: Qwen4) -> Result<Self, LoadError> {
-        let (jobs, queue) = std::sync::mpsc::sync_channel::<(Part, PartReply)>(1);
-        let work = move || {
-            for ((call, paired, kept, sequences), reply) in queue {
-                let turn = engine.turn(call, paired);
-                // The server's side may have failed and gone: nobody to tell.
-                let _ = reply.send(block_on(engine.run(&mut device, &kept, sequences, turn)));
-            }
-        };
-        let worker = std::thread::Builder::new().name("qwen4-partner".into()).spawn(work);
-        Ok(Self {
-            jobs: Some(jobs),
-            chips: Default::default(),
-            calls: std::sync::atomic::AtomicU64::new(1),
-            worker: Some(worker.map_err(|e| invalid("QWEN4_SHARE", e.to_string()))?),
-        })
-    }
-
-    /// Each request's chip: a known user's own, a new one the chip with fewer users. Every running user is in every call
-    /// but those that wait inside their prompt, so a user that this call does not have ended: counted on, it would send
-    /// the next prompts all to one chip. Only a chip that might still hold 16 is passed over.
-    fn route(&self, call: u64, kept: &[usize], sequences: &[Given]) -> io::Result<Vec<usize>> {
-        let mut chips = self.chips.lock().map_err(other)?;
-        let mut sides = vec![0; sequences.len()];
-        let inside = |s: &Given| !kept.iter().any(|row| s.rows.contains(row));
-        // The known first: they count when the new ones choose.
-        for (sequence, side) in sequences.iter().zip(&mut sides) {
-            let key = sequence.key()?;
-            if sequence.cached == 0 {
-                chips.remove(&key);
-                continue;
-            }
-            let user = chips.get_mut(&key).ok_or_else(|| io::Error::other("a continued user runs on no chip"))?;
-            (user.1, user.2) = (call, inside(sequence));
-            *side = user.0;
-        }
-        let mut tokens = [0; 2];
-        for (sequence, &side) in sequences.iter().zip(&sides).filter(|(s, _)| s.cached > 0) {
-            tokens[side] += sequence.tokens.len();
-        }
-        for (sequence, side) in sequences.iter().zip(&mut sides).filter(|(s, _)| s.cached == 0) {
-            let load = |chip: usize| {
-                let waits = |user: &&(usize, u64, bool)| user.2 && call - user.1 < Self::WAITS;
-                let here = || chips.values().filter(move |user| user.0 == chip);
-                let users = here().filter(|user| user.1 == call || waits(user)).count();
-                let recent = here().filter(|user| call - user.1 < Self::GONE || waits(user)).count();
-                (recent >= SLOTS, users, tokens[chip])
-            };
-            *side = usize::from(load(1) < load(0));
-            tokens[*side] += sequence.tokens.len();
-            chips.insert(sequence.key()?, (*side, call, inside(sequence)));
-        }
-        Ok(sides)
-    }
-
-    /// Runs a call on both chips at once: the tokens of `kept`, in order.
-    async fn call(
-        &self,
-        engine: &Qwen4,
-        device: &mut Device,
-        kept: &[usize],
-        sequences: Vec<Given>,
-    ) -> io::Result<Vec<i32>> {
-        let gone = || io::Error::other("the partner's thread ended");
-        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let sides = self.route(call, kept, &sequences)?;
-        let mut parts: [Vec<Given>; 2] = Default::default();
-        for (sequence, side) in sequences.into_iter().zip(sides) {
-            parts[side].push(sequence);
-        }
-        let of = |part: &[Given]| -> Vec<usize> {
-            (kept.iter().copied()).filter(|row| part.iter().any(|s| s.rows.contains(row))).collect()
-        };
-        let rows = [of(&parts[0]), of(&parts[1])];
-        let log = std::env::var_os("QWEN4_SHARE_LOG").map(|_| {
-            let part = |p: &[Given]| (p.len(), p.iter().map(|s| s.tokens.len()).sum::<usize>());
-            (Instant::now(), part(&parts[0]), part(&parts[1]))
-        });
-        let [own, theirs] = parts;
-        let paired = !own.is_empty() && !theirs.is_empty();
-        let answer = if theirs.is_empty() {
-            None
-        } else {
-            let (reply, answer) = tokio::sync::oneshot::channel();
-            let part = (call, paired, rows[1].clone(), theirs);
-            self.jobs.as_ref().ok_or_else(gone)?.send((part, reply)).map_err(|_| gone())?;
-            Some(answer)
-        };
-        let own = match own.is_empty() {
-            true => Ok(Vec::new()),
-            false => engine.run(device, &rows[0], own, engine.turn(call, paired)).await,
-        };
-        let alone = log.as_ref().map(|(start, ..)| start.elapsed());
-        // The partner ends its part before an error of this chip goes out: the next call finds it idle.
-        let theirs = match answer {
-            Some(answer) => answer.await.map_err(|_| gone())?,
-            None => Ok(Vec::new()),
-        };
-        if let (Some((start, a, b)), Some(alone)) = (log, alone) {
-            eprintln!("share: call {call}, users and tokens {a:?} {b:?}, own part {alone:.1?}, both {:.1?}", start.elapsed());
-        }
-        let mut tokens = vec![0; kept.len()];
-        for (rows, part) in rows.iter().zip([own?, theirs?]) {
-            for (row, token) in rows.iter().zip(part) {
-                tokens[kept.iter().position(|k| k == row).expect("a kept row")] = token;
-            }
-        }
-        Ok(tokens)
-    }
-}
-
-impl Drop for Partner {
-    fn drop(&mut self) {
-        self.jobs = None;
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
 }
 
@@ -1840,7 +1683,6 @@ impl Qwen4 {
             batch_head: tokio::sync::Mutex::new(None),
             second: None,
             share: None,
-            partner: None,
             tail_norm,
         };
         block_on(engine.warm(context.device())).map_err(fail)?;
@@ -7529,7 +7371,7 @@ largest difference {largest:e}, relative rms {rms:e}"
             // Asked at the first MoE half: this chip has work queued while it waits for the partner's answer.
             let together = match (&mut turn, shared) {
                 (_, Some(known)) => known,
-                (Some(turn), None) => turn.decodes()?,
+                (Some(turn), None) => turn.decodes(),
                 (None, None) => false,
             };
             shared = Some(together);
@@ -7777,13 +7619,32 @@ fn fused() -> bool {
 }
 
 impl Qwen4 {
-    /// This engine's part in call `call` of a pair's server.
-    fn turn(&self, call: u64, paired: bool) -> Option<super::qwen4_share::Turn<'_>> {
-        (self.share.as_ref()).map(|(share, side)| super::qwen4_share::Turn::new(share, *side, call, paired))
+    /// The positions a sequence may have.
+    pub(super) fn window(&self) -> usize {
+        self.positions
+    }
+
+    /// The blocks of cache the scheduler may give out.
+    pub(super) fn blocks(&self) -> usize {
+        self.cache_blocks.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// What the engine shares with the other chip's.
+    pub(super) fn share(&self) -> Option<&std::sync::Arc<super::qwen4_share::Share>> {
+        self.share.as_ref().map(|(share, _)| share)
+    }
+
+    /// Gives up the slots of the users `keys`, which ended.
+    pub(super) async fn forget(&self, keys: &std::collections::HashSet<u32>) {
+        for slot in &mut self.slots.lock().await.slots {
+            if slot.key.is_some_and(|key| keys.contains(&key)) {
+                slot.key = None;
+            }
+        }
     }
 
     /// Runs `sequences` on this engine's chip: the tokens of the call rows `kept`, in order.
-    async fn run(
+    pub(super) async fn run(
         &self,
         device: &mut Device,
         kept: &[usize],
@@ -7883,9 +7744,6 @@ impl Qwen4 {
                         slot.deltas.first().and_then(|delta| delta.away).map(|away| away.row())
                     });
                     let next = self.step_batch(device, pool, &mut users, turn.as_mut()).await?;
-                    if let Some(turn) = &mut turn {
-                        turn.stepped();
-                    }
                     for &(si, at, _) in &group {
                         let u = users
                             .iter()
@@ -7901,10 +7759,6 @@ impl Qwen4 {
                     stepped = keep;
                 }
             }
-        }
-        // The partner need not wait for this chip's prompts to learn that it decodes nothing more in this call.
-        if let Some(turn) = &mut turn {
-            turn.stepped();
         }
         // What is left runs without the batch's step buffers.
         if done.iter().any(|done| !done) {
@@ -8596,84 +8450,5 @@ impl Qwen4 {
         }
         tokens_out.truncate(kept.len());
         Ok(tokens_out)
-    }
-}
-
-impl Decoder for Qwen4 {
-    const OUTPUT: Output = Output::Tokens;
-    type Output = Rows<i32, m![1]>;
-    type Layers = Vec<HbmBuffer>;
-    type Adapter = Infallible;
-
-    fn limits(&self, _: Tiling) -> Limits {
-        Limits {
-            window: self.positions,
-            rows: Calls::SIZE,
-            prompt_slots: None,
-            cache: cache_with_blocks(self.cache_blocks.load(std::sync::atomic::Ordering::Relaxed)),
-            adapters: 0,
-        }
-    }
-
-    fn layers(storage: &[HbmBuffer]) -> io::Result<Self::Layers> {
-        (storage.iter())
-            .map(|layer| layer.alias(..).map_err(io::Error::other))
-            .collect()
-    }
-
-    fn call(
-        &self,
-        device: &mut Device,
-        _: &mut Self::Layers,
-        batch: Batch<'_, Self::Adapter>,
-        _: Tiling,
-    ) -> impl Future<Output = io::Result<Self::Output>> + Send {
-        let kept = batch.kept().to_vec();
-        let sequences = batch.sequences().to_vec();
-        async move {
-            // Every token of the call in one transfer: the device idles through each.
-            let t = Instant::now();
-            profile::lap("gap.4 caller");
-            let mut read: Vec<Vec<u8>> = sequences.iter().map(|s| vec![0u8; s.tokens.len() * 4]).collect();
-            let mut pairs = Vec::with_capacity(read.len());
-            for (sequence, bytes) in sequences.iter().zip(&mut read) {
-                pairs.push((sequence.tokens.buffer().slice(0, ..).map_err(other)?, bytes.as_mut_slice()));
-            }
-            device.pdma.to_host(pairs).await.map_err(other)?;
-            profile::record("step.tokens", t);
-            profile::lap("gap.5 tokens to host");
-            let sequences = (sequences.into_iter().zip(read))
-                .map(|(sequence, bytes)| Given {
-                    tokens: (bytes.chunks_exact(4))
-                        .map(|b| i64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])))
-                        .collect(),
-                    rows: sequence.rows,
-                    cached: sequence.cached,
-                    blocks: sequence.blocks,
-                })
-                .collect();
-            let tokens_out = match &self.partner {
-                Some(partner) => partner.call(self, device, &kept, sequences).await?,
-                None => self.run(device, &kept, sequences, None).await?,
-            };
-            // A fresh buffer per call: the caller reads the returned rows after later calls have
-            // run, so a reused scratch buffer would hand it a later call's tokens.
-            profile::lap("gap.2 end of call");
-            // Only the kept rows' tokens go out (all 4,096 took 0.7 ms a decode step).
-            let mut bytes = vec![0u8; (kept.len() * 4).next_multiple_of(TOKEN_BYTES).max(TOKEN_BYTES)];
-            for (token, to) in tokens_out[..kept.len()].iter().zip(bytes.chunks_exact_mut(4)) {
-                to.copy_from_slice(&token.to_le_bytes());
-            }
-            let spare = self.token_spare.lock().unwrap().take();
-            let mut out = match spare.filter(|spare| spare.size() == bytes.len()) {
-                Some(spare) => spare,
-                None => HbmBuffer::alloc(device, bytes.len()).map_err(other)?,
-            };
-            profile::lap("gap.3 allocation");
-            let whole = out.slice_mut(0, ..).map_err(other)?;
-            device.pdma.to_hbm(vec![(&bytes[..], whole)]).await.map_err(other)?;
-            profile::lap("gap.3 tokens to chip");
-            Rows::new(&out, 0..kept.len())
-        }
     }
 }

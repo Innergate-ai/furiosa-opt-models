@@ -20,7 +20,7 @@ use furiosa_opt_mixture::tensor::quant::scaled::Scaled;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, Placement, launch};
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -72,13 +72,27 @@ fn other(error: impl std::fmt::Display) -> io::Error {
 struct Side {
     x: HbmBuffer,
     y: HbmBuffer,
-    /// The call this side last voted in and whether it decodes there: `call << 1 | decodes`.
-    vote: AtomicU64,
-    /// How far this side is: `call << 8 | layers whose front it submitted`; the low byte is [`GONE`] once it left.
+    /// How far this side is: `round << 8 | layers whose front it submitted`; the low byte is [`GONE`] once it left.
     front: AtomicU64,
 }
 
 const GONE: u64 = 0xff;
+
+/// What a chip does.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Phase {
+    /// Nothing to do.
+    Away,
+    /// Host work between two runs.
+    Between,
+    /// It would step now, with the other chip.
+    Ready,
+    /// A step with the other chip: the round.
+    Together(u64),
+    /// A step of its own.
+    Alone,
+    Prompt,
+}
 
 /// The device over both chips, and what the joint launches read and write.
 pub struct Share {
@@ -89,7 +103,10 @@ pub struct Share {
     rows: Rows32,
     out: Mutex<WaveHbm<Once, R32>>,
     sides: [Side; 2],
-    /// `call << 8 | layers whose joint launch is submitted`.
+    /// Where both chips are, and the last round of a shared step.
+    meeting: Mutex<([Phase; 2], u64)>,
+    moved: Condvar,
+    /// `round << 8 | layers whose joint launch is submitted`.
     joint: AtomicU64,
 }
 
@@ -169,7 +186,6 @@ impl Share {
                 // SAFETY: the rows live as long as the sides, and only launches reach them from here on.
                 x: unsafe { named(chips[c], rows.addr() + c * HALF, HALF) }?,
                 y: unsafe { named(chips[c], out.addr() + c * HALF, HALF) }?,
-                vote: AtomicU64::new(0),
                 front: AtomicU64::new(0),
             })
         };
@@ -182,6 +198,8 @@ impl Share {
             rows: Rows32::try_from(rows).map_err(other)?,
             out: Mutex::new(WaveHbm::try_from(out).map_err(other)?),
             sides,
+            meeting: Mutex::new(([Phase::Away; 2], 0)),
+            moved: Condvar::new(),
             joint: AtomicU64::new(0),
         };
         // An image's first runs in a process can go wrong: they happen here.
@@ -205,97 +223,109 @@ impl Share {
         Ok((super::qwen4_arena::tensor(&side.x)?, super::qwen4_arena::tensor(&side.y)?))
     }
 
-    /// Submits `layer`'s joint launch, once both sides of a call submitted their fronts: the caller's goes in before this
-    /// call, its back after. In a call the partner is not part of, the launch goes in at once.
+    /// Says what the chip `side` does next.
+    pub fn enter(&self, side: usize, phase: Phase) {
+        self.meeting.lock().unwrap_or_else(PoisonError::into_inner).0[side] = phase;
+        self.moved.notify_all();
+    }
+
+    /// The round of a step both chips run together, once the other is ready for it too; `None` to step alone. With
+    /// `patient` it waits for a step the other runs alone; it never waits for a prompt.
+    pub fn meet(&self, side: usize, patient: bool) -> Option<u64> {
+        let partner = 1 - side;
+        let mut meeting = self.meeting.lock().unwrap_or_else(PoisonError::into_inner);
+        meeting.0[side] = Phase::Ready;
+        self.moved.notify_all();
+        loop {
+            // The other one found this side ready.
+            if let Phase::Together(round) = meeting.0[side] {
+                return Some(round);
+            }
+            let wait = match meeting.0[partner] {
+                Phase::Ready => {
+                    meeting.1 += 1;
+                    let round = meeting.1;
+                    meeting.0 = [Phase::Together(round); 2];
+                    self.moved.notify_all();
+                    return Some(round);
+                }
+                Phase::Between | Phase::Together(_) => true,
+                Phase::Alone => patient,
+                Phase::Away | Phase::Prompt => false,
+            };
+            if !wait {
+                meeting.0[side] = Phase::Alone;
+                return None;
+            }
+            meeting = self.moved.wait(meeting).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Submits `layer`'s joint launch, once both sides of the round submitted their fronts: the caller's goes in before
+    /// this call, its back after. Without a round the launch goes in at once.
     pub fn layer(&self, turn: &Turn<'_>, layer: usize, work: &mut Vec<Pending>) -> io::Result<()> {
         let (mine, partner) = (&self.sides[turn.side], &self.sides[1 - turn.side]);
-        if !turn.together {
+        let Some(round) = turn.round else {
             work.push(self.submit(layer)?);
             return Ok(());
-        }
-        let done = turn.call << 8 | (layer as u64 + 1);
+        };
+        let (done, gone) = (round << 8 | (layer as u64 + 1), round << 8 | GONE);
         mine.front.store(done, Ordering::Release);
         if turn.side == 0 {
-            turn.wait(partner, || partner.front.load(Ordering::Acquire) >= done)?;
+            wait(partner, gone, || (done..gone).contains(&partner.front.load(Ordering::Acquire)))?;
             work.push(self.submit(layer)?);
             self.joint.store(done, Ordering::Release);
             Ok(())
         } else {
-            turn.wait(partner, || self.joint.load(Ordering::Acquire) >= done)
+            wait(partner, gone, || self.joint.load(Ordering::Acquire) >= done)
         }
     }
 }
 
-/// One side's part in one call of the server. Each side of a call both take part in votes once whether it decodes;
-/// dropping an unused turn votes no, so the partner never waits for a side that left.
+/// Spins until `ready`; an error once `partner` left the round or nothing moved for a minute.
+fn wait(partner: &Side, gone: u64, ready: impl Fn() -> bool) -> io::Result<()> {
+    let start = Instant::now();
+    let mut spins = 0u32;
+    while !ready() {
+        // The partner may have finished its part and left in between: look once more.
+        if partner.front.load(Ordering::Acquire) == gone && !ready() {
+            return Err(other("the other chip left a step both take"));
+        }
+        spins = spins.wrapping_add(1);
+        if spins < 1000 {
+            std::hint::spin_loop();
+            continue;
+        }
+        std::thread::yield_now();
+        if spins % 1000 == 0 && start.elapsed() > Duration::from_secs(60) {
+            return Err(other("the other chip did not reach the step both take"));
+        }
+    }
+    Ok(())
+}
+
+/// One side's step or prompts: with a round of [`Share::meet`], its one decode step runs its experts with the other chip.
 pub struct Turn<'a> {
     share: &'a Share,
-    pub side: usize,
-    call: u64,
-    /// Whether the partner takes part in this call at all.
-    pub paired: bool,
-    voted: bool,
-    together: bool,
+    side: usize,
+    round: Option<u64>,
 }
 
 impl<'a> Turn<'a> {
-    pub fn new(share: &'a Share, side: usize, call: u64, paired: bool) -> Self {
-        Self { share, side, call, paired, voted: false, together: false }
+    pub fn new(share: &'a Share, side: usize, round: Option<u64>) -> Self {
+        Self { share, side, round }
     }
 
-    /// Whether this side's decode step runs its experts in joint launches: when both decode in this call.
-    pub fn decodes(&mut self) -> io::Result<bool> {
-        if self.voted || !self.paired {
-            return Ok(alone());
-        }
-        let partner = &self.share.sides[1 - self.side];
-        self.vote(true);
-        self.wait(partner, || partner.vote.load(Ordering::Acquire) >> 1 >= self.call)?;
-        self.together = partner.vote.load(Ordering::Acquire) == self.call << 1 | 1;
-        Ok(self.together || alone())
-    }
-
-    /// Ends this side's shared step, or says that it takes none: later steps of this call run alone.
-    pub fn stepped(&mut self) {
-        self.together = false;
-        if self.paired && !self.voted {
-            self.vote(false);
-        }
-    }
-
-    fn vote(&mut self, decodes: bool) {
-        self.voted = true;
-        self.share.sides[self.side].vote.store(self.call << 1 | u64::from(decodes), Ordering::Release);
-    }
-
-    /// Spins until `ready`; an error once the partner left the call or nothing moved for a minute.
-    fn wait(&self, partner: &Side, ready: impl Fn() -> bool) -> io::Result<()> {
-        let start = Instant::now();
-        let mut spins = 0u32;
-        while !ready() {
-            // The partner may have finished its part and left in between: look once more.
-            if partner.front.load(Ordering::Acquire) == self.call << 8 | GONE && !ready() {
-                return Err(other("the other chip left a step both decode"));
-            }
-            spins += 1;
-            if spins < 1000 {
-                std::hint::spin_loop();
-                continue;
-            }
-            std::thread::yield_now();
-            if spins % 1000 == 0 && start.elapsed() > Duration::from_secs(60) {
-                return Err(other("the other chip did not reach the step both decode"));
-            }
-        }
-        Ok(())
+    /// Whether the experts run in joint launches.
+    pub fn decodes(&self) -> bool {
+        self.round.is_some() || alone()
     }
 }
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        if self.paired {
-            self.stepped();
-            self.share.sides[self.side].front.store(self.call << 8 | GONE, Ordering::Release);
+        if let Some(round) = self.round {
+            self.share.sides[self.side].front.store(round << 8 | GONE, Ordering::Release);
         }
     }
 }
