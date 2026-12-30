@@ -8,14 +8,13 @@
 //! front makes them, 8 values of a head a slice, and one broadcast streams them past every slice's keys straight into the
 //! contraction; no slice keeps them. They are BF16 here and FP32 in the decode step.
 
-use super::mistral5_attn_block::{Attention, Cache, ENTRY, HEADS, HIDDEN, KEY, Positions, QUERY, ROOM, Room};
+use super::mistral5_attn_block::{Attention, Cache, ENTRY, HEADS, HIDDEN, KEY, Positions, QUERY, ROOM, Room, own_pages};
 use super::mistral5_attn_ends::{BackW, CacheW, QueryW};
 use super::mistral5_gdp_block::{Times, alloc, le, timed, upload};
 use super::mistral5_gdp_prompt::{Blk, Half, In, PromptRows, Quad, Spread, Sub, Tok, Two, random_rows, spread};
 use super::mistral5_index_front as index;
 use super::mistral5_index_prompt_front::indexfront256;
-use super::mistral5_index_prompt_mask::{self as choice, ENTRIES, index_mask256};
-use super::mistral5_attn_prompt_wide::attn_prompt_heads4;
+use super::mistral5_pages::{self as pages, PAGE};
 use super::mistral5_layer::{halves, other, read};
 use super::qwen4_arena::tensor;
 use super::qwen4_attn::{D, G, Kv, P8, Ps};
@@ -423,49 +422,30 @@ pub(super) struct PromptRoom {
     gathered: HbmBuffer,
     /// Of the first 128 tokens of a room, the next, and so on.
     masks: Vec<HbmBuffer>,
-    /// What the indexer's kernels hand on, where a user has room for more than [`SEEN`] tokens: the queries, the heads'
-    /// weights, and both users' masks.
-    index: Option<(HbmBuffer, HbmBuffer, [HbmBuffer; 2])>,
-}
-
-/// What 128 rows of two users may see.
-pub(super) enum Sees {
-    /// All that came before, among the first [`SEEN`] entries: a mask a user.
-    All([HbmBuffer; 2]),
-    /// What the indexer chooses: [`choice::Places`] and [`choice::Last`].
-    Chosen(HbmBuffer, HbmBuffer),
+    /// What the indexer's front hands on: the queries, and the heads' weights.
+    index: (HbmBuffer, HbmBuffer),
 }
 
 impl PromptRoom {
-    /// For users with room for `room` tokens each.
-    pub(super) async fn new(device: &mut Device, room: usize) -> io::Result<Self> {
+    pub(super) async fn new(device: &mut Device) -> io::Result<Self> {
         let mut masks = Vec::new();
         for first in (0..SEEN).step_by(TOKENS) {
             masks.push(upload(device, mask(first, 0)).await?);
         }
         let size = ROWS * HEADS * 2;
-        let index = if room > SEEN {
-            let masks = [alloc(device, TOKENS * ENTRIES * 4)?, alloc(device, TOKENS * ENTRIES * 4)?];
-            Some((alloc(device, ROWS * QUERY * 2)?, alloc(device, ROWS * 32 * 4)?, masks))
-        } else {
-            None
-        };
+        let index = (alloc(device, ROWS * QUERY * 2)?, alloc(device, ROWS * 32 * 4)?);
         Ok(Self { queries: alloc(device, size)?, gathered: alloc(device, size)?, masks, index })
     }
 
-    /// What both users' rows for the entries from `first` on, a multiple of 128, see; the first `fill[user]` are filling.
-    pub(super) async fn masks(&self, device: &mut Device, first: usize, fill: [usize; 2]) -> io::Result<Sees> {
-        if self.index.is_some() && first >= SEEN && first % TOKENS == 0 && first + TOKENS <= ENTRIES {
-            let (places, last) = choice::sees(first, fill);
-            return Ok(Sees::Chosen(upload(device, le(places)).await?, upload(device, le(last)).await?));
-        }
+    /// Both users' masks for their entries from `first` on, a multiple of 128, the first `fill[user]` being filling.
+    pub(super) async fn masks(&self, device: &mut Device, first: usize, fill: [usize; 2]) -> io::Result<[HbmBuffer; 2]> {
         let held = (first % TOKENS == 0).then(|| self.masks.get(first / TOKENS)).flatten();
         let held = held.ok_or_else(|| io::Error::other(format!("128 tokens from {first} on do not fit the attention")))?;
         let mut both = Vec::new();
         for fill in fill {
             both.push(if fill == 0 { held.alias(..).map_err(other)? } else { upload(device, mask(first, fill)).await? });
         }
-        both.try_into().map(Sees::All).map_err(|_| io::Error::other("two masks"))
+        both.try_into().map_err(|_| io::Error::other("two masks"))
     }
 }
 
@@ -479,24 +459,23 @@ fn mask(first: usize, fill: usize) -> Vec<u8> {
 }
 
 impl Attention {
-    /// 128 tokens of users `2 pair` and `2 pair + 1`, from their `first`th on, a multiple of 128: `rows`
-    /// `[user, token, value]` to `out`, their keys and values cached; `sees` is the room's for these tokens.
+    /// 128 tokens of the users who hold the pages `held`, from their `first`th on, a multiple of 128: `rows`
+    /// `[user, token, value]` to `out`, their keys and values cached; `masks` are the room's for these tokens.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn read(
         &self,
         device: &mut Device,
         room: &PromptRoom,
         cache: &Cache,
-        pair: usize,
+        held: [&[u32]; 2],
         first: usize,
-        sees: &Sees,
+        masks: &[HbmBuffer; 2],
         rows: &HbmBuffer,
         out: &HbmBuffer,
         times: &mut Times,
     ) -> io::Result<()> {
-        let user = |at: usize| (2 * pair + at) * cache.room * ENTRY;
         let added = |pool: &HbmBuffer, at: usize| -> io::Result<Added> {
-            let from = user(at) + first * ENTRY;
+            let from = pages::entry(held[at], first) * ENTRY;
             tensor(&pool.alias(from..from + TOKENS * ENTRY).map_err(other)?)
         };
         let (wq, wkv, a): (QueryW, CacheW, PromptRows) = (tensor(&self.query)?, tensor(&self.cache)?, tensor(rows)?);
@@ -506,15 +485,16 @@ impl Attention {
         let args = (&mut *device, &wq, &wkv, &a, &mut q, &mut k0, &mut k1, &mut v0, &mut v1);
         timed!(times, "attention front", attn_prompt_front, args);
 
-        if let (Some(indexer), Some(keys), Some((queries, weights, _))) = (&self.indexer, &cache.index, &room.index) {
+        if let Some(indexer) = &self.indexer {
+            let (queries, weights) = &room.index;
             let (p, a): (index::Proj, PromptRows) = (tensor(&indexer.weights)?, tensor(rows)?);
             let [c0, c1] = &indexer.query_norm;
             let [kw, kb] = &indexer.key_norm;
             let (c0, c1): (index::Coef, index::Coef) = (tensor(c0)?, tensor(c1)?);
             let (kw, kb): (index::KeyCoef, index::KeyCoef) = (tensor(kw)?, tensor(kb)?);
             let added = |at: usize| {
-                let from = ((2 * pair + at) * cache.room + first) * KEY;
-                keys.alias(from..from + TOKENS * KEY).map_err(other)
+                let from = pages::entry(held[at], first) * KEY;
+                cache.index.alias(from..from + TOKENS * KEY).map_err(other)
             };
             let (mut q, mut w) = (tensor(queries)?, tensor(weights)?);
             let (mut k0, mut k1) = (tensor(&added(0)?)?, tensor(&added(1)?)?);
@@ -528,42 +508,17 @@ impl Attention {
         };
         let q: PromptQueries = tensor(&room.queries)?;
         let (mut o0, mut o1) = (gathered(0)?, gathered(1)?);
-        match sees {
-            Sees::All(masks) => {
-                let (m0, m1): (Mask, Mask) = (tensor(&masks[0])?, tensor(&masks[1])?);
-                let entries = |pool: &HbmBuffer, at: usize| -> io::Result<Entries> {
-                    tensor(&pool.alias(user(at)..user(at) + ROOM).map_err(other)?)
-                };
-                let ((k0, v0), (k1, v1)) = (
-                    (entries(&cache.keys, 0)?, entries(&cache.values, 0)?),
-                    (entries(&cache.keys, 1)?, entries(&cache.values, 1)?),
-                );
-                let args = (&mut *device, &q, &k0, &v0, &k1, &v1, &m0, &m1, &mut o0, &mut o1);
-                timed!(times, "attention heads", attn_prompt_heads, args);
-            }
-            Sees::Chosen(places, last) => {
-                let (Some(keys), Some((queries, weights, masks))) = (&cache.index, &room.index) else {
-                    return Err(io::Error::other("entries to choose from without an indexer"));
-                };
-                let own = |at: usize| {
-                    let from = (2 * pair + at) * cache.room * KEY;
-                    tensor(&keys.alias(from..from + ENTRIES * KEY).map_err(other)?)
-                };
-                let (k0, k1): (choice::Keys, choice::Keys) = (own(0)?, own(1)?);
-                let (iq, iw): (choice::Queries, choice::Weights) = (tensor(queries)?, tensor(weights)?);
-                let (places, last): (choice::Places, choice::Last) = (tensor(places)?, tensor(last)?);
-                let (mut m0, mut m1): (choice::Mask, choice::Mask) = (tensor(&masks[0])?, tensor(&masks[1])?);
-                let args = (&mut *device, &k0, &k1, &iq, &iw, &last, &places, &mut m0, &mut m1);
-                timed!(times, "choice of entries", index_mask256, args);
-
-                let all = |pool: &HbmBuffer, at: usize| tensor(&pool.alias(user(at)..user(at) + ENTRIES * ENTRY).map_err(other)?);
-                let (k0, v0, k1, v1) =
-                    (all(&cache.keys, 0)?, all(&cache.values, 0)?, all(&cache.keys, 1)?, all(&cache.values, 1)?);
-                let (m0, m1) = (tensor(&masks[0])?, tensor(&masks[1])?);
-                let args = (&mut *device, &q, &k0, &v0, &k1, &v1, &m0, &m1, &mut o0, &mut o1);
-                timed!(times, "attention heads, chosen", attn_prompt_heads4, args);
-            }
-        }
+        let (m0, m1): (Mask, Mask) = (tensor(&masks[0])?, tensor(&masks[1])?);
+        let entries = |pool: &HbmBuffer, at: usize| -> io::Result<Entries> {
+            let from = held[at][0] as usize * PAGE * ENTRY;
+            tensor(&pool.alias(from..from + ROOM).map_err(other)?)
+        };
+        let ((k0, v0), (k1, v1)) = (
+            (entries(&cache.keys, 0)?, entries(&cache.values, 0)?),
+            (entries(&cache.keys, 1)?, entries(&cache.values, 1)?),
+        );
+        let args = (&mut *device, &q, &k0, &v0, &k1, &v1, &m0, &m1, &mut o0, &mut o1);
+        timed!(times, "attention heads", attn_prompt_heads, args);
 
         let (o, wo): (BothGathered, BackW) = (tensor(&room.gathered)?, tensor(&self.back)?);
         let mut y: RowsOut = tensor(out)?;
@@ -577,9 +532,10 @@ impl Attention {
 pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     const PAIR: usize = 3;
     const ROUNDS: usize = 2;
-    let attention = Attention::load(device, &super::mistral5_attn_block::bytes, SEEN).await?;
-    let (mut step_room, room) = (Room::new(device, SEEN).await?, PromptRoom::new(device, SEEN).await?);
-    let (mut slow, fast) = (Cache::empty(device, SEEN).await?, Cache::empty(device, SEEN).await?);
+    let attention = Attention::load(device, &super::mistral5_attn_block::bytes, None).await?;
+    let (mut step_room, room) = (Room::new(device, 16).await?, PromptRoom::new(device).await?);
+    let (mut slow, fast) = (Cache::empty(device, 16).await?, Cache::empty(device, 16).await?);
+    let held = own_pages();
     let run = HIDDEN * 2;
     let all = random_rows(ROUNDS * ROWS);
     let out = alloc(device, ROWS * run)?;
@@ -589,7 +545,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         let rows = upload(device, all[round * ROWS * run..][..ROWS * run].to_vec()).await?;
         for at in 0..ROWS / 16 {
             let (user, token) = (2 * PAIR + at / 8, round * TOKENS + at % 8 * 16);
-            let positions = Positions::prompt(device, user, token, SEEN).await?;
+            let positions = Positions::prompt(device, &held[user], token).await?;
             let part = |of: &HbmBuffer| of.alias(at * 16 * run..(at + 1) * 16 * run).map_err(other);
             let (rows, out) = (part(&rows)?, part(&out)?);
             attention.run(device, &mut step_room, &mut slow, &positions, &rows, &out, &mut Times::new()).await?;
@@ -598,7 +554,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         let masks = room.masks(device, round * TOKENS, [0; 2]).await?;
         for time in 0..5 {
             let mut times = Times::new();
-            attention.read(device, &room, &fast, PAIR, round * TOKENS, &masks, &rows, &out, &mut times).await?;
+            attention.read(device, &room, &fast, [&held[2 * PAIR], &held[2 * PAIR + 1]], round * TOKENS, &masks, &rows, &out, &mut times).await?;
             if time > 0 {
                 spans.iter_mut().zip(&times.spans).for_each(|(all, (_, us))| all.push(*us));
                 spans[3].push(times.spans.iter().map(|(_, us)| us).sum());

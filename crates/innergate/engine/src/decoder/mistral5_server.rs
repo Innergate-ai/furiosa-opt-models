@@ -261,6 +261,9 @@ impl Tally {
     }
 }
 
+/// Pages of 2,048 tokens for all users together: two for each of them, and for each prompt that waits.
+const PAGES: usize = 2 * (GROUPS + 1) * USERS;
+
 /// The bytes of a token's three streams.
 const ROW: usize = 3 * 3072 * 2;
 
@@ -348,7 +351,7 @@ impl Server {
             return Err(other(format!("the checkpoint has {count} blocks")));
         }
         let half = |mut device: Device, range| -> io::Result<Half> {
-            let stage = block_on(Stage::load(&mut device, &files, range, WINDOW))?;
+            let stage = block_on(Stage::load(&mut device, &files, range, PAGES))?;
             Ok(Half { device, stage, readings: Default::default() })
         };
         let open = |placement| Device::new(placement).map_err(other);

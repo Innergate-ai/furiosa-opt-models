@@ -18,6 +18,7 @@ use super::mistral5_prompt_rows::{self as many, wide_read256, wide_write256};
 use super::mistral5_wide::{RowsHidden, RowsWide, Written, wide_read_rows16, wide_write_rows16};
 use super::qwen4_arena::tensor;
 use furiosa_opt_std::prelude::*;
+use super::mistral5_pages::Pages;
 use super::qwen4_hugebuf::HugeBuf;
 use furiosa_opt_std::runtime::HbmBuffer;
 use rayon::prelude::*;
@@ -36,6 +37,10 @@ pub const USERS: usize = 16;
 pub const GROUPS: usize = 2;
 /// The group that never steps: prompts wait in its places until their users get one in a group that does.
 pub const WAITING: usize = GROUPS;
+/// All places: the groups' and the waiting prompts'.
+const PLACES: usize = (WAITING + 1) * USERS;
+/// Pages for the checks: two a place.
+const CHECK_PAGES: usize = 2 * PLACES;
 const HIDDEN: usize = 3072;
 const STREAMS: usize = 3;
 const VOCAB: usize = 262_144;
@@ -265,7 +270,8 @@ impl Writer {
 /// A mixer's weights, and what it remembers of every group's users.
 enum Mixer {
     Gdp(Gdp, Vec<gdp::Memory>),
-    Attention(Attention, Vec<attn::Cache>),
+    /// Its users' entries lie as [`Stage::pages`] says.
+    Attention(Attention, attn::Cache),
 }
 
 enum Forward {
@@ -310,7 +316,7 @@ fn shapes(pattern: &[u8]) -> io::Result<Vec<Shape>> {
 }
 
 impl Block {
-    async fn load(device: &mut Device, checkpoint: &Checkpoint, shape: &Shape, room: usize) -> io::Result<Self> {
+    async fn load(device: &mut Device, checkpoint: &Checkpoint, shape: &Shape, pages: usize) -> io::Result<Self> {
         let p = format!("layers.{}", shape.mixer);
         let weight = |name: &str| checkpoint.bf16(&format!("{p}.{name}.weight"));
         let floats = |name: &str| -> io::Result<Vec<u8>> {
@@ -326,12 +332,9 @@ impl Block {
                 Some(name) => weight(&format!("attention.{name}")),
                 None => checkpoint.bf16(&format!("{p}.attention.{name}")),
             };
-            let weights = Attention::load(device, read, room).await?;
-            let mut caches = Vec::new();
-            for _ in 0..=WAITING {
-                caches.push(attn::Cache::empty(device, room).await?);
-            }
-            Mixer::Attention(weights, caches)
+            let indexer = attn::Indexer::load(device, read).await?;
+            let weights = Attention::load(device, read, Some(indexer)).await?;
+            Mixer::Attention(weights, attn::Cache::empty(device, pages).await?)
         } else {
             let read: Read<'_> = &|name| match name {
                 "taps.f32" => {
@@ -441,17 +444,18 @@ pub struct Stage {
     fill: Vec<[usize; USERS]>,
     /// What a user's move takes over the host.
     moved: Option<HugeBuf>,
-    /// The tokens a user has room for.
-    tokens: usize,
+    /// Which pages of every attention's pool a user has.
+    pages: Pages,
 }
 
 impl Stage {
-    /// Blocks `range` of the model, a user's text of `tokens` tokens at most; the last stage takes the head too.
+    /// Blocks `range` of the model, its attentions with room for `pages` pages of 2,048
+    /// tokens for all users together; the last stage takes the head too.
     pub async fn load(
         device: &mut Device,
         checkpoint: &Checkpoint,
         range: std::ops::Range<usize>,
-        tokens: usize,
+        pages: usize,
     ) -> io::Result<Self> {
         let shapes = shapes(&checkpoint.pattern)?;
         let wide = USERS * STREAMS * HIDDEN * 2;
@@ -462,14 +466,14 @@ impl Stage {
             result: alloc(device, USERS * HIDDEN * 2)?,
             scratch: alloc(device, 2 * USERS * HIDDEN * 4)?,
             gdp: gdp::Room::new(device)?,
-            attention: attn::Room::new(device, tokens).await?,
+            attention: attn::Room::new(device, pages).await?,
             moe: layer::Room::new(device).await?,
         };
         let last = range.end == shapes.len();
         let mut blocks = Vec::new();
         for i in range {
             let started = Instant::now();
-            blocks.push(Block::load(device, checkpoint, &shapes[i], tokens).await?);
+            blocks.push(Block::load(device, checkpoint, &shapes[i], pages).await?);
             eprintln!("nemochonk: block {i} loaded in {:.1} s", started.elapsed().as_secs_f64());
         }
         let head = if last {
@@ -490,11 +494,12 @@ impl Stage {
         } else {
             None
         };
-        Ok(Self { blocks, room, head, prompt: None, leads: [0.0; USERS], fill: Vec::new(), moved: None, tokens })
+        Ok(Self { blocks, room, head, prompt: None, leads: [0.0; USERS], fill: Vec::new(), moved: None, pages: Pages::new(pages, PLACES) })
     }
 
     /// Forgets every user.
     pub async fn reset(&mut self, device: &mut Device) -> io::Result<()> {
+        (0..PLACES).for_each(|place| self.pages.release(place));
         self.fill.clear();
         for block in &mut self.blocks {
             match &mut block.mixer {
@@ -503,11 +508,7 @@ impl Stage {
                         *memory = gdp::Memory::empty(device).await?;
                     }
                 }
-                Mixer::Attention(_, caches) => {
-                    for cache in caches {
-                        *cache = attn::Cache::empty(device, cache.room).await?;
-                    }
-                }
+                Mixer::Attention(..) => (),
             }
         }
         Ok(())
@@ -530,7 +531,13 @@ impl Stage {
         times.push(("streams to the chip", started.elapsed().as_secs_f64() * 1e6));
         let started = Instant::now();
         let fill = self.fill.get(group).copied().unwrap_or([0; USERS]);
-        let positions = attn::Positions::new(device, &std::array::from_fn(|user| at[user] + fill[user]), &fill, self.tokens).await?;
+        let at: [usize; USERS] = std::array::from_fn(|user| at[user] + fill[user]);
+        let mut lists = Vec::new();
+        for (user, at) in at.iter().enumerate() {
+            self.pages.ensure(group * USERS + user, at + 1)?;
+            lists.push(self.pages.of(group * USERS + user).to_vec());
+        }
+        let positions = attn::Positions::new(device, &at, &fill, lists, group).await?;
         times.push(("positions to the chip", started.elapsed().as_secs_f64() * 1e6));
         for block in &mut self.blocks {
             block.reader.run(device, &held.0, rows, times).await?;
@@ -540,8 +547,8 @@ impl Stage {
             }
             match &mut block.mixer {
                 Mixer::Gdp(weights, memories) => weights.run(device, gdp, &memories[group], rows, result, times).await?,
-                Mixer::Attention(weights, caches) => {
-                    weights.run(device, attention, &mut caches[group], &positions, rows, result, times).await?
+                Mixer::Attention(weights, cache) => {
+                    weights.run(device, attention, cache, &positions, rows, result, times).await?
                 }
             }
             block.writer.run(device, held, result, times).await?;
@@ -619,7 +626,7 @@ struct PromptRoom {
 }
 
 impl PromptRoom {
-    async fn new(device: &mut Device, tokens: usize) -> io::Result<Self> {
+    async fn new(device: &mut Device) -> io::Result<Self> {
         let size = CHUNK * HIDDEN * 2;
         Ok(Self {
             streams: (alloc(device, STREAMS * size)?, alloc(device, STREAMS * size)?),
@@ -627,7 +634,7 @@ impl PromptRoom {
             routed: alloc(device, size)?,
             result: alloc(device, size)?,
             gdp: gdp_read::Room::new(device).await?,
-            attention: attn_prompt::PromptRoom::new(device, tokens).await?,
+            attention: attn_prompt::PromptRoom::new(device).await?,
             moe: layer::PromptRoom::new(device).await?,
         })
     }
@@ -659,7 +666,8 @@ pub struct Reading {
 impl Stage {
     /// Begins the prompts of users `2 pair` and `2 pair + 1` of `group`, of whom the stage must know nothing yet.
     /// Their first `fill` rows are filling.
-    pub async fn begin(&self, device: &mut Device, group: usize, pair: usize, fill: [usize; 2]) -> io::Result<Reading> {
+    pub async fn begin(&mut self, device: &mut Device, group: usize, pair: usize, fill: [usize; 2]) -> io::Result<Reading> {
+        (0..2).for_each(|which| self.pages.release(group * USERS + 2 * pair + which));
         let mut tails = Vec::new();
         for _ in self.blocks.iter().filter(|block| matches!(block.mixer, Mixer::Gdp(..))) {
             tails.push(gdp_read::empty_tail(device).await?);
@@ -678,9 +686,9 @@ impl Stage {
         times: &mut Times,
     ) -> io::Result<Vec<u8>> {
         if self.prompt.is_none() {
-            self.prompt = Some(PromptRoom::new(device, self.tokens).await?);
+            self.prompt = Some(PromptRoom::new(device).await?);
         }
-        let Self { blocks, prompt, .. } = self;
+        let Self { blocks, prompt, pages, .. } = self;
         let Some(prompt) = prompt else { unreachable!() };
         let PromptRoom { streams: held, rows, routed, result, gdp, attention, moe } = prompt;
         let size = streams.len();
@@ -690,6 +698,11 @@ impl Stage {
         let uploaded = upload(device, streams).await?;
         let place = |row: usize| (row / gdp_read::TOKENS % 2, reading.done + row / WIDE * gdp_read::TOKENS + row % gdp_read::TOKENS);
         let fill: Vec<bool> = (0..count).map(place).map(|(prompt, at)| at < reading.fill[prompt]).collect();
+        let own = reading.group * USERS + 2 * reading.pair;
+        for which in 0..2 {
+            pages.ensure(own + which, reading.done + groups * gdp_read::TOKENS)?;
+        }
+        let lists = [pages.of(own), pages.of(own + 1)];
         let mut masks = Vec::new();
         if blocks.iter().any(|block| matches!(block.mixer, Mixer::Attention(..))) {
             for at in 0..groups {
@@ -714,12 +727,11 @@ impl Stage {
                         weights.read(device, gdp, memory, reading.pair, tail, &rows, &result, times).await?;
                     }
                 }
-                Mixer::Attention(weights, caches) => {
-                    let cache = &caches[reading.group];
+                Mixer::Attention(weights, cache) => {
                     for at in 0..groups {
                         let (rows, result) = (part(rows, at, WIDE_BYTES)?, part(result, at, WIDE_BYTES)?);
                         let first = reading.done + at * gdp_read::TOKENS;
-                        weights.read(device, attention, cache, reading.pair, first, &masks[at], &rows, &result, times).await?;
+                        weights.read(device, attention, cache, lists, first, &masks[at], &rows, &result, times).await?;
                     }
                 }
             }
@@ -806,8 +818,8 @@ impl Stage {
         self.begin(device, WAITING, pair, fill).await
     }
 
-    /// Gives place `user` of `group` to the prompt `which` of `reading`, without its filling, or to a user of no token
-    /// yet. The attention knows no positions: the entries may move.
+    /// Gives place `user` of `group` to the prompt `which` of `reading`, once, or to a user of no token yet. The entries stay
+    /// where they are: their pages change hands.
     pub async fn admit(
         &mut self,
         device: &mut Device,
@@ -828,15 +840,8 @@ impl Stage {
                         let tail = own.next().ok_or_else(|| io::Error::other("a recurrence without a tail"))?;
                         tails.push((tail, 0..tail.size()));
                     }
-                    Mixer::Attention(_, caches) => {
-                        let cache = &caches[WAITING];
-                        let at = source * self.tokens;
-                        let entries = |size: usize| (at + reading.fill[which]) * size..(at + reading.done) * size;
-                        if reading.done > reading.fill[which] {
-                            from.extend([(&cache.keys, entries(attn::ENTRY)), (&cache.values, entries(attn::ENTRY))]);
-                            from.extend(cache.index.as_ref().map(|index| (index, entries(attn::KEY))));
-                        }
-                    }
+                    // Its pages change hands below.
+                    Mixer::Attention(..) => (),
                 }
             }
         }
@@ -866,7 +871,6 @@ impl Stage {
             gdp_read::decode_tail(reading.map(|(_, which)| (&prompts[at * tail..][..tail], which)), window, user);
         });
         let zeros = vec![0u8; if reading.is_none() { gdp_read::STATE } else { 0 }];
-        let entries = reading.map_or(0, |(reading, which)| reading.done - reading.fill[which]);
         let mut next = |size: usize| -> &[u8] {
             let (bytes, rest) = std::mem::take(&mut states).split_at_mut(size);
             states = rest;
@@ -882,19 +886,20 @@ impl Stage {
                     pairs.push((if reading.is_some() { next(gdp_read::STATE) } else { &zeros[..] }, state));
                     pairs.push((windows.next().expect("one a recurrence"), tail.slice_mut(0, ..).map_err(other)?));
                 }
-                Mixer::Attention(_, caches) if entries > 0 => {
-                    let at = |size: usize| user * self.tokens * size..(user * self.tokens + entries) * size;
-                    let attn::Cache { keys, values, index, .. } = &mut caches[group];
-                    pairs.push((next(entries * attn::ENTRY), keys.slice_mut(0, at(attn::ENTRY)).map_err(other)?));
-                    pairs.push((next(entries * attn::ENTRY), values.slice_mut(0, at(attn::ENTRY)).map_err(other)?));
-                    if let Some(index) = index {
-                        pairs.push((next(entries * attn::KEY), index.slice_mut(0, at(attn::KEY)).map_err(other)?));
-                    }
-                }
                 Mixer::Attention(..) => (),
             }
         }
-        device.pdma.to_hbm(pairs).await.map_err(other)
+        device.pdma.to_hbm(pairs).await.map_err(other)?;
+        if self.fill.len() <= group {
+            self.fill.resize(group + 1, [0; USERS]);
+        }
+        self.fill[group][user] = reading.map_or(0, |(reading, which)| reading.fill[which]);
+        let place = group * USERS + user;
+        match reading {
+            Some((reading, which)) => self.pages.hand(WAITING * USERS + 2 * reading.pair + which, place),
+            None => self.pages.release(place),
+        }
+        Ok(())
     }
 }
 
@@ -1023,7 +1028,7 @@ fn pipeline(
 
 /// The checkpoint in NEMO_MODEL, the case's folder NEMO_TEXT, and the model's halves on this device and on chip
 /// NEMO_SECOND_CHIP.
-async fn both(device: &mut Device, tokens: usize) -> io::Result<(Checkpoint, PathBuf, Stage, Device, Stage)> {
+async fn both(device: &mut Device) -> io::Result<(Checkpoint, PathBuf, Stage, Device, Stage)> {
     let need = |name: &str| std::env::var(name).map_err(|_| io::Error::other(format!("{name} is not set")));
     let (model, case) = (need("NEMO_MODEL")?, need("NEMO_TEXT")?);
     let chip: u8 = need("NEMO_SECOND_CHIP")?.parse().map_err(io::Error::other)?;
@@ -1034,10 +1039,10 @@ async fn both(device: &mut Device, tokens: usize) -> io::Result<(Checkpoint, Pat
         let second = scope.spawn(move || -> io::Result<(Device, Stage)> {
             let placement = furiosa_opt_std::Placement { chips: vec![chip], pes: 0..8 };
             let mut device = Device::new(placement).map_err(|e| io::Error::other(e.to_string()))?;
-            let stage = block_on(Stage::load(&mut device, checkpoint, count / 2..count, tokens))?;
+            let stage = block_on(Stage::load(&mut device, checkpoint, count / 2..count, CHECK_PAGES))?;
             Ok((device, stage))
         });
-        let first = block_on(Stage::load(device, checkpoint, 0..count / 2, tokens));
+        let first = block_on(Stage::load(device, checkpoint, 0..count / 2, CHECK_PAGES));
         (first, second.join().expect("the second chip's load"))
     });
     let (device2, second) = second?;
@@ -1061,7 +1066,7 @@ fn lists(folder: &Path, name: &str) -> io::Result<Vec<Vec<usize>>> {
 /// NEMO_TEXT/own.json.
 pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let started = Instant::now();
-    let (checkpoint, case, mut first, mut device2, mut second) = both(device, attn::SEEN).await?;
+    let (checkpoint, case, mut first, mut device2, mut second) = both(device).await?;
     let (checkpoint, case) = (&checkpoint, case.as_path());
     let mut report = vec![("text s, load".to_string(), started.elapsed().as_secs_f64())];
 
@@ -1173,8 +1178,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
 /// A text longer than the attention sees, read one token at a time by 16 users at once, against the reference's reading:
 /// NEMO_TEXT holds `tokens.json` and `streams.npy` of `furiosa/nemochonk/tools/long_case.py` of our kernels repository.
 pub async fn check_long(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
-    const ROOM: usize = 8192;
-    let (checkpoint, case, mut first, mut device2, mut second) = both(device, ROOM).await?;
+    let (checkpoint, case, mut first, mut device2, mut second) = both(device).await?;
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(case.join("tokens.json"))?).map_err(io::Error::other)?;
     let list = |name: &str| -> io::Result<Vec<f64>> {
@@ -1189,7 +1193,7 @@ pub async fn check_long(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let blocks = shapes(&checkpoint.pattern)?.len();
     let want = floats(&file[start..]);
     let shown = want.len() / size / blocks;
-    if text.len() > ROOM || next.len() != text.len() || shown == 0 || want.len() != blocks * shown * size {
+    if next.len() != text.len() || shown == 0 || want.len() != blocks * shown * size {
         return Err(io::Error::other("tokens.json and streams.npy do not belong together"));
     }
 
@@ -1228,16 +1232,14 @@ pub async fn check_long(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         let mut seen = last.map(|_| Vec::new());
         let at16 = [at; USERS];
         for stage in [&mut first, &mut second] {
-            if let Some(index) = &mut stage.room.attention.index {
-                index.chosen = last.filter(|_| at >= attn::SEEN).map(|_| Vec::new());
-            }
+            stage.room.attention.index.chosen = last.filter(|_| at >= attn::SEEN).map(|_| Vec::new());
         }
         let streams = embed(&checkpoint, &[token as usize; USERS])?;
         let streams = first.run(device, 0, streams, &at16, &mut times, seen.as_mut()).await?;
         second.run(&mut device2, 0, streams, &at16, &mut times, seen.as_mut()).await?;
         let said = second.best(&mut device2, &mut times).await?;
         let took = started.elapsed().as_secs_f64() * 1e6;
-        let of = [&mut first, &mut second].into_iter().filter_map(|stage| stage.room.attention.index.as_mut()?.chosen.take());
+        let of = [&mut first, &mut second].into_iter().filter_map(|stage| stage.room.attention.index.chosen.take());
         for ((places, keep), (same, all)) in of.flatten().zip(&keep).zip(&mut chosen) {
             let keep = &keep[last.expect("chosen at the last tokens only") * text.len()..];
             *same += places.iter().filter(|&&place| keep[place as usize] != 0).count();
@@ -1302,10 +1304,9 @@ pub async fn check_long(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
 /// The long text of [`check_long`] read in chunks as two users' prompts, the second after 57 rows of filling, and its last
 /// tokens by the decode step.
 pub async fn check_long_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
-    const ROOM: usize = 8192;
     const FILL: usize = 57;
     const STEPS: usize = 128;
-    let (checkpoint, case, mut first, mut device2, mut second) = both(device, ROOM).await?;
+    let (checkpoint, case, mut first, mut device2, mut second) = both(device).await?;
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(case.join("tokens.json"))?).map_err(io::Error::other)?;
     let list = |name: &str| -> io::Result<Vec<usize>> {
@@ -1506,7 +1507,7 @@ pub async fn check_beside(device: &mut Device) -> io::Result<Vec<(String, f64)>>
     const STEPS: usize = 24;
     /// The text that a prompt of filling and a move once changed.
     const ONE: usize = 8;
-    let (checkpoint, case, first, device2, second) = &mut both(device, attn::SEEN).await?;
+    let (checkpoint, case, first, device2, second) = &mut both(device).await?;
     let (prompts, wanted) = (lists(case, "prompts")?, lists(case, "next")?);
     let all: Vec<usize> = prompts.iter().zip(&wanted).flat_map(|(prompt, next)| prompt.iter().chain(next)).copied().collect();
     let row = STREAMS * HIDDEN * 2;
@@ -1593,7 +1594,7 @@ pub async fn check_beside(device: &mut Device) -> io::Result<Vec<(String, f64)>>
 pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     const LENGTH: usize = 2 * gdp_read::TOKENS;
     const NEW: usize = 24;
-    let (checkpoint, case, first, device2, second) = &mut both(device, attn::SEEN).await?;
+    let (checkpoint, case, first, device2, second) = &mut both(device).await?;
     let (prompts, wanted) = (lists(case, "prompts")?, lists(case, "next")?);
     let all: Vec<usize> = prompts.iter().zip(&wanted).flat_map(|(prompt, next)| prompt.iter().chain(next)).copied().collect();
     if all.len() < 2 * LENGTH {

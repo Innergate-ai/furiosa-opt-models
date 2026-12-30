@@ -10,6 +10,7 @@ use super::mistral5_gdp_block::{Read, Times, alloc, le, timed, upload};
 use super::mistral5_index_front::{self as index, indexfront};
 use super::mistral5_index_scores::{self as scores, index_scores16};
 use super::mistral5_layer::{compare, floats, halves, other, read};
+use super::mistral5_pages::{self as pages, PAGE};
 use super::mistral5_pick::Picker;
 pub(super) use super::mistral5_pick::SEEN;
 use super::mistral5_shared::RowsIn;
@@ -58,7 +59,7 @@ pub(super) struct Attention {
     pub(super) query: HbmBuffer,
     pub(super) cache: HbmBuffer,
     pub(super) back: HbmBuffer,
-    /// Chooses among more than [`SEEN`] tokens; `None` where a user has no room for more.
+    /// Chooses among more than [`SEEN`] tokens; a check of short texts has none.
     pub(super) indexer: Option<Indexer>,
 }
 
@@ -70,7 +71,7 @@ pub(super) struct Indexer {
 }
 
 impl Indexer {
-    async fn load(device: &mut Device, bytes: Read<'_>) -> io::Result<Self> {
+    pub(super) async fn load(device: &mut Device, bytes: Read<'_>) -> io::Result<Self> {
         let values = |name: &str| -> io::Result<Vec<f32>> {
             Ok(halves(&bytes(name)?).into_iter().map(bf16::to_f32).collect())
         };
@@ -100,21 +101,21 @@ impl Indexer {
     }
 }
 
-/// What goes from kernel to kernel, and the tables of the users' fixed rooms; every block of a chip uses the same.
+/// What goes from kernel to kernel, and every page's table; every block of a chip uses the same.
 pub(super) struct Room {
     queries: HbmBuffer,
     attended: HbmBuffer,
     tables: Vec<Table2Kv>,
-    pub(super) index: Option<IndexRoom>,
+    pub(super) index: IndexRoom,
 }
 
 /// What the indexer's kernels hand on, and the host's work on their scores.
 pub(super) struct IndexRoom {
     queries: HbmBuffer,
     weights: HbmBuffer,
-    /// Where every tile's keys lie.
-    tiles: Vec<scores::Tables>,
-    /// The tiles' scores one after the other, [`SCORES`] bytes each.
+    /// Where the keys of every tile of a group's users lie, and the pages that a table goes by: for each user the tile's.
+    tiles: Vec<Vec<(Vec<u32>, scores::Tables)>>,
+    /// The tiles' scores one after the other, [`SCORES`] bytes each; as many as were wanted at most.
     scores: HbmBuffer,
     /// Every row's list of entries, twice: a list a cluster.
     lists: HbmBuffer,
@@ -128,38 +129,68 @@ pub(super) struct IndexRoom {
 /// The bytes of a tile's scores, and of a row's lists.
 const SCORES: usize = ROWS * TILE * 4;
 const LISTS: usize = 2 * SEEN * 4;
+/// Pages of a pool at most: a gather's offsets are bytes in 32 bits.
+const MOST_PAGES: usize = (i32::MAX as usize + 1) / (PAGE * ENTRY);
+
+impl IndexRoom {
+    /// Makes the tables and the room for the first `count` tiles of a group whose rows hold `held`.
+    async fn ready(&mut self, device: &mut Device, group: usize, held: &[Vec<u32>], count: usize) -> io::Result<()> {
+        const PAGES: usize = TILE / PAGE;
+        if self.tiles.len() <= group {
+            self.tiles.resize_with(group + 1, Vec::new);
+        }
+        for at in 0..count {
+            // Page 0 where a row has no more: its scores are not looked at.
+            let page = |row: usize, i: usize| held[row].get(at * PAGES + i).copied().unwrap_or(0);
+            let of: Vec<u32> = (0..ROWS).flat_map(|row| (0..PAGES).map(move |i| page(row, i))).collect();
+            if self.tiles[group].get(at).is_some_and(|(known, _)| *known == of) {
+                continue;
+            }
+            // [a slice's 16 tokens, row]
+            let mut table = Vec::with_capacity(TILE / 16 * ROWS * 4);
+            for first in (0..TILE).step_by(16) {
+                for row in 0..ROWS {
+                    let entry = of[row * PAGES + first / PAGE] as usize * PAGE + first % PAGE;
+                    table.extend_from_slice(&((entry * KEY) as i32).to_le_bytes());
+                }
+            }
+            let table = (of, tensor(&upload(device, table).await?)?);
+            if at < self.tiles[group].len() {
+                self.tiles[group][at] = table;
+            } else {
+                self.tiles[group].push(table);
+            }
+        }
+        if self.moved.0.len() < count * SCORES {
+            let size = (count * SCORES).next_power_of_two();
+            (self.scores, self.moved.0) = (alloc(device, size)?, HugeBuf::new(size));
+        }
+        Ok(())
+    }
+}
 
 impl Room {
-    /// For users with room for `room` tokens each: [`SEEN`], or a multiple of [`TILE`].
-    pub(super) async fn new(device: &mut Device, room: usize) -> io::Result<Self> {
-        if room != SEEN && (room == 0 || room % TILE != 0 || ROWS * room * ENTRY > i32::MAX as usize + 1) {
-            return Err(io::Error::other(format!("no room of {room} tokens a user: {SEEN}, or some {TILE}s up to 524288")));
+    /// For pools of `count` pages.
+    pub(super) async fn new(device: &mut Device, count: usize) -> io::Result<Self> {
+        if count == 0 || count > MOST_PAGES {
+            return Err(io::Error::other(format!("a pool of {count} pages: 1 to {MOST_PAGES} have offsets of 32 bits")));
         }
         let mut tables = Vec::new();
-        for user in 0..ROWS {
+        for page in 0..count {
             // [Kv, Ps, E2]: slice s takes blocks 2 s and 2 s + 1 of four entries, the same in both clusters.
-            let table = (0..2).flat_map(|_| (0..512).map(|block| (user * room * ENTRY + block * 4 * ENTRY) as i32));
+            let table = (0..2).flat_map(|_| (0..512).map(|block| ((page * PAGE + block * 4) * ENTRY) as i32));
             tables.push(tensor(&upload(device, table.flat_map(i32::to_le_bytes).collect()).await?)?);
         }
-        let mut index = None;
-        if room > SEEN {
-            let mut tiles = Vec::new();
-            for first in (0..room).step_by(TILE) {
-                // [a slice's 16 tokens, user]
-                let table = (0..TILE / 16).flat_map(|run| (0..ROWS).map(move |user| ((user * room + first + run * 16) * KEY) as i32));
-                tiles.push(tensor(&upload(device, table.flat_map(i32::to_le_bytes).collect()).await?)?);
-            }
-            index = Some(IndexRoom {
-                queries: alloc(device, ROWS * QUERY * 2)?,
-                weights: alloc(device, ROWS * 32 * 4)?,
-                scores: alloc(device, tiles.len() * SCORES)?,
-                lists: alloc(device, ROWS * LISTS)?,
-                moved: (HugeBuf::new(tiles.len() * SCORES), HugeBuf::new(ROWS * LISTS)),
-                tiles,
-                pickers: (0..ROWS).map(|_| Default::default()).collect(),
-                chosen: None,
-            });
-        }
+        let index = IndexRoom {
+            queries: alloc(device, ROWS * QUERY * 2)?,
+            weights: alloc(device, ROWS * 32 * 4)?,
+            scores: alloc(device, SCORES)?,
+            lists: alloc(device, ROWS * LISTS)?,
+            moved: (HugeBuf::new(SCORES), HugeBuf::new(ROWS * LISTS)),
+            tiles: Vec::new(),
+            pickers: (0..ROWS).map(|_| Default::default()).collect(),
+            chosen: None,
+        };
         Ok(Self { queries: alloc(device, ROWS * HEADS * 4)?, attended: alloc(device, ROWS * HEADS * 2)?, tables, index })
     }
 }
@@ -168,8 +199,9 @@ impl Room {
 pub(super) struct Positions {
     offsets: HbmBuffer,
     biases: Vec<Bias2>,
-    /// The user whose tokens all 16 rows are; `None`: a row each of 16 users.
-    user: Option<usize>,
+    /// Every row's user's pages, and the group that they are.
+    held: Vec<Vec<u32>>,
+    group: usize,
     /// Every row's entries, the first and its own.
     entries: Vec<(usize, usize)>,
     /// Where the indexer's keys go.
@@ -179,30 +211,27 @@ pub(super) struct Positions {
 }
 
 impl Positions {
-    /// User `u`'s token takes the entry `at[u]`, counted from 0, and sees the entries from `from[u]` up to its own.
-    pub(super) async fn new(device: &mut Device, at: &[usize; ROWS], from: &[usize; ROWS], room: usize) -> io::Result<Self> {
-        Self::of(device, at, from, None, room).await
+    /// Sixteen tokens of the user with `pages` from its `first`th on. The kernels treat them as 16 users' tokens: all are
+    /// cached before any attends, and each sees the entries up to its own.
+    pub(super) async fn prompt(device: &mut Device, pages: &[u32], first: usize) -> io::Result<Self> {
+        Self::new(device, &std::array::from_fn(|row| first + row), &[0; ROWS], vec![pages.to_vec(); ROWS], 0).await
     }
 
-    /// Sixteen tokens of `user` from its `first`th on. The kernels treat them as 16 users' tokens: all are cached before
-    /// any attends, and each sees the entries up to its own.
-    pub(super) async fn prompt(device: &mut Device, user: usize, first: usize, room: usize) -> io::Result<Self> {
-        Self::of(device, &std::array::from_fn(|row| first + row), &[0; ROWS], Some(user), room).await
-    }
-
-    async fn of(
+    /// Row `u`'s token takes the entry `at[u]` of the pages `held[u]`, counted from 0, and sees the entries from `from[u]`
+    /// up to its own. `group` tells the callers with other pages apart.
+    pub(super) async fn new(
         device: &mut Device,
         at: &[usize; ROWS],
         from: &[usize; ROWS],
-        user: Option<usize>,
-        room: usize,
+        held: Vec<Vec<u32>>,
+        group: usize,
     ) -> io::Result<Self> {
-        if let Some(at) = at.iter().find(|&&at| at >= room) {
-            return Err(io::Error::other(format!("token {at} is beyond a user's room of {room}")));
+        if let Some(row) = (0..ROWS).find(|&row| at[row] >= held[row].len() * PAGE) {
+            return Err(io::Error::other(format!("entry {} of row {row} is beyond its {} pages", at[row], held[row].len())));
         }
         let listed = at.iter().any(|&at| at >= SEEN);
         let offsets = |size: usize| -> Vec<u8> {
-            (at.iter().enumerate()).flat_map(|(row, at)| (((user.unwrap_or(row) * room + at) * size) as i32).to_le_bytes()).collect()
+            at.iter().zip(&held).flat_map(|(&at, held)| ((pages::entry(held, at) * size) as i32).to_le_bytes()).collect()
         };
         let (keys, offsets) = (upload(device, offsets(KEY)).await?, upload(device, offsets(ENTRY)).await?);
         let sees = |from: usize, at: usize, entry: usize| {
@@ -216,32 +245,29 @@ impl Positions {
             biases.push(tensor(&all.alias(row * 2048 * 4..(row + 1) * 2048 * 4).map_err(other)?)?);
         }
         let entries = from.iter().copied().zip(at.iter().copied()).collect();
-        Ok(Self { offsets, biases, user, entries, keys, listed })
+        Ok(Self { offsets, biases, held, group, entries, keys, listed })
     }
 }
 
-/// A block's cache of 16 users.
+/// A block's pools of pages, which [`super::mistral5_pages`] gives to the users.
 pub(super) struct Cache {
     pub(super) keys: HbmBuffer,
     pub(super) values: HbmBuffer,
-    /// The indexer's keys, where a user has room for more than [`SEEN`] tokens.
-    pub(super) index: Option<HbmBuffer>,
-    /// The tokens a user has room for.
-    pub(super) room: usize,
+    /// The indexer's keys.
+    pub(super) index: HbmBuffer,
 }
 
 impl Cache {
-    pub(super) async fn empty(device: &mut Device, room: usize) -> io::Result<Self> {
-        let keys = upload(device, vec![0; ROWS * room * ENTRY]).await?;
-        let values = upload(device, vec![0; ROWS * room * ENTRY]).await?;
-        let index = if room > SEEN { Some(upload(device, vec![0; ROWS * room * KEY]).await?) } else { None };
-        Ok(Self { keys, values, index, room })
+    /// Zeros: what a kernel reads and hides must still be numbers.
+    pub(super) async fn empty(device: &mut Device, count: usize) -> io::Result<Self> {
+        let keys = upload(device, vec![0; count * PAGE * ENTRY]).await?;
+        let values = upload(device, vec![0; count * PAGE * ENTRY]).await?;
+        Ok(Self { keys, values, index: upload(device, vec![0; count * PAGE * KEY]).await? })
     }
 }
 
 impl Attention {
-    pub(super) async fn load(device: &mut Device, bytes: Read<'_>, room: usize) -> io::Result<Self> {
-        let indexer = if room > SEEN { Some(Indexer::load(device, bytes).await?) } else { None };
+    pub(super) async fn load(device: &mut Device, bytes: Read<'_>, indexer: Option<Indexer>) -> io::Result<Self> {
         let mut cache = bytes("wk.bf16")?;
         cache.extend(bytes("wv.bf16")?);
         Ok(Self {
@@ -288,7 +314,7 @@ impl Attention {
                 timed!(times, "attention heads, picked", attend_mqa4_picked, args);
                 continue;
             }
-            let t = |row: usize| &room.tables[positions.user.unwrap_or(first + row)];
+            let t = |row: usize| &room.tables[positions.held[first + row][0] as usize];
             let args = (
                 &mut *device, &cache.keys, &cache.values, t(0), &q[0], &b[0], t(1), &q[1], &b[1], t(2), &q[2], &b[2],
                 t(3), &q[3], &b[3], o0, o1, o2, o3,
@@ -313,9 +339,10 @@ impl Attention {
         rows: &HbmBuffer,
         times: &mut Times,
     ) -> io::Result<Option<Vec<PickedTable>>> {
-        let (Some(indexer), Some(index), Some(keys)) = (&self.indexer, &mut room.index, &mut cache.index) else {
-            return Ok(None);
+        let Some(indexer) = &self.indexer else {
+            return if positions.listed { Err(io::Error::other("a long text without an indexer")) } else { Ok(None) };
         };
+        let (index, keys) = (&mut room.index, &mut cache.index);
         let (p, a): (index::Proj, index::RowsIn) = (tensor(&indexer.weights)?, tensor(rows)?);
         let [c0, c1] = &indexer.query_norm;
         let [kw, kb] = &indexer.key_norm;
@@ -329,9 +356,10 @@ impl Attention {
         }
 
         let last = positions.entries.iter().map(|&(_, at)| at).max().unwrap_or(0);
-        let tiles = &index.tiles[..=last / TILE];
+        index.ready(device, positions.group, &positions.held, last / TILE + 1).await?;
+        let tiles = &index.tiles[positions.group][..=last / TILE];
         let (q, w): (scores::Queries, scores::Weights) = (tensor(&index.queries)?, tensor(&index.weights)?);
-        for (at, table) in tiles.iter().enumerate() {
+        for (at, (_, table)) in tiles.iter().enumerate() {
             let mut out: scores::Scores = tensor(&index.scores.alias(at * SCORES..(at + 1) * SCORES).map_err(other)?)?;
             timed!(times, "indexer scores", index_scores16, (&mut *device, &*keys, table, &q, &w, &mut out));
         }
@@ -356,12 +384,13 @@ impl Attention {
                     scores.extend_from_slice(of);
                 }
                 picker.pick(&[&scores[from..=at]], places);
-                let base = positions.user.unwrap_or(row) * cache.room;
+                let held = &positions.held[row];
                 let (one, other) = lists.split_at_mut(LISTS / 2);
                 for (i, to) in one.chunks_exact_mut(4).enumerate() {
                     // The rest of a short list is hidden, and must be readable.
-                    let place = places.get(i).map_or(0, |&place| from + place as usize);
-                    to.copy_from_slice(&(((base + place) * ENTRY) as i32).to_le_bytes());
+                    let place = places.get(i).map_or(from, |&place| from + place as usize);
+                    let place = pages::entry(held, place);
+                    to.copy_from_slice(&((place * ENTRY) as i32).to_le_bytes());
                 }
                 other.copy_from_slice(one);
             },
@@ -380,16 +409,21 @@ impl Attention {
     }
 }
 
+/// For checks: user `u` has page `u`.
+pub(super) fn own_pages() -> Vec<Vec<u32>> {
+    (0..ROWS as u32).map(|user| vec![user]).collect()
+}
+
 /// The attention ten times from the same cache: the last time's values and the median microseconds of times 2 to 10.
 pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
-    let attention = Attention::load(device, &bytes, SEEN).await?;
+    let attention = Attention::load(device, &bytes, None).await?;
     let rows = upload(device, bytes("a.bf16")?).await?;
-    let positions = Positions::new(device, &std::array::from_fn(|user| FIRST + user), &[0; ROWS], SEEN).await?;
+    let positions = Positions::new(device, &std::array::from_fn(|user| FIRST + user), &[0; ROWS], own_pages(), 0).await?;
     let (keys, values) = (bytes("keys.f8")?, bytes("values.f8")?);
-    let mut room = Room::new(device, SEEN).await?;
+    let mut room = Room::new(device, ROWS).await?;
     let out = alloc(device, ROWS * HIDDEN * 2)?;
     let mut us: [Vec<f64>; 3] = Default::default();
-    let mut cache = Cache::empty(device, SEEN).await?;
+    let mut cache = Cache::empty(device, ROWS).await?;
     for _ in 0..10 {
         cache = Cache { keys: upload(device, pool(&keys)).await?, values: upload(device, pool(&values)).await?, ..cache };
         let mut times = Times::new();
