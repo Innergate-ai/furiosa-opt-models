@@ -29,7 +29,7 @@ type Few = m![{ Half } = { FEW }];
 
 /// A width whose norm runs a cluster's half of a span in tiles of `Capacity` rows, then a last one
 /// of `Last` rows: the rows its vector registers hold, which the norm checks.
-pub(crate) trait Tiled: AxisName {
+pub(crate) trait Tiled: AxisName + Sized {
     type Capacity;
     type Last;
 }

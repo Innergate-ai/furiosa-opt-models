@@ -79,7 +79,7 @@ struct State {
 }
 
 /// A supported row count and its mutable single-row output view.
-pub trait AttentionRow: AxisName {
+pub trait AttentionRow: AxisName + Sized {
     type OutRow: M;
     type OutGroup: M;
 }

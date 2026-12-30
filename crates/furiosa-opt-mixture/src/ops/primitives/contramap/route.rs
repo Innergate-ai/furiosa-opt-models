@@ -16,7 +16,7 @@ mod permuted;
 mod stream;
 
 /// Relabels matching-size `Broadcast<N>` slice slots in `Self` to `Dst`'s axes before `.switch()`.
-pub trait AlignSlice<Dst: M>: M {
+pub trait AlignSlice<Dst: M>: M + Sized {
     type Aligned: M;
 }
 

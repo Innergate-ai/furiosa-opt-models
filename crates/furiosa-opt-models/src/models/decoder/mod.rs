@@ -73,7 +73,7 @@ pub struct Model<
 
 /// The rows one call runs, one or an envelope whose live rows the call counts; it selects the views
 /// a composition's leaves take them in and the vocabulary head that reads them.
-pub trait Envelope: AxisName {
+pub trait Envelope: AxisName + Sized {
     /// `Queries` query heads of `Head` coordinates, `Groups` of them for each of `Heads` key/value
     /// heads, as one projection's features are read.
     type Queries<Queries: AxisName, Heads: AxisName, Groups: AxisName, Head: AxisName>: M;

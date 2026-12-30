@@ -1,4 +1,4 @@
-# furiosa-opt-rt of furiosa-opt-preview 4cb75e58 (Apache-2.0, see LICENSE and NOTICE) with two changes (innergate,
+# furiosa-opt-rt of furiosa-opt-preview 23031dbc (Apache-2.0, see LICENSE and NOTICE) with two changes (innergate,
 # 2026-12-27; src/function/slots.rs and src/function/completion.rs): a function counts its launches in flight, and
 # collecting finished work passes over functions with none. Every host transfer walks all loaded functions, 16 slots
 # each, so with the hundreds of kernels a server holds a 4 KB read took ~85 us instead of ~27.
@@ -10,7 +10,7 @@
 # drop this copy and the [patch] in the workspace's Cargo.toml if the walk is gone.
 [package]
 name = "furiosa-opt-rt"
-version = "0.9.0+g7c347e1a"
+version = "0.9.0+g3b48f06f"
 edition = "2024"
 license = "Apache-2.0"
 description = "Host runtime for executing Furiosa Opt device functions on Furiosa NPUs."
@@ -20,8 +20,8 @@ publish = false
 arrayvec = { version = "0.7.6", features = ["serde"] }
 bytemuck = "1"
 dma-heap = "0.4"
-furiosa-opt-abi = { git = "https://github.com/furiosa-ai/furiosa-opt-preview", rev = "4cb75e58fa81c3370eb3491b183afca2e92d2817", features = ["bincode"] }
-furiosa-opt-ipc = { git = "https://github.com/furiosa-ai/furiosa-opt-preview", rev = "4cb75e58fa81c3370eb3491b183afca2e92d2817" }
+furiosa-opt-abi = { git = "https://github.com/furiosa-ai/furiosa-opt-preview", rev = "23031dbcbe0c6f74508d5910e75ad0c6e5f968f4", features = ["bincode"] }
+furiosa-opt-ipc = { git = "https://github.com/furiosa-ai/furiosa-opt-preview", rev = "23031dbcbe0c6f74508d5910e75ad0c6e5f968f4" }
 io-uring = "0.6.4"
 log = "0.4"
 memmap2 = "0.9"

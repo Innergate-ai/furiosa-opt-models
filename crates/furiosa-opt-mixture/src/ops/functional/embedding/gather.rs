@@ -12,7 +12,7 @@ use furiosa_opt_std::prelude::*;
 pub struct Gather;
 
 /// Derives the gather/scatter domain from an SPM index's `(cluster, pe, element)` placement.
-pub trait PosDomain<Elem: M>: M {
+pub trait PosDomain<Elem: M>: M + Sized {
     type Domain: M;
 }
 

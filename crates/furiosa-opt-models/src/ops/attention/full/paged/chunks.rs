@@ -150,7 +150,7 @@ impl<W: AxisName, const N: usize> AxisName for Begins<W, N> {
 
 /// A query domain: the records of a chunk whose tiles one `Self`-tile body attends, its count a
 /// field of the chunk's shape word and its records from a slot of the chunk's row.
-pub(crate) trait Domain: AxisName {
+pub(crate) trait Domain: AxisName + Sized {
     const COUNT: usize;
     const SLOT: usize;
 }
