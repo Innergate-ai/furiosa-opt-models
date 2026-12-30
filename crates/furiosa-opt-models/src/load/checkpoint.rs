@@ -229,6 +229,11 @@ impl Checkpoint {
         self.tensors.keys().cloned().collect()
     }
 
+    /// The folder the checkpoint was opened from; empty in memory.
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     pub fn config(&self) -> &serde_json::Value {
         &self.config
     }

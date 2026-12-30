@@ -1,0 +1,83 @@
+"""The config of NemoChonk Nano's text model as vLLM reads it (innergate, 2026-12-30).
+
+The checkpoint comes with Mistral's `params.json`, which neither Transformers nor this vLLM knows. `config` turns it into a
+`config.json`; `python -m furiosa_opt_vllm.mistral5_config MODEL_DIR FOLDER` makes a folder with it and links to the
+checkpoint's files, which the server loads.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+from transformers.configuration_utils import PreTrainedConfig
+
+
+class Mistral5TextConfig(PreTrainedConfig):
+    model_type = "mistral5_text"
+
+    def __init__(
+        self,
+        vocab_size: int = 262144,
+        hidden_size: int = 3072,
+        num_hidden_layers: int = 40,
+        num_attention_heads: int = 16,
+        num_key_value_heads: int = 1,
+        head_dim: int = 256,
+        max_position_embeddings: int = 1048576,
+        layer_types: list[str] | None = None,
+        num_experts: int = 512,
+        **kwargs: object,
+    ) -> None:
+        self.vocab_size = vocab_size
+        self.hidden_size = hidden_size
+        self.num_hidden_layers = num_hidden_layers
+        self.num_attention_heads = num_attention_heads
+        self.num_key_value_heads = num_key_value_heads
+        self.head_dim = head_dim
+        self.max_position_embeddings = max_position_embeddings
+        self.layer_types = layer_types
+        self.num_experts = num_experts
+        super().__init__(**kwargs)
+
+
+def config(params: dict) -> dict:
+    """`config.json` of a checkpoint's `params.json`. A layer is a mixer with the feed-forward after it, if it has one:
+    the pattern's `*` are attentions, its `M` recurrences."""
+    mixers = [letter for letter in params["hybrid_layer_pattern"] if letter in "M*"]
+    return {
+        "architectures": ["Mistral5ForCausalLM"],
+        "model_type": Mistral5TextConfig.model_type,
+        "dtype": "bfloat16",
+        "vocab_size": params["vocab_size"],
+        "hidden_size": params["dim"],
+        "num_hidden_layers": len(mixers),
+        "num_attention_heads": params["n_heads"],
+        "num_key_value_heads": params["n_kv_heads"],
+        "head_dim": params["head_dim"],
+        "max_position_embeddings": params["max_position_embeddings"],
+        "layer_types": ["full_attention" if m == "*" else "linear_attention" for m in mixers],
+        "num_experts": params["moe"]["num_experts"],
+        "bos_token_id": 1,
+        "eos_token_id": 2,
+        "tie_word_embeddings": params["tied_embeddings"],
+    }
+
+
+def folder(model: Path, to: Path) -> None:
+    """Makes `to`, or brings it up to date: `config.json`, and links to `model`'s files."""
+    text = json.dumps(config(json.loads((model / "params.json").read_text())), indent=1)
+    to.mkdir(parents=True, exist_ok=True)
+    (to / "config.json").write_text(text)
+    names = ["params.json", "tekken.json", "consolidated.safetensors.index.json"]
+    names += sorted(set(json.loads((model / names[2]).read_text())["weight_map"].values()))
+    for name in names:
+        link = to / name
+        if link.is_symlink():
+            link.unlink()
+        link.symlink_to((model / name).resolve(strict=True))
+
+
+if __name__ == "__main__":
+    folder(Path(sys.argv[1]), Path(sys.argv[2]))

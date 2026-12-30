@@ -12,6 +12,7 @@ once the prompt ran: no step waits for a prompt.
 
 from __future__ import annotations
 
+import importlib
 import os
 from typing import TYPE_CHECKING
 
@@ -41,6 +42,8 @@ class _Chunked:
     """What both schedulers change of vLLM's."""
 
     ahead = os.environ.get("QWEN4_SHARE") == "1"
+    # The engine's module whose `ready` answers.
+    family = "qwen4_moe"
     # The running users whose token is not made yet, as the step began.
     _waiting_for: frozenset[str] = frozenset()
 
@@ -50,8 +53,7 @@ class _Chunked:
         return super().schedule(*args, **kwargs)
 
     def _not_ready(self) -> frozenset[str]:
-        from furiosa_opt_engine.qwen4_moe import ready
-
+        ready = importlib.import_module(f"furiosa_opt_engine.{self.family}").ready
         users = [(request, self._key(request)) for request in self.running]
         users = [(request, key) for request, key in users if key is not None]
         last = [r.num_prompt_tokens - r.num_computed_tokens == 1 for r, _ in users]
@@ -84,3 +86,15 @@ class ChunkedScheduler(_Chunked, Scheduler):
 
 class AsyncChunkedScheduler(_Chunked, AsyncScheduler):
     pass
+
+
+class Mistral5Scheduler(ChunkedScheduler):
+    """NemoChonk Nano's chips always step ahead."""
+
+    ahead = True
+    family = "mistral5"
+
+
+class AsyncMistral5Scheduler(AsyncChunkedScheduler):
+    ahead = True
+    family = "mistral5"

@@ -563,12 +563,12 @@ def options(config: VllmConfig) -> engine.LoadOptions:
     # The engine keys a sequence's recurrent state by its first state block and reuses prompts itself
     # (QWEN4_PREFIX_SAVES): a hit found by vLLM names state the engine does not hold there.
     if (
-        model.hf_text_config.model_type == "qwen4_moe_text"
+        model.hf_text_config.model_type in ("qwen4_moe_text", "mistral5_text")
         and config.cache_config.enable_prefix_caching
     ):
         raise Refused(
             "enable_prefix_caching",
-            "requires --no-enable-prefix-caching for Qwen4, whose engine reuses prompts itself",
+            "requires --no-enable-prefix-caching for Qwen4 and NemoChonk, whose engines hold the state",
         )
     loads = engine.LoadOptions()
     if config.is_mm_encoder_only:

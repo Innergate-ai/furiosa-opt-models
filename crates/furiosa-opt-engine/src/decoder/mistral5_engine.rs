@@ -33,6 +33,8 @@ use std::time::Instant;
 pub const USERS: usize = 16;
 /// Groups of users: while one chip runs a group, the other runs the other.
 pub const GROUPS: usize = 2;
+/// The group that never steps: prompts wait in its places until their users get one in a group that does.
+pub const WAITING: usize = GROUPS;
 const HIDDEN: usize = 3072;
 const STREAMS: usize = 3;
 const VOCAB: usize = 262_144;
@@ -85,6 +87,11 @@ impl Checkpoint {
             files.push(file);
         }
         Ok(Self { files, tensors, pattern, forget })
+    }
+
+    /// The model's blocks.
+    pub(super) fn blocks(&self) -> io::Result<usize> {
+        Ok(shapes(&self.pattern)?.len())
     }
 
     /// The bytes of `name`, which must be stored as `dtype`.
@@ -315,7 +322,7 @@ impl Block {
             let read: Read<'_> = &|name| weight(&format!("attention.{}", name.trim_end_matches(".bf16")));
             let weights = Attention::load(device, read).await?;
             let mut caches = Vec::new();
-            for _ in 0..GROUPS {
+            for _ in 0..=WAITING {
                 caches.push(attn::Cache::empty(device).await?);
             }
             Mixer::Attention(weights, caches)
@@ -339,7 +346,7 @@ impl Block {
             };
             let weights = Gdp::load(device, read).await?.0;
             let mut memories = Vec::new();
-            for _ in 0..GROUPS {
+            for _ in 0..=WAITING {
                 memories.push(gdp::Memory::empty(device).await?);
             }
             Mixer::Gdp(weights, memories)
@@ -747,7 +754,8 @@ impl Stage {
                 let tail = tails.next().ok_or_else(|| io::Error::other("a recurrence without a tail"))?;
                 let memory = &mut memories[reading.group];
                 let mut decode = read(device, &memory.tail).await?;
-                gdp_read::decode_tail(&floats(&read(device, tail).await?), &mut decode, reading.pair);
+                let tail = floats(&read(device, tail).await?);
+                (0..2).for_each(|which| gdp_read::decode_tail(Some((&tail, which)), &mut decode, 2 * reading.pair + which));
                 memory.tail = upload(device, decode).await?;
             }
         }
@@ -755,9 +763,108 @@ impl Stage {
     }
 }
 
+/// The bytes at `from` of `parts` in one transfer.
+async fn fetch(device: &mut Device, parts: Vec<(&HbmBuffer, std::ops::Range<usize>)>) -> io::Result<Vec<Vec<u8>>> {
+    let mut bytes: Vec<Vec<u8>> = parts.iter().map(|(_, range)| vec![0; range.len()]).collect();
+    let mut pairs = Vec::with_capacity(parts.len());
+    for ((buffer, range), bytes) in parts.into_iter().zip(&mut bytes) {
+        pairs.push((buffer.slice(0, range).map_err(other)?, bytes.as_mut_slice()));
+    }
+    device.pdma.to_host(pairs).await.map_err(other)?;
+    Ok(bytes)
+}
+
+/// The server's side of prompts: they are read into the group [`WAITING`], and a user's state moves to its place in a
+/// group that steps when its first step is due. So a prompt disturbs nobody who steps, and nobody who steps disturbs it.
+impl Stage {
+    /// Begins two prompts as [`Stage::begin`], over whatever the pair of [`WAITING`] held.
+    pub async fn begin_waiting(&mut self, device: &mut Device, pair: usize, fill: [usize; 2]) -> io::Result<Reading> {
+        let zeros = vec![0u8; 2 * gdp_read::STATE];
+        let mut pairs = Vec::new();
+        for block in &mut self.blocks {
+            if let Mixer::Gdp(_, memories) = &mut block.mixer {
+                let at = pair * zeros.len();
+                pairs.push((&zeros[..], memories[WAITING].state.slice_mut(0, at..at + zeros.len()).map_err(other)?));
+            }
+        }
+        device.pdma.to_hbm(pairs).await.map_err(other)?;
+        self.begin(device, WAITING, pair, fill).await
+    }
+
+    /// Gives place `user` of `group` to the prompt `which` of `reading`, without its filling, or to a user of no token
+    /// yet. The attention knows no positions: the entries may move.
+    pub async fn admit(
+        &mut self,
+        device: &mut Device,
+        reading: Option<(&Reading, usize)>,
+        group: usize,
+        user: usize,
+    ) -> io::Result<()> {
+        // What the place gets: the state of every recurrence, the entries of every attention.
+        let (mut from, mut tails) = (Vec::new(), Vec::new());
+        if let Some((reading, which)) = reading {
+            let source = 2 * reading.pair + which;
+            let mut own = reading.tails.iter();
+            for block in &self.blocks {
+                match &block.mixer {
+                    Mixer::Gdp(_, memories) => {
+                        from.push((&memories[WAITING].state, source * gdp_read::STATE..(source + 1) * gdp_read::STATE));
+                        let tail = own.next().ok_or_else(|| io::Error::other("a recurrence without a tail"))?;
+                        tails.push((tail, 0..tail.size()));
+                    }
+                    Mixer::Attention(_, caches) => {
+                        let at = source * attn::ROOM;
+                        let entries = at + reading.fill[which] * attn::ENTRY..at + reading.done * attn::ENTRY;
+                        if !entries.is_empty() {
+                            from.extend([(&caches[WAITING].keys, entries.clone()), (&caches[WAITING].values, entries)]);
+                        }
+                    }
+                }
+            }
+        }
+        let count = tails.len();
+        for block in &self.blocks {
+            if let Mixer::Gdp(_, memories) = &block.mixer {
+                tails.push((&memories[group].tail, 0..memories[group].tail.size()));
+            }
+        }
+        let windows = tails.len() - count;
+        from.extend(tails);
+        let mut bytes = fetch(device, from).await?;
+        let mut decode = bytes.split_off(bytes.len() - windows);
+        let prompts: Vec<Vec<f32>> = bytes.split_off(bytes.len() - count).iter().map(|tail| floats(tail)).collect();
+        decode.par_iter_mut().enumerate().for_each(|(at, decode)| {
+            gdp_read::decode_tail(reading.map(|(_, which)| (&prompts[at][..], which)), decode, user);
+        });
+        let (mut decode, mut bytes) = (decode.iter(), bytes.iter());
+        let zeros = vec![0u8; gdp_read::STATE];
+        let entries = reading.map_or(0, |(reading, which)| reading.done - reading.fill[which]);
+        let mut pairs = Vec::new();
+        for block in &mut self.blocks {
+            match &mut block.mixer {
+                Mixer::Gdp(_, memories) => {
+                    let gdp::Memory { state, tail } = &mut memories[group];
+                    let state = state.slice_mut(0, user * gdp_read::STATE..(user + 1) * gdp_read::STATE).map_err(other)?;
+                    let own = if reading.is_some() { bytes.next().expect("fetched") } else { &zeros };
+                    pairs.push((&own[..], state));
+                    pairs.push((&decode.next().expect("fetched")[..], tail.slice_mut(0, ..).map_err(other)?));
+                }
+                Mixer::Attention(_, caches) if entries > 0 => {
+                    let at = user * attn::ROOM..user * attn::ROOM + entries * attn::ENTRY;
+                    let attn::Cache { keys, values } = &mut caches[group];
+                    pairs.push((&bytes.next().expect("fetched")[..], keys.slice_mut(0, at.clone()).map_err(other)?));
+                    pairs.push((&bytes.next().expect("fetched")[..], values.slice_mut(0, at).map_err(other)?));
+                }
+                Mixer::Attention(..) => (),
+            }
+        }
+        device.pdma.to_hbm(pairs).await.map_err(other)
+    }
+}
+
 /// Runs `future` on this thread. Not `futures_executor`'s: the SDK runs that one inside some uploads, and it refuses to
 /// run inside itself.
-fn block_on<T>(future: impl Future<Output = T>) -> T {
+pub(super) fn block_on<T>(future: impl Future<Output = T>) -> T {
     struct Bell(std::thread::Thread, AtomicBool);
     impl std::task::Wake for Bell {
         fn wake(self: Arc<Self>) {
@@ -781,7 +888,7 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
 }
 
 /// Every token's row of the embedding in all three streams.
-fn embed(checkpoint: &Checkpoint, tokens: &[usize]) -> io::Result<Vec<u8>> {
+pub(super) fn embed(checkpoint: &Checkpoint, tokens: &[usize]) -> io::Result<Vec<u8>> {
     let (file, dtype, at, _) = &checkpoint.tensors["tok_embeddings.weight"];
     assert_eq!(dtype, "BF16");
     let mut streams = Vec::with_capacity(tokens.len() * STREAMS * HIDDEN * 2);
@@ -1069,7 +1176,7 @@ fn read_pipeline(
 
 /// The streams of both prompts in chunks of `groups` groups at most, each `[group, prompt, token, stream, value]`, and the
 /// rows of filling before either.
-fn embed_prompts(checkpoint: &Checkpoint, prompts: [&[usize]; 2], groups: usize) -> io::Result<(Vec<Vec<u8>>, [usize; 2])> {
+pub(super) fn embed_prompts(checkpoint: &Checkpoint, prompts: [&[usize]; 2], groups: usize) -> io::Result<(Vec<Vec<u8>>, [usize; 2])> {
     const TOKENS: usize = gdp_read::TOKENS;
     let rows = prompts[0].len().max(prompts[1].len()).next_multiple_of(TOKENS);
     let fill = prompts.map(|prompt| rows - prompt.len());
