@@ -54,6 +54,7 @@ pub mod mistral5_front;
 pub mod mistral5_gdp;
 pub mod mistral5_gdp16;
 pub mod mistral5_gdp_back;
+pub mod mistral5_gdp_coefs;
 pub mod mistral5_gdp_block;
 pub mod mistral5_gdp_blocks;
 pub mod mistral5_gdp_flat;
