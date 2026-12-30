@@ -52,8 +52,9 @@ pub type BlockCoefs = HbmTensor<f32, Chip, m![Two, Hg, Hh, Blk, CRow, J]>;
 /// The pair's outputs, every value chunk's `[Blk2, Tok, Vr]`.
 pub type BlockOut = HbmTensor<f32, Chip, m![Two, Hg, Hh, Vc, Blk, Tok, Vr]>;
 /// Six 24 x 24 tables: `j < r`, `j >= r`, `j <= 3t + 2` (8 token rows, zeros after), `j == r`,
-/// the 8 x 8 unit in its top left corner, and zeros.
-pub type BlockMasks = HbmTensor<f32, Chip, m![Masks, J, J]>;
+/// the 8 x 8 unit in its top left corner, and zeros. The row axis is the sub-step `Jr`, as the
+/// T matrix's.
+pub type BlockMasks = HbmTensor<f32, Chip, m![Masks, Jr, J]>;
 
 const W_ROW: usize = 0;
 const X_ROW: usize = 24;
@@ -101,6 +102,73 @@ fn mask_vrf(device: &mut Device, masks: &Dm<m![Masks, Jr, J]>, which: usize) -> 
         .to_vrf()
 }
 
+/// One gate row (`which` of [`Few`]) into the VRF as `[Blk2, Jr]`: the gates' last axis is the
+/// sub-step, relabelled `Jr` so it lines up with the T matrix's rows.
+fn gate_row(device: &mut Device, gates: &Dm<m![Blk2, Few, Jr]>, which: usize) -> Vrf<m![Blk2, Jr]> {
+    device
+        .sub
+        .begin(gates.view().tile::<m![Few], 1, m![Blk2, 1 # Few, Jr]>(which))
+        .fetch::<m![Blk2, Jr / 8], m![Jr % 8]>()
+        .collect::<m![Blk2, Jr / 8], m![Jr % 8]>()
+        .to_vrf()
+}
+
+/// The pair's keys' dots with `rows`' 8 rows a block: the contraction's scattered `[Blk2, Tok, J,
+/// One]`, one value in lane 0 of a flit. `rows` is `[Blk2, Tok, Kd]` (a key chunk of `kk`, or the
+/// queries of `qk`); the streamed keys are `[Blk2, J, Kd]`, broadcast over the 8 rows.
+fn gram8(device: &mut Device, keys: &Dm<m![Blk2, J, Kd]>, rows: &Vrf<m![Blk2, Tok, Kd]>) -> Dm<m![Blk2, Tok, J, { One }]> {
+    device
+        .main
+        .begin(keys.view())
+        .fetch::<m![Blk2, Tok, J, Kd / 8], m![Kd % 8]>()
+        .collect::<m![Blk2, Tok, J, Kd / 8], m![Kd % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Blk2, Tok, J, Kd / 4], m![Kd % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), rows)
+        .vector_intra_slice_reduce::<Kd, m![Blk2, Tok, J], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+        .vector_widen_pad::<One>()
+        .vector_final()
+        .commit_trim::<One>()
+        .commit()
+}
+
+/// The scattered dots packed into the dense `[Blk2, Tok, J]`, a block at a time (a block's dots
+/// are 6 KB of VRF; both together would be 12).
+fn pack8(device: &mut Device, unit: &Dm<m![Eq8, Ln8]>, dots: &Dm<m![Blk2, Tok, J, { One }]>) -> Dm<m![Blk2, Tok, J]> {
+    let mut out: Dm<m![Blk2, Tok, J]> = DmTensor::new();
+    for b in 0..Blk2::SIZE {
+        // SAFETY: the block's columns split into By8 x Eq8.
+        let dots_r: DmTensorView<'_, f32, Chip, Cl, Sl, m![1 # Blk2, Tok, By8, Eq8, { One }]> =
+            unsafe { dots.view().tile::<m![Blk2], 1, m![1 # Blk2, Tok, J, { One }]>(b).reshape() };
+        let dots_b: Vrf<m![Tok, By8, Eq8, { One }]> = device
+            .sub
+            .begin(dots_r)
+            .fetch::<m![Tok, By8, Eq8], One>()
+            .collect::<m![Tok, By8, Eq8], One>()
+            .to_vrf();
+        let part: Dm<m![Tok, By8, Ln8]> = device
+            .main
+            .begin(unit.view())
+            .fetch::<m![Tok, By8, Eq8], m![Ln8]>()
+            .collect::<m![Tok, By8, Eq8], m![Ln8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Tok, By8, Eq8, Ln8 / 4], m![Ln8 % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &dots_b)
+            .vector_intra_slice_reduce::<Eq8, m![Tok, By8, Ln8 / 4], m![Ln8 % 4]>(IntraSliceReduceOpF32::Add)
+            .vector_widen_concat::<m![Tok, By8], m![Ln8]>()
+            .vector_final()
+            .commit_trim::<m![Ln8]>()
+            .commit();
+        // SAFETY: By8 x Ln8 columns in order.
+        let part: Dm<m![Tok, J]> = unsafe { part.reshape() };
+        part.view()
+            .to_dm_view(&mut device.tdma, out.view_mut().tile::<m![Blk2], 1, m![1 #{!} Blk2, Tok, J]>(b));
+    }
+    out
+}
+
 /// The pair's 24 sub-steps' keys and queries, gates and masks in the DM.
 struct Loaded {
     keys: Dm<m![Blk2, J, Kd]>,
@@ -132,5 +200,97 @@ pub fn gdp_block_coefs(
 ) {
     let loaded = load(device, queries, keys, gates, masks);
     let Loaded { keys, queries, gates, masks, unit } = loaded;
-    let _ = (keys, queries, gates, masks, unit);
+    // SAFETY: the gates' last axis is the sub-step, relabelled `Jr` so it lines up with the T
+    // matrix's rows.
+    let gates: Dm<m![Blk2, Few, Jr]> = unsafe { gates.reshape() };
+
+    // `step[r, j]`: `G[r]` below the diagonal, 1 elsewhere.
+    let gv = gate_row(device, &gates, 0);
+    let above = mask_vrf(device, &masks, 1);
+    let step: Dm<m![Blk2, Jr, J]> = device
+        .main
+        .begin(masks.view().tile::<m![Masks], 1, m![1 # Masks, Jr, J]>(0))
+        .fetch::<m![Blk2, Jr, J / 8], m![J % 8]>()
+        .collect::<m![Blk2, Jr, J / 8], m![J % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Blk2, Jr, J / 4], m![J % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &gv)
+        .vector_fp_binary(FpBinaryOp::AddF, &above)
+        .vector_widen_concat::<m![Blk2, Jr, J / 8], m![J % 8]>()
+        .vector_final()
+        .commit_trim::<m![J % 8]>()
+        .commit();
+    drop(gv);
+    drop(above);
+
+    // `t[r] = t[r - 1] step[r]`: row 0 is all ones.
+    let mut t: Dm<m![Blk2, Jr, J]> = DmTensor::new();
+    device
+        .main
+        .begin(step.view().tile::<m![Jr], 1, m![Blk2, 1 # Jr, J]>(0))
+        .fetch::<m![Blk2, J / 8], m![J % 8]>()
+        .collect::<m![Blk2, J / 8], m![J % 8]>()
+        .commit_trim::<m![J % 8]>()
+        .commit_view(t.view_mut().tile::<m![Jr], 1, m![Blk2, 1 #{!} Jr, J]>(0));
+    for r in 1..Jr::SIZE {
+        let before: Vrf<m![Blk2, J]> = device
+            .sub
+            .begin(t.view().tile::<m![Jr], 1, m![Blk2, 1 # Jr, J]>(r - 1))
+            .fetch::<m![Blk2, J / 8], m![J % 8]>()
+            .collect::<m![Blk2, J / 8], m![J % 8]>()
+            .to_vrf();
+        device
+            .main
+            .begin(step.view().tile::<m![Jr], 1, m![Blk2, 1 # Jr, J]>(r))
+            .fetch::<m![Blk2, J / 8], m![J % 8]>()
+            .collect::<m![Blk2, J / 8], m![J % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Blk2, J / 4], m![J % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &before)
+            .vector_widen_concat::<m![Blk2, J / 8], m![J % 8]>()
+            .vector_final()
+            .commit_trim::<m![J % 8]>()
+            .commit_view(t.view_mut().tile::<m![Jr], 1, m![Blk2, 1 #{!} Jr, J]>(r));
+    }
+
+    // `kk[r, j] = k_r . k_j`, 8 keys a chunk. The keys' J axis is seen as By8 groups of Tok keys,
+    // so a chunk's rows carry the Tok axis the gram and the gather share; a chunk is 8 KB of VRF
+    // with the two blocks.
+    // SAFETY: J = By8 x Tok.
+    let keys_g: DmTensorView<'_, f32, Chip, Cl, Sl, m![Blk2, By8, Tok, Kd]> =
+        unsafe { keys.view().reshape::<Chip, Cl, Sl, m![Blk2, By8, Tok, Kd]>() };
+    let mut kk: Dm<m![Blk2, Jr, J]> = DmTensor::new();
+    for g in 0..By8::SIZE {
+        let rows: Vrf<m![Blk2, Tok, Kd]> = device
+            .sub
+            .begin(keys_g.tile::<m![By8], 1, m![Blk2, 1 # By8, Tok, Kd]>(g))
+            .fetch::<m![Blk2, Tok, Kd / 8], m![Kd % 8]>()
+            .collect::<m![Blk2, Tok, Kd / 8], m![Kd % 8]>()
+            .to_vrf();
+        let dots = gram8(device, &keys, &rows);
+        drop(rows);
+        let part = pack8(device, &unit, &dots);
+        drop(dots);
+        // SAFETY: Jr = By8 x Tok.
+        part.view().to_dm_view(
+            &mut device.tdma,
+            unsafe { kk.view_mut().reshape::<Chip, Cl, Sl, m![Blk2, By8, Tok, J]>() }
+                .tile::<m![By8], 1, m![Blk2, 1 #{!} By8, Tok, J]>(g),
+        );
+    }
+
+    // `qk[t, j] = q_t . k_j`, the 8 queries a token.
+    let rows: Vrf<m![Blk2, Tok, Kd]> = device
+        .sub
+        .begin(queries.view())
+        .fetch::<m![Blk2, Tok, Kd / 8], m![Kd % 8]>()
+        .collect::<m![Blk2, Tok, Kd / 8], m![Kd % 8]>()
+        .to_vrf();
+    let dots = gram8(device, &keys, &rows);
+    drop(rows);
+    let qk = pack8(device, &unit, &dots);
+    drop(dots);
+    let _ = (&t, &kk, &qk);
 }
