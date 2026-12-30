@@ -183,12 +183,14 @@ fn finish_user(device: &mut Device, values: &WideEntries, scores: HeadDm<f32, m!
     device
         .main
         .begin(shares.view())
-        .fetch::<m![Blk, Tok, G, Win, D / 8, 1], m![P8]>()
-        .collect::<m![Blk, Tok, G, Win, D / 8, 1], m![P8 # 16]>()
-        .contract_outer::<m![Blk, Tok, G, Win, D / 8, 1, 1], m![1, P8 # 16], _, _, _>(&values)
+        .fetch::<m![Blk, Tok, G, D / 8, Win], m![P8]>()
+        .collect::<m![Blk, Tok, G, D / 8, Win], m![P8 # 16]>()
+        .contract_outer::<m![Blk, Tok, G, D / 8, Win, 1], m![1, P8 # 16], _, _, _>(&values)
         .contract_packet::<m![1]>()
-        .contract_time::<m![Blk, Tok, G, Win, D / 8, 1]>()
-        .contract_lane::<m![Blk, Tok, G, Win, D / 8, 1], m![D % 8]>(LaneMode::Interleaved)
+        // The windows are summed here: the sum over the slices takes one value a slice at a time (as a sum over time
+        // too, with the windows outside `D / 8`, it never ended on the chip, 2026-12-30).
+        .contract_time::<m![Blk, Tok, G, D / 8]>()
+        .contract_lane::<m![Blk, Tok, G, D / 8], m![D % 8]>(LaneMode::Interleaved)
         .vector_init()
         .vector_inter_slice_reduce::<m![Blk, Tok, G / 4], m![G % 4, D / 8]>(InterSliceReduceOpF32::Add)
         .vector_final()
