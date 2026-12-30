@@ -42,7 +42,7 @@ fn ready(py: Python<'_>, keys: Vec<u32>, last: Vec<bool>, seconds: f64) -> PyRes
 #[pyo3::pyfunction]
 fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f64)>, Error> {
     use engine::decoder::{
-        mistral5_attend, mistral5_attn_block, mistral5_dense, mistral5_engine, mistral5_expert, mistral5_experts, mistral5_experts_prompt, mistral5_experts_sum, mistral5_front, mistral5_index_front,
+        mistral5_attend, mistral5_attn_block, mistral5_dense, mistral5_engine, mistral5_expert, mistral5_experts, mistral5_experts_prompt, mistral5_experts_sum, mistral5_front, mistral5_index_front, mistral5_index_prompt_front, mistral5_attn_prompt_wide, mistral5_index_prompt_mask, mistral5_index_scan,
         mistral5_gdp, mistral5_gdp16, mistral5_gdp_block, mistral5_gdp_blocks, mistral5_gdp_flat, mistral5_gdp_prompt,
         mistral5_gdp_prompt_back, mistral5_gdp_prompt_prep, mistral5_gdp_read, mistral5_index_scores, mistral5_prompt_dense, mistral5_prompt_rows, mistral5_attn_prompt, mistral5_head, mistral5_join,
         mistral5_layer, mistral5_loads, mistral5_route, mistral5_shared,
@@ -62,6 +62,10 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
                 "experts" => mistral5_experts::check(device).await,
                 "front" => mistral5_front::check(device).await,
                 "indexfront" => mistral5_index_front::check(device).await,
+                "indexfront256" => mistral5_index_prompt_front::check(device).await,
+                "indexmask" => mistral5_index_prompt_mask::check(device).await,
+                "indexscan" => mistral5_index_scan::check(device).await,
+                "attnwide" => mistral5_attn_prompt_wide::check(device).await,
                 "loads" => mistral5_loads::check(device).await,
                 "wide" => mistral5_wide::check(device).await,
                 "gdp" => mistral5_gdp::check(device).await,
@@ -77,6 +81,7 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
                 "gdpread" => mistral5_gdp_read::check(device).await,
                 "textread" => mistral5_engine::check_read(device).await,
                 "long" => mistral5_engine::check_long(device).await,
+                "longread" => mistral5_engine::check_long_read(device).await,
                 "beside" => mistral5_engine::check_beside(device).await,
                 "expertsprompt" => mistral5_experts_prompt::check(device).await,
                 "expertssum" => mistral5_experts_sum::check(device).await,

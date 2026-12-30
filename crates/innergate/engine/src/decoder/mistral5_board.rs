@@ -9,7 +9,7 @@ pub(super) const USERS: usize = 16;
 pub(super) const GROUPS: usize = 2;
 pub(super) const ROWS: usize = 1024;
 /// Tokens of a user, its prompt and its answer together.
-pub(super) const WINDOW: usize = 2048;
+pub(super) const WINDOW: usize = 1 << 20;
 /// A group steps while one of its users has fewer tokens than this that no call took.
 const AHEAD: usize = 3;
 /// It waits for a user with this many: nobody can sit out a step, which moves every user of the group on.
@@ -19,6 +19,8 @@ const FARTHEST: usize = 6;
 const BEHIND: usize = 2;
 /// Pairs of prompts that are read or wait for their users' last tokens.
 pub(super) const PAIRS: usize = USERS / 2;
+/// A pair with more chunks to come than this lets others in between: a text of a million tokens takes minutes.
+const LONG: usize = 8;
 /// Tokens a prompt's rows come in groups of.
 const TOKENS: usize = 128;
 
@@ -51,6 +53,13 @@ pub(super) struct User {
     taken: (i32, usize),
 }
 
+/// A place that nobody needs any more.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Place {
+    Row { group: usize, row: usize },
+    Pair(usize),
+}
+
 /// What the first chip does next.
 #[derive(Debug, PartialEq)]
 pub(super) enum Turn {
@@ -62,6 +71,8 @@ pub(super) enum Turn {
     Begin { pair: usize, prompts: [Vec<usize>; 2] },
     /// The next chunk of the pair that is being read.
     Chunk { pair: usize },
+    /// Gives back the memory of a place.
+    Free(Place),
 }
 
 /// A pair of prompts.
@@ -78,8 +89,10 @@ pub(super) struct Board {
     /// Users so far.
     count: u64,
     pairs: [Pair; PAIRS],
-    /// The pair being read and its chunks to come.
-    reads: Option<(usize, usize)>,
+    /// Places whose users have left.
+    left: VecDeque<Place>,
+    /// The pairs being read and their chunks to come, the next first.
+    reads: VecDeque<(usize, usize)>,
     /// The users of the step a group has under way, by place.
     under_way: [Option<[u64; USERS]>; GROUPS],
     /// Chunks given out that the second chip has not done.
@@ -144,13 +157,21 @@ impl Board {
     /// Drops the user `key`: its place is free at once, since the chips keep the order of the jobs.
     pub(super) fn leave(&mut self, key: u32) {
         if let Some(user) = self.users.remove(&key) {
+            if let Phase::Steps { group, row } = user.phase {
+                self.left.push_back(Place::Row { group, row });
+            }
             self.release(user.number);
         }
     }
 
     fn release(&mut self, number: u64) {
-        for user in self.pairs.iter_mut().flat_map(|pair| &mut pair.users) {
-            *user = user.filter(|&other| other != number);
+        for (at, pair) in self.pairs.iter_mut().enumerate() {
+            if pair.users.contains(&Some(number)) {
+                pair.users = pair.users.map(|user| user.filter(|&other| other != number));
+                if pair.users == [None; 2] {
+                    self.left.push_back(Place::Pair(at));
+                }
+            }
         }
     }
 
@@ -193,6 +214,10 @@ impl Board {
 
     /// The first chip's next job, noted as done: `None` to wait for a change.
     pub(super) fn turn(&mut self) -> Option<Turn> {
+        // Before anybody else gets the place.
+        if let Some(place) = self.left.pop_front() {
+            return Some(Turn::Free(place));
+        }
         // Users whose first step is due, the oldest first.
         let due = self.users.values_mut().filter(|user| user.next.is_some());
         let due = due.filter(|user| match user.phase {
@@ -235,20 +260,41 @@ impl Board {
 
     /// The next job for the prompts.
     fn read(&mut self) -> Option<Turn> {
-        if let Some((pair, left)) = self.reads.filter(|&(pair, _)| self.pairs[pair].users != [None; 2]) {
-            self.reads = (left > 1).then_some((pair, left - 1));
-            if left == 1 {
-                self.read_through(pair);
+        let Self { reads, pairs, .. } = self;
+        reads.retain(|&(pair, _)| pairs[pair].users != [None; 2]);
+        // Long ones take turns with all that come after them.
+        if self.reads.iter().all(|&(_, left)| left > LONG) {
+            if let Some(turn) = self.begin() {
+                return Some(turn);
             }
-            return Some(Turn::Chunk { pair });
         }
-        self.reads = None;
+        let (pair, left) = self.reads.pop_front()?;
+        self.goes_on(pair, left);
+        Some(Turn::Chunk { pair })
+    }
+
+    /// Notes the first of the `left` chunks of `pair` as done.
+    fn goes_on(&mut self, pair: usize, left: usize) {
+        if left == 1 {
+            self.read_through(pair);
+        } else {
+            self.reads.push_back((pair, left - 1));
+        }
+    }
+
+    /// Begins to read the prompt that waits longest.
+    fn begin(&mut self) -> Option<Turn> {
         let pair = self.pairs.iter().position(|pair| pair.users == [None; 2])?;
-        // The oldest, and of the others the one that is nearest to it in length.
+        // The oldest, and of the others the one that is nearest to it in length, if it is near: the shorter one waits for
+        // the longer.
         let waits = |user: &&User| user.phase == Phase::Prompt && user.whole && !user.prompt.is_empty();
         let oldest = self.users.values().filter(waits).min_by_key(|user| user.number)?;
         let groups = |user: &User| user.prompt.len().div_ceil(TOKENS);
-        let second = (self.users.values().filter(waits).filter(|user| user.number != oldest.number))
+        let near = |user: &&User| {
+            let (a, b) = (chunks([user.prompt.len(), 0]), chunks([oldest.prompt.len(), 0]));
+            a.abs_diff(b) <= LONG.max(a.min(b) / 4)
+        };
+        let second = (self.users.values().filter(waits).filter(|user| user.number != oldest.number).filter(near))
             .min_by_key(|user| (groups(user).abs_diff(groups(oldest)), user.number));
         let users = [Some(oldest.number), second.map(|user| user.number)];
         let prompts = users.map(|number| {
@@ -261,11 +307,7 @@ impl Board {
             prompt
         });
         self.pairs[pair].users = users;
-        let left = chunks([prompts[0].len(), prompts[1].len()]);
-        self.reads = (left > 1).then_some((pair, left - 1));
-        if left == 1 {
-            self.read_through(pair);
-        }
+        self.goes_on(pair, chunks([prompts[0].len(), prompts[1].len()]));
         Some(Turn::Begin { pair, prompts })
     }
 
@@ -308,6 +350,8 @@ mod tests {
         let mut told = Vec::new();
         while let Some(turn) = (told.len() < most).then(|| board.turn()).flatten() {
             told.push(match turn {
+                // Has a test of its own.
+                Turn::Free(_) => continue,
                 Turn::Admit { from, group, row } => format!("admit {from:?} {group}.{row}"),
                 Turn::Begin { pair, prompts } => {
                     board.chunked();
@@ -365,6 +409,7 @@ mod tests {
         let Some(Turn::Step { group, .. }) = board.turn() else { panic!("a step") };
         board.leave(1);
         board.take(1, &[3], 0, true).unwrap();
+        assert_eq!(board.turn(), Some(Turn::Free(Place::Row { group: 0, row: 0 })));
         assert_eq!(board.turn(), Some(Turn::Admit { from: None, group: 0, row: 0 }));
         board.stepped(group, &[77; USERS]);
         assert_eq!(board.token(1), None);
@@ -410,5 +455,36 @@ mod tests {
             user.made.extend([0; FARTHEST]);
         }
         assert_eq!(run(&mut board, 1), ["step 1 at 2 2"]);
+    }
+
+    #[test]
+    fn mistral5_board_reads_short_prompts_beside_a_long_one() {
+        let mut board = Board::default();
+        board.take(1, &vec![1; 40 * ROWS + 1], 0, true).unwrap();
+        assert_eq!(run(&mut board, 2), [format!("begin 0 {} 0", 40 * ROWS), "chunk 0".into()]);
+        board.take(2, &vec![1; 2 * ROWS + 1], 0, true).unwrap();
+        let told = run(&mut board, 6);
+        let reads: Vec<&str> = told.iter().filter(|job| job.contains("chunk") || job.contains("begin")).map(String::as_str).collect();
+        assert_eq!(reads[..4], ["begin 1 2048 0", "chunk 0", "chunk 1", "chunk 0"], "{told:?}");
+    }
+
+    #[test]
+    fn mistral5_board_frees_places_before_others_get_them() {
+        let mut board = Board::default();
+        board.take(1, &[5; 301], 0, true).unwrap();
+        board.take(2, &[5; 200], 0, false).unwrap();
+        run(&mut board, 3);
+        // Its place in the pair went back when it had moved; its row does when it leaves, before the next user's.
+        assert!(matches!(board.users[&1].phase, Phase::Steps { group: 0, row: 0 }));
+        board.leave(1);
+        board.take(3, &[7], 0, true).unwrap();
+        assert_eq!(board.turn(), Some(Turn::Free(Place::Row { group: 0, row: 0 })));
+        assert_eq!(board.turn(), Some(Turn::Admit { from: None, group: 0, row: 0 }));
+        // One that leaves while it is read.
+        board.take(4, &vec![5; 3 * ROWS], 0, true).unwrap();
+        while !matches!(board.turn(), Some(Turn::Begin { .. })) {}
+        board.leave(4);
+        assert_eq!(board.turn(), Some(Turn::Free(Place::Pair(0))));
+        assert!(board.turn().is_none_or(|turn| !matches!(turn, Turn::Chunk { .. })));
     }
 }

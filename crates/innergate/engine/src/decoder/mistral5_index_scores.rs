@@ -178,7 +178,7 @@ async fn upload<D: MaterializableScalar, A: M>(
 }
 
 /// Decodes one FP8 E4M3FN byte exactly into f64, as [`super::mistral5_attend::check`]'s does.
-fn fp8_e4m3_f64(byte: u8) -> f64 {
+pub(super) fn fp8_e4m3_f64(byte: u8) -> f64 {
     let sign = if byte & 0x80 == 0 { 1.0 } else { -1.0 };
     let exponent = (byte >> 3) & 0xf;
     let mantissa = byte & 7;

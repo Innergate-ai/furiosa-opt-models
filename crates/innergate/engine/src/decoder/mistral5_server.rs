@@ -9,8 +9,8 @@
 //!
 //! [`super::mistral5_board`] knows who is where and decides.
 
-use super::mistral5_board::{Board, GROUPS, PAIRS, ROWS, Turn, USERS, WINDOW};
-use super::mistral5_engine::{self as engine, CHUNK, Checkpoint as Files, Reading, Stage, block_on, embed, embed_prompts};
+use super::mistral5_board::{Board, GROUPS, PAIRS, Place, ROWS, Turn, USERS, WINDOW};
+use super::mistral5_engine::{self as engine, CHUNK, Checkpoint as Files, Reading, Stage, block_on, embed, embed_chunk, embed_prompts, filling};
 use super::mistral5_gdp_block::Times;
 use super::qwen4_engine::{Given, TOKEN_BYTES};
 use super::{Batch, CacheSpec, Decoder, Group, Kind, Limits, Output, Pool, Rows};
@@ -19,7 +19,6 @@ use furiosa_opt_models::models::{Class, Implements};
 use furiosa_opt_models::ops::attention::full::paged::Tiling;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
-use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -32,14 +31,20 @@ const CALL_ROWS: usize = 4096;
 const TOKENS: usize = 128;
 const _: () = assert!(CHUNK == 2 * ROWS && USERS == engine::USERS && GROUPS == engine::GROUPS);
 
-/// What the scheduler counts, in place of the memory, which the chips' threads hold: pages of 1 MiB, a page 1,024
-/// positions of an attention (one key head of 256, BF16) or a user's state of a recurrence, rounded up.
-const BLOCK: usize = 1024;
+/// What the scheduler counts, in place of the memory, which the chips' threads hold: a page of an attention's pool, or a
+/// user's state of a recurrence, rounded up. The bytes are what vLLM makes of the config, a key and a value of 256 in BF16
+/// a token, and must be the same; the pools hold them in FP8, with a key of 128 for the indexer.
+const BLOCK: usize = 2048;
 const PAGE: usize = BLOCK * 256 * 2 * 2;
 const ATTENTION: usize = 8;
 const RECURRENCES: usize = 32;
-/// More than 32 users at their longest take.
-const BLOCKS: usize = 512;
+/// The pages of an attention's pool, for all users together, 5 MiB a chip each: six texts of the model's length. With 0.5 GiB
+/// of pages the chips had 20 and 18.5 GiB left (2026-12-30); these take 15.6.
+const PAGES: usize = 3200;
+/// What the scheduler may give out: not the filling's page, nor one for every place that steps with nobody in it. A user
+/// may take a page more than the scheduler counts, its filling being no whole pages; the blocks for its recurrences, which
+/// take none, make up for it.
+const BLOCKS: usize = PAGES - 1 - GROUPS * USERS;
 
 fn cache() -> CacheSpec {
     let group = |pool, first: usize, kind| Group { pool, layers: first..first + ATTENTION, kind, window: None };
@@ -121,6 +126,7 @@ enum Job {
     Step { group: usize, at: [usize; USERS], streams: Vec<u8> },
     Begin { pair: usize, fill: [usize; 2] },
     Chunk { pair: usize, streams: Vec<u8> },
+    Free(Place),
 }
 
 /// A chip's half of the model and its pairs of prompts.
@@ -146,6 +152,13 @@ impl Half {
         Ok(())
     }
 
+    fn free(&mut self, place: Place) {
+        match place {
+            Place::Row { group, row } => self.stage.free(group, row),
+            Place::Pair(pair) => (0..2).for_each(|which| self.stage.free(engine::WAITING, 2 * pair + which)),
+        }
+    }
+
     fn chunk(&mut self, pair: usize, streams: Vec<u8>) -> io::Result<Vec<u8>> {
         let reading = self.readings[pair].as_mut().ok_or_else(|| other("a chunk of no prompt"))?;
         block_on(self.stage.read(&mut self.device, reading, streams, &mut Times::queued()))
@@ -161,6 +174,26 @@ impl Half {
         let streams = self.chunk(0, streams)?;
         self.admit(Some((0, 0)), 0, 0)?;
         let step = self.step(0, &[0; USERS], step)?;
+        self.free(Place::Row { group: 0, row: 0 });
+        self.free(Place::Pair(0));
+        Ok((streams, step))
+    }
+
+    /// The same as if in the middle of long texts: what chooses among their tokens.
+    fn warm_long(&mut self, streams: Vec<u8>, step: Vec<u8>) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        // More than a launch's entries of any kernel.
+        const FAR: usize = 20 * BLOCK;
+        self.begin(0, [0; 2])?;
+        if let Some(reading) = &mut self.readings[0] {
+            reading.done = FAR;
+        }
+        let streams = self.chunk(0, streams)?;
+        self.admit(Some((0, 0)), 0, 0)?;
+        let mut at = [0; USERS];
+        at[0] = FAR + TOKENS;
+        let step = self.step(0, &at, step)?;
+        (0..USERS).for_each(|row| self.free(Place::Row { group: 0, row }));
+        self.free(Place::Pair(0));
         Ok((streams, step))
     }
 }
@@ -189,8 +222,8 @@ struct Tally {
 fn first(mut half: Half, files: &Files, shared: &Arc<Shared>, jobs: &SyncSender<Job>) -> io::Result<()> {
     let log = std::env::var_os("NEMO_LOG").is_some();
     let (mut tally, mut shown) = (Tally::default(), Instant::now());
-    // The chunks to come of the pair that is being read.
-    let mut chunks: VecDeque<Vec<u8>> = VecDeque::new();
+    // The prompts of the pairs that are being read, and their next rows.
+    let mut prompts: [([Vec<usize>; 2], usize); PAIRS] = Default::default();
     let gone = |_| other("the second chip's thread has ended");
     loop {
         let started = Instant::now();
@@ -208,8 +241,9 @@ fn first(mut half: Half, files: &Files, shared: &Arc<Shared>, jobs: &SyncSender<
         };
         tally.waits += started.elapsed();
         let started = Instant::now();
-        let mut read = |half: &mut Half, chunks: &mut VecDeque<Vec<u8>>, pair: usize| -> io::Result<()> {
-            let streams = chunks.pop_front().ok_or_else(|| other("a pair without chunks"))?;
+        let mut read = |half: &mut Half, (prompts, next): &mut ([Vec<usize>; 2], usize), pair: usize| -> io::Result<()> {
+            let streams = embed_chunk(files, [&prompts[0], &prompts[1]], *next, CHUNK / 2 / TOKENS)?;
+            *next += ROWS;
             let rows = streams.len();
             let streams = half.chunk(pair, streams)?;
             tally.chunks = (tally.chunks.0 + 1, tally.chunks.1 + rows, tally.chunks.2 + started.elapsed());
@@ -232,14 +266,18 @@ fn first(mut half: Half, files: &Files, shared: &Arc<Shared>, jobs: &SyncSender<
                 jobs.send(Job::Step { group, at, streams }).map_err(gone)?;
                 tally.handing += handing.elapsed();
             }
-            Turn::Begin { pair, prompts } => {
-                let (new, fill) = embed_prompts(files, [&prompts[0], &prompts[1]], CHUNK / 2 / TOKENS)?;
-                chunks = new.into();
+            Turn::Begin { pair, prompts: new } => {
+                let fill = filling([new[0].len(), new[1].len()]);
+                prompts[pair] = (new, 0);
                 half.begin(pair, fill)?;
                 jobs.send(Job::Begin { pair, fill }).map_err(gone)?;
-                read(&mut half, &mut chunks, pair)?;
+                read(&mut half, &mut prompts[pair], pair)?;
             }
-            Turn::Chunk { pair } => read(&mut half, &mut chunks, pair)?,
+            Turn::Chunk { pair } => read(&mut half, &mut prompts[pair], pair)?,
+            Turn::Free(place) => {
+                half.free(place);
+                jobs.send(Job::Free(place)).map_err(gone)?;
+            }
         }
         if log {
             tally.show("first", &mut shown);
@@ -277,6 +315,7 @@ fn second(mut half: Half, shared: &Shared, jobs: Receiver<Job>) -> io::Result<()
                 tally.moves = (tally.moves.0 + 1, tally.moves.1 + started.elapsed());
             }
             Job::Begin { pair, fill } => half.begin(pair, fill)?,
+            Job::Free(place) => half.free(place),
             Job::Chunk { pair, streams } => {
                 let size = streams.len();
                 half.chunk(pair, streams)?;
@@ -348,7 +387,7 @@ impl Server {
             return Err(other(format!("the checkpoint has {count} blocks")));
         }
         let half = |mut device: Device, range| -> io::Result<Half> {
-            let stage = block_on(Stage::load(&mut device, &files, range, WINDOW))?;
+            let stage = block_on(Stage::load(&mut device, &files, range, PAGES))?;
             Ok(Half { device, stage, readings: Default::default() })
         };
         let open = |placement| Device::new(placement).map_err(other);
@@ -367,6 +406,9 @@ impl Server {
         for _ in 0..2 {
             let (streams, step) = lower.warm(embed(&files, &[1; 2 * TOKENS])?, embed(&files, &[1; USERS])?)?;
             upper.warm(streams, step)?;
+            block_on(upper.stage.best(&mut upper.device, &mut Times::queued()))?;
+            let (streams, step) = lower.warm_long(embed(&files, &[1; 2 * TOKENS])?, embed(&files, &[1; USERS])?)?;
+            upper.warm_long(streams, step)?;
             block_on(upper.stage.best(&mut upper.device, &mut Times::queued()))?;
         }
         eprintln!("nemochonk: chips {one} and {two}, {} users, warm in {:.1?}", GROUPS * USERS, started.elapsed());
@@ -499,6 +541,7 @@ mod tests {
         assert!(STATE <= PAGE);
         let cache = cache();
         assert_eq!(cache.slots(), Some(ATTENTION));
-        assert!(BLOCKS >= GROUPS * USERS * (WINDOW / BLOCK + RECURRENCES / ATTENTION));
+        // A text of the model's length fits.
+        assert!(BLOCKS >= WINDOW / BLOCK + RECURRENCES / ATTENTION);
     }
 }
