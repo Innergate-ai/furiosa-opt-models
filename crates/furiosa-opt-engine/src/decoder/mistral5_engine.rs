@@ -1359,6 +1359,23 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         leads.sort_by(f32::total_cmp);
         report.push((format!("read text {p}: the median lead"), f64::from(leads[NEW / 2])));
     }
+    // The second text from its start in other places, beside users who all say the same: what the place and the companions
+    // of a user change by rounding alone.
+    for place in [1, 14] {
+        first.reset(device).await?;
+        second.reset(device2).await?;
+        let mut got = Vec::new();
+        for at in 0..24 {
+            let tokens: [usize; USERS] = std::array::from_fn(|u| if u == place { texts[1][at] } else { 7 });
+            let streams = first.run(device, 1, embed(checkpoint, &tokens)?, &[at; USERS], &mut Times::queued(), None).await?;
+            let streams = second.run(device2, 1, streams, &[at; USERS], &mut Times::queued(), None).await?;
+            got.extend_from_slice(&streams[place * row..][..row]);
+        }
+        let errors: Vec<f64> = got.chunks_exact(row).zip(slow[1].chunks_exact(row)).map(|(g, w)| error(g, w)).collect();
+        let same = errors.iter().take_while(|&&error| error == 0.0).count();
+        report.push((format!("read other companions, place {place}: equal steps until the first other, of 24"), same as f64));
+        report.push((format!("read other companions, place {place}: the worst step's error"), errors.iter().copied().fold(0.0, f64::max)));
+    }
     // Prompts of other lengths, in chunks of one group or in one: their streams, what the filling became, and the streams
     // of the tokens after them by the decode step, all against the step's from before.
     for (lengths, groups) in [([200, 77], 1), ([131, 0], 8), ([128, 80], 8), ([203, 77], 8), ([130, 82], 8), ([199, 101], 8), ([6, 13], 8), ([19, 9], 8), ([7, 0], 8)] {

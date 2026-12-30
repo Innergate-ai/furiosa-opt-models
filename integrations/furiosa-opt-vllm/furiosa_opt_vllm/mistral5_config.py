@@ -106,5 +106,28 @@ def fit_grammar() -> None:
     GrammarFactory.get_lark_from_jinja = fitted
 
 
+def free_chat() -> None:
+    """Lets chat without a grammar where the grammar asks nothing: vLLM's Mistral parser gives every request one, though
+    with a free choice of tools and no JSON it takes any text, only shaping the calls the model makes anyway. The engine
+    returns its greedy token and takes no grammar, so with one no chat would be served."""
+    from vllm.parser.mistral import MistralParser
+
+    given = MistralParser.adjust_request
+
+    def adjust_request(self, request):  # noqa: ANN001, ANN202
+        form = getattr(request, "response_format", None)
+        free = (
+            getattr(request, "structured_outputs", None) is None
+            and (form is None or form.type == "text")
+            and getattr(request, "tool_choice", None) in (None, "auto", "none")
+        )
+        request = given(self, request)
+        if free and getattr(request, "_grammar_from_parser", False):
+            request.structured_outputs = None
+        return request
+
+    MistralParser.adjust_request = adjust_request
+
+
 if __name__ == "__main__":
     folder(Path(sys.argv[1]), Path(sys.argv[2]))

@@ -150,6 +150,7 @@ class FuriosaPlatform(Platform):
             from furiosa_opt_vllm import mistral5_config, scheduling
 
             mistral5_config.fit_grammar()
+            mistral5_config.free_chat()
 
             asynchronous = vllm_config.scheduler_config.async_scheduling
             vllm_config.scheduler_config.scheduler_cls = (
@@ -232,13 +233,17 @@ class FuriosaPlatform(Platform):
         cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams
     ) -> None:
         # The engine's calls take token IDs and return each row's greedy token, not its scores.
+        from vllm.exceptions import VLLMValidationError
         from vllm.sampling_params import SamplingParams
 
         from furiosa_opt_vllm.generation import greedy
 
         if isinstance(params, SamplingParams) and not greedy(params):
-            raise Refused(
-                "sampling_params", "serves only greedy decoding, without logprobs or logit changes"
+            # vLLM answers any other exception with an empty HTTP 500.
+            raise VLLMValidationError(
+                "furiosa-opt-vllm serves only greedy decoding (temperature 0), without logprobs or "
+                + "logit changes, so no forced tool call or JSON answer either",
+                parameter="sampling_params",
             )
         if processed_inputs["type"] == "embeds":
             raise Refused("prompt_embeds", "takes token IDs, not prompt embeddings")

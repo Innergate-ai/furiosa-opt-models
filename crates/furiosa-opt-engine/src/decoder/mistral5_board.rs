@@ -14,6 +14,9 @@ pub(super) const WINDOW: usize = 2048;
 const AHEAD: usize = 3;
 /// It waits for a user with this many: nobody can sit out a step, which moves every user of the group on.
 const FARTHEST: usize = 6;
+/// Chunks that the second chip has not done, the one at the first chip with them: one more waits for nothing but to delay
+/// the steps behind it.
+const BEHIND: usize = 2;
 /// Pairs of prompts that are read or wait for their users' last tokens.
 pub(super) const PAIRS: usize = USERS / 2;
 /// Tokens a prompt's rows come in groups of.
@@ -79,6 +82,8 @@ pub(super) struct Board {
     reads: Option<(usize, usize)>,
     /// The users of the step a group has under way, by place.
     under_way: [Option<[u64; USERS]>; GROUPS],
+    /// Chunks given out that the second chip has not done.
+    behind: usize,
     /// Whether a group stepped since the last chunk of a prompt.
     stepped: [bool; GROUPS],
     pub(super) failed: Option<String>,
@@ -210,7 +215,8 @@ impl Board {
         // Every group that can steps once between two chunks.
         let group = (0..GROUPS).filter(|&group| self.steps(group)).min_by_key(|&group| self.stepped[group]);
         if group.is_none_or(|group| self.stepped[group]) {
-            if let Some(turn) = self.read() {
+            if let Some(turn) = (self.behind < BEHIND).then(|| self.read()).flatten() {
+                self.behind += 1;
                 self.stepped = [false; GROUPS];
                 return Some(turn);
             }
@@ -274,6 +280,11 @@ impl Board {
         }
     }
 
+    /// The second chip has done a chunk.
+    pub(super) fn chunked(&mut self) {
+        self.behind -= 1;
+    }
+
     /// The tokens of the step `group` had under way.
     pub(super) fn stepped(&mut self, group: usize, tokens: &[usize; USERS]) {
         let Some(numbers) = self.under_way[group].take() else { return };
@@ -298,8 +309,14 @@ mod tests {
         while let Some(turn) = (told.len() < most).then(|| board.turn()).flatten() {
             told.push(match turn {
                 Turn::Admit { from, group, row } => format!("admit {from:?} {group}.{row}"),
-                Turn::Begin { pair, prompts } => format!("begin {pair} {} {}", prompts[0].len(), prompts[1].len()),
-                Turn::Chunk { pair } => format!("chunk {pair}"),
+                Turn::Begin { pair, prompts } => {
+                    board.chunked();
+                    format!("begin {pair} {} {}", prompts[0].len(), prompts[1].len())
+                }
+                Turn::Chunk { pair } => {
+                    board.chunked();
+                    format!("chunk {pair}")
+                }
                 Turn::Step { group, at, tokens } => {
                     board.stepped(group, &tokens.map(|token| token + 1));
                     format!("step {group} at {} {}", at[0], at[1])
@@ -359,6 +376,21 @@ mod tests {
         assert_eq!(board.read(), Some(Turn::Begin { pair: 0, prompts: [vec![5; 2000], vec![]] }));
         board.leave(2);
         assert_eq!(board.read(), None);
+    }
+
+    #[test]
+    fn mistral5_board_keeps_few_chunks_behind() {
+        let mut board = Board::default();
+        for key in 0..6 {
+            board.take(key, &[5; 1000], 0, false).unwrap();
+            board.ready(key, true);
+        }
+        let begun = |turn| matches!(turn, Some(Turn::Begin { .. }));
+        assert!(begun(board.turn()) && begun(board.turn()));
+        assert_eq!(board.turn(), None);
+        board.chunked();
+        assert!(begun(board.turn()));
+        assert_eq!(board.turn(), None);
     }
 
     #[test]

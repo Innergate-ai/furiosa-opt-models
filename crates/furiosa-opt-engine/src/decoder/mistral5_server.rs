@@ -280,6 +280,8 @@ fn second(mut half: Half, shared: &Shared, jobs: Receiver<Job>) -> io::Result<()
             Job::Chunk { pair, streams } => {
                 let size = streams.len();
                 half.chunk(pair, streams)?;
+                shared.lock().chunked();
+                shared.changed.notify_all();
                 tally.chunks = (tally.chunks.0 + 1, tally.chunks.1 + size, tally.chunks.2 + started.elapsed());
             }
             Job::Step { group, at, streams } => {
@@ -370,8 +372,9 @@ impl Server {
         eprintln!("nemochonk: chips {one} and {two}, {} users, warm in {:.1?}", GROUPS * USERS, started.elapsed());
 
         let shared = Arc::new(Shared::default());
-        // Two jobs wait at most: a chunk's streams are 38 MB.
-        let (jobs, to_do) = sync_channel(2);
+        // Never full: the board gives out few chunks and steps ahead of the second chip, and a user moves once. With room for
+        // two jobs, two moves behind a chunk held up the first chip until the second had read it.
+        let (jobs, to_do) = sync_channel(256);
         let (one, two) = (shared.clone(), shared.clone());
         let named = |name: &str| std::thread::Builder::new().name(name.into());
         let threads = vec![
