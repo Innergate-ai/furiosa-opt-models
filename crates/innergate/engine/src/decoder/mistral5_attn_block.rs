@@ -391,8 +391,9 @@ impl Attention {
                 let held = &positions.held[row];
                 let (one, other) = lists.split_at_mut(LISTS / 2);
                 for (i, to) in one.chunks_exact_mut(4).enumerate() {
-                    // The rest of a short list is hidden, and must be readable.
-                    let place = places.get(i).map_or(from, |&place| from + place as usize);
+                    // The rest of a short list is hidden, and must be readable: the first page, for one entry over and over
+                    // reads far slower than many.
+                    let place = places.get(i).map_or(i % PAGE, |&place| from + place as usize);
                     let place = pages::entry(held, place);
                     to.copy_from_slice(&((place * ENTRY) as i32).to_le_bytes());
                 }

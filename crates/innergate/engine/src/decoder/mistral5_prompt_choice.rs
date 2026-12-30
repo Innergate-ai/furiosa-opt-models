@@ -417,8 +417,9 @@ async fn windows(device: &mut Device, held: [&[u32]; 2], lists: &[Vec<u32>; 2]) 
             for slice in 0..SLICES {
                 for place in (0..4).flat_map(|window| (0..8).map(move |i| window * PAGE + slice * 8 + i)) {
                     let entry = lists[user].get(at * WIDE + place).copied();
-                    // The rest of the last window is seen by nobody, and must be readable.
-                    from.push(pages::entry(held[user], entry.unwrap_or(0) as usize));
+                    // The rest of the last window is seen by nobody, and must be readable: the first page, for one entry over
+                    // and over reads far slower than many.
+                    from.push(pages::entry(held[user], entry.map_or(place % PAGE, |entry| entry as usize)));
                     places.push(entry.map_or(NOBODY, |entry| entry as f32));
                 }
             }

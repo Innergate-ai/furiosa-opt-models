@@ -140,7 +140,7 @@ impl Search {
 
     /// Whether the sample can say no more about where the cut-offs are.
     pub(super) fn settled(&self) -> bool {
-        self.ends.iter().zip(&self.entries).filter(|&(_, &entries)| entries > SEEN).flat_map(|(ends, _)| ends).all(|end| end.low.1 - end.high.1 <= 8.0 + end.rank / 8.0 || end.high.0 - end.low.0 <= SAME)
+        self.ends.iter().zip(&self.entries).filter(|&(_, &entries)| entries > SEEN).flat_map(|(ends, _)| ends).all(|end| end.low.1 - end.high.1 <= 16.0 + end.rank / 4.0 || end.high.0 - end.low.0 <= SAME)
     }
 
     /// Ends the sample: [`CUTS`] cut-offs a row, of which the first most likely leaves more than [`SEEN`] entries above
