@@ -65,6 +65,7 @@ It listens on 127.0.0.1 without a key. Up to 32 requests run at once; more wait.
 
 - **Greedy only.** A request with a temperature, logprobs or penalties gets HTTP 400, and so does one that forces a tool call (`tool_choice` of `required` or a name) or a JSON answer. Tools with a free choice work.
 - **No prefix cache.** A follow-up question reads the whole conversation again.
+- **The same prompt may get another answer beside other users**, where two tokens are nearly equal: the experts' outputs are added in an order that depends on the batch.
 - `NEMO_LOG=1` prints every five seconds what either chip did.
 
 Measured through the server on two cards, pieces of ordinary text, 2026-12-30:

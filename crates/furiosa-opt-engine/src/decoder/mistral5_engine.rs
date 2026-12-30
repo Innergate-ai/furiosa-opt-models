@@ -1230,8 +1230,11 @@ fn error(got: &[u8], want: &[u8]) -> f64 {
 }
 
 /// Sixteen texts of 24 tokens from their start through both chips, in other places, beside other users, and in places that
-/// were given to them after steps or after a prompt of nothing but filling: the values of every block's streams must be
-/// the first case's to the last bit. Reported: the texts that differ, and of them the first token and block.
+/// were given to them after steps or after a prompt of nothing but filling: the values of every block's streams against
+/// the first case's, to the last bit. Reported: the texts that differ, and of them the first token and block.
+/// A few may differ, by rounding: a user's ten experts are added in the order of their blocks on the chip, and which
+/// blocks those are depends on everybody's experts (2026-12-30: one text in 16 over 24 tokens, first in an expert layer or
+/// the block after it). The first case again must be equal.
 pub async fn check_beside(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     const STEPS: usize = 24;
     /// The text that a prompt of filling and a move once changed.
