@@ -8,17 +8,18 @@
 use super::mistral5_attn_block::{ENTRY, KEY};
 use super::mistral5_collect::{self as collect, collect_keys};
 use super::mistral5_board::WINDOW;
-use super::mistral5_cut::{CUTS, SAMPLED, Search, launches};
+use super::mistral5_cut::{CUTS, LOOK, SAMPLED, Search, launches};
 use super::mistral5_engine::fetch;
 use super::mistral5_gdp_block::{Times, alloc, le, timed, upload};
 use super::mistral5_layer::other;
 use super::qwen4_arena::tensor;
-use super::mistral5_index_scan::{self as scan, ENTRIES, index_count, index_mark};
+use super::mistral5_index_scan::{self as scan, ENTRIES, index_count, index_count_all, index_mark, index_mark_all};
 use super::mistral5_pages::{self as pages, PAGE};
 use super::qwen4_hugebuf::HugeBuf;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::io;
 use std::time::Instant;
 
@@ -50,8 +51,8 @@ struct Tile {
 /// What the search and the marks need besides the pools; every block of a chip uses the same.
 pub(super) struct ChoiceRoom {
     tiles: Vec<Tile>,
-    /// Places of a sample: all may be seen.
-    open: HbmBuffer,
+    /// Where the last rows' cut-offs were, by the block's pool: `[user]`.
+    looks: HashMap<usize, [(f32, f32); 2]>,
     results: Results,
     /// The indexer's keys of every window's entries, `[window, user, entry]`.
     pub(super) keys: HbmBuffer,
@@ -61,8 +62,9 @@ pub(super) struct ChoiceRoom {
     pub(super) rounds: (usize, usize),
 }
 
-/// Launches of the scan: their entries and these' numbers.
-type Over<'a> = Vec<(&'a scan::Tables, &'a HbmBuffer)>;
+/// Launches of the scan: their entries, and these' numbers unless a user's rows see all of them or none, which the host
+/// knows.
+type Over<'a> = Vec<(&'a scan::Tables, Option<&'a HbmBuffer>)>;
 /// The rows' queries, heads' weights and last entries.
 type Asked<'a> = (&'a HbmBuffer, &'a HbmBuffer, &'a HbmBuffer);
 
@@ -102,7 +104,7 @@ impl ChoiceRoom {
     pub(super) async fn new(device: &mut Device) -> io::Result<Self> {
         Ok(Self {
             tiles: Vec::new(),
-            open: upload(device, vec![0; 2 * ENTRIES * 4]).await?,
+            looks: HashMap::new(),
             results: Results {
                 counts: alloc(device, MARKED * COUNTS)?,
                 marks: alloc(device, MARKED * MARKS)?,
@@ -169,7 +171,14 @@ impl ChoiceRoom {
         let last = upload(device, eightfold(&last)).await?;
         times.push(("tables to the chip", started.elapsed().as_secs_f64() * 1e6));
         let asked = (asked.0, asked.1, &last);
-        let whole: Over<'_> = self.tiles[..tiles].iter().map(|tile| (&tile.tables, &tile.places)).collect();
+        let whole: Over<'_> = (self.tiles[..tiles].iter().enumerate())
+            .map(|(at, tile)| {
+                let open = (at + 1) * ENTRIES <= first && tile.fill.iter().all(|&fill| fill == 0 || fill == ENTRIES);
+                (&tile.tables, (!open).then_some(&tile.places))
+            })
+            .collect();
+        // Marks of a user who has nothing there count for nothing.
+        let from = fill.map(|fill| fill / ENTRIES * ENTRIES);
 
         // What a row may see: its user's entries up to its own.
         let sees = (0..2 * ROWS).map(|row| (first + row % ROWS + 1).saturating_sub(fill[row / ROWS]));
@@ -179,8 +188,9 @@ impl ChoiceRoom {
         if past.iter().any(|&past| past > ENTRIES) {
             let size = launches(tiles);
             let sample = sample(device, held, first, past, size).await?;
-            let over = sample.iter().map(|tables| (tables, &self.open)).collect();
-            search.sample(size * ENTRIES);
+            let over = sample.iter().map(|tables| (tables, None)).collect();
+            let pool_at = std::ptr::from_ref(pool) as usize;
+            search.sample(size * ENTRIES, self.looks.get(&pool_at).copied().unwrap_or([LOOK; 2]));
             for _ in 0..SAMPLED {
                 if search.settled() {
                     break;
@@ -192,14 +202,22 @@ impl ChoiceRoom {
             let cuts = search.whole();
             let low: Vec<f32> = cuts.iter().copied().step_by(CUTS).collect();
             let low = upload(device, eightfold(&low)).await?;
-            let lists = self.results.marked(device, pool, asked, &low, &whole, times).await?;
+            let lists = self.results.marked(device, pool, asked, &low, (&whole, from), times).await?;
             self.listed = [lists[0].len(), lists[1].len()];
             let windows = gathered(device, pool, &self.keys, held, &lists, times).await?;
             let listed = listed(device, &lists, windows.len()).await?;
-            let over = listed.iter().map(|(tables, places)| (tables, places)).collect();
+            let over = listed.iter().map(|(tables, places)| (tables, Some(places))).collect();
             let above = self.results.count(device, &self.keys, asked, &over, &cuts, times).await?;
             search.counted(&cuts, &above);
             if let Some(cut) = search.between(&cuts, &above) {
+                let look = |user: usize| {
+                    let of = cut[user * ROWS..(user + 1) * ROWS].iter().filter(|&&cut| cut > LOOK.0);
+                    let (low, high) = of.fold((f32::MAX, f32::MIN), |(low, high), &cut| (low.min(cut), high.max(cut)));
+                    // Wider: the cut-offs rise with the text, and rows differ.
+                    let more = 1.0 + (high - low) / 4.0;
+                    if low <= high { (low - more, high + more) } else { LOOK }
+                };
+                self.looks.insert(pool_at, [look(0), look(1)]);
                 return Ok(Choice { last, cut: upload(device, eightfold(&cut)).await?, windows });
             }
         }
@@ -216,7 +234,7 @@ impl ChoiceRoom {
         let lists = if end <= WIDE {
             fill.map(|fill| (fill.min(end) as u32..end as u32).collect())
         } else {
-            self.results.marked(device, pool, asked, &cut, &whole, times).await?
+            self.results.marked(device, pool, asked, &cut, (&whole, from), times).await?
         };
         self.listed = [lists[0].len(), lists[1].len()];
         let windows = gathered(device, pool, &self.keys, held, &lists, times).await?;
@@ -241,8 +259,13 @@ impl Results {
         for over in over.chunks(MARKED) {
             let some = over.len();
             for (at, &(tables, places)) in over.iter().enumerate() {
-                let places: scan::Places = tensor(places)?;
                 let mut out: scan::Counts = tensor(&self.counts.alias(at * COUNTS..(at + 1) * COUNTS).map_err(other)?)?;
+                let Some(places) = places else {
+                    let args = (&mut *device, pool, tables, &q, &w, &cuts, &mut out);
+                    timed!(times, "count above the cut-offs", index_count_all, args);
+                    continue;
+                };
+                let places: scan::Places = tensor(places)?;
                 let args = (&mut *device, pool, tables, &q, &w, &last, &places, &cuts, &mut out);
                 timed!(times, "count above the cut-offs", index_count, args);
             }
@@ -269,7 +292,7 @@ impl Results {
         pool: &HbmBuffer,
         asked: Asked<'_>,
         cut: &HbmBuffer,
-        over: &Over<'_>,
+        (over, from): (&Over<'_>, [usize; 2]),
         times: &mut Times,
     ) -> io::Result<[Vec<u32>; 2]> {
         let (q, w, last): (scan::Queries, scan::Weights, scan::Last) = (tensor(asked.0)?, tensor(asked.1)?, tensor(asked.2)?);
@@ -278,8 +301,13 @@ impl Results {
         for (part, over) in over.chunks(MARKED).enumerate() {
             let (first, some) = (part * MARKED, over.len());
             for (at, &(tables, places)) in over.iter().enumerate() {
-                let places: scan::Places = tensor(places)?;
                 let mut out: scan::Marks = tensor(&self.marks.alias(at * MARKS..(at + 1) * MARKS).map_err(other)?)?;
+                let Some(places) = places else {
+                    let args = (&mut *device, pool, tables, &q, &w, &cut, &mut out);
+                    timed!(times, "mark the chosen", index_mark_all, args);
+                    continue;
+                };
+                let places: scan::Places = tensor(places)?;
                 let args = (&mut *device, pool, tables, &q, &w, &last, &places, &cut, &mut out);
                 timed!(times, "mark the chosen", index_mark, args);
             }
@@ -292,6 +320,9 @@ impl Results {
                 let (tile, user) = (at / 2, at % 2);
                 let marks = &found[(tile * 2 + user) * ENTRIES * 4..][..ENTRIES * 4];
                 let mut list = Vec::new();
+                if (first + tile) * ENTRIES < from[user] {
+                    return list;
+                }
                 for window in 0..WINDOWS {
                     for slice in 0..SLICES {
                         for (i, mark) in marks[(slice * WINDOWS + window) * 32..][..32].chunks_exact(4).enumerate() {
