@@ -25,6 +25,7 @@
 use super::mistral5_gdp::{Hg, Hh, Kd, Side, Vc, Vr};
 use super::mistral5_gdp16::{Chip, Cl, Dm, Sl, Two, Vrf};
 use furiosa_opt_std::prelude::*;
+use std::io;
 
 axes![Blk = 16, J = 24, Tok = 8, CRow = 36, Few = 4];
 
@@ -407,4 +408,364 @@ pub fn gdp_recur_blocks(
     outs.view()
         .to_hbm_view(&mut device.tdma, out.view_mut().tile::<m![Blk], 1, m![1 # 16, Two, Hg, Hh, Vc, Tok, Vr]>(15));
     after.view().to_hbm_view(&mut device.tdma, state.view_mut());
+}
+
+/// One tensor uploaded to HBM, as the checks' uploads do.
+async fn put<A: M>(device: &mut Device, values: Vec<f32>) -> io::Result<HbmTensor<f32, Chip, A>> {
+    (HostTensor::<f32, A>::from_vec(values).to_hbm::<Chip, A>(&mut device.pdma)).await.map_err(io::Error::other)
+}
+
+/// [`gdp_recur_blocks`] against the plain f64 loop over sub-steps, on two prompts of 128 tokens
+/// whose keys are correlated (`k_r` over `0.8 k_{r-1} + 0.6` a random unit vector, normalized). Per
+/// prompt the worst head's rms error over the rms of the outputs and of the final state, a control
+/// (prompt 0's outputs against prompt 1's reference, which must be large), and the median
+/// microseconds of 9 launches after one that is not timed. Run on the chip; a person judges the
+/// numbers, there are no thresholds here.
+pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    use furiosa_opt_std::runtime::launch;
+    use std::time::Instant;
+    let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+    const NH: usize = Hg::SIZE * Hh::SIZE;
+    const NVC: usize = Vc::SIZE;
+    const NKD: usize = Kd::SIZE;
+    const NVR: usize = Vr::SIZE;
+    const NV: usize = NVC * NVR;
+    const NP: usize = Two::SIZE;
+    const NBLK: usize = Blk::SIZE;
+    const NSUB: usize = J::SIZE;
+    const NTOK: usize = Tok::SIZE;
+    const NROW: usize = CRow::SIZE;
+    let n_state = NH * NVC * NKD * NVR;
+    let n_key = NH * NBLK * NSUB * NKD;
+    let n_query = NH * NBLK * NTOK * NKD;
+    let n_value = NH * NVC * NBLK * NSUB * NVR;
+    let n_coef = NH * NBLK * NROW * NSUB;
+    let n_out = NH * NVC * NBLK * NTOK * NVR;
+
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    macro_rules! unit {
+        () => {{
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        }};
+    }
+
+    // Every prompt's own numbers, drawn from one continuing stream, so no two prompts share a
+    // value. The f32's go to the chip; the f64's below to the reference.
+    let mut state_vec = vec![0f32; NP * n_state];
+    let mut keys_vec = vec![0f32; NP * n_key];
+    let mut queries_vec = vec![0f32; NP * n_query];
+    let mut values_vec = vec![0f32; NP * n_value];
+    let mut coefs_vec = vec![0f32; NP * n_coef];
+    // The reference's outputs and final states, per prompt and head: [token, channel] and [key, channel].
+    let mut o_ref = vec![vec![vec![0f64; NBLK * NTOK * NV]; NH]; NP];
+    let mut s_ref = vec![vec![vec![0f64; NKD * NV]; NH]; NP];
+
+    for p in 0..NP {
+        for h in 0..NH {
+            // The start state in [-0.5, 0.5].
+            let mut s = [[0f64; NV]; NKD];
+            for ci in 0..NVC {
+                for k in 0..NKD {
+                    for ri in 0..NVR {
+                        let sv = (0.5 * (2.0 * (unit!() as f64) - 1.0)) as f32;
+                        s[k][ci * NVR + ri] = sv as f64;
+                        state_vec[(((p * NH + h) * NVC + ci) * NKD + k) * NVR + ri] = sv;
+                    }
+                }
+            }
+            for b in 0..NBLK {
+                // The block's keys, correlated within the block: k_r normalised, then
+                // 0.8 k_{r-1} + 0.6 a random unit vector, normalised.
+                let mut k = [[0f64; NKD]; NSUB];
+                let mut prev = [0f64; NKD];
+                for r in 0..NSUB {
+                    let raw: Vec<f64> = (0..NKD).map(|_| 2.0 * (unit!() as f64) - 1.0).collect();
+                    let norm = raw.iter().map(|x| x * x).sum::<f64>().sqrt();
+                    let mut at = [0f64; NKD];
+                    for i in 0..NKD {
+                        let u = raw[i] / norm;
+                        at[i] = if r == 0 { u } else { 0.8 * prev[i] + 0.6 * u };
+                    }
+                    let norm = at.iter().map(|x| x * x).sum::<f64>().sqrt();
+                    for i in 0..NKD {
+                        k[r][i] = at[i] / norm;
+                        keys_vec[(((p * NH + h) * NBLK + b) * NSUB + r) * NKD + i] = k[r][i] as f32;
+                    }
+                    prev = k[r];
+                }
+                // The block's queries: random unit vectors times 128^-0.5.
+                let mut q = [[0f64; NKD]; NTOK];
+                let scale = 1.0 / (NKD as f64).sqrt();
+                for t in 0..NTOK {
+                    let raw: Vec<f64> = (0..NKD).map(|_| 2.0 * (unit!() as f64) - 1.0).collect();
+                    let norm = raw.iter().map(|x| x * x).sum::<f64>().sqrt();
+                    for i in 0..NKD {
+                        q[t][i] = raw[i] / norm * scale;
+                        queries_vec[(((p * NH + h) * NBLK + b) * NTOK + t) * NKD + i] = q[t][i] as f32;
+                    }
+                }
+                // The decays in [0.5, 1], one a token.
+                let mut g = [0f64; NTOK];
+                for t in 0..NTOK {
+                    g[t] = 0.5 + 0.5 * (unit!() as f64);
+                }
+                // The betas in [0, 1] and the values in [-1, 1], one sub-step a set.
+                let mut beta = [0f64; NSUB];
+                let mut v = [[0f64; NV]; NSUB];
+                for r in 0..NSUB {
+                    beta[r] = unit!() as f64;
+                    for ci in 0..NVC {
+                        for ri in 0..NVR {
+                            let vv = 2.0 * (unit!() as f64) - 1.0;
+                            v[r][ci * NVR + ri] = vv;
+                            values_vec[((((p * NH + h) * NVC + ci) * NBLK + b) * NSUB + r) * NVR + ri] = vv as f32;
+                        }
+                    }
+                }
+                // The coefficients, in f64 from the formulas, rounded to f32: rows 0..24 W, 24..32 X,
+                // 32 p, 33 b, 34 T[23], 35 p[3t+2] and zeros.
+                let mut gates = [0f64; NSUB];
+                for r in 0..NSUB {
+                    gates[r] = if r % 3 == 0 { g[r / 3] } else { 1.0 };
+                }
+                let mut prod = [0f64; NSUB];
+                let mut acc = 1.0;
+                for r in 0..NSUB {
+                    acc *= gates[r];
+                    prod[r] = acc;
+                }
+                let mut tmat = [[0f64; NSUB]; NSUB];
+                for r in 0..NSUB {
+                    tmat[r][r] = 1.0;
+                    let mut acc = 1.0;
+                    for j in (0..r).rev() {
+                        acc *= gates[j + 1];
+                        tmat[r][j] = acc;
+                    }
+                }
+                let mut lower = [[0f64; NSUB]; NSUB];
+                for r in 1..NSUB {
+                    for j in 0..r {
+                        let dot: f64 = (0..NKD).map(|i| k[r][i] * k[j][i]).sum();
+                        lower[r][j] = beta[r] * tmat[r][j] * dot;
+                    }
+                }
+                // W = the inverse of I + lower, by rows: W[r][j] = -sum_{i=j}^{r-1} lower[r][i] W[i][j].
+                let mut w = [[0f64; NSUB]; NSUB];
+                for r in 0..NSUB {
+                    w[r][r] = 1.0;
+                    for j in 0..r {
+                        let mut sum = 0.0;
+                        for i in j..r {
+                            sum += lower[r][i] * w[i][j];
+                        }
+                        w[r][j] = -sum;
+                    }
+                }
+                let mut x = [[0f64; NSUB]; NTOK];
+                for t in 0..NTOK {
+                    for j in 0..3 * t + 3 {
+                        let dot: f64 = (0..NKD).map(|i| q[t][i] * k[j][i]).sum();
+                        x[t][j] = tmat[3 * t + 2][j] * dot;
+                    }
+                }
+                let mut at_coef = |row: usize, col: usize, value: f64| {
+                    coefs_vec[(((p * NH + h) * NBLK + b) * NROW + row) * NSUB + col] = value as f32;
+                };
+                for r in 0..NSUB {
+                    for j in 0..NSUB {
+                        at_coef(r, j, w[r][j]);
+                    }
+                }
+                for t in 0..NTOK {
+                    for j in 0..NSUB {
+                        at_coef(24 + t, j, x[t][j]);
+                    }
+                }
+                for r in 0..NSUB {
+                    at_coef(32, r, prod[r]);
+                    at_coef(33, r, beta[r]);
+                    at_coef(34, r, tmat[NSUB - 1][r]);
+                }
+                for t in 0..NTOK {
+                    at_coef(35, t, prod[3 * t + 2]);
+                }
+                for j in NTOK..NSUB {
+                    at_coef(35, j, 0.0);
+                }
+                // The reference: the plain f64 loop, S *= G; d = b (v - S^T k); S += k (x) d; the
+                // output S^T q after sub-step 2.
+                for r in 0..NSUB {
+                    let decay = gates[r];
+                    let mut sk = [0f64; NV];
+                    for kk in 0..NKD {
+                        let kv = k[r][kk];
+                        for c in 0..NV {
+                            sk[c] += s[kk][c] * kv;
+                        }
+                    }
+                    let mut d = [0f64; NV];
+                    for c in 0..NV {
+                        d[c] = beta[r] * (v[r][c] - decay * sk[c]);
+                    }
+                    for kk in 0..NKD {
+                        let kv = k[r][kk];
+                        for c in 0..NV {
+                            s[kk][c] = decay * s[kk][c] + kv * d[c];
+                        }
+                    }
+                    if r % 3 == 2 {
+                        let t = r / 3;
+                        let mut ot = [0f64; NV];
+                        for kk in 0..NKD {
+                            let qv = q[t][kk];
+                            for c in 0..NV {
+                                ot[c] += s[kk][c] * qv;
+                            }
+                        }
+                        for c in 0..NV {
+                            o_ref[p][h][(b * NTOK + t) * NV + c] = ot[c];
+                        }
+                    }
+                }
+            }
+            for k in 0..NKD {
+                for c in 0..NV {
+                    s_ref[p][h][k * NV + c] = s[k][c];
+                }
+            }
+        }
+    }
+
+    let mut state_t: PairState = put(device, state_vec).await?;
+    let queries_t: BlockQueries = put(device, queries_vec).await?;
+    let keys_t: BlockKeys = put(device, keys_vec).await?;
+    let values_t: BlockValues = put(device, values_vec).await?;
+    let coefs_t: BlockCoefs = put(device, coefs_vec).await?;
+    let mut out_t: BlockOut = put(device, vec![0f32; NP * n_out]).await?;
+
+    // The first launch, not timed: its outputs and final state are read back and compared below.
+    launch(
+        gdp_recur_blocks,
+        (&mut *device, &mut state_t, &queries_t, &keys_t, &values_t, &coefs_t, &mut out_t),
+    )
+    .await
+    .map_err(other)?;
+    let out_vec: Vec<f32> = out_t
+        .to_host::<m![Two, Hg, Hh, Vc, Blk, Tok, Vr]>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec();
+    let state_vec_out: Vec<f32> = state_t
+        .to_host::<m![Two, Hg, Hh, Vc, Kd, Vr]>(&mut device.pdma)
+        .await
+        .map_err(other)?
+        .into_vec();
+
+    // The 9 launches whose microseconds are the report's; the state drifts on, the work does not.
+    let mut us = Vec::new();
+    for _ in 0..9 {
+        let started = Instant::now();
+        launch(
+            gdp_recur_blocks,
+            (&mut *device, &mut state_t, &queries_t, &keys_t, &values_t, &coefs_t, &mut out_t),
+        )
+        .await
+        .map_err(other)?;
+        us.push(started.elapsed().as_secs_f64() * 1e6);
+    }
+
+    // One head's outputs' and final state's rms errors over the reference's rms.
+    let rel = |got: &[f64], want: &[f64]| -> f64 {
+        let mut err = 0f64;
+        let mut rms = 0f64;
+        for (g, w) in got.iter().zip(want) {
+            err += (g - w) * (g - w);
+            rms += w * w;
+        }
+        (err / rms).sqrt()
+    };
+    let mut report = Vec::new();
+    for p in 0..NP {
+        let mut o_worst = 0f64;
+        let mut s_worst = 0f64;
+        for h in 0..NH {
+            let mut got_o = vec![0f64; NBLK * NTOK * NV];
+            let mut got_s = vec![0f64; NKD * NV];
+            for b in 0..NBLK {
+                for t in 0..NTOK {
+                    for ci in 0..NVC {
+                        for ri in 0..NVR {
+                            got_o[(b * NTOK + t) * NV + ci * NVR + ri] =
+                                out_vec[((((p * NH + h) * NVC + ci) * NBLK + b) * NTOK + t) * NVR + ri] as f64;
+                        }
+                    }
+                }
+            }
+            for ci in 0..NVC {
+                for k in 0..NKD {
+                    for ri in 0..NVR {
+                        got_s[k * NV + ci * NVR + ri] =
+                            state_vec_out[(((p * NH + h) * NVC + ci) * NKD + k) * NVR + ri] as f64;
+                    }
+                }
+            }
+            o_worst = o_worst.max(rel(&got_o, &o_ref[p][h]));
+            s_worst = s_worst.max(rel(&got_s, &s_ref[p][h]));
+        }
+        report.push((format!("prompt {p} outputs, worst head rel rms"), o_worst));
+        report.push((format!("prompt {p} final state, worst head rel rms"), s_worst));
+    }
+    // The control: prompt 0's outputs against prompt 1's reference, which must be large.
+    let mut got_o0 = vec![0f64; NH * NBLK * NTOK * NV];
+    for h in 0..NH {
+        for b in 0..NBLK {
+            for t in 0..NTOK {
+                for ci in 0..NVC {
+                    for ri in 0..NVR {
+                        got_o0[((h * NBLK + b) * NTOK + t) * NV + ci * NVR + ri] =
+                            out_vec[(((h * NVC + ci) * NBLK + b) * NTOK + t) * NVR + ri] as f64;
+                    }
+                }
+            }
+        }
+    }
+    let want_o1: Vec<f64> = (0..NH)
+        .flat_map(|h| o_ref[1][h].iter().copied())
+        .collect();
+    report.push((
+        "control, prompt 0's outputs against prompt 1's reference, rel rms".to_string(),
+        rel(&got_o0, &want_o1),
+    ));
+    us.sort_by(f64::total_cmp);
+    report.push(("us, median of 9 after one not timed".to_string(), us[4]));
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`check`] on the CPU emulation, its numbers printed; the errors must be under 1e-5 and the
+    /// control large.
+    #[test]
+    fn mistral5_gdp_blocks_on_the_emulation() -> std::io::Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(async {
+            let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
+            let report = check(&mut device).await?;
+            for (name, value) in &report {
+                println!("{name}: {value:.6e}");
+                if name.contains("control") {
+                    assert!(*value > 0.5, "{name}: {value}");
+                } else if name.contains("rel rms") {
+                    assert!(*value < 1e-5, "{name}: {value}");
+                }
+            }
+            Ok(())
+        })
+    }
 }
