@@ -1218,6 +1218,95 @@ pub(super) fn embed_prompts(checkpoint: &Checkpoint, prompts: [&[usize]; 2], gro
     Ok((chunks, fill))
 }
 
+/// The error of `got`'s BF16 values over `want`'s, both root mean squares.
+fn error(got: &[u8], want: &[u8]) -> f64 {
+    let (mut off, mut all) = (0f64, 0f64);
+    for (g, w) in halves(got).into_iter().zip(halves(want)) {
+        let (g, w) = (f64::from(g.to_f32()), f64::from(w.to_f32()));
+        (off, all) = (off + (g - w) * (g - w), all + w * w);
+    }
+    let error = (off / all).sqrt();
+    if error.is_nan() { f64::INFINITY } else { error }
+}
+
+/// One text of 24 tokens from its start on the first chip, in several places, beside users of several kinds, and in a place
+/// that was given to it after steps or after a prompt of nothing but filling: the first token and block whose streams
+/// differ from the first case's. Nothing of this may change a bit.
+pub async fn check_beside(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    const STEPS: usize = 24;
+    enum Given {
+        Fresh,
+        /// Its place was another's for a step.
+        Emptied,
+        /// Its prompt was all filling, read beside one of as many tokens.
+        Read(usize),
+    }
+    let (checkpoint, case, first, _, _) = &mut both(device).await?;
+    let all: Vec<usize> = lists(case, "prompts")?.into_iter().flatten().collect();
+    let (text, other) = (&all[32..32 + STEPS], &all[..]);
+    let row = STREAMS * HIDDEN * 2;
+    let mut report = Vec::new();
+    let mut wanted: Vec<Vec<Vec<u8>>> = Vec::new();
+    // The place, how the text got it, the others' token (`None`: a text of their own), and whether they go on.
+    for (name, place, given, token, on) in [
+        ("place 1, others a text", 1, Given::Fresh, None, true),
+        ("place 1, again", 1, Given::Fresh, None, true),
+        ("place 14, others a text", 14, Given::Fresh, None, true),
+        ("place 14, others token 7", 14, Given::Fresh, Some(7), true),
+        ("place 14, others token 0", 14, Given::Fresh, Some(0), true),
+        ("place 14, others token 0 at entry 0 for ever", 14, Given::Fresh, Some(0), false),
+        ("place 14, others token 7 at entry 0 for ever", 14, Given::Fresh, Some(7), false),
+        ("place 14 emptied", 14, Given::Emptied, None, true),
+        ("place 14 after a prompt of filling beside 7 tokens", 14, Given::Read(7), None, true),
+        ("place 14 after a prompt of filling beside 80 tokens", 14, Given::Read(80), None, true),
+    ] {
+        first.reset(device).await?;
+        let step = async |first: &mut Stage, device: &mut Device, tokens: [usize; USERS], at: [usize; USERS]| {
+            let mut seen = Vec::new();
+            first.run(device, 1, embed(checkpoint, &tokens)?, &at, &mut Times::queued(), Some(&mut seen)).await?;
+            io::Result::Ok(seen)
+        };
+        match given {
+            Given::Fresh => (),
+            Given::Emptied => {
+                step(first, device, [7; USERS], [0; USERS]).await?;
+                first.admit(device, None, 1, place).await?;
+            }
+            Given::Read(beside) => {
+                let (chunks, fill) = embed_prompts(checkpoint, [&other[..beside], &[]], CHUNK / WIDE)?;
+                let mut reading = first.begin_waiting(device, 3, fill).await?;
+                for chunk in chunks {
+                    first.read(device, &mut reading, chunk, &mut Times::queued()).await?;
+                }
+                first.admit(device, Some((&reading, 1)), 1, place).await?;
+            }
+        }
+        let mut found = None;
+        let mut largest = 0f64;
+        for at in 0..STEPS {
+            let tokens = std::array::from_fn(|u| if u == place { text[at] } else { token.unwrap_or(other[at + u]) });
+            let places = std::array::from_fn(|u| if u == place || on { at } else { 0 });
+            let seen = step(first, device, tokens, places).await?;
+            let own: Vec<Vec<u8>> = seen.iter().map(|streams| streams[place * row..][..row].to_vec()).collect();
+            if wanted.len() == at {
+                wanted.push(own);
+                continue;
+            }
+            for (block, (got, want)) in own.iter().zip(&wanted[at]).enumerate() {
+                if got != want {
+                    found.get_or_insert((at, block));
+                    largest = largest.max(error(got, want));
+                }
+            }
+        }
+        let (at, block) = found.map_or((-1.0, -1.0), |(at, block)| (at as f64, block as f64));
+        report.push((format!("beside, {name}: the first token that differs"), at));
+        report.push((format!("beside, {name}: the first block of that token"), block));
+        report.push((format!("beside, {name}: the largest error"), largest));
+    }
+    Ok(report)
+}
+
 /// Two prompts of 256 tokens, the case's texts end to end, read in one chunk and by the decode step a token at a
 /// time: the streams of every token after both chips, and the 24 tokens that follow by the decode step.
 pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
@@ -1315,15 +1404,6 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         said[1].push([next[0], next[1]]);
     }
 
-    let error = |got: &[u8], want: &[u8]| -> f64 {
-        let (mut off, mut all) = (0f64, 0f64);
-        for (g, w) in halves(got).into_iter().zip(halves(want)) {
-            let (g, w) = (f64::from(g.to_f32()), f64::from(w.to_f32()));
-            (off, all) = (off + (g - w) * (g - w), all + w * w);
-        }
-        let error = (off / all).sqrt();
-        if error.is_nan() { f64::INFINITY } else { error }
-    };
     for p in 0..2 {
         let mut errors: Vec<f64> = fast[p].chunks_exact(row).zip(slow[p].chunks_exact(row)).map(|(g, w)| error(g, w)).collect();
         let mut worst: Vec<usize> = (0..LENGTH).collect();
@@ -1358,23 +1438,6 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         let mut leads: Vec<f32> = leads.iter().map(|lead| lead[p]).collect();
         leads.sort_by(f32::total_cmp);
         report.push((format!("read text {p}: the median lead"), f64::from(leads[NEW / 2])));
-    }
-    // The second text from its start in other places, beside users who all say the same: what the place and the companions
-    // of a user change by rounding alone.
-    for place in [1, 14] {
-        first.reset(device).await?;
-        second.reset(device2).await?;
-        let mut got = Vec::new();
-        for at in 0..24 {
-            let tokens: [usize; USERS] = std::array::from_fn(|u| if u == place { texts[1][at] } else { 7 });
-            let streams = first.run(device, 1, embed(checkpoint, &tokens)?, &[at; USERS], &mut Times::queued(), None).await?;
-            let streams = second.run(device2, 1, streams, &[at; USERS], &mut Times::queued(), None).await?;
-            got.extend_from_slice(&streams[place * row..][..row]);
-        }
-        let errors: Vec<f64> = got.chunks_exact(row).zip(slow[1].chunks_exact(row)).map(|(g, w)| error(g, w)).collect();
-        let same = errors.iter().take_while(|&&error| error == 0.0).count();
-        report.push((format!("read other companions, place {place}: equal steps until the first other, of 24"), same as f64));
-        report.push((format!("read other companions, place {place}: the worst step's error"), errors.iter().copied().fold(0.0, f64::max)));
     }
     // Prompts of other lengths, in chunks of one group or in one: their streams, what the filling became, and the streams
     // of the tokens after them by the decode step, all against the step's from before.
