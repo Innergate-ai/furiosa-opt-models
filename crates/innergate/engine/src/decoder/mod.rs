@@ -74,6 +74,7 @@ pub mod mistral5_gdp_prompt_back;
 pub mod mistral5_gdp_prompt_prep;
 pub mod mistral5_head;
 pub mod mistral5_index_front;
+pub mod mistral5_index_prompt_mask;
 pub mod mistral5_join;
 pub mod mistral5_layer;
 pub mod mistral5_loads;
