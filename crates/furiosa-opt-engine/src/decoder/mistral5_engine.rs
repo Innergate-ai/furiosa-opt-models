@@ -1003,6 +1003,50 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     Ok(report)
 }
 
+/// The prompts of `group`'s users, `prompts[pair]` a chunk of tokens as [`Stage::read`] takes them: a chip reads the next
+/// pair's while the other has the last one's. Every pair's streams after both chips.
+fn read_pipeline(
+    device: &mut Device,
+    first: &mut Stage,
+    device2: &mut Device,
+    second: &mut Stage,
+    checkpoint: &Checkpoint,
+    group: usize,
+    prompts: &[Vec<usize>],
+) -> io::Result<Vec<Vec<u8>>> {
+    // One chunk waits at most: a chunk's streams are 38 MB.
+    let (to_second, streams) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(1);
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || -> io::Result<Vec<Vec<u8>>> {
+            let mut out = Vec::new();
+            for (pair, streams) in streams {
+                out.push(block_on(async {
+                    let mut reading = second.begin(device2, group, pair).await?;
+                    let streams = second.read(device2, &mut reading, streams, &mut Times::queued()).await?;
+                    second.end(device2, reading).await?;
+                    io::Result::Ok(streams)
+                })?);
+            }
+            Ok(out)
+        });
+        for (pair, tokens) in prompts.iter().enumerate() {
+            let streams = embed(checkpoint, tokens)?;
+            let streams = block_on(async {
+                let mut reading = first.begin(device, group, pair).await?;
+                let streams = first.read(device, &mut reading, streams, &mut Times::queued()).await?;
+                first.end(device, reading).await?;
+                io::Result::Ok(streams)
+            })?;
+            // A second chip that failed says why when it is joined.
+            if to_second.send((pair, streams)).is_err() {
+                break;
+            }
+        }
+        drop(to_second);
+        reader.join().map_err(|_| io::Error::other("the second chip's thread panicked"))?
+    })
+}
+
 /// Two prompts of 256 tokens, the case's texts end to end, read in one chunk and by the decode step a token at a
 /// time: the streams of every token after both chips, and the 24 tokens that follow by the decode step.
 pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
@@ -1041,6 +1085,12 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         }
     }
 
+    let chunk = |length: usize| -> Vec<usize> {
+        (0..length / gdp_read::TOKENS)
+            .flat_map(|group| (0..2 * gdp_read::TOKENS).map(move |at| (group, at / gdp_read::TOKENS, at % gdp_read::TOKENS)))
+            .map(|(group, prompt, at)| texts[prompt][(group * gdp_read::TOKENS + at) % LENGTH])
+            .collect()
+    };
     let mut fast = [Vec::new(), Vec::new()];
     let mut spans = Vec::new();
     // 2 x 1,024 tokens for the speed, the texts over and over: awaited with every launch timed, then queued. The prompts
@@ -1051,10 +1101,7 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         second.reset(device2).await?;
         let mut reading = (first.begin(device, 0, 0).await?, second.begin(device2, 0, 0).await?);
         let started = Instant::now();
-        let tokens: Vec<usize> = (0..length / gdp_read::TOKENS)
-            .flat_map(|group| (0..2 * gdp_read::TOKENS).map(move |at| (group, at / gdp_read::TOKENS, at % gdp_read::TOKENS)))
-            .map(|(group, prompt, at)| texts[prompt][(group * gdp_read::TOKENS + at) % LENGTH])
-            .collect();
+        let tokens = chunk(length);
         let mut times = if queue { Times::queued() } else { Times::new() };
         let streams = first.read(device, &mut reading.0, embed(checkpoint, &tokens)?, &mut times).await?;
         let streams = second.read(device2, &mut reading.1, streams, &mut times).await?;
@@ -1117,6 +1164,16 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         leads.sort_by(f32::total_cmp);
         report.push((format!("read text {p}: the median lead"), f64::from(leads[NEW / 2])));
     }
+    // Sixteen users' prompts, both chips at work; every pair has the same two, so every pair's streams must be the same.
+    first.reset(device).await?;
+    second.reset(device2).await?;
+    let prompts = vec![chunk(CHUNK / 2); USERS / 2];
+    let started = Instant::now();
+    let pairs = read_pipeline(device, first, device2, second, checkpoint, 0, &prompts)?;
+    let took = started.elapsed().as_secs_f64();
+    let others = pairs[1..].iter().filter(|streams| **streams != pairs[0]).count();
+    report.push((format!("read pipeline: pairs whose streams differ from the first's, of {}", pairs.len() - 1), others as f64));
+    report.push((format!("read tokens/s, {USERS} x {} tokens, both chips at work", CHUNK / 2), (USERS * CHUNK / 2) as f64 / took));
     let lengths = [("awaited", CHUNK / 2), ("queued", CHUNK / 2), ("queued", LENGTH)];
     for ((what, length), seconds) in lengths.into_iter().zip(seconds) {
         let name = format!("read tokens/s, 2 x {length} tokens in one chunk, one chip after the other, {what}");
