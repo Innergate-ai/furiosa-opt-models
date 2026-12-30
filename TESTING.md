@@ -5,10 +5,10 @@ This branch of Innergate's fork adds kernels for Mistral 5 Nano ("NemoChonk") to
 ## What you need
 
 - An RNGD card (two to serve the model) with the driver of Furiosa SDK 2026.4 or later, and the packages in [the installation guide's prerequisites](docs/getting-started/installation.md#prerequisites) (Ubuntu 24.04, `uv`, `rustup`, the aarch64 toolchain).
-- `cargo-furiosa-opt` **0.9.0+g7c347e1a**, the version we test with. The installation guide installs the newest snapshot, which may refuse this branch's kernels.
+- `cargo-furiosa-opt` **0.9.0+g3b48f06f**, the version we test with. The installation guide installs the newest snapshot, which may refuse this branch's kernels.
 
 ```bash
-V=v0.9.0+g7c347e1a; U=https://github.com/furiosa-ai/furiosa-opt-preview/releases/download/${V/+/%2B}
+V=v0.9.0+g3b48f06f; U=https://github.com/furiosa-ai/furiosa-opt-preview/releases/download/${V/+/%2B}
 F=cargo-furiosa-opt-$V-x86_64-unknown-linux-gnu.tgz
 mkdir -p ~/furiosa-opt-$V && cd ~/furiosa-opt-$V
 curl -fsSLO "$U/SHA256SUMS" && curl -fsSL -o "$F" "$U/${F/+/%2B}" && grep "$F" SHA256SUMS | sha256sum -c - && tar xzf "$F"
