@@ -9,8 +9,8 @@ use super::mistral5_pick::SEEN;
 
 /// Cut-offs a row in a launch.
 pub(super) const CUTS: usize = 8;
-/// Rounds of the search in a sample.
-pub(super) const SAMPLED: usize = 4;
+/// Rounds of the search in a sample at most.
+pub(super) const SAMPLED: usize = 6;
 /// No score is as far from 0: real ones lie within +-400.
 const FAR: f32 = 4096.0;
 /// Counts this close around [`SEEN`] are close enough to go between them: the numbers of entries above a cut-off fall
@@ -98,7 +98,7 @@ impl Search {
         let ends = self.entries.iter().map(|&entries| {
             let rank = SEEN as f64 * size as f64 / entries.max(SEEN) as f64;
             // Neighbours have similar scores: a run of eight counts for less than eight.
-            let off = 8.0 * rank.sqrt();
+            let off = 8.0 + 3.0 * rank.sqrt();
             [end(rank + off), end(rank - off)]
         });
         self.ends = ends.collect();
@@ -129,12 +129,20 @@ impl Search {
         }
     }
 
-    /// Ends the sample: the cut-offs for the first count of the whole text.
+    /// Whether the sample can say no more about where the cut-offs are.
+    pub(super) fn settled(&self) -> bool {
+        self.ends.iter().flatten().all(|end| end.low.1 - end.high.1 <= 8.0 + end.rank / 8.0 || end.high.0 - end.low.0 <= SAME)
+    }
+
+    /// Ends the sample: [`CUTS`] cut-offs a row, of which the first most likely leaves more than [`SEEN`] entries above
+    /// it, the last fewer.
     pub(super) fn whole(&mut self) -> Vec<f32> {
         let ends = std::mem::take(&mut self.ends);
         ends.iter()
-            .flat_map(|[a, b]| {
-                let (low, high) = (a.cut().max(-512.0), b.cut().min(512.0));
+            .zip(&self.entries)
+            .flat_map(|([a, b], &entries)| {
+                // A row that sees no more than it may choose takes all.
+                let (low, high) = if entries <= SEEN { (-FAR, -FAR) } else { (a.cut().max(-512.0), b.cut().min(512.0)) };
                 (0..CUTS).map(move |i| low + (high - low) * i as f32 / (CUTS - 1) as f32)
             })
             .collect()
@@ -145,6 +153,24 @@ impl Search {
         for (row, (cuts, above)) in self.rows.iter_mut().zip(cuts.chunks_exact(CUTS).zip(above.chunks_exact(CUTS))) {
             cuts.iter().zip(above).for_each(|(&cut, &above)| row.learn(cut, above));
         }
+    }
+
+    /// The rows' cut-offs, if `cuts`, which [`Self::whole`] gave and [`Self::counted`] knows, have about [`SEEN`] entries
+    /// between them.
+    pub(super) fn between(&self, cuts: &[f32], above: &[f64]) -> Option<Vec<f32>> {
+        const OFF: f64 = SEEN as f64 / 16.0;
+        let rows = self.rows.iter().zip(&self.entries).zip(cuts.chunks_exact(CUTS).zip(above.chunks_exact(CUTS)));
+        rows.map(|((row, &entries), (cuts, above))| {
+            let (most, least) = (above[0], above[CUTS - 1]);
+            if entries <= SEEN || (most - row.rank).abs() <= OFF && most < row.rank {
+                Some(cuts[0])
+            } else if least >= row.rank {
+                (least - row.rank <= OFF).then_some(cuts[CUTS - 1])
+            } else {
+                (most >= row.rank).then(|| row.cut())
+            }
+        })
+        .collect()
     }
 
     pub(super) fn done(&self) -> bool {
@@ -195,12 +221,24 @@ mod tests {
                 let step = entries / size;
                 let sample: Vec<f32> = scores.chunks(8 * step).flat_map(|run| run[..8].to_vec()).take(size).collect();
                 search.sample(size);
-                for _ in 0..SAMPLED {
+                let mut sampled = 0;
+                while sampled < SAMPLED && !search.settled() {
                     let cuts = search.next();
                     search.sampled(&cuts, &above(&sample, &cuts));
+                    sampled += 1;
                 }
                 let cuts = search.whole();
-                search.counted(&cuts, &above(&scores, &cuts));
+                // Only what lies above the first is counted.
+                let some: Vec<f32> = scores.iter().copied().filter(|&score| score > cuts[0]).collect();
+                let counts = above(&some, &cuts);
+                search.counted(&cuts, &counts);
+                if let Some(cut) = search.between(&cuts, &counts) {
+                    let kept = above(&scores, &cut)[0];
+                    println!("{entries}: {kept} of {} marked after {sampled} samples of {size}", some.len());
+                    assert!((kept - SEEN as f64).abs() <= 128.0);
+                    continue;
+                }
+                println!("{entries}: {} marked are not enough", some.len());
             }
             let mut rounds = 0;
             while !search.done() {

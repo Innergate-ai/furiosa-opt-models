@@ -244,6 +244,7 @@ fn first(mut half: Half, files: &Files, shared: &Arc<Shared>, jobs: &SyncSender<
     // The prompts of the pairs that are being read, and their next rows.
     let mut prompts: [([Vec<usize>; 2], usize); PAIRS] = Default::default();
     let gone = |_| other("the second chip's thread has ended");
+    shared.lock().patient = true;
     loop {
         let started = Instant::now();
         let turn = {
@@ -255,7 +256,13 @@ fn first(mut half: Half, files: &Files, shared: &Arc<Shared>, jobs: &SyncSender<
                 if let Some(turn) = board.turn() {
                     break turn;
                 }
-                board = shared.changed.wait(board).unwrap_or_else(PoisonError::into_inner);
+                board = match board.waits {
+                    Some(end) => {
+                        let left = end.saturating_duration_since(Instant::now());
+                        shared.changed.wait_timeout(board, left).unwrap_or_else(PoisonError::into_inner).0
+                    }
+                    None => shared.changed.wait(board).unwrap_or_else(PoisonError::into_inner),
+                };
             }
         };
         tally.waits += started.elapsed();
