@@ -19,6 +19,8 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// Users a step.
@@ -519,6 +521,31 @@ impl Stage {
     }
 }
 
+/// Runs `future` on this thread. Not `futures_executor`'s: the SDK runs that one inside some uploads, and it refuses to
+/// run inside itself.
+fn block_on<T>(future: impl Future<Output = T>) -> T {
+    struct Bell(std::thread::Thread, AtomicBool);
+    impl std::task::Wake for Bell {
+        fn wake(self: Arc<Self>) {
+            self.1.store(true, Ordering::Release);
+            self.0.unpark();
+        }
+    }
+    let bell = Arc::new(Bell(std::thread::current(), AtomicBool::new(false)));
+    let waker = bell.clone().into();
+    let mut context = std::task::Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
+            return value;
+        }
+        // The flag, not the parking, says that it rang: whatever ran inside may have taken the wake-up.
+        while !bell.1.swap(false, Ordering::Acquire) {
+            std::thread::park();
+        }
+    }
+}
+
 /// Every token's row of the embedding in all three streams.
 fn embed(checkpoint: &Checkpoint, tokens: &[usize; USERS]) -> io::Result<Vec<u8>> {
     let (file, dtype, at, _) = &checkpoint.tensors["tok_embeddings.weight"];
@@ -560,7 +587,7 @@ fn pipeline(
     std::thread::scope(|scope| {
         scope.spawn(move || {
             for (group, at, streams) in streams {
-                let step = futures_executor::block_on(async {
+                let step = block_on(async {
                     let mut times = Times::queued();
                     second.run(device2, group, streams, &at, &mut times, None).await?;
                     Ok((group, second.best(device2, &mut times).await?))
@@ -606,7 +633,7 @@ fn pipeline(
             });
             let streams = embed(checkpoint, &said)?;
             let mut times = Times::queued();
-            let streams = futures_executor::block_on(first.run(device, group, streams, &at, &mut times, None))?;
+            let streams = block_on(first.run(device, group, streams, &at, &mut times, None))?;
             // A second chip that failed has said why.
             if to_second.send((group, at, streams)).is_err() {
                 tokens.recv().map_err(io::Error::other)??;
@@ -633,10 +660,10 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         let second = scope.spawn(move || -> io::Result<(Device, Stage)> {
             let placement = furiosa_opt_std::Placement { chips: vec![chip], pes: 0..8 };
             let mut device = Device::new(placement).map_err(|e| io::Error::other(e.to_string()))?;
-            let stage = futures_executor::block_on(Stage::load(&mut device, checkpoint, count / 2..count))?;
+            let stage = block_on(Stage::load(&mut device, checkpoint, count / 2..count))?;
             Ok((device, stage))
         });
-        let first = futures_executor::block_on(Stage::load(device, checkpoint, 0..count / 2));
+        let first = block_on(Stage::load(device, checkpoint, 0..count / 2));
         (first, second.join().expect("the second chip's load"))
     });
     let (mut first, (mut device2, mut second)) = (first?, second?);
@@ -755,6 +782,36 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mistral5_waits_around_another_executor() {
+        let (send, receive) = futures_channel_like();
+        let thread = std::thread::spawn(send);
+        let value = block_on(async {
+            futures_executor::block_on(std::future::ready(()));
+            receive.await
+        });
+        thread.join().unwrap();
+        assert_eq!(value, 7);
+    }
+
+    /// A future that another thread completes with 7 after 20 ms.
+    fn futures_channel_like() -> (impl FnOnce() + Send, impl Future<Output = u32>) {
+        let state = Arc::new(std::sync::Mutex::new((None, None::<std::task::Waker>)));
+        let other = state.clone();
+        let send = move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let mut state = other.lock().unwrap();
+            state.0 = Some(7);
+            state.1.take().map(std::task::Waker::wake);
+        };
+        let receive = std::future::poll_fn(move |context| {
+            let mut state = state.lock().unwrap();
+            state.1 = Some(context.waker().clone());
+            state.0.map_or(std::task::Poll::Pending, std::task::Poll::Ready)
+        });
+        (send, receive)
+    }
 
     #[test]
     fn mistral5_blocks_of_the_pattern() {
