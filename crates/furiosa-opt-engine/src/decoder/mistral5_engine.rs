@@ -1062,8 +1062,11 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let row = STREAMS * HIDDEN * 2;
     let mut report = Vec::new();
 
-    // Every user has one of the two prompts; users 0 and 1 count.
-    let mut slow = [Vec::new(), Vec::new()];
+    // Every user has one of the two prompts; users 0 and 1 count. The others' embeddings have their last bits changed at
+    // random: how far that moves a token tells what rounding alone can do.
+    let mut slow: Vec<Vec<u8>> = vec![Vec::new(); USERS];
+    let mut others: Vec<[usize; USERS]> = Vec::new();
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
     let mut said: [Vec<[usize; 2]>; 2] = Default::default();
     // How far the step's own tokens led.
     let mut leads: Vec<[f32; 2]> = Vec::new();
@@ -1073,7 +1076,14 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     for step in 0..LENGTH + NEW - 1 {
         let tokens: [usize; USERS] = std::array::from_fn(|u| texts[u % 2].get(step).copied().unwrap_or(next[u]));
         let mut times = Times::queued();
-        let streams = first.run(device, 0, embed(checkpoint, &tokens)?, &[step; USERS], &mut times, None).await?;
+        let mut embedded = embed(checkpoint, &tokens)?;
+        for value in embedded[2 * row..].chunks_exact_mut(2) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            value[0] ^= (state >> 40) as u8 & 1;
+        }
+        let streams = first.run(device, 0, embedded, &[step; USERS], &mut times, None).await?;
         let streams = second.run(device2, 0, streams, &[step; USERS], &mut times, None).await?;
         if step < LENGTH {
             slow.iter_mut().zip(streams.chunks_exact(row)).for_each(|(slow, row)| slow.extend_from_slice(row));
@@ -1081,6 +1091,7 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         if step + 1 >= LENGTH {
             next = second.best(device2, &mut times).await?;
             said[0].push([next[0], next[1]]);
+            others.push(next);
             leads.push([second.leads[0], second.leads[1]]);
         }
     }
@@ -1148,6 +1159,11 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         worst.sort_by(|&a, &b| errors[b].total_cmp(&errors[a]));
         for at in worst.into_iter().take(5) {
             report.push((format!("read text {p}: a worst token, number {at}, id {}: its error", texts[p][at]), errors[at]));
+            let part = |user: usize| &slow[user][at * row..][..row];
+            let mut moved: Vec<f64> = (p + 2..USERS).step_by(2).map(|user| error(part(user), part(p))).collect();
+            moved.sort_by(f64::total_cmp);
+            let name = format!("read text {p}: number {at}, the step's error with last bits changed");
+            report.extend([(format!("{name}, least of 7"), moved[0]), (format!("{name}, middle"), moved[3]), (format!("{name}, most"), moved[6])]);
         }
         let tail = errors[LENGTH - 16..].iter().copied().fold(0f64, f64::max);
         errors.sort_by(f64::total_cmp);
@@ -1157,6 +1173,14 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         report.push((format!("read text {p}: control, the other text (must be large)"), error(&fast[p], &slow[1 - p])));
         let same = said[0].iter().zip(&said[1]).take_while(|(a, b)| a[p] == b[p]).count();
         report.push((format!("read text {p}: equal new tokens until the first other, of {NEW}"), same as f64));
+        for user in (p + 2..USERS).step_by(2) {
+            let same = said[0].iter().zip(&others).take_while(|(a, b)| a[p] == b[user]).count();
+            let name = format!("read text {p}: with last bits changed, user {user}");
+            report.push((format!("{name}: equal new tokens until the first other"), same as f64));
+            let mut errors: Vec<f64> = slow[user].chunks_exact(row).zip(slow[p].chunks_exact(row)).map(|(g, w)| error(g, w)).collect();
+            errors.sort_by(f64::total_cmp);
+            report.push((format!("{name}: the median token's error"), errors[LENGTH / 2]));
+        }
         if let Some(lead) = leads.get(same) {
             report.push((format!("read text {p}: the lead of the step's token there, logits"), f64::from(lead[p])));
         }
