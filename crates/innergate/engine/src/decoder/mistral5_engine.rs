@@ -39,8 +39,8 @@ pub const GROUPS: usize = 2;
 pub const WAITING: usize = GROUPS;
 /// All places: the groups' and the waiting prompts'.
 const PLACES: usize = (WAITING + 1) * USERS;
-/// Pages for the checks: two a place.
-const CHECK_PAGES: usize = 2 * PLACES;
+/// Pages for the checks: two a place, and the filling's.
+const CHECK_PAGES: usize = 2 * PLACES + 1;
 const HIDDEN: usize = 3072;
 const STREAMS: usize = 3;
 const VOCAB: usize = 262_144;
@@ -534,7 +534,7 @@ impl Stage {
         let at: [usize; USERS] = std::array::from_fn(|user| at[user] + fill[user]);
         let mut lists = Vec::new();
         for (user, at) in at.iter().enumerate() {
-            self.pages.ensure(group * USERS + user, at + 1)?;
+            self.pages.ensure(group * USERS + user, fill[user], at + 1)?;
             lists.push(self.pages.of(group * USERS + user).to_vec());
         }
         let positions = attn::Positions::new(device, &at, &fill, lists, group).await?;
@@ -700,7 +700,7 @@ impl Stage {
         let fill: Vec<bool> = (0..count).map(place).map(|(prompt, at)| at < reading.fill[prompt]).collect();
         let own = reading.group * USERS + 2 * reading.pair;
         for which in 0..2 {
-            pages.ensure(own + which, reading.done + groups * gdp_read::TOKENS)?;
+            pages.ensure(own + which, reading.fill[which], reading.done + groups * gdp_read::TOKENS)?;
         }
         let lists = [pages.of(own), pages.of(own + 1)];
         let mut masks = Vec::new();
@@ -1473,24 +1473,34 @@ fn read_pipeline(
 /// The streams of both prompts in chunks of `groups` groups at most, each `[group, prompt, token, stream, value]`, and the
 /// rows of filling before either.
 pub(super) fn embed_prompts(checkpoint: &Checkpoint, prompts: [&[usize]; 2], groups: usize) -> io::Result<(Vec<Vec<u8>>, [usize; 2])> {
+    let fill = filling(prompts.map(<[usize]>::len));
+    let rows = prompts[0].len() + fill[0];
+    let chunks = (0..rows).step_by(groups * gdp_read::TOKENS).map(|first| embed_chunk(checkpoint, prompts, first, groups));
+    Ok((chunks.collect::<io::Result<_>>()?, fill))
+}
+
+/// What two prompts of these lengths need before them to end together after whole groups of 128.
+pub(super) fn filling(lengths: [usize; 2]) -> [usize; 2] {
+    let rows = lengths[0].max(lengths[1]).next_multiple_of(gdp_read::TOKENS);
+    lengths.map(|length| rows - length)
+}
+
+/// The chunk from row `first` on of [`embed_prompts`]: a long prompt's are made one by one, 18 KB a token.
+pub(super) fn embed_chunk(checkpoint: &Checkpoint, prompts: [&[usize]; 2], first: usize, groups: usize) -> io::Result<Vec<u8>> {
     const TOKENS: usize = gdp_read::TOKENS;
-    let rows = prompts[0].len().max(prompts[1].len()).next_multiple_of(TOKENS);
-    let fill = prompts.map(|prompt| rows - prompt.len());
-    let mut chunks = Vec::new();
-    for first in (0..rows).step_by(groups * TOKENS) {
-        let mut chunk = Vec::new();
-        for group in (first..rows.min(first + groups * TOKENS)).step_by(TOKENS) {
-            for (prompt, &fill) in prompts.iter().zip(&fill) {
-                let zeros = fill.saturating_sub(group).min(TOKENS);
-                chunk.resize(chunk.len() + zeros * STREAMS * HIDDEN * 2, 0);
-                if zeros < TOKENS {
-                    chunk.extend(embed(checkpoint, &prompt[group + zeros - fill..group + TOKENS - fill])?);
-                }
+    let fill = filling(prompts.map(<[usize]>::len));
+    let rows = prompts[0].len() + fill[0];
+    let mut chunk = Vec::new();
+    for group in (first..rows.min(first + groups * TOKENS)).step_by(TOKENS) {
+        for (prompt, &fill) in prompts.iter().zip(&fill) {
+            let zeros = fill.saturating_sub(group).min(TOKENS);
+            chunk.resize(chunk.len() + zeros * STREAMS * HIDDEN * 2, 0);
+            if zeros < TOKENS {
+                chunk.extend(embed(checkpoint, &prompt[group + zeros - fill..group + TOKENS - fill])?);
             }
         }
-        chunks.push(chunk);
     }
-    Ok((chunks, fill))
+    Ok(chunk)
 }
 
 /// The error of `got`'s BF16 values over `want`'s, both root mean squares.

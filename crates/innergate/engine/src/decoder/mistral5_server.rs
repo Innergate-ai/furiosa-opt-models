@@ -10,7 +10,7 @@
 //! [`super::mistral5_board`] knows who is where and decides.
 
 use super::mistral5_board::{Board, GROUPS, PAIRS, ROWS, Turn, USERS, WINDOW};
-use super::mistral5_engine::{self as engine, CHUNK, Checkpoint as Files, Reading, Stage, block_on, embed, embed_prompts};
+use super::mistral5_engine::{self as engine, CHUNK, Checkpoint as Files, Reading, Stage, block_on, embed, embed_chunk, embed_prompts, filling};
 use super::mistral5_gdp_block::Times;
 use super::qwen4_engine::{Given, TOKEN_BYTES};
 use super::{Batch, CacheSpec, Decoder, Group, Kind, Limits, Output, Pool, Rows};
@@ -19,7 +19,6 @@ use furiosa_opt_models::models::{Class, Implements};
 use furiosa_opt_models::ops::attention::full::paged::Tiling;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
-use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -189,8 +188,8 @@ struct Tally {
 fn first(mut half: Half, files: &Files, shared: &Arc<Shared>, jobs: &SyncSender<Job>) -> io::Result<()> {
     let log = std::env::var_os("NEMO_LOG").is_some();
     let (mut tally, mut shown) = (Tally::default(), Instant::now());
-    // The chunks to come of the pair that is being read.
-    let mut chunks: VecDeque<Vec<u8>> = VecDeque::new();
+    // The prompts of the pairs that are being read, and their next rows.
+    let mut prompts: [([Vec<usize>; 2], usize); PAIRS] = Default::default();
     let gone = |_| other("the second chip's thread has ended");
     loop {
         let started = Instant::now();
@@ -208,8 +207,9 @@ fn first(mut half: Half, files: &Files, shared: &Arc<Shared>, jobs: &SyncSender<
         };
         tally.waits += started.elapsed();
         let started = Instant::now();
-        let mut read = |half: &mut Half, chunks: &mut VecDeque<Vec<u8>>, pair: usize| -> io::Result<()> {
-            let streams = chunks.pop_front().ok_or_else(|| other("a pair without chunks"))?;
+        let mut read = |half: &mut Half, (prompts, next): &mut ([Vec<usize>; 2], usize), pair: usize| -> io::Result<()> {
+            let streams = embed_chunk(files, [&prompts[0], &prompts[1]], *next, CHUNK / 2 / TOKENS)?;
+            *next += ROWS;
             let rows = streams.len();
             let streams = half.chunk(pair, streams)?;
             tally.chunks = (tally.chunks.0 + 1, tally.chunks.1 + rows, tally.chunks.2 + started.elapsed());
@@ -232,14 +232,14 @@ fn first(mut half: Half, files: &Files, shared: &Arc<Shared>, jobs: &SyncSender<
                 jobs.send(Job::Step { group, at, streams }).map_err(gone)?;
                 tally.handing += handing.elapsed();
             }
-            Turn::Begin { pair, prompts } => {
-                let (new, fill) = embed_prompts(files, [&prompts[0], &prompts[1]], CHUNK / 2 / TOKENS)?;
-                chunks = new.into();
+            Turn::Begin { pair, prompts: new } => {
+                let fill = filling([new[0].len(), new[1].len()]);
+                prompts[pair] = (new, 0);
                 half.begin(pair, fill)?;
                 jobs.send(Job::Begin { pair, fill }).map_err(gone)?;
-                read(&mut half, &mut chunks, pair)?;
+                read(&mut half, &mut prompts[pair], pair)?;
             }
-            Turn::Chunk { pair } => read(&mut half, &mut chunks, pair)?,
+            Turn::Chunk { pair } => read(&mut half, &mut prompts[pair], pair)?,
         }
         if log {
             tally.show("first", &mut shown);
@@ -261,8 +261,8 @@ impl Tally {
     }
 }
 
-/// Pages of 2,048 tokens for all users together: two for each of them, and for each prompt that waits.
-const PAGES: usize = 2 * (GROUPS + 1) * USERS;
+/// Pages of 2,048 tokens for all users together, and the filling's: two for each of them, and for each prompt that waits.
+const PAGES: usize = 2 * (GROUPS + 1) * USERS + 1;
 
 /// The bytes of a token's three streams.
 const ROW: usize = 3 * 3072 * 2;

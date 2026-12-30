@@ -19,6 +19,8 @@ const FARTHEST: usize = 6;
 const BEHIND: usize = 2;
 /// Pairs of prompts that are read or wait for their users' last tokens.
 pub(super) const PAIRS: usize = USERS / 2;
+/// A pair with more chunks to come than this lets others in between: a text of a million tokens takes minutes.
+const LONG: usize = 8;
 /// Tokens a prompt's rows come in groups of.
 const TOKENS: usize = 128;
 
@@ -78,8 +80,8 @@ pub(super) struct Board {
     /// Users so far.
     count: u64,
     pairs: [Pair; PAIRS],
-    /// The pair being read and its chunks to come.
-    reads: Option<(usize, usize)>,
+    /// The pairs being read and their chunks to come, the next first.
+    reads: VecDeque<(usize, usize)>,
     /// The users of the step a group has under way, by place.
     under_way: [Option<[u64; USERS]>; GROUPS],
     /// Chunks given out that the second chip has not done.
@@ -235,20 +237,41 @@ impl Board {
 
     /// The next job for the prompts.
     fn read(&mut self) -> Option<Turn> {
-        if let Some((pair, left)) = self.reads.filter(|&(pair, _)| self.pairs[pair].users != [None; 2]) {
-            self.reads = (left > 1).then_some((pair, left - 1));
-            if left == 1 {
-                self.read_through(pair);
+        let Self { reads, pairs, .. } = self;
+        reads.retain(|&(pair, _)| pairs[pair].users != [None; 2]);
+        // Long ones take turns with all that come after them.
+        if self.reads.iter().all(|&(_, left)| left > LONG) {
+            if let Some(turn) = self.begin() {
+                return Some(turn);
             }
-            return Some(Turn::Chunk { pair });
         }
-        self.reads = None;
+        let (pair, left) = self.reads.pop_front()?;
+        self.goes_on(pair, left);
+        Some(Turn::Chunk { pair })
+    }
+
+    /// Notes the first of the `left` chunks of `pair` as done.
+    fn goes_on(&mut self, pair: usize, left: usize) {
+        if left == 1 {
+            self.read_through(pair);
+        } else {
+            self.reads.push_back((pair, left - 1));
+        }
+    }
+
+    /// Begins to read the prompt that waits longest.
+    fn begin(&mut self) -> Option<Turn> {
         let pair = self.pairs.iter().position(|pair| pair.users == [None; 2])?;
-        // The oldest, and of the others the one that is nearest to it in length.
+        // The oldest, and of the others the one that is nearest to it in length, if it is near: the shorter one waits for
+        // the longer.
         let waits = |user: &&User| user.phase == Phase::Prompt && user.whole && !user.prompt.is_empty();
         let oldest = self.users.values().filter(waits).min_by_key(|user| user.number)?;
         let groups = |user: &User| user.prompt.len().div_ceil(TOKENS);
-        let second = (self.users.values().filter(waits).filter(|user| user.number != oldest.number))
+        let near = |user: &&User| {
+            let (a, b) = (chunks([user.prompt.len(), 0]), chunks([oldest.prompt.len(), 0]));
+            a.abs_diff(b) <= LONG.max(a.min(b) / 4)
+        };
+        let second = (self.users.values().filter(waits).filter(|user| user.number != oldest.number).filter(near))
             .min_by_key(|user| (groups(user).abs_diff(groups(oldest)), user.number));
         let users = [Some(oldest.number), second.map(|user| user.number)];
         let prompts = users.map(|number| {
@@ -261,11 +284,7 @@ impl Board {
             prompt
         });
         self.pairs[pair].users = users;
-        let left = chunks([prompts[0].len(), prompts[1].len()]);
-        self.reads = (left > 1).then_some((pair, left - 1));
-        if left == 1 {
-            self.read_through(pair);
-        }
+        self.goes_on(pair, chunks([prompts[0].len(), prompts[1].len()]));
         Some(Turn::Begin { pair, prompts })
     }
 
@@ -410,5 +429,16 @@ mod tests {
             user.made.extend([0; FARTHEST]);
         }
         assert_eq!(run(&mut board, 1), ["step 1 at 2 2"]);
+    }
+
+    #[test]
+    fn mistral5_board_reads_short_prompts_beside_a_long_one() {
+        let mut board = Board::default();
+        board.take(1, &vec![1; 40 * ROWS + 1], 0, true).unwrap();
+        assert_eq!(run(&mut board, 2), [format!("begin 0 {} 0", 40 * ROWS), "chunk 0".into()]);
+        board.take(2, &vec![1; 2 * ROWS + 1], 0, true).unwrap();
+        let told = run(&mut board, 6);
+        let reads: Vec<&str> = told.iter().filter(|job| job.contains("chunk") || job.contains("begin")).map(String::as_str).collect();
+        assert_eq!(reads[..4], ["begin 1 2048 0", "chunk 0", "chunk 1", "chunk 0"], "{told:?}");
     }
 }
