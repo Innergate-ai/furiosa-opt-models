@@ -372,3 +372,39 @@ fn run_block(
         .commit();
     (s, outs)
 }
+
+/// The pair's 128 tokens in 16 blocks, the state in data memory from the first block to the last,
+/// the next block's four loads issued one at a time under the passes, the outputs stored a block at
+/// a time and the state once at the end.
+#[device(chip = 1)]
+pub fn gdp_recur_blocks(
+    device: &mut Device,
+    state: &mut PairState,
+    queries: &BlockQueries,
+    keys: &BlockKeys,
+    values: &BlockValues,
+    coefs: &BlockCoefs,
+    out: &mut BlockOut,
+) {
+    let inputs = (queries, keys, values, coefs);
+    let mut s: Dm<m![Kd, Vr]> = state.to_dm(&mut device.tdma);
+    let mut cur = Block::new();
+    cur.load(device, inputs, 0, 3);
+    cur.load(device, inputs, 0, 2);
+    cur.load(device, inputs, 0, 1);
+    cur.load(device, inputs, 0, 0);
+    #[unroll]
+    for block in 0..15 {
+        let mut next = Block::new();
+        let (after, outs) =
+            run_block(device, s, &cur, |device, piece| next.load(device, inputs, block + 1, piece));
+        s = after;
+        outs.view()
+            .to_hbm_view(&mut device.tdma, out.view_mut().tile::<m![Blk], 1, m![1 # 16, Two, Hg, Hh, Vc, Tok, Vr]>(block));
+        cur = next;
+    }
+    let (after, outs) = run_block(device, s, &cur, |_, _| {});
+    outs.view()
+        .to_hbm_view(&mut device.tdma, out.view_mut().tile::<m![Blk], 1, m![1 # 16, Two, Hg, Hh, Vc, Tok, Vr]>(15));
+    after.view().to_hbm_view(&mut device.tdma, state.view_mut());
+}
