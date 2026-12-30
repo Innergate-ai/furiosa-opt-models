@@ -5,6 +5,7 @@
 //! that must be right; overlapping comes after it.
 
 use super::mistral5_attn_block::{self as attn, Attention};
+use super::mistral5_attn_prompt as attn_prompt;
 use super::mistral5_dense::{self as dense, dense16};
 use super::mistral5_gdp_read as gdp_read;
 use super::mistral5_gdp_block::{self as gdp, Gdp, Read, Times, alloc, timed, upload};
@@ -579,6 +580,7 @@ struct PromptRoom {
     routed: HbmBuffer,
     result: HbmBuffer,
     gdp: gdp_read::Room,
+    attention: attn_prompt::PromptRoom,
     moe: layer::PromptRoom,
 }
 
@@ -591,6 +593,7 @@ impl PromptRoom {
             routed: alloc(device, size)?,
             result: alloc(device, size)?,
             gdp: gdp_read::Room::new(device).await?,
+            attention: attn_prompt::PromptRoom::new(device).await?,
             moe: layer::PromptRoom::new(device)?,
         })
     }
@@ -626,8 +629,8 @@ impl Stage {
     }
 
     /// The next tokens of both prompts, up to [`CHUNK`]: groups of 128 of the one and 128 of the other, their streams
-    /// `[group, prompt, token, stream, value]` in BF16 through the stage's blocks. The recurrence takes a group after the
-    /// other; attention takes 16 tokens as a step takes 16 users'.
+    /// `[group, prompt, token, stream, value]` in BF16 through the stage's blocks. The recurrence and attention take a
+    /// group after the other, in order.
     pub async fn read(
         &mut self,
         device: &mut Device,
@@ -639,19 +642,13 @@ impl Stage {
             self.prompt = Some(PromptRoom::new(device).await?);
         }
         let Self { blocks, room, prompt, .. } = self;
-        let (Some(prompt), Room { attention, moe, scratch, .. }) = (prompt, room) else { unreachable!() };
-        let PromptRoom { streams: held, rows, routed, result, gdp, moe: moe_prompt } = prompt;
+        let (Some(prompt), Room { moe, scratch, .. }) = (prompt, room) else { unreachable!() };
+        let PromptRoom { streams: held, rows, routed, result, gdp, attention, moe: moe_prompt } = prompt;
         let size = streams.len();
         let groups = size / (STREAMS * WIDE_BYTES);
         let count = groups * WIDE;
         assert!(size == groups * STREAMS * WIDE_BYTES && (1..=CHUNK).contains(&count), "{size} bytes of streams");
         let uploaded = upload(device, streams).await?;
-        let mut positions = Vec::new();
-        for at in 0..count / USERS {
-            let (group, at) = (at * USERS / WIDE, at * USERS % WIDE);
-            let (prompt, inside) = (at / gdp_read::TOKENS, group * gdp_read::TOKENS + at % gdp_read::TOKENS);
-            positions.push(attn::Positions::prompt(device, 2 * reading.pair + prompt, reading.done + inside).await?);
-        }
         let mut tails = reading.tails.iter();
         // The first block reads the upload; the writers' turns are between the room's two.
         let mut first = Some(uploaded);
@@ -671,10 +668,11 @@ impl Stage {
                     }
                 }
                 Mixer::Attention(weights, caches) => {
-                    let cache = &mut caches[reading.group];
-                    for (at, positions) in positions.iter().enumerate() {
-                        let (rows, result) = (part(rows, at, ROWS16)?, part(result, at, ROWS16)?);
-                        weights.run(device, attention, cache, positions, &rows, &result, times).await?;
+                    let cache = &caches[reading.group];
+                    for at in 0..groups {
+                        let (rows, result) = (part(rows, at, WIDE_BYTES)?, part(result, at, WIDE_BYTES)?);
+                        let first = reading.done + at * gdp_read::TOKENS;
+                        weights.read(device, attention, cache, reading.pair, first, &rows, &result, times).await?;
                     }
                 }
             }
@@ -1086,6 +1084,11 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     };
     for p in 0..2 {
         let mut errors: Vec<f64> = fast[p].chunks_exact(row).zip(slow[p].chunks_exact(row)).map(|(g, w)| error(g, w)).collect();
+        let mut worst: Vec<usize> = (0..LENGTH).collect();
+        worst.sort_by(|&a, &b| errors[b].total_cmp(&errors[a]));
+        for at in worst.into_iter().take(5) {
+            report.push((format!("read text {p}: a worst token, number {at}, id {}: its error", texts[p][at]), errors[at]));
+        }
         let tail = errors[LENGTH - 16..].iter().copied().fold(0f64, f64::max);
         errors.sort_by(f64::total_cmp);
         report.push((format!("read text {p}: streams after both chips, the median token's rms error over rms"), errors[LENGTH / 2]));

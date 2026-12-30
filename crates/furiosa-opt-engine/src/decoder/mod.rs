@@ -43,6 +43,7 @@ pub mod qwen4_gdn;
 pub mod mistral5_attend;
 pub mod mistral5_attn_block;
 pub mod mistral5_attn_ends;
+pub mod mistral5_attn_prompt;
 pub mod mistral5_blocks;
 pub mod mistral5_dense;
 pub mod mistral5_expert;

@@ -16,17 +16,17 @@ use furiosa_opt_std::runtime::HbmBuffer;
 use std::io;
 
 const ROWS: usize = 16;
-const HIDDEN: usize = 3072;
-const HEADS: usize = 4096;
+pub(super) const HIDDEN: usize = 3072;
+pub(super) const HEADS: usize = 4096;
 /// The first user's token; user `u`'s is `FIRST + u`.
 const FIRST: usize = 16;
 /// A cached key's or value's bytes, and a user's room in a pool.
-const ENTRY: usize = 256;
-const ROOM: usize = 2048 * ENTRY;
+pub(super) const ENTRY: usize = 256;
+pub(super) const ROOM: usize = 2048 * ENTRY;
 /// The users of a launch of the heads.
 const TOGETHER: usize = 4;
 
-fn bytes(name: &str) -> io::Result<Vec<u8>> {
+pub(super) fn bytes(name: &str) -> io::Result<Vec<u8>> {
     let folder = std::env::var("NEMO_ATTN").map_err(|_| io::Error::other("NEMO_ATTN names no folder"))?;
     let path = std::path::Path::new(&folder).join(name);
     std::fs::read(&path).map_err(|e| io::Error::other(format!("{}: {e}", path.display())))
@@ -44,9 +44,9 @@ fn pool(file: &[u8]) -> Vec<u8> {
 
 /// A block's weights on the chip.
 pub(super) struct Attention {
-    query: HbmBuffer,
-    cache: HbmBuffer,
-    back: HbmBuffer,
+    pub(super) query: HbmBuffer,
+    pub(super) cache: HbmBuffer,
+    pub(super) back: HbmBuffer,
 }
 
 /// What goes from kernel to kernel, and the tables of the users' fixed rooms; every block of a chip uses the same.
@@ -106,8 +106,8 @@ impl Positions {
 
 /// A block's cache of 16 users.
 pub(super) struct Cache {
-    keys: HbmBuffer,
-    values: HbmBuffer,
+    pub(super) keys: HbmBuffer,
+    pub(super) values: HbmBuffer,
 }
 
 impl Cache {
