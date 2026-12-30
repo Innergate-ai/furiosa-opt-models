@@ -73,7 +73,7 @@ fn output(part: usize, col: usize) -> Option<Output> {
     })
 }
 
-fn bytes(name: &str) -> io::Result<Vec<u8>> {
+pub(super) fn bytes(name: &str) -> io::Result<Vec<u8>> {
     let folder = std::env::var("NEMO_GDP").map_err(|_| io::Error::other("NEMO_GDP names no folder"))?;
     let path = std::path::Path::new(&folder).join(name);
     std::fs::read(&path).map_err(|e| io::Error::other(format!("{}: {e}", path.display())))
@@ -130,7 +130,7 @@ pub(super) fn le(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
 }
 
 /// The projections' weights, the taps and the last three tokens as `gdp_front16` reads them.
-fn front_tables(bytes: Read<'_>) -> io::Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+pub(super) fn front_tables(bytes: Read<'_>) -> io::Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let mut mixed = bytes("wq.bf16")?;
     mixed.extend(bytes("wk.bf16")?);
     mixed.extend(bytes("wv.bf16")?);
