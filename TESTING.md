@@ -1,6 +1,6 @@
 # Testing Mistral 5 Nano on RNGD
 
-This branch of Innergate's fork adds kernels for Mistral 5 Nano ("NemoChonk") to Furiosa's furiosa-opt-models, and an engine and server for two RNGD cards around them. They are the `mistral5_*` files in [`crates/innergate/engine/src/decoder/`](crates/innergate/engine/src/decoder/). It is work in progress: a prompt and its answer have 2,048 tokens together at most. This is not a Furiosa or Mistral product.
+This branch of Innergate's fork adds kernels for Mistral 5 Nano ("NemoChonk") to Furiosa's furiosa-opt-models, and an engine and server for two RNGD cards around them. They are the `mistral5_*` files in [`crates/innergate/engine/src/decoder/`](crates/innergate/engine/src/decoder/). It is work in progress: the server takes the model's full context of 1,048,576 tokens and answers greedily. This is not a Furiosa or Mistral product.
 
 ## What you need
 
@@ -76,3 +76,5 @@ Measured through the server on two cards, pieces of ordinary text, 2026-12-30:
 | 32 prompts of 2,000 tokens at once | 3,390 tokens/s read |
 | 32 users, 300 new tokens each | 575 tokens/s written, the start included |
 | 32 users, 1,000 tokens read and 300 written | 403 tokens/s written, 1,748 of both |
+| one prompt of 120,000 tokens | first token after 79 s, then 112 ms a token |
+| one prompt of 1,048,000 tokens | first token after 1,116 s, then 191 ms a token |
