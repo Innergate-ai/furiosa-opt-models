@@ -1229,80 +1229,91 @@ fn error(got: &[u8], want: &[u8]) -> f64 {
     if error.is_nan() { f64::INFINITY } else { error }
 }
 
-/// One text of 24 tokens from its start on the first chip, in several places, beside users of several kinds, and in a place
-/// that was given to it after steps or after a prompt of nothing but filling: the first token and block whose streams
-/// differ from the first case's. Nothing of this may change a bit.
+/// Sixteen texts of 24 tokens from their start through both chips, in other places, beside other users, and in places that
+/// were given to them after steps or after a prompt of nothing but filling: the values of every block's streams must be
+/// the first case's to the last bit. Reported: the texts that differ, and of them the first token and block.
 pub async fn check_beside(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     const STEPS: usize = 24;
-    enum Given {
-        Fresh,
-        /// Its place was another's for a step.
-        Emptied,
-        /// Its prompt was all filling, read beside one of as many tokens.
-        Read(usize),
-    }
-    let (checkpoint, case, first, _, _) = &mut both(device).await?;
-    let all: Vec<usize> = lists(case, "prompts")?.into_iter().flatten().collect();
-    let (text, other) = (&all[32..32 + STEPS], &all[..]);
+    /// The text that a prompt of filling and a move once changed.
+    const ONE: usize = 8;
+    let (checkpoint, case, first, device2, second) = &mut both(device).await?;
+    let (prompts, wanted) = (lists(case, "prompts")?, lists(case, "next")?);
+    let all: Vec<usize> = prompts.iter().zip(&wanted).flat_map(|(prompt, next)| prompt.iter().chain(next)).copied().collect();
     let row = STREAMS * HIDDEN * 2;
     let mut report = Vec::new();
-    let mut wanted: Vec<Vec<Vec<u8>>> = Vec::new();
-    // The place, how the text got it, the others' token (`None`: a text of their own), and whether they go on.
-    for (name, place, given, token, on) in [
-        ("place 1, others a text", 1, Given::Fresh, None, true),
-        ("place 1, again", 1, Given::Fresh, None, true),
-        ("place 14, others a text", 14, Given::Fresh, None, true),
-        ("place 14, others token 7", 14, Given::Fresh, Some(7), true),
-        ("place 14, others token 0", 14, Given::Fresh, Some(0), true),
-        ("place 14, others token 0 at entry 0 for ever", 14, Given::Fresh, Some(0), false),
-        ("place 14, others token 7 at entry 0 for ever", 14, Given::Fresh, Some(7), false),
-        ("place 14 emptied", 14, Given::Emptied, None, true),
-        ("place 14 after a prompt of filling beside 7 tokens", 14, Given::Read(7), None, true),
-        ("place 14 after a prompt of filling beside 80 tokens", 14, Given::Read(80), None, true),
-    ] {
+    // [text][token][block]
+    let mut firsts: Vec<Vec<Vec<Vec<u8>>>> = vec![Vec::new(); USERS];
+    #[derive(PartialEq)]
+    enum Others {
+        /// No others: every place has a text.
+        None,
+        /// They say this and go on.
+        Say(usize),
+        /// They say this at entry 0 for ever.
+        Stay(usize),
+    }
+    let one = |u: usize| (u == 14).then_some(ONE);
+    let cases: [(&str, &dyn Fn(usize) -> Option<usize>, Others, Option<usize>); 11] = [
+        ("every text in its place", &|u| Some(u), Others::None, None),
+        ("again", &|u| Some(u), Others::None, None),
+        ("backwards", &|u| Some(15 - u), Others::None, None),
+        ("shuffled", &|u| Some((u * 5 + 3) % 16), Others::None, None),
+        ("two texts eight times", &|u| Some(u % 2 * ONE), Others::None, None),
+        ("eight texts beside token 7", &|u| (u % 2 == 1).then_some(u / 2 + 4), Others::Say(7), None),
+        ("eight texts beside token 0 at entry 0", &|u| (u % 2 == 0).then_some(u / 2 + 4), Others::Stay(0), None),
+        ("one text beside token 7", &one, Others::Say(7), None),
+        ("one text beside token 0 at entry 0", &one, Others::Stay(0), None),
+        ("one text after filling beside 7 tokens, token 0 at entry 0", &one, Others::Stay(0), Some(7)),
+        ("one text after filling beside 7 tokens, token 7", &one, Others::Say(7), Some(7)),
+    ];
+    for (name, who, others, filled) in cases {
         first.reset(device).await?;
-        let step = async |first: &mut Stage, device: &mut Device, tokens: [usize; USERS], at: [usize; USERS]| {
-            let mut seen = Vec::new();
-            first.run(device, 1, embed(checkpoint, &tokens)?, &at, &mut Times::queued(), Some(&mut seen)).await?;
-            io::Result::Ok(seen)
-        };
-        match given {
-            Given::Fresh => (),
-            Given::Emptied => {
-                step(first, device, [7; USERS], [0; USERS]).await?;
-                first.admit(device, None, 1, place).await?;
+        second.reset(device2).await?;
+        if let Some(beside) = filled {
+            let (chunks, fill) = embed_prompts(checkpoint, [&all[..beside], &[]], CHUNK / WIDE)?;
+            let mut reading = (first.begin_waiting(device, 3, fill).await?, second.begin_waiting(device2, 3, fill).await?);
+            for chunk in chunks {
+                let streams = first.read(device, &mut reading.0, chunk, &mut Times::queued()).await?;
+                second.read(device2, &mut reading.1, streams, &mut Times::queued()).await?;
             }
-            Given::Read(beside) => {
-                let (chunks, fill) = embed_prompts(checkpoint, [&other[..beside], &[]], CHUNK / WIDE)?;
-                let mut reading = first.begin_waiting(device, 3, fill).await?;
-                for chunk in chunks {
-                    first.read(device, &mut reading, chunk, &mut Times::queued()).await?;
-                }
-                first.admit(device, Some((&reading, 1)), 1, place).await?;
-            }
+            let streams = first.run(device, 1, embed(checkpoint, &[7; USERS])?, &[0; USERS], &mut Times::queued(), None).await?;
+            second.run(device2, 1, streams, &[0; USERS], &mut Times::queued(), None).await?;
+            first.admit(device, Some((&reading.0, 1)), 1, 14).await?;
+            second.admit(device2, Some((&reading.1, 1)), 1, 14).await?;
         }
-        let mut found = None;
+        let mut found: Vec<Option<(usize, usize)>> = vec![None; USERS];
         let mut largest = 0f64;
-        for at in 0..STEPS {
-            let tokens = std::array::from_fn(|u| if u == place { text[at] } else { token.unwrap_or(other[at + u]) });
-            let places = std::array::from_fn(|u| if u == place || on { at } else { 0 });
-            let seen = step(first, device, tokens, places).await?;
-            let own: Vec<Vec<u8>> = seen.iter().map(|streams| streams[place * row..][..row].to_vec()).collect();
-            if wanted.len() == at {
-                wanted.push(own);
-                continue;
-            }
-            for (block, (got, want)) in own.iter().zip(&wanted[at]).enumerate() {
-                if got != want {
-                    found.get_or_insert((at, block));
-                    largest = largest.max(error(got, want));
+        for step in 0..STEPS {
+            let tokens: [usize; USERS] = std::array::from_fn(|u| match (who(u), &others) {
+                (Some(text), _) => all[text * 32 + step],
+                (None, Others::Say(token) | Others::Stay(token)) => *token,
+                (None, Others::None) => 0,
+            });
+            let at = std::array::from_fn(|u| if who(u).is_none() && matches!(others, Others::Stay(_)) { 0 } else { step });
+            let mut seen = Vec::new();
+            let streams = first.run(device, 1, embed(checkpoint, &tokens)?, &at, &mut Times::queued(), Some(&mut seen)).await?;
+            second.run(device2, 1, streams, &at, &mut Times::queued(), Some(&mut seen)).await?;
+            for (place, text) in (0..USERS).filter_map(|u| Some((u, who(u)?))) {
+                let own: Vec<Vec<u8>> = seen.iter().map(|streams| streams[place * row..][..row].to_vec()).collect();
+                if firsts[text].len() == step {
+                    firsts[text].push(own);
+                    continue;
+                }
+                for (block, (got, want)) in own.iter().zip(&firsts[text][step]).enumerate() {
+                    if got != want {
+                        found[place].get_or_insert((step, block));
+                        largest = largest.max(error(got, want));
+                    }
                 }
             }
         }
-        let (at, block) = found.map_or((-1.0, -1.0), |(at, block)| (at as f64, block as f64));
-        report.push((format!("beside, {name}: the first token that differs"), at));
-        report.push((format!("beside, {name}: the first block of that token"), block));
-        report.push((format!("beside, {name}: the largest error"), largest));
+        report.push((format!("beside, {name}: texts that differ"), found.iter().flatten().count() as f64));
+        for (place, (step, block)) in found.iter().enumerate().filter_map(|(place, found)| Some((place, (*found)?))) {
+            report.push((format!("beside, {name}: place {place}, text {}, first at token {step}, block", who(place).unwrap_or(0)), block as f64));
+        }
+        if largest > 0.0 {
+            report.push((format!("beside, {name}: the largest error"), largest));
+        }
     }
     Ok(report)
 }
