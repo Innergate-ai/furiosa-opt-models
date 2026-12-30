@@ -8,6 +8,10 @@ use super::mistral5_experts::{self as experts, experts16x1, experts16x2, experts
 use super::mistral5_front::{self as front, front16};
 use super::mistral5_gdp_block::{Read, Times, alloc, timed, upload};
 use super::mistral5_join::{self as join, join16};
+use super::mistral5_experts_prompt::{self as many, experts_prompt16x4};
+use super::mistral5_experts_sum::{self as summed, experts_sum512};
+use super::mistral5_prompt_blocks as sorted;
+use super::mistral5_prompt_rows::{self as wide, join256, shared256};
 use super::mistral5_route::{self as route, route10_rows16};
 use super::mistral5_shared::{self as shared, shared16};
 use super::qwen4_arena::tensor;
@@ -209,6 +213,40 @@ impl Room {
     }
 }
 
+/// The rows of a launch that takes a prompt's rows one by one, and their bytes.
+pub(super) const WIDE: usize = 256;
+pub(super) const WIDE_BYTES: usize = WIDE * HIDDEN * 2;
+/// The rows of a launch of the experts' sums.
+const SUMMED: usize = 512;
+/// Every row an expert launch makes.
+const MADE: usize = sorted::LAUNCH_BLOCKS * sorted::BLOCK_ROWS * sorted::ROW_BYTES;
+
+/// [`Room`] for up to `mistral5_prompt_blocks::TOKENS` rows of prompts.
+pub(super) struct PromptRoom {
+    latent: HbmBuffer,
+    /// The picks of all rows, and their weights.
+    picks: HbmBuffer,
+    weights: HbmBuffer,
+    /// Every expert launch's rows, launch by launch.
+    pool: HbmBuffer,
+    normed: HbmBuffer,
+    halves: HbmBuffer,
+}
+
+impl PromptRoom {
+    pub(super) fn new(device: &mut Device) -> io::Result<Self> {
+        let choice = sorted::TOKENS / ROWS * CHOICE;
+        Ok(Self {
+            latent: alloc(device, sorted::TOKENS * LATENT * 2)?,
+            picks: alloc(device, choice)?,
+            weights: alloc(device, choice)?,
+            pool: alloc(device, sorted::MAX_LAUNCHES * MADE)?,
+            normed: alloc(device, sorted::TOKENS * LATENT * 2)?,
+            halves: alloc(device, 2 * WIDE * HIDDEN * 4)?,
+        })
+    }
+}
+
 /// What a step chose: every user's experts, their weights, and the blocks they made.
 pub(super) struct Choice {
     chosen: [[i32; PICKS]; ROWS],
@@ -261,6 +299,96 @@ impl Moe {
         let mut picks: route::RoutePicked = tensor(&room.choice.alias(..CHOICE).map_err(other)?)?;
         let mut weights: route::RouteWeights = tensor(&room.choice.alias(CHOICE..).map_err(other)?)?;
         timed!(times, "choice", route10_rows16, (&mut *device, &logits, &bias, &ranks, &mut picks, &mut weights));
+        Ok(())
+    }
+
+    /// A prompt's rows: `routed`, the router's, and `f`, the experts', to the block's result; `rows` of them, a multiple
+    /// of [`WIDE`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn read(
+        &self,
+        device: &mut Device,
+        room: &Room,
+        prompt: &PromptRoom,
+        (routed, f, out): (&HbmBuffer, &HbmBuffer, &HbmBuffer),
+        rows: usize,
+        times: &mut Times,
+    ) -> io::Result<()> {
+        assert!(rows % WIDE == 0 && rows <= sorted::TOKENS, "{rows} rows");
+        let part = |buffer: &HbmBuffer, at: usize, size: usize| buffer.alias(at * size..(at + 1) * size).map_err(other);
+        let (gate, down): (front::GateW, front::DownW) = (tensor(&self.gate)?, tensor(&self.down)?);
+        let (bias, ranks): (route::RouteBias, route::RouteRanks) = (tensor(&self.bias)?, tensor(&room.ranks)?);
+        for at in 0..rows / ROWS {
+            let r: front::RowsIn = tensor(&part(routed, at, ROWS * HIDDEN * 2)?)?;
+            let mut logits: front::Logits = tensor(&room.logits)?;
+            let mut latent: front::LatentOut = tensor(&part(&prompt.latent, at, ROWS * LATENT * 2)?)?;
+            timed!(times, "router front", front16, (&mut *device, &gate, &down, &r, &mut logits, &mut latent));
+            let logits: route::RouteLogits = tensor(&room.logits)?;
+            let mut picks: route::RoutePicked = tensor(&part(&prompt.picks, at, CHOICE)?)?;
+            let mut weights: route::RouteWeights = tensor(&part(&prompt.weights, at, CHOICE)?)?;
+            timed!(times, "choice", route10_rows16, (&mut *device, &logits, &bias, &ranks, &mut picks, &mut weights));
+        }
+
+        let started = Instant::now();
+        let fetched = read(device, &prompt.picks.alias(..rows / ROWS * CHOICE).map_err(other)?).await?;
+        let waited = started.elapsed().as_secs_f64() * 1e6;
+        let picks: Vec<i32> = ints(&fetched).into_iter().step_by(8).collect();
+        let mut bytes = Vec::new();
+        let launches = sorted::tables(&picks, &mut bytes).map_err(io::Error::other)?;
+        let uploaded = upload(device, bytes).await?;
+        times.push(("reading the picks", waited));
+        times.push(("host's choice of blocks", started.elapsed().as_secs_f64() * 1e6 - waited));
+
+        let (w1, w2): (experts::W1Codes, experts::W2Codes) = (tensor(&self.codes[0])?, tensor(&self.codes[1])?);
+        let (s1, s2): (experts::W1Scales, experts::W2Scales) = (tensor(&self.scales[0])?, tensor(&self.scales[1])?);
+        let gains: experts::Gains = tensor(&self.gains)?;
+        let latent: many::PromptLatent = tensor(&prompt.latent)?;
+        for l in 0..launches {
+            let mut passes = Vec::new();
+            for p in 0..sorted::PASSES {
+                let base = l * sorted::LAUNCH_TABLES + p * sorted::PASS_TABLES;
+                let of = |at: usize, size: usize| uploaded.alias(base + at..base + at + size).map_err(other);
+                let gains = PASS_BLOCKS * PARTS * 4;
+                let codes: experts::Offsets = tensor(&of(0, PASS_BLOCKS * 4)?)?;
+                let scales: experts::Offsets = tensor(&of(256, PASS_BLOCKS * 4)?)?;
+                let of_gains: experts::GainOffsets = tensor(&of(512, gains)?)?;
+                let rows: many::PromptRowOffsets =
+                    tensor(&of(512 + gains, PASS_BLOCKS * sorted::BLOCK_ROWS * 4)?)?;
+                passes.push((codes, scales, of_gains, rows));
+            }
+            let pass = |p: usize| {
+                let (codes, scales, gains, rows) = &passes[p];
+                (codes, scales, codes, scales, gains, rows)
+            };
+            let mut made: many::RowsOut = tensor(&part(&prompt.pool, l, MADE)?)?;
+            let args = (
+                &mut *device, &w1, &s1, &w2, &s2, &gains, &latent, pass(0), pass(1), pass(2), pass(3), &mut made,
+            );
+            timed!(times, "experts", experts_prompt16x4, args);
+        }
+
+        let pool: summed::Pool = tensor(&prompt.pool)?;
+        let norm: summed::Norm = tensor(&self.norm.alias(..LATENT * 2).map_err(other)?)?;
+        let places = launches * sorted::LAUNCH_TABLES;
+        for at in 0..rows.div_ceil(SUMMED) {
+            let size = SUMMED * PICKS * 4;
+            let offsets: summed::At = tensor(&uploaded.alias(places + at * size..places + (at + 1) * size).map_err(other)?)?;
+            let weights: summed::Weights = tensor(&part(&prompt.weights, at, SUMMED / ROWS * CHOICE)?)?;
+            let mut normed: summed::Normed = tensor(&part(&prompt.normed, at, SUMMED * LATENT * 2)?)?;
+            timed!(times, "sums", experts_sum512, (&mut *device, &pool, &offsets, &weights, &norm, &mut normed));
+        }
+
+        let (shared_w1, shared_w2): (wide::W1, wide::W2) = (tensor(&self.shared[0])?, tensor(&self.shared[1])?);
+        let up: wide::UpWeights = tensor(&self.up)?;
+        for at in 0..rows / WIDE {
+            let f: super::mistral5_gdp_prompt::PromptRows = tensor(&part(f, at, WIDE_BYTES)?)?;
+            let mut halves: wide::Halves = tensor(&prompt.halves)?;
+            timed!(times, "shared expert", shared256, (&mut *device, &shared_w1, &shared_w2, &f, &mut halves));
+            let halves: wide::Halves = tensor(&prompt.halves)?;
+            let normed: wide::Latents = tensor(&part(&prompt.normed, at, WIDE * LATENT * 2)?)?;
+            let mut u: wide::Joined = tensor(&part(out, at, WIDE_BYTES)?)?;
+            timed!(times, "end of the experts", join256, (&mut *device, &normed, &up, &halves, &mut u));
+        }
         Ok(())
     }
 

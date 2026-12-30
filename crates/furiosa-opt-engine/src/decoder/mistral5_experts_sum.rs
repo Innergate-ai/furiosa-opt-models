@@ -8,14 +8,14 @@ use super::qwen4_arena::tensor;
 use furiosa_opt_std::prelude::*;
 use std::io;
 
-axes![Token = 512, Top = 10, Place = 32768, Latent = 768];
+axes![Token = 512, Top = 10, Place = 36864, Latent = 768];
 
 type Chip = m![1];
 type One = m![1 # 8];
 type Dm<D, E> = DmTensor<D, Chip, m![Token / 256], m![Token % 256], E>;
 type Vrf<E> = VrfTensor<f32, Chip, m![Token / 256], m![Token % 256], E>;
 
-/// Up to 16 launches' rows of `mistral5_experts_prompt::RowsOut`, whose order of a row's values this is.
+/// Up to 18 launches' rows of `mistral5_experts_prompt::RowsOut`, whose order of a row's values this is.
 pub type Pool = HbmTensor<bf16, Chip, m![Place, Latent % 256 / 8, Latent / 256, Latent % 8]>;
 /// The byte offset in `Pool` of every token's ten outputs.
 pub type At = HbmTensor<i32, Chip, m![Token, Top]>;
