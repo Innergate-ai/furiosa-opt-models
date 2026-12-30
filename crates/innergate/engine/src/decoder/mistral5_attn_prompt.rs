@@ -177,8 +177,8 @@ pub fn attn_prompt_front(
     of(&values, value1, 1, device);
 }
 
-type HeadDm<T, E> = DmTensor<T, Chip, m![Kv], m![Ps], E>;
-type HeadVrf<E> = VrfTensor<f32, Chip, m![Kv], m![Ps], E>;
+pub(super) type HeadDm<T, E> = DmTensor<T, Chip, m![Kv], m![Ps], E>;
+pub(super) type HeadVrf<E> = VrfTensor<f32, Chip, m![Kv], m![Ps], E>;
 
 /// The largest score, or the sum, of every head of every token over all entries, in every slice.
 fn over_entries(
@@ -206,7 +206,7 @@ fn over_entries(
     device.sub.begin(total.view()).fetch::<m![Blk, Tok], m![G]>().collect::<m![Blk, Tok], m![G]>().to_vrf()
 }
 
-type HeadsOut = DmTensor<bf16, Chip, m![Kv], m![Blk, Tok, G / 4], m![G % 4, D]>;
+pub(super) type HeadsOut = DmTensor<bf16, Chip, m![Kv], m![Blk, Tok, G / 4], m![G % 4, D]>;
 
 /// One user's 128 tokens over all its entries, which hold their own already.
 fn attend(
