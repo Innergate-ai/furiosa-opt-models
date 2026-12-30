@@ -1,0 +1,21 @@
+[package]
+name = "innergate-opt-mixture"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The two-chip expert mixture of furiosa-opt-models PR #157, cut out of furiosa-opt-kernels"
+repository = "https://github.com/furiosa-ai/furiosa-opt-models"
+homepage = "https://developer.furiosa.ai/furiosa-opt-models/"
+
+[package.metadata.furiosa-opt]
+
+[dependencies]
+furiosa-opt-std = { workspace = true }
+half = "2"
+
+[features]
+# Test helpers shared with downstream crates: editable checkpoints and gated device opening.
+test-support = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(backend, values("npu"))'] }

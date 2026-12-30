@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
-from conftest import leased_llm
 from integrations.conftest import INVENTORY, Device
+from integrations.vllm_test_support import leased_llm
 
 if TYPE_CHECKING:
     import torch
@@ -47,7 +47,8 @@ class Medium(NamedTuple):
 
 @pytest.fixture(scope="module")
 def media() -> dict[str, Medium]:
-    """vLLM's test assets by name: two images, a video of 32 frames and a clip of audio."""
+    """vLLM's test assets by name: two images, a video of 32 frames and three audio clips."""
+    import numpy as np
     from vllm.assets.audio import AudioAsset
     from vllm.assets.image import ImageAsset, ImageAssetName
     from vllm.assets.video import video_get_metadata, video_to_ndarrays
@@ -69,6 +70,10 @@ def media() -> dict[str, Medium]:
         "do_sample_frames": metadata["do_sample_frames"],
     }
     samples, rate = AudioAsset("mary_had_lamb").audio_and_sample_rate
+    shorter_samples = samples[: max(1, len(samples) // 2)]
+    # Exceed 2,304 audio frames (640 samples each) with distinct phase rolls to verify reassembly.
+    repeats = (2305 * 640) // len(samples) + 1
+    longer_samples = np.concatenate([np.roll(samples, i * 997) for i in range(repeats)])
     return {
         "stop_sign": image("stop_sign"),
         "cherry_blossom": image("cherry_blossom"),
@@ -76,6 +81,18 @@ def media() -> dict[str, Medium]:
             "video", (frames, metadata), {"type": "video", "video": frames}, options
         ),
         "mary_had_lamb": Medium("audio", (samples, rate), {"type": "audio", "audio": samples}, {}),
+        "mary_had_lamb_short": Medium(
+            "audio",
+            (shorter_samples, rate),
+            {"type": "audio", "audio": shorter_samples},
+            {},
+        ),
+        "mary_had_lamb_long": Medium(
+            "audio",
+            (longer_samples, rate),
+            {"type": "audio", "audio": longer_samples},
+            {},
+        ),
     }
 
 
@@ -85,19 +102,20 @@ def prompt(medium: Medium) -> list[dict[str, object]]:
     return [{"role": "user", "content": [medium.item, question]}]
 
 
-@pytest.mark.feature("Multimodal inputs (images, video, audio)", when="always")
+@pytest.mark.feature("Disaggregated encoder and encoder caches")
 @pytest.mark.parametrize(("model", "revision"), ENCODERS)
 def test_encoder_embeds_each_item_as_transformers_does(
     model: str, revision: str, media: dict[str, Medium]
 ) -> None:
     """The media encoder, loaded alone, returns for each item of a call the rows Transformers'
     embedders give it: in one call two images, which share a launch, and a video's frames, which
-    take another; then a clip of audio."""
+    take another; then three audio clips, including one above 2,304 rows that splits across
+    launches."""
     import torch
     from huggingface_hub import snapshot_download
     from transformers import AutoProcessor
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
     directory = snapshot_download(
         model, revision=revision, allow_patterns=["*.json", "*.safetensors"]
@@ -110,24 +128,31 @@ def test_encoder_embeds_each_item_as_transformers_does(
         of `clips` from another, read before the device objects drop."""
 
         def run() -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+            checkpoint = engine.Checkpoint.open(directory)
+            vision_storage = engine.Vision(checkpoint)
+            audio_storage = engine.Audio(checkpoint)
             device = engine.Device(engine.Placement.visible([0], range(8)))
-            encoder = engine.LoadOptions().encoder().load(engine.Checkpoint(directory), device)
-            assert isinstance(encoder, engine.Encoder)
+            vision_encoder = vision_storage.to_device(device)
+            audio_encoder = audio_storage.to_device(device)
 
-            def upload(rows: torch.Tensor) -> engine.HbmTensor:
-                rows = rows.to(torch.bfloat16).contiguous()
-                return engine.HostTensor.from_dlpack(rows).to_hbm(device)
+            def to_host(call: list[engine.Tensor[engine.device.Dram]]) -> list[torch.Tensor]:
+                return [torch.from_numpy(rows.to_host(device).numpy()) for rows in call]
 
-            def host(call: list[engine.HbmTensor]) -> list[torch.Tensor]:
-                return [torch.from_numpy(rows.to_host().numpy()) for rows in call]
-
-            vision = encoder.vision(
-                [engine.vision_language.Image(upload(p), xy.tolist()) for p, xy in images]
-            )
-            audio = encoder.audio(
-                [engine.vision_language.Audio(upload(frames)) for frames in clips]
-            )
-            return host(vision), host(audio)
+            patches = [
+                engine.encoder.Image(
+                    engine.Tensor.from_dlpack(p.to(torch.bfloat16)).to_device(device), xy.tolist()
+                )
+                for p, xy in images
+            ]
+            metadata = vision_encoder.metadata(patches).to_device(device)
+            vision = vision_encoder.forward(device, patches, metadata)
+            samples = [
+                engine.encoder.Clip(
+                    engine.Tensor.from_dlpack(frames.to(torch.bfloat16)).to_device(device)
+                )
+                for frames in clips
+            ]
+            return to_host(vision), to_host(audio_encoder.forward(device, samples))
 
         with Device.open(1) as device, device.bind():
             try:
@@ -160,16 +185,19 @@ def test_encoder_embeds_each_item_as_transformers_does(
         patches(cherry_blossom["pixel_values"][0], cherry_blossom["image_position_ids"][0]),
         patches(video["pixel_values_videos"][0], video["video_position_ids"][0]),
     ]
-    audio = inputs["mary_had_lamb"]
-    clips = [audio["input_features"][0][audio["input_features_mask"][0]]]
+    clip_names = ["mary_had_lamb", "mary_had_lamb_short", "mary_had_lamb_long"]
+    clip_inputs = [inputs[name] for name in clip_names]
+    clips = [audio["input_features"][0][audio["input_features_mask"][0]] for audio in clip_inputs]
+    assert clips[-1].shape[0] > 2304
     image_rows, clip_rows = embedded(images, clips)
     assert (len(image_rows), len(clip_rows)) == (len(images), len(clips))
     for name, rows in zip(names, image_rows, strict=True):
         check(rows, model, revision, inputs[name], media[name].modality)
-    check(clip_rows[0], model, revision, audio, "audio")
+    for rows, audio in zip(clip_rows, clip_inputs, strict=True):
+        check(rows, model, revision, audio, "audio")
 
 
-@pytest.mark.feature("Disaggregated encoder and encoder caches", when="always")
+@pytest.mark.feature("Disaggregated encoder and encoder caches")
 @pytest.mark.parametrize(("model", "revision"), ENCODERS)
 @pytest.mark.parametrize("name", ["stop_sign", "baby_reading", "mary_had_lamb"])
 def test_encoder_instance_saves_transformers_rows(

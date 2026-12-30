@@ -500,29 +500,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "furiosa-opt-engine"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "furiosa-opt-mixture",
- "furiosa-opt-models",
- "furiosa-opt-rt",
- "furiosa-opt-std",
- "futures-executor",
- "rayon",
- "rustix",
- "safetensors",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-chrometrace",
- "tracing-core",
- "tracing-subscriber",
- "ureq",
-]
-
-[[package]]
 name = "furiosa-opt-ipc"
 version = "0.9.0+g3b48f06f"
 source = "git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=23031dbcbe0c6f74508d5910e75ad0c6e5f968f4#23031dbcbe0c6f74508d5910e75ad0c6e5f968f4"
@@ -531,6 +508,25 @@ dependencies = [
  "bytemuck",
  "furiosa-opt-abi",
  "thiserror",
+]
+
+[[package]]
+name = "furiosa-opt-kernels"
+version = "0.1.0"
+dependencies = [
+ "furiosa-opt-kernels-macros",
+ "furiosa-opt-std",
+ "half",
+ "tokio",
+]
+
+[[package]]
+name = "furiosa-opt-kernels-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -566,25 +562,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "furiosa-opt-mixture"
-version = "0.1.0"
-dependencies = [
- "furiosa-opt-std",
- "half",
-]
-
-[[package]]
 name = "furiosa-opt-models"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
- "furiosa-opt-models-macros",
+ "furiosa-opt-kernels",
  "furiosa-opt-std",
- "futures-executor",
  "half",
  "memmap2",
  "ndarray",
  "rayon",
+ "rustix",
  "safetensors",
  "serde",
  "serde_json",
@@ -592,22 +580,17 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "furiosa-opt-models-macros"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
+ "tracing-chrometrace",
+ "tracing-core",
+ "tracing-subscriber",
+ "ureq",
 ]
 
 [[package]]
 name = "furiosa-opt-python"
 version = "0.1.0"
 dependencies = [
- "furiosa-opt-engine",
+ "furiosa-opt-kernels",
  "furiosa-opt-models",
  "furiosa-opt-std",
  "half",
@@ -617,8 +600,6 @@ dependencies = [
  "pyo3-stub-gen",
  "tokio",
  "tracing",
- "tracing-chrometrace",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -854,6 +835,85 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "79cf5c93f93228cf8efb3ba362535fb11199ac548a09ce117c9b1adc3030d706"
 dependencies = [
  "rustversion",
+]
+
+[[package]]
+name = "innergate-opt-engine"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "furiosa-opt-rt",
+ "furiosa-opt-std",
+ "futures-executor",
+ "innergate-opt-mixture",
+ "innergate-opt-models",
+ "rayon",
+ "rustix",
+ "safetensors",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-chrometrace",
+ "tracing-core",
+ "tracing-subscriber",
+ "ureq",
+]
+
+[[package]]
+name = "innergate-opt-mixture"
+version = "0.1.0"
+dependencies = [
+ "furiosa-opt-std",
+ "half",
+]
+
+[[package]]
+name = "innergate-opt-models"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "furiosa-opt-std",
+ "futures-executor",
+ "half",
+ "innergate-opt-models-macros",
+ "memmap2",
+ "ndarray",
+ "rayon",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "innergate-opt-models-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "innergate-opt-python"
+version = "0.1.0"
+dependencies = [
+ "furiosa-opt-std",
+ "half",
+ "innergate-opt-engine",
+ "innergate-opt-models",
+ "numpy",
+ "pyo3",
+ "pyo3-log",
+ "pyo3-stub-gen",
+ "tokio",
+ "tracing",
+ "tracing-chrometrace",
+ "tracing-subscriber",
 ]
 
 [[package]]

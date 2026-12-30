@@ -9,7 +9,7 @@ set -euo pipefail
 MODEL=${1:?usage: serve_nemochonk.sh MODEL_DIR [vllm args]}; shift
 DEVICES=${DEVICES:-0,1}; PORT=${PORT:-8000}; CTX=${CTX:-2048}; FOLDER=${FOLDER:-$HOME/.cache/nemochonk-serve}
 [[ $DEVICES =~ ^[0-9]+,[0-9]+$ ]] || { echo "DEVICES must name two NPUs, as 0,1"; exit 1; }
-python -m furiosa_opt_vllm.mistral5_config "$MODEL" "$FOLDER"
+python -m innergate_opt_vllm.mistral5_config "$MODEL" "$FOLDER"
 export VLLM_ENABLE_V1_MULTIPROCESSING=0 FURIOSA_VISIBLE_CHIPS=$DEVICES FURIOSA_PAIR=$DEVICES
 exec vllm serve "$FOLDER" --host 127.0.0.1 --port "$PORT" --served-model-name nemochonk \
   --config-format hf --tokenizer-mode mistral --generation-config vllm --override-generation-config '{"temperature": 0}' \

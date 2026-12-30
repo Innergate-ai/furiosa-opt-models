@@ -1,11 +1,15 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/furiosa-opt-engine",
-    "crates/furiosa-opt-mixture",
+    "crates/furiosa-opt-kernels",
+    "crates/furiosa-opt-kernels/macros",
     "crates/furiosa-opt-models",
-    "crates/furiosa-opt-models/macros",
     "crates/furiosa-opt-python",
+    "crates/innergate/engine",
+    "crates/innergate/mixture",
+    "crates/innergate/models",
+    "crates/innergate/models/macros",
+    "crates/innergate/python",
 ]
 exclude = ["vendor"]
 
@@ -20,6 +24,9 @@ furiosa-opt-rt = { git = "https://github.com/furiosa-ai/furiosa-opt-preview", re
 [patch."https://github.com/furiosa-ai/furiosa-opt-preview"]
 furiosa-opt-rt = { path = "vendor/furiosa-opt-rt" }
 
-# The engine's monomorphized debug info overflows the linker's 4 GiB debug sections.
-[profile.dev.package.furiosa-opt-engine]
+# The models crate's monomorphized debug info overflows the linker's 4 GiB debug sections.
+[profile.dev.package.furiosa-opt-models]
+debug = false
+
+[profile.dev.package.innergate-opt-engine]
 debug = false

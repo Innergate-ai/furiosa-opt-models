@@ -1,6 +1,6 @@
 # Testing Mistral 5 Nano on RNGD
 
-This branch of Innergate's fork adds kernels for Mistral 5 Nano ("NemoChonk") to Furiosa's furiosa-opt-models, and an engine and server for two RNGD cards around them. They are the `mistral5_*` files in [`crates/furiosa-opt-engine/src/decoder/`](crates/furiosa-opt-engine/src/decoder/). It is work in progress: a prompt and its answer have 2,048 tokens together at most. This is not a Furiosa or Mistral product.
+This branch of Innergate's fork adds kernels for Mistral 5 Nano ("NemoChonk") to Furiosa's furiosa-opt-models, and an engine and server for two RNGD cards around them. They are the `mistral5_*` files in [`crates/innergate/engine/src/decoder/`](crates/innergate/engine/src/decoder/). It is work in progress: a prompt and its answer have 2,048 tokens together at most. This is not a Furiosa or Mistral product.
 
 ## What you need
 
@@ -22,7 +22,7 @@ The build compiles every kernel: 15 minutes with 48 cores.
 ```bash
 git clone -b nemochonk https://github.com/Innergate-ai/furiosa-opt-models && cd furiosa-opt-models
 uv venv && source .venv/bin/activate
-CARGO=cargo-furiosa-opt uv pip install --torch-backend cpu ./integrations/furiosa-opt-vllm
+CARGO=cargo-furiosa-opt uv pip install --torch-backend cpu ./integrations/innergate-opt-vllm
 ```
 
 The number in `FURIOSA_VISIBLE_CHIPS` and `DEVICES` below is the card's: `0` for `/dev/rngd/npu0*`.

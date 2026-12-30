@@ -5,12 +5,14 @@ on:
     inputs:
       ref: {type: string, required: true}
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
-      rust: {description: 'Rust NPU scope (`all`, `engine`, `python`, or `none`).', type: string, default: all}
+      rust: {description: 'Rust NPU scope (`all`, `models`, `python`, or `none`).', type: string, default: all}
       run-vllm: {description: Run vLLM CPU and NPU tests., type: boolean, default: true}
       run-sglang: {description: Run SGLang CPU and NPU tests., type: boolean, default: true}
       image: {description: Immutable OCI digest reference of the runner image., type: string, default: ''}
       sdk-source: {description: 'Where to fetch the Rust SDK archive (`release` or `artifact`).', type: string, default: ''}
       archive-source: {description: 'Where to fetch the Rust test archive (`s3` or `artifact`).', type: string, default: ''}
+    secrets:
+      AWS_SECRET_ACCESS_KEY: {required: false}
 
 permissions: {contents: read, packages: read}
 
@@ -51,7 +53,7 @@ jobs:
         id: engine
         if: >-
           ${{ !cancelled() && steps.wheels.outcome == 'success' &&
-          hashFiles('crates/furiosa-opt-engine/python/tests/**/*.py') != '' }}
+          hashFiles('crates/furiosa-opt-python/python/tests/**/*.py') != '' }}
         timeout-minutes: 10
         uses: ./.github/actions/setup/python-suite
         with: {framework: engine, suite: cpu}
@@ -74,7 +76,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           CHECKS: >-
-            engine:${{ hashFiles('crates/furiosa-opt-engine/python/tests/**/*.py') != '' }}:${{ steps.engine.outcome }}:${{ steps.engine.outputs.completed }}
+            engine:${{ hashFiles('crates/furiosa-opt-python/python/tests/**/*.py') != '' }}:${{ steps.engine.outcome }}:${{ steps.engine.outputs.completed }}
             vllm:${{ inputs.run-vllm }}:${{ steps.vllm.outcome }}:${{ steps.vllm.outputs.completed }}
             sglang:${{ inputs.run-sglang }}:${{ steps.sglang.outcome }}:${{ steps.sglang.outputs.completed }}
         run: |
@@ -121,10 +123,18 @@ jobs:
       - name: Fetch checkpoints
         uses: ./.github/actions/setup/checkpoints
 
+      - name: Configure AWS credentials
+        if: inputs.rust != 'none' && inputs.archive-source == 's3'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
       - name: Download Rust test archive from S3
         if: inputs.rust != 'none' && inputs.archive-source == 's3'
         run: >-
-          uvx --from awscli aws s3 cp --no-sign-request --region "$AWS_REGION"
+          uvx --from awscli aws s3 cp --region "$AWS_REGION"
           "${CACHE_URI%/}/tmp/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/rust.tar.zst"
           rust.tar.zst --only-show-errors
 
@@ -160,7 +170,7 @@ jobs:
           filter=()
           case "$RUST_SCOPE" in
             all) ;;
-            engine) filter=(-E 'package(furiosa-opt-engine) | package(furiosa-opt-python)') ;;
+            models) filter=(-E 'package(furiosa-opt-models) | package(furiosa-opt-python)') ;;
             python) filter=(-E 'package(furiosa-opt-python)') ;;
             *) echo "::error::Invalid rust scope '$RUST_SCOPE'." >&2; exit 1 ;;
           esac

@@ -10,7 +10,7 @@ readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11,<3.15"
 dependencies = [
-    "furiosa-opt-engine",
+    "furiosa-opt-models",
     "huggingface-hub>=0.34",
     "typing-extensions>=4.12",
     "numpy>=1.26",
@@ -21,8 +21,6 @@ dependencies = [
     # A range, since vLLM-Omni (the omni extra) requires transformers below 5.15 over a
     # model-construction regression it reports in 5.15, while vLLM itself allows newer releases.
     "transformers>=5.14.1,<5.18",
-    # The first release with NemoChonk's reasoning efforts; 2.0 is not out.
-    "mistral-common[image]>=1.13,<2",
 ]
 
 [project.optional-dependencies]
@@ -37,11 +35,11 @@ test = ["furiosa-opt-vllm[omni,suffix]", "pytest>=8,<9.2", "pytest-timeout>=2", 
 furiosa = "furiosa_opt_vllm:register"
 
 [project.entry-points."vllm_omni.platform_plugins"]
-furiosa = "furiosa_opt_vllm:register_omni"
+furiosa = "furiosa_opt_vllm.diffusion:register"
 # --8<-- [end:entry-points]
 
 [tool.uv.build-backend]
 module-root = ""
 
 [tool.uv.sources]
-furiosa-opt-engine = { path = "../../crates/furiosa-opt-engine" }
+furiosa-opt-models = { path = "../../crates/furiosa-opt-python" }

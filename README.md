@@ -1,5 +1,3 @@
-> **Innergate's fork.** The `qwen4` branch adds Qwen4-35B-A3B, the `nemochonk` branch adds kernels for Mistral 5 Nano (in progress), and `main` is Furiosa's own code. **To build and test ours, see [TESTING.md](TESTING.md).** Everything below is Furiosa's text.
-
 <p align="center">
   <img src="docs/assets/furiosa.svg" alt="FuriosaAI" width="64">
 </p>
@@ -31,6 +29,8 @@
 
 ## Quickstart
 
+> **Innergate's fork.** Our Qwen4-35B-A3B and Mistral 5 Nano kernels, engine and vLLM plugin are in `crates/innergate/` and `integrations/innergate-opt-vllm/`, beside Furiosa's own crates, which are unchanged. **To build and test ours, see [TESTING.md](TESTING.md).** Everything below is Furiosa's text.
+
 With `cargo-furiosa-opt` installed ([Installation](https://developer.furiosa.ai/furiosa-opt-models/getting-started/installation/)), install the vLLM plugin from a clone of this repository and serve a checkpoint:
 
 ```bash
@@ -44,19 +44,19 @@ The server speaks vLLM's OpenAI-compatible API; [Quickstart](https://developer.f
 
 ## What you get
 
-- **Framework agnostic.** The models and the engine know no serving framework; a thin plugin adapts each one, which keeps its own APIs, scheduling and sampling. vLLM and SGLang work today, and FuriosaAI's own engine, Furiosa LLM, is next.
+- **Framework agnostic.** `furiosa-opt-models` knows no serving framework; a thin plugin adapts each one, which keeps its own APIs, scheduling and sampling. vLLM and SGLang work today, and FuriosaAI's own engine, Furiosa LLM, is next.
 - **Checkpoints, not conversions.** A Hugging Face checkpoint loads as it is when a compiled model fits its architecture; [Models](https://developer.furiosa.ai/furiosa-opt-models/models/) lists the ones that do.
-- **One engine underneath.** The same compiled functions are callable from Python without a framework.
+- **One stack underneath.** The same compiled functions are callable from Python without a framework.
 - **Measured continuously.** CI measures kernels, forward passes and serving on RNGD every night and on request for a pull request, and reports regressions.
 
 ## How it fits together
 
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack-dark.svg"><img src="docs/assets/stack-light.svg" alt="Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on the engine directly. The plugins, the engine and the models make up the furiosa-opt-models repository; the models run on the RNGD accelerator." width="592"></picture></p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack-dark.svg"><img src="docs/assets/stack-light.svg" alt="Layer stack: vLLM runs on the vLLM plugin, furiosa-opt-vllm, and SGLang on the SGLang plugin, furiosa-opt-sglang; Furiosa LLM, coming soon, runs on the models, furiosa-opt-models, directly. The models run on the kernels, furiosa-opt-kernels. The plugins, the models and the kernels make up this repository; the kernels run on the RNGD accelerator." width="592"></picture></p>
 
 - **Plugins.** [`furiosa-opt-vllm`](integrations/furiosa-opt-vllm/README.md) and [`furiosa-opt-sglang`](integrations/furiosa-opt-sglang/README.md) adapt each framework.
-- **Engine.** [`furiosa-opt-engine`](crates/furiosa-opt-engine/README.md) loads checkpoints, launches model functions and stores the KV cache, behind Python bindings.
-- **Binding.** `furiosa-opt-python` is the engine's Python binding, the extension module the `furiosa_opt_engine` wheel installs.
-- **Models.** [`furiosa-opt-models`](crates/furiosa-opt-models/README.md) holds the model functions, written in Rust.
+- **Models.** [`furiosa-opt-models`](crates/furiosa-opt-models/README.md) loads checkpoints, launches model functions and stores the KV cache, behind Python bindings.
+- **Binding.** `furiosa-opt-python` is the Python binding of `furiosa-opt-models`, the extension module the `furiosa_opt_models` wheel installs.
+- **Kernels.** [`furiosa-opt-kernels`](crates/furiosa-opt-kernels/README.md) holds the model functions, written in Rust.
 - **Docs.** [`docs`](docs/index.md) is the source of the documentation site.
 
 ## License
