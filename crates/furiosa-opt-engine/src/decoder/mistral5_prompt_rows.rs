@@ -7,7 +7,8 @@
 //! [`join256`], which adds the routed experts' normed sums through the up-projection, a prompt a cluster.
 
 use super::mistral5_gdp_block::{Times, alloc, le, timed, upload};
-use super::mistral5_gdp_prompt::{Blk, Half, In, PromptRows, Quad, Spread, Sub, Tok, Two, random_rows, spread};
+use super::mistral5_gdp_prompt::{Blk, Half, In, PromptRows, Quad, Sub, Tok, Two, random_rows};
+use super::mistral5_stream::{Lane, lanes, once, sums};
 use super::mistral5_layer::{floats, halves, read};
 use super::qwen4_arena::tensor;
 use furiosa_opt_std::prelude::*;
@@ -157,48 +158,6 @@ pub type W2 = HbmTensor<bf16, Chip, m![Half, Quad, Sub, Copy, Ring, Dozen, Eight
 /// The clusters' halves of the shared expert's sums.
 pub type Halves = HbmTensor<f32, Chip, m![Half, Two, Copy, Ring, Blk, Dozen, Tok]>;
 
-/// Eight tokens' middle values.
-fn up_block(
-    device: &mut Device,
-    weights: &Dm<bf16, m![Eight, In]>,
-    rows: &Spread,
-    h: &mut Dm<f32, m![Two, Blk, Tok, Eight]>,
-    prompt: usize,
-    block: usize,
-) {
-    let rows = rows
-        .view()
-        .tile::<m![Two], 1, m![1 # 2, Blk, Tok, In / 1024, In % 16]>(prompt)
-        .tile::<m![Blk], 1, m![1 # 2, 1 # 16, Tok, In / 1024, In % 16]>(block);
-    let lanes: TrfTensor<bf16, Chip, m![Half], m![Quad, Sub], m![Tok], m![In]> = device
-        .sub
-        .begin(rows)
-        .fetch::<m![Tok, In / 1024], m![In % 16]>()
-        .switch::<m![Quad, Sub], m![Tok, In / 1024, In / 16 % 64]>(SwitchConfig::Broadcast01 {
-            slice1: 64,
-            slice0: 1,
-            time0: 1,
-        })
-        .collect::<m![Tok, In / 16], m![In % 16]>()
-        .to_trf();
-    device
-        .main
-        .begin(weights.view())
-        .fetch::<m![Eight, In / 16], m![In % 16]>()
-        .collect::<m![Eight, In / 16], m![In % 16]>()
-        .contract_outer::<m![Eight, In / 32], m![In % 32], _, _, _>(&lanes)
-        .contract_packet::<m![1]>()
-        .contract_time::<m![Eight]>()
-        .contract_lane::<m![Eight], m![Tok]>(LaneMode::Interleaved)
-        .transpose::<m![Eight / 2, Tok], m![Eight % 2 # 8]>()
-        .commit_trim::<m![Eight % 2]>()
-        .commit_view(
-            h.view_mut()
-                .tile::<m![Two], 1, m![1 #{!} 2, Blk, Tok, Eight]>(prompt)
-                .tile::<m![Blk], 1, m![1 #{!} 2, 1 #{!} 16, Tok, Eight]>(block),
-        );
-}
-
 /// `bf16((16 bf16(max(tanh(h / 16), 0)))^2)`.
 fn activate(device: &mut Device, h: &Dm<f32, m![Two, Blk, Tok, Eight]>) -> Dm<bf16, m![Two, Blk, Tok, Eight]> {
     let t: Dm<bf16, m![Two, Blk, Tok, Eight]> = device
@@ -239,21 +198,19 @@ fn activate(device: &mut Device, h: &Dm<f32, m![Two, Blk, Tok, Eight]>) -> Dm<bf
 /// The shared expert over 256 rows, before the clusters' halves are added.
 #[device(chip = 1)]
 pub fn shared256(device: &mut Device, w1: &W1, w2: &W2, rows: &PromptRows, out: &mut Halves) {
-    let rows = spread(device, rows);
+    let rows = once(device, rows);
     let w1: Dm<bf16, m![Eight, In]> = w1.to_dm(&mut device.tdma);
-    let mut h: Dm<f32, m![Two, Blk, Tok, Eight]> = DmTensor::new();
-    up_block(device, &w1, &rows, &mut h, 0, 0);
+    // SAFETY: the eight middle values are the lanes.
+    let w1 = unsafe { w1.view().reshape::<Chip, m![Half], m![Quad, Sub], m![Lane, In]>() };
+    let lanes = lanes(device, w1);
+    // Under the pass that follows.
     let w2: Dm<bf16, m![Copy, Ring, Dozen, Eight]> = w2.to_dm(&mut device.tdma);
-    #[unroll]
-    for block in 1..16 {
-        up_block(device, &w1, &rows, &mut h, 0, block);
-    }
-    #[unroll]
-    for block in 0..16 {
-        up_block(device, &w1, &rows, &mut h, 1, block);
-    }
+    let h = sums(device, &rows, &lanes, 1.0);
+    drop(lanes);
+    // SAFETY: as above.
+    let h: Dm<f32, m![Two, Blk, Tok, Eight]> = unsafe { h.reshape() };
     let a = activate(device, &h);
-    let lanes: TrfTensor<bf16, Chip, m![Half], m![Quad, Sub], m![Tok], m![Two, Blk, Eight # 16]> = device
+    let a: TrfTensor<bf16, Chip, m![Half], m![Quad, Sub], m![Tok], m![Two, Blk, Eight # 16]> = device
         .sub
         .begin(a.view())
         .fetch::<m![Tok, Two, Blk], m![Eight]>()
@@ -264,7 +221,7 @@ pub fn shared256(device: &mut Device, w1: &W1, w2: &W2, rows: &PromptRows, out: 
         .begin(w2.view())
         .fetch::<m![Two, Blk, Copy, Ring, Dozen, 1], m![Eight]>()
         .collect::<m![Two, Blk, Copy, Ring, Dozen, 1], m![Eight # 16]>()
-        .contract_outer::<m![Two, Blk, Copy, Ring, Dozen, 1, 1], m![1, Eight # 16], _, _, _>(&lanes)
+        .contract_outer::<m![Two, Blk, Copy, Ring, Dozen, 1, 1], m![1, Eight # 16], _, _, _>(&a)
         .contract_packet::<m![1]>()
         .contract_time::<m![Two, Blk, Copy, Ring, Dozen, 1]>()
         .contract_lane::<m![Two, Blk, Copy, Ring, Dozen, 1], m![Tok]>(LaneMode::Interleaved)

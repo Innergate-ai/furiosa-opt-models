@@ -1,8 +1,8 @@
 //! NemoChonk (Mistral 5)'s front of the recurrence for prompts (innergate, 2026-12-30): `mistral5_gdp_front` for 128
 //! tokens of two prompts in one launch, over the same weights.
 //!
-//! The 256 rows lie spread over 64 slices, once each quarter of a cluster, and eight of them at a time go to every slice's TRF
-//! just before their projection: 1.5 MB a slice would not fit. A slice's outputs of all tokens then lie token by token
+//! Eight outputs' weights a slice wait in the registers while all 256 rows stream past (`mistral5_stream.rs`), five times
+//! for a slice's 40 outputs, the next eight outputs' weights loading meanwhile. A slice's outputs of all tokens lie token by token
 //! behind the four before them, 160 bytes a token, so a tap of the convolution is a pass over the same memory from
 //! another token on.
 
@@ -10,10 +10,11 @@ use super::mistral5_gdp_block::{Times, alloc, front_tables, le, timed, upload};
 use super::mistral5_gdp_front::{self as front, gdp_front16};
 use super::mistral5_layer::{floats, read};
 use super::qwen4_arena::tensor;
+use super::mistral5_stream::{Lane, Lanes, lanes, once, rounded};
 use furiosa_opt_std::prelude::*;
 use std::io;
 
-axes![Half = 2, Quad = 4, Sub = 64, Col = 40, In = 3072, Two = 2, Blk = 16, Tok = 8, Tap = 4, Win = 132, Side = 2];
+axes![Half = 2, Quad = 4, Sub = 64, Col = 40, In = 3072, Two = 2, Blk = 16, Tok = 8, Tap = 4, Win = 132, Side = 2, Fifth = 5];
 
 type Chip = m![1];
 type Dm<D, E> = DmTensor<D, Chip, m![Half], m![Quad, Sub], E>;
@@ -54,46 +55,39 @@ pub(super) fn spread(device: &mut Device, rows: &PromptRows) -> Spread {
         .commit()
 }
 
-/// Eight tokens' projections, rounded.
-fn project(
-    device: &mut Device,
-    weights: &Dm<bf16, m![Col, In]>,
-    rows: &Spread,
-    x: &mut Dm<bf16, m![Two, Blk, Col, Tok]>,
-    prompt: usize,
-    block: usize,
-) {
-    let rows = rows
+/// Every slice's weights of its outputs `8 part ..`.
+fn eight_weights(device: &mut Device, weights: &Weights, part: usize) -> Dm<bf16, m![Col % 8, In]> {
+    weights
         .view()
-        .tile::<m![Two], 1, m![1 # 2, Blk, Tok, In / 1024, In % 16]>(prompt)
-        .tile::<m![Blk], 1, m![1 # 2, 1 # 16, Tok, In / 1024, In % 16]>(block);
-    let lanes: TrfTensor<bf16, Chip, m![Half], m![Quad, Sub], m![Tok], m![In]> = device
-        .sub
-        .begin(rows)
-        .fetch::<m![Tok, In / 1024], m![In % 16]>()
-        .switch::<m![Quad, Sub], m![Tok, In / 1024, In / 16 % 64]>(SwitchConfig::Broadcast01 {
-            slice1: 64,
-            slice0: 1,
-            time0: 1,
-        })
-        .collect::<m![Tok, In / 16], m![In % 16]>()
-        .to_trf();
+        .tile::<m![Col / 8], 1, m![Half, Quad, Sub, 1 # 5, Col % 8, In]>(part)
+        .to_dm(&mut device.tdma)
+}
+
+/// They go into the registers. The axis changes its name here and not at the load: commands go out in order, and a new
+/// name waits for the load, so the pass between them would too.
+fn hold(device: &mut Device, weights: &Dm<bf16, m![Col % 8, In]>) -> Lanes {
+    // SAFETY: eight outputs are eight lanes.
+    lanes(device, unsafe { weights.view().reshape::<Chip, m![Half], m![Quad, Sub], m![Lane, In]>() })
+}
+
+/// Eight of every token's outputs behind the four tokens before them.
+fn behind(
+    device: &mut Device,
+    x: &Dm<bf16, m![Two, Blk, Tok, Lane]>,
+    window: &mut Dm<f32, m![Two, Win, Col]>,
+    part: usize,
+) {
+    let after = window.view_mut().tile::<m![Win], 128, m![Two, Win = 128 #{!} 132, Col]>(4);
+    // SAFETY: 128 tokens are 16 blocks of 8 in order, and eight outputs eight lanes.
+    let after = unsafe { after.reshape::<Chip, m![Half], m![Quad, Sub], m![Two, (Blk, Tok) #{!} 132, Fifth, Lane]>() };
     device
         .main
-        .begin(weights.view())
-        .fetch::<m![Col, In / 16], m![In % 16]>()
-        .collect::<m![Col, In / 16], m![In % 16]>()
-        .contract_outer::<m![Col, In / 32], m![In % 32], _, _, _>(&lanes)
-        .contract_packet::<m![1]>()
-        .contract_time::<m![Col]>()
-        .contract_lane::<m![Col], m![Tok]>(LaneMode::Interleaved)
-        .cast::<bf16, m![Tok # 16]>()
-        .commit_trim::<m![Tok]>()
-        .commit_view(
-            x.view_mut()
-                .tile::<m![Two], 1, m![1 #{!} 2, Blk, Col, Tok]>(prompt)
-                .tile::<m![Blk], 1, m![1 #{!} 2, 1 #{!} 16, Col, Tok]>(block),
-        );
+        .begin(x.view())
+        .fetch::<m![Two, Blk, Tok], m![Lane]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Two, Blk, Tok], m![Lane]>()
+        .commit_trim::<m![Lane]>()
+        .commit_view(after.tile::<m![Fifth], 1, m![Two, (Blk, Tok) #{!} 132, 1 #{!} 5, Lane]>(part));
 }
 
 /// Taps `tap` and `tap + 1` of every token.
@@ -145,38 +139,39 @@ pub fn gdp_prompt_front(
     activated: &mut PromptActivated,
     plain: &mut PromptPlain,
 ) {
-    let rows = spread(device, rows);
-    let weights: Dm<bf16, m![Col, In]> = weights.to_dm(&mut device.tdma);
+    let rows = once(device, rows);
     let mut window: Dm<f32, m![Two, Win, Col]> = DmTensor::new();
-    let mut x: Dm<bf16, m![Two, Blk, Col, Tok]> = DmTensor::new();
-    project(device, &weights, &rows, &mut x, 0, 0);
+    // Eight outputs at a time: the next weights load under this pass.
+    let first = eight_weights(device, weights, 0);
+    let held = hold(device, &first);
+    let next = eight_weights(device, weights, 1);
+    let x = rounded(device, &rows, &held, 1.0);
+    drop(held);
+    behind(device, &x, &mut window, 0);
+    let held = hold(device, &next);
+    let next = eight_weights(device, weights, 2);
+    let x = rounded(device, &rows, &held, 1.0);
+    drop(held);
+    behind(device, &x, &mut window, 1);
+    let held = hold(device, &next);
+    let next = eight_weights(device, weights, 3);
+    let x = rounded(device, &rows, &held, 1.0);
+    drop(held);
+    behind(device, &x, &mut window, 2);
+    let held = hold(device, &next);
+    let next = eight_weights(device, weights, 4);
+    let x = rounded(device, &rows, &held, 1.0);
+    drop(held);
+    behind(device, &x, &mut window, 3);
+    let held = hold(device, &next);
     tail.view().to_dm_view(
         &mut device.tdma,
         window.view_mut().tile::<m![Win], 4, m![Two, Win = 4 #{!} 132, Col]>(0),
     );
-    project(device, &weights, &rows, &mut x, 0, 1);
     let taps: Dm<f32, m![Tap, Col]> = taps.to_dm(&mut device.tdma);
-    #[unroll]
-    for block in 2..16 {
-        project(device, &weights, &rows, &mut x, 0, block);
-    }
-    #[unroll]
-    for block in 0..16 {
-        project(device, &weights, &rows, &mut x, 1, block);
-    }
-    // Token by token, 160 bytes each, behind the four before them.
-    let after = window.view_mut().tile::<m![Win], 128, m![Two, Win = 128 #{!} 132, Col]>(4);
-    // SAFETY: 128 tokens are 16 blocks of 8 in order.
-    let after = unsafe { after.reshape::<Chip, m![Half], m![Quad, Sub], m![Two, (Blk, Tok) #{!} 132, Col]>() };
-    device
-        .main
-        .begin(x.view())
-        .fetch::<m![Two, Blk, Col], m![Tok]>()
-        .fetch_cast::<f32>()
-        .collect::<m![Two, Blk, Col], m![Tok]>()
-        .transpose::<m![Two, Blk, Col / 2, Tok], m![Col % 2 # 8]>()
-        .commit_trim::<m![Col % 2]>()
-        .commit_view(after);
+    let x = rounded(device, &rows, &held, 1.0);
+    drop(held);
+    behind(device, &x, &mut window, 4);
     let older = two_taps(device, &window, &taps, 0);
     let newer = two_taps(device, &window, &taps, 2);
     window

@@ -1,13 +1,13 @@
 //! NemoChonk (Mistral 5)'s 4-bit experts (innergate, 2026-12-29): one kernel, four passes of 16 blocks, a block being
 //! 8 rows of one expert.
 //!
-//! An expert has `w1` [4096 out, 768 in] and `w2` [768 out, 4096 in], `f4e2m1` codes with one `f8e4m3` scale per 16
+//! An expert has `w1` [4096 out, 768 in] and `w2` [768 out, 4096 in], `f4e2m1` codes with one `f8e4m3` scale per 32
 //! inputs in a row of an output, and two FP32 gains. For a row `x`: `h = x w1^T g1`, `t = bf16(tanh(h / 16))`,
 //! `a = bf16((16 max(t, 0))^2)`, `y = bf16(a w2^T g2)`; the sums are FP32.
 //!
 //! A pass holds 8 blocks a cluster, 32 slices a block, `Part` innermost. Slice `Part` holds 128 of the 4,096 middle
 //! values: `w1`'s outputs and `w2`'s inputs, so nothing moves between the two. The codes go to the contraction through
-//! the fetch's table and each 16-input sum takes its scale after it, as Furiosa's tiled `output` projection
+//! the fetch's table and each 32-input sum takes its scale after it, as Furiosa's tiled `output` projection
 //! (`furiosa-opt-models`, `ops/linear/nvfp4/tiled/output.rs`, Apache-2.0) does: no pass restores weights. The 32
 //! slices' sums over `Part` meet eight outputs a slice. No slice axis has the 3 of 768 = 3 x 256.
 

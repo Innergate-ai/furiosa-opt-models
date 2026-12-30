@@ -74,6 +74,7 @@ pub mod mistral5_layer;
 pub mod mistral5_loads;
 pub mod mistral5_route;
 pub mod mistral5_shared;
+pub mod mistral5_stream;
 pub mod qwen4_gdn_block;
 pub mod qwen4_gdn_layer16;
 pub mod qwen4_gdn_ring;
