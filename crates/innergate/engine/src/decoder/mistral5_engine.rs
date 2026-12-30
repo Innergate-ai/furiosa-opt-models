@@ -619,7 +619,7 @@ struct PromptRoom {
 }
 
 impl PromptRoom {
-    async fn new(device: &mut Device) -> io::Result<Self> {
+    async fn new(device: &mut Device, tokens: usize) -> io::Result<Self> {
         let size = CHUNK * HIDDEN * 2;
         Ok(Self {
             streams: (alloc(device, STREAMS * size)?, alloc(device, STREAMS * size)?),
@@ -627,7 +627,7 @@ impl PromptRoom {
             routed: alloc(device, size)?,
             result: alloc(device, size)?,
             gdp: gdp_read::Room::new(device).await?,
-            attention: attn_prompt::PromptRoom::new(device).await?,
+            attention: attn_prompt::PromptRoom::new(device, tokens).await?,
             moe: layer::PromptRoom::new(device).await?,
         })
     }
@@ -678,7 +678,7 @@ impl Stage {
         times: &mut Times,
     ) -> io::Result<Vec<u8>> {
         if self.prompt.is_none() {
-            self.prompt = Some(PromptRoom::new(device).await?);
+            self.prompt = Some(PromptRoom::new(device, self.tokens).await?);
         }
         let Self { blocks, prompt, .. } = self;
         let Some(prompt) = prompt else { unreachable!() };
@@ -829,10 +829,12 @@ impl Stage {
                         tails.push((tail, 0..tail.size()));
                     }
                     Mixer::Attention(_, caches) => {
-                        let at = source * self.tokens * attn::ENTRY;
-                        let entries = at + reading.fill[which] * attn::ENTRY..at + reading.done * attn::ENTRY;
-                        if !entries.is_empty() {
-                            from.extend([(&caches[WAITING].keys, entries.clone()), (&caches[WAITING].values, entries)]);
+                        let cache = &caches[WAITING];
+                        let at = source * self.tokens;
+                        let entries = |size: usize| (at + reading.fill[which]) * size..(at + reading.done) * size;
+                        if reading.done > reading.fill[which] {
+                            from.extend([(&cache.keys, entries(attn::ENTRY)), (&cache.values, entries(attn::ENTRY))]);
+                            from.extend(cache.index.as_ref().map(|index| (index, entries(attn::KEY))));
                         }
                     }
                 }
@@ -881,11 +883,13 @@ impl Stage {
                     pairs.push((windows.next().expect("one a recurrence"), tail.slice_mut(0, ..).map_err(other)?));
                 }
                 Mixer::Attention(_, caches) if entries > 0 => {
-                    let at = user * self.tokens * attn::ENTRY;
-                    let at = at..at + entries * attn::ENTRY;
-                    let attn::Cache { keys, values, .. } = &mut caches[group];
-                    pairs.push((next(entries * attn::ENTRY), keys.slice_mut(0, at.clone()).map_err(other)?));
-                    pairs.push((next(entries * attn::ENTRY), values.slice_mut(0, at).map_err(other)?));
+                    let at = |size: usize| user * self.tokens * size..(user * self.tokens + entries) * size;
+                    let attn::Cache { keys, values, index, .. } = &mut caches[group];
+                    pairs.push((next(entries * attn::ENTRY), keys.slice_mut(0, at(attn::ENTRY)).map_err(other)?));
+                    pairs.push((next(entries * attn::ENTRY), values.slice_mut(0, at(attn::ENTRY)).map_err(other)?));
+                    if let Some(index) = index {
+                        pairs.push((next(entries * attn::KEY), index.slice_mut(0, at(attn::KEY)).map_err(other)?));
+                    }
                 }
                 Mixer::Attention(..) => (),
             }
@@ -1291,6 +1295,116 @@ pub async fn check_long(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
             }
         }
         report.extend(kinds.into_iter().map(|(name, time)| (format!("long us, {what}: {name}"), time)));
+    }
+    Ok(report)
+}
+
+/// The long text of [`check_long`] read in chunks as two users' prompts, the second after 57 rows of filling, and its last
+/// tokens by the decode step.
+pub async fn check_long_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    const ROOM: usize = 8192;
+    const FILL: usize = 57;
+    const STEPS: usize = 128;
+    let (checkpoint, case, mut first, mut device2, mut second) = both(device, ROOM).await?;
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(case.join("tokens.json"))?).map_err(io::Error::other)?;
+    let list = |name: &str| -> io::Result<Vec<usize>> {
+        let list = json[name].as_array().and_then(|l| l.iter().map(|x| x.as_u64().map(|x| x as usize)).collect::<Option<_>>());
+        list.ok_or_else(|| io::Error::other(format!("tokens.json has no list {name}")))
+    };
+    let (text, next) = (list("tokens")?, list("next")?);
+    let (row, size) = (STREAMS * HIDDEN * 2, STREAMS * HIDDEN);
+    let file = std::fs::read(case.join("streams.npy"))?;
+    let start = 10 + usize::from(u16::from_le_bytes([file[8], file[9]]));
+    let want = floats(&file[start..]);
+    let shown = want.len() / size / shapes(&checkpoint.pattern)?.len();
+    let want = &want[want.len() - shown * size..];
+
+    let mut report = Vec::new();
+    // All of it, then all but the last tokens: the decode step goes on from there.
+    for (round, count) in [text.len(), text.len(), text.len() - STEPS].into_iter().enumerate() {
+        first.reset(device).await?;
+        second.reset(&mut device2).await?;
+        let fills = [0, FILL];
+        let tokens = |user: usize| &text[..count - fills[user]];
+        let (chunks, fill) = embed_prompts(&checkpoint, [tokens(0), tokens(1)], CHUNK / WIDE)?;
+        if fill != fills {
+            return Err(io::Error::other(format!("a filling of {fill:?} rows, not {fills:?}")));
+        }
+        let mut reading = (first.begin(device, 0, 0, fill).await?, second.begin(&mut device2, 0, 0, fill).await?);
+        let mut fast = [Vec::new(), Vec::new()];
+        let started = Instant::now();
+        let mut spans = Vec::new();
+        for chunk in chunks {
+            // Every launch awaited and timed once.
+            let mut times = if round == 0 { Times::new() } else { Times::queued() };
+            let streams = first.read(device, &mut reading.0, chunk, &mut times).await?;
+            let streams = second.read(&mut device2, &mut reading.1, streams, &mut times).await?;
+            for (at, rows) in streams.chunks_exact(gdp_read::TOKENS * row).enumerate() {
+                fast[at % 2].extend_from_slice(rows);
+            }
+            spans = times.spans;
+        }
+        let seconds = started.elapsed().as_secs_f64();
+        first.end(device, reading.0).await?;
+        second.end(&mut device2, reading.1).await?;
+        if round == 0 {
+            let mut kinds: Vec<(&str, f64, usize)> = Vec::new();
+            for (name, time) in spans {
+                match kinds.iter_mut().find(|kind| kind.0 == name) {
+                    Some(kind) => (kind.1, kind.2) = (kind.1 + time, kind.2 + 1),
+                    None => kinds.push((name, time, 1)),
+                }
+            }
+            report.extend(kinds.into_iter().map(|(name, time, n)| (format!("long read us, the last chunk, {n} x {name}"), time)));
+            continue;
+        }
+        let of = |user: usize, at: usize| &fast[user][(fills[user] + at) * row..][..row];
+        if round == 1 {
+            report.push(("long read tokens/s, one chip at a time".into(), 2.0 * count as f64 / seconds));
+            let mut same = [[0usize; 4]; 2];
+            let part = count.div_ceil(4);
+            for user in 0..2 {
+                for from in (0..count - fills[user]).step_by(USERS) {
+                    let mut rows = vec![0u8; USERS * row];
+                    let here = USERS.min(count - fills[user] - from);
+                    (0..here).for_each(|i| rows[i * row..][..row].copy_from_slice(of(user, from + i)));
+                    second.room.streams.0 = upload(&mut device2, rows).await?;
+                    let said = second.best(&mut device2, &mut Times::queued()).await?;
+                    (0..here).for_each(|i| same[user][(from + i) / part] += usize::from(said[i] == next[from + i]));
+                }
+                for (i, same) in same[user].iter().enumerate() {
+                    report.push((format!("long read, user {user}: next tokens as the reference's, from {} on, of {part} at most", i * part), *same as f64));
+                }
+            }
+            let wide = |bytes: &[u8]| halves(bytes).into_iter().map(bf16::to_f32).collect::<Vec<f32>>();
+            let off = |got: &[f32], want: &[f32]| -> f64 {
+                let error: f64 = got.iter().zip(want).map(|(g, w)| f64::from(g - w).powi(2)).sum();
+                let error = (error / want.iter().map(|w| f64::from(*w).powi(2)).sum::<f64>()).sqrt();
+                if error.is_nan() { f64::INFINITY } else { error }
+            };
+            let mut errors: Vec<f64> = (0..shown).map(|i| off(&wide(of(0, count - shown + i)), &want[i * size..][..size])).collect();
+            errors.sort_by(f64::total_cmp);
+            report.push((format!("long read: streams of the last {shown} tokens against the reference, the median's rms error over rms"), errors[shown / 2]));
+            report.push(("long read: the worst token's".into(), errors[shown - 1]));
+            let mut errors: Vec<f64> = (attn::SEEN..count - FILL).map(|at| off(&wide(of(1, at)), &wide(of(0, at)))).collect();
+            errors.sort_by(f64::total_cmp);
+            report.push(("long read: after filling against without, past 2048, the median token".into(), errors[errors.len() / 2]));
+            continue;
+        }
+        let mut same = [0usize; 2];
+        for step in 0..STEPS {
+            let at: [usize; USERS] = std::array::from_fn(|user| if user < 2 { count - fills[user] + step } else { 0 });
+            let said: [usize; USERS] = std::array::from_fn(|user| text[at[user]]);
+            let mut times = Times::queued();
+            let streams = first.run(device, 0, embed(&checkpoint, &said)?, &at, &mut times, None).await?;
+            second.run(&mut device2, 0, streams, &at, &mut times, None).await?;
+            let best = second.best(&mut device2, &mut times).await?;
+            (0..2).for_each(|user| same[user] += usize::from(best[user] == next[at[user]]));
+        }
+        for (user, same) in same.into_iter().enumerate() {
+            report.push((format!("long read, user {user}: next tokens of the decode step after it, of {STEPS}"), same as f64));
+        }
     }
     Ok(report)
 }

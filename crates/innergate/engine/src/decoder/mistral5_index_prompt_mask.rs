@@ -18,9 +18,9 @@ use std::io;
 axes![User = 2, Win = 4, Slc = 256, Eight = 8, Ent = 32, Rows = 128, Heads = 4, Dim = 128];
 
 /// Entries that a row sees at most.
-const SEEN: usize = 2048;
+pub(super) const SEEN: usize = 2048;
 /// The entries of a user in a launch.
-const ENTRIES: usize = Win::SIZE * Slc::SIZE * Eight::SIZE;
+pub(super) const ENTRIES: usize = Win::SIZE * Slc::SIZE * Eight::SIZE;
 
 type Chip = m![1];
 type Dm<D, E> = DmTensor<D, Chip, m![User], m![Slc], E>;
@@ -40,6 +40,21 @@ pub type Last = HbmTensor<f32, Chip, m![User, Rows, Eight]>;
 pub type Places = HbmTensor<f32, Chip, m![User, Slc, Win, Eight]>;
 /// 0 where a row sees an entry, a large negative number elsewhere.
 pub type Mask = HbmTensor<f32, Chip, m![Slc, Rows, Win, Eight]>;
+
+/// The entry of a slice's `i`th place.
+fn place(slice: usize, i: usize) -> usize {
+    i / 8 * SEEN + slice * 8 + i % 8
+}
+
+/// What [`Places`] and [`Last`] hold for 128 rows from entry `first` on, the first `fill` entries of a user hidden from
+/// all.
+pub(super) fn sees(first: usize, fill: [usize; 2]) -> (Vec<f32>, Vec<f32>) {
+    // A place after every row's.
+    let number = |entry: usize, fill: usize| if entry < fill { 1e6 } else { entry as f32 };
+    let slices = |fill: usize| (0..Slc::SIZE).flat_map(move |s| (0..Ent::SIZE).map(move |i| number(place(s, i), fill)));
+    let last = (0..User::SIZE).flat_map(|_| (0..Rows::SIZE).flat_map(|row| [(first + row) as f32 + 0.5; 8]));
+    (fill.into_iter().flat_map(slices).collect(), last.collect())
+}
 
 /// The halving's step before the first, and how often it is halved.
 const REACH: f32 = 4096.0;
@@ -336,7 +351,6 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let weights = random(rows * Heads::SIZE, 3.0, 1.0);
     let row = |user: usize, row: usize| FIRST[user] + row;
 
-    let place = |slice: usize, i: usize| i / 8 * SEEN + slice * 8 + i % 8;
     let places = (0..User::SIZE).flat_map(|_| (0..Slc::SIZE).flat_map(|s| (0..Ent::SIZE).map(move |i| place(s, i) as f32)));
     let places: Places = up(device, places.collect()).await?;
     let last = (0..rows).flat_map(|r| [row(r / Rows::SIZE, r % Rows::SIZE) as f32 + 0.5; 8]).collect();

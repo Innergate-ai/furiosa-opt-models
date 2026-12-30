@@ -79,6 +79,7 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
                 "gdpread" => mistral5_gdp_read::check(device).await,
                 "textread" => mistral5_engine::check_read(device).await,
                 "long" => mistral5_engine::check_long(device).await,
+                "longread" => mistral5_engine::check_long_read(device).await,
                 "beside" => mistral5_engine::check_beside(device).await,
                 "expertsprompt" => mistral5_experts_prompt::check(device).await,
                 "expertssum" => mistral5_experts_sum::check(device).await,

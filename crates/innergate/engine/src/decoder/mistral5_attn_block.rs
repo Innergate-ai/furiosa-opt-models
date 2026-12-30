@@ -31,8 +31,8 @@ const FIRST: usize = 16;
 pub(super) const ENTRY: usize = 256;
 pub(super) const ROOM: usize = SEEN * ENTRY;
 /// An indexer key's bytes, its query's values, and the tokens of a user that a launch scores.
-const KEY: usize = 128;
-const QUERY: usize = 512;
+pub(super) const KEY: usize = 128;
+pub(super) const QUERY: usize = 512;
 const TILE: usize = 8192;
 /// The users of a launch of the heads.
 const TOGETHER: usize = 4;
@@ -59,14 +59,14 @@ pub(super) struct Attention {
     pub(super) cache: HbmBuffer,
     pub(super) back: HbmBuffer,
     /// Chooses among more than [`SEEN`] tokens; `None` where a user has no room for more.
-    indexer: Option<Indexer>,
+    pub(super) indexer: Option<Indexer>,
 }
 
 /// The indexer's weights as `indexfront` takes them.
-struct Indexer {
-    weights: HbmBuffer,
-    query_norm: [HbmBuffer; 2],
-    key_norm: [HbmBuffer; 2],
+pub(super) struct Indexer {
+    pub(super) weights: HbmBuffer,
+    pub(super) query_norm: [HbmBuffer; 2],
+    pub(super) key_norm: [HbmBuffer; 2],
 }
 
 impl Indexer {
