@@ -6,6 +6,7 @@
 
 use super::mistral5_attn_block::{self as attn, Attention};
 use super::mistral5_dense::{self as dense, dense16};
+use super::mistral5_gdp_read as gdp_read;
 use super::mistral5_gdp_block::{self as gdp, Gdp, Read, Times, alloc, timed, upload};
 use super::mistral5_head::{self as head, head32};
 use super::mistral5_layer::{self as layer, Bank, Moe, floats, halves, other, read};
@@ -18,7 +19,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -374,6 +375,8 @@ pub struct Stage {
     blocks: Vec<Block>,
     room: Room,
     head: Option<Head>,
+    /// Made by the first prompt.
+    prompt: Option<PromptRoom>,
 }
 
 impl Stage {
@@ -416,7 +419,7 @@ impl Stage {
         } else {
             None
         };
-        Ok(Self { blocks, room, head })
+        Ok(Self { blocks, room, head, prompt: None })
     }
 
     /// Forgets every user.
@@ -521,6 +524,156 @@ impl Stage {
     }
 }
 
+/// What the blocks of a chip share while they read prompts: 16 times 16 rows, a user's 128 tokens and then the other's.
+struct PromptRoom {
+    streams: Vec<(HbmBuffer, HbmBuffer)>,
+    rows: HbmBuffer,
+    routed: HbmBuffer,
+    result: HbmBuffer,
+    gdp: gdp_read::Room,
+}
+
+impl PromptRoom {
+    async fn new(device: &mut Device) -> io::Result<Self> {
+        let wide = USERS * STREAMS * HIDDEN * 2;
+        let size = 2 * gdp_read::TOKENS * HIDDEN * 2;
+        let mut streams = Vec::new();
+        for _ in 0..size / ROWS16 {
+            streams.push((alloc(device, wide)?, alloc(device, wide)?));
+        }
+        Ok(Self {
+            streams,
+            rows: alloc(device, size)?,
+            routed: alloc(device, size)?,
+            result: alloc(device, size)?,
+            gdp: gdp_read::Room::new(device).await?,
+        })
+    }
+}
+
+/// The bytes of 16 rows.
+const ROWS16: usize = USERS * HIDDEN * 2;
+
+/// The `chunk`th 16 rows of `rows`.
+fn sixteen(rows: &HbmBuffer, chunk: usize) -> io::Result<HbmBuffer> {
+    rows.alias(chunk * ROWS16..(chunk + 1) * ROWS16).map_err(other)
+}
+
+/// Two users' prompts on their way through a stage.
+pub struct Reading {
+    group: usize,
+    /// The users are `2 pair` and `2 pair + 1`.
+    pair: usize,
+    /// The tokens read so far, of either.
+    done: usize,
+    /// The convolutions' tails of the stage's recurrences.
+    tails: Vec<HbmBuffer>,
+}
+
+impl Stage {
+    /// Begins the prompts of users `2 pair` and `2 pair + 1` of `group`, of whom the stage must know nothing yet.
+    pub async fn begin(&self, device: &mut Device, group: usize, pair: usize) -> io::Result<Reading> {
+        let mut tails = Vec::new();
+        for _ in self.blocks.iter().filter(|block| matches!(block.mixer, Mixer::Gdp(..))) {
+            tails.push(gdp_read::empty_tail(device).await?);
+        }
+        Ok(Reading { group, pair, done: 0, tails })
+    }
+
+    /// The next 128 tokens of both prompts: the streams `[prompt, token, stream, value]` in BF16 through the stage's blocks.
+    /// The recurrence takes them together; all else treats rows one by one and takes 16 as a step takes 16 users'.
+    pub async fn read(
+        &mut self,
+        device: &mut Device,
+        reading: &mut Reading,
+        streams: Vec<u8>,
+        times: &mut Times,
+    ) -> io::Result<Vec<u8>> {
+        if self.prompt.is_none() {
+            self.prompt = Some(PromptRoom::new(device).await?);
+        }
+        let Self { blocks, room, prompt, .. } = self;
+        let (Some(prompt), Room { attention, moe, scratch, .. }) = (prompt, room) else { unreachable!() };
+        let PromptRoom { streams: held, rows, routed, result, gdp } = prompt;
+        let wide = STREAMS * ROWS16;
+        assert_eq!(streams.len(), held.len() * wide);
+        let streams = upload(device, streams).await?;
+        let mut positions = Vec::new();
+        for (chunk, held) in held.iter_mut().enumerate() {
+            held.0 = streams.alias(chunk * wide..(chunk + 1) * wide).map_err(other)?;
+            let (prompt, inside) = (chunk * USERS / gdp_read::TOKENS, chunk * USERS % gdp_read::TOKENS);
+            positions.push(attn::Positions::prompt(device, 2 * reading.pair + prompt, reading.done + inside).await?);
+        }
+        let mut tails = reading.tails.iter();
+        for block in blocks {
+            for (chunk, held) in held.iter().enumerate() {
+                block.reader.run(device, &held.0, &sixteen(rows, chunk)?, times).await?;
+                if let Forward::Moe(_, shortcut, ..) = &block.forward {
+                    shortcut.run(device, &held.0, &sixteen(routed, chunk)?, times).await?;
+                }
+            }
+            match &mut block.mixer {
+                Mixer::Gdp(weights, memories) => {
+                    let tail = tails.next().ok_or_else(|| io::Error::other("a recurrence without a tail"))?;
+                    let memory = &memories[reading.group];
+                    weights.read(device, gdp, memory, reading.pair, tail, rows, result, times).await?;
+                }
+                Mixer::Attention(weights, caches) => {
+                    let cache = &mut caches[reading.group];
+                    for (chunk, positions) in positions.iter().enumerate() {
+                        let (rows, result) = (sixteen(rows, chunk)?, sixteen(result, chunk)?);
+                        weights.run(device, attention, cache, positions, &rows, &result, times).await?;
+                    }
+                }
+            }
+            for (chunk, held) in held.iter_mut().enumerate() {
+                let (rows, routed, result) = (sixteen(rows, chunk)?, sixteen(routed, chunk)?, sixteen(result, chunk)?);
+                block.writer.run(device, held, &result, times).await?;
+                match &block.forward {
+                    Forward::None => (),
+                    Forward::Dense([w1, w2], reader, writer) => {
+                        reader.run(device, &held.0, &rows, times).await?;
+                        let (w1, w2): (dense::W1, dense::W2) = (tensor(w1)?, tensor(w2)?);
+                        let (f, mut half, mut u): (dense::RowsIn, dense::Scratch, dense::RowsOut) =
+                            (tensor(&rows)?, tensor(scratch)?, tensor(&result)?);
+                        timed!(times, "dense", dense16, (&mut *device, &w1, &w2, &f, &mut half, &mut u));
+                        writer.run(device, held, &result, times).await?;
+                    }
+                    Forward::Moe(weights, _, reader, writer) => {
+                        // The router reads the streams from before the mixer: their rows wait in `routed`.
+                        weights.route(device, moe, &routed, times).await?;
+                        reader.run(device, &held.0, &rows, times).await?;
+                        weights.run(device, moe, &rows, &result, times).await?;
+                        writer.run(device, held, &result, times).await?;
+                    }
+                }
+            }
+        }
+        reading.done += gdp_read::TOKENS;
+        let mut out = Vec::with_capacity(held.len() * wide);
+        for held in held.iter() {
+            out.extend(read(device, &held.0).await?);
+        }
+        times.finish().await?;
+        Ok(out)
+    }
+
+    /// Ends the prompts: the decode step goes on from here.
+    pub async fn end(&mut self, device: &mut Device, reading: Reading) -> io::Result<()> {
+        let mut tails = reading.tails.iter();
+        for block in &mut self.blocks {
+            if let Mixer::Gdp(_, memories) = &mut block.mixer {
+                let tail = tails.next().ok_or_else(|| io::Error::other("a recurrence without a tail"))?;
+                let memory = &mut memories[reading.group];
+                let mut decode = read(device, &memory.tail).await?;
+                gdp_read::decode_tail(&floats(&read(device, tail).await?), &mut decode, reading.pair);
+                memory.tail = upload(device, decode).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Runs `future` on this thread. Not `futures_executor`'s: the SDK runs that one inside some uploads, and it refuses to
 /// run inside itself.
 fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -547,10 +700,10 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
 }
 
 /// Every token's row of the embedding in all three streams.
-fn embed(checkpoint: &Checkpoint, tokens: &[usize; USERS]) -> io::Result<Vec<u8>> {
+fn embed(checkpoint: &Checkpoint, tokens: &[usize]) -> io::Result<Vec<u8>> {
     let (file, dtype, at, _) = &checkpoint.tensors["tok_embeddings.weight"];
     assert_eq!(dtype, "BF16");
-    let mut streams = Vec::with_capacity(USERS * STREAMS * HIDDEN * 2);
+    let mut streams = Vec::with_capacity(tokens.len() * STREAMS * HIDDEN * 2);
     for &token in tokens {
         let mut row = vec![0; HIDDEN * 2];
         checkpoint.files[*file].read_exact_at(&mut row, at + (token * HIDDEN * 2) as u64)?;
@@ -627,7 +780,7 @@ fn pipeline(
             // A user done with its tokens repeats the last at its place, which nobody reads.
             let prompt = |user: usize| &prompts[place(group, user)];
             let at: [usize; USERS] = std::array::from_fn(|user| done[group].min(prompt(user).len() + new - 2));
-            let said = std::array::from_fn(|user| {
+            let said: [usize; USERS] = std::array::from_fn(|user| {
                 let prompt = prompt(user);
                 prompt.get(at[user]).copied().unwrap_or_else(|| own[group][user][at[user] - prompt.len()])
             });
@@ -644,18 +797,15 @@ fn pipeline(
     })
 }
 
-/// The whole model on this device and chip NEMO_SECOND_CHIP, with the checkpoint in NEMO_MODEL and the case that
-/// `furiosa/nemochonk/tools/text_case.py` of our kernels repository made in NEMO_TEXT: the streams after every block at
-/// one step, the reference's next tokens with its own tokens fed back, and then the model's own text, written to
-/// NEMO_TEXT/own.json.
-pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+/// The checkpoint in NEMO_MODEL, the case's folder NEMO_TEXT, and the model's halves on this device and on chip
+/// NEMO_SECOND_CHIP.
+async fn both(device: &mut Device) -> io::Result<(Checkpoint, PathBuf, Stage, Device, Stage)> {
     let need = |name: &str| std::env::var(name).map_err(|_| io::Error::other(format!("{name} is not set")));
     let (model, case) = (need("NEMO_MODEL")?, need("NEMO_TEXT")?);
     let chip: u8 = need("NEMO_SECOND_CHIP")?.parse().map_err(io::Error::other)?;
-    let (model, case) = (Path::new(&model), Path::new(&case));
-    let checkpoint = &Checkpoint::open(model)?;
+    let opened = Checkpoint::open(Path::new(&model))?;
+    let checkpoint = &opened;
     let count = shapes(&checkpoint.pattern)?.len();
-    let started = Instant::now();
     let (first, second) = std::thread::scope(|scope| {
         let second = scope.spawn(move || -> io::Result<(Device, Stage)> {
             let placement = furiosa_opt_std::Placement { chips: vec![chip], pes: 0..8 };
@@ -666,19 +816,32 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         let first = block_on(Stage::load(device, checkpoint, 0..count / 2));
         (first, second.join().expect("the second chip's load"))
     });
-    let (mut first, (mut device2, mut second)) = (first?, second?);
+    let (device2, second) = second?;
+    Ok((opened, PathBuf::from(case), first?, device2, second))
+}
+
+/// The lists of tokens `name` of the case in `folder`.
+fn lists(folder: &Path, name: &str) -> io::Result<Vec<Vec<usize>>> {
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(folder.join("case.json"))?).map_err(io::Error::other)?;
+    let bad = || io::Error::other(format!("case.json has no lists {name}"));
+    let list = |list: &serde_json::Value| -> Option<Vec<usize>> {
+        list.as_array()?.iter().map(|token| token.as_u64().map(|token| token as usize)).collect()
+    };
+    json[name].as_array().ok_or_else(bad)?.iter().map(|l| list(l).ok_or_else(bad)).collect()
+}
+
+/// The whole model on this device and chip NEMO_SECOND_CHIP, with the checkpoint in NEMO_MODEL and the case that
+/// `furiosa/nemochonk/tools/text_case.py` of our kernels repository made in NEMO_TEXT: the streams after every block at
+/// one step, the reference's next tokens with its own tokens fed back, and then the model's own text, written to
+/// NEMO_TEXT/own.json.
+pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    let started = Instant::now();
+    let (checkpoint, case, mut first, mut device2, mut second) = both(device).await?;
+    let (checkpoint, case) = (&checkpoint, case.as_path());
     let mut report = vec![("text s, load".to_string(), started.elapsed().as_secs_f64())];
 
-    let json: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(case.join("case.json"))?).map_err(io::Error::other)?;
-    let lists = |name: &str| -> io::Result<Vec<Vec<usize>>> {
-        let bad = || io::Error::other(format!("case.json has no lists {name}"));
-        let list = |list: &serde_json::Value| -> Option<Vec<usize>> {
-            list.as_array()?.iter().map(|token| token.as_u64().map(|token| token as usize)).collect()
-        };
-        json[name].as_array().ok_or_else(bad)?.iter().map(|l| list(l).ok_or_else(bad)).collect()
-    };
-    let (prompts, wanted) = (lists("prompts")?, lists("next")?);
+    let (prompts, wanted) = (lists(case, "prompts")?, lists(case, "next")?);
     assert_eq!((prompts.len(), wanted.len()), (USERS, USERS));
     let new = wanted[0].len();
     let longest = prompts.iter().map(Vec::len).max().unwrap_or(0);
@@ -697,7 +860,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         for step in 0..longest + new - 1 {
             // A user done with its tokens repeats the last at its place, which nobody reads.
             let at: [usize; USERS] = std::array::from_fn(|u| step.min(prompts[u].len() + new - 2));
-            let tokens = std::array::from_fn(|u| {
+            let tokens: [usize; USERS] = std::array::from_fn(|u| {
                 let said = if free { &own[u] } else { &wanted[u] };
                 (prompts[u].get(at[u])).copied().unwrap_or_else(|| said[at[u] - prompts[u].len()])
             });
@@ -776,6 +939,118 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         }
     }
     report.extend(kinds.into_iter().map(|(name, time, count)| (format!("text us, {count} x {name}"), time)));
+    Ok(report)
+}
+
+/// Two prompts of 256 tokens, the case's texts end to end, read 128 tokens at a time and by the decode step a token at a
+/// time: the streams of every token after both chips, and the 24 tokens that follow by the decode step.
+pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    const LENGTH: usize = 2 * gdp_read::TOKENS;
+    const NEW: usize = 24;
+    let (checkpoint, case, first, device2, second) = &mut both(device).await?;
+    let (prompts, wanted) = (lists(case, "prompts")?, lists(case, "next")?);
+    let all: Vec<usize> = prompts.iter().zip(&wanted).flat_map(|(prompt, next)| prompt.iter().chain(next)).copied().collect();
+    if all.len() < 2 * LENGTH {
+        return Err(io::Error::other(format!("the case has {} tokens, two prompts need {}", all.len(), 2 * LENGTH)));
+    }
+    let texts = [&all[..LENGTH], &all[LENGTH..2 * LENGTH]];
+    let row = STREAMS * HIDDEN * 2;
+    let mut report = Vec::new();
+
+    // Every user has one of the two prompts; users 0 and 1 count.
+    let mut slow = [Vec::new(), Vec::new()];
+    let mut said: [Vec<[usize; 2]>; 2] = Default::default();
+    first.reset(device).await?;
+    second.reset(device2).await?;
+    let mut next = [0; USERS];
+    for step in 0..LENGTH + NEW - 1 {
+        let tokens: [usize; USERS] = std::array::from_fn(|u| texts[u % 2].get(step).copied().unwrap_or(next[u]));
+        let mut times = Times::queued();
+        let streams = first.run(device, 0, embed(checkpoint, &tokens)?, &[step; USERS], &mut times, None).await?;
+        let streams = second.run(device2, 0, streams, &[step; USERS], &mut times, None).await?;
+        if step < LENGTH {
+            slow.iter_mut().zip(streams.chunks_exact(row)).for_each(|(slow, row)| slow.extend_from_slice(row));
+        }
+        if step + 1 >= LENGTH {
+            next = second.best(device2, &mut times).await?;
+            said[0].push([next[0], next[1]]);
+        }
+    }
+
+    first.reset(device).await?;
+    second.reset(device2).await?;
+    let mut fast = [Vec::new(), Vec::new()];
+    let mut spans = Vec::new();
+    // The first time awaits and times every launch, the second time queues them.
+    let mut seconds = [0f64; 2];
+    for (round, queue) in [false, true].into_iter().enumerate() {
+        first.reset(device).await?;
+        second.reset(device2).await?;
+        fast = [Vec::new(), Vec::new()];
+        let mut reading = (first.begin(device, 0, 0).await?, second.begin(device2, 0, 0).await?);
+        let started = Instant::now();
+        for part in 0..LENGTH / gdp_read::TOKENS {
+            let of = |text: &[usize]| text[part * gdp_read::TOKENS..][..gdp_read::TOKENS].to_vec();
+            let tokens = [of(texts[0]), of(texts[1])].concat();
+            let mut times = if queue { Times::queued() } else { Times::new() };
+            let streams = first.read(device, &mut reading.0, embed(checkpoint, &tokens)?, &mut times).await?;
+            let streams = second.read(device2, &mut reading.1, streams, &mut times).await?;
+            fast.iter_mut().zip(streams.chunks_exact(gdp_read::TOKENS * row)).for_each(|(fast, rows)| fast.extend_from_slice(rows));
+            if !queue {
+                spans = times.spans;
+            }
+        }
+        seconds[round] = started.elapsed().as_secs_f64();
+        first.end(device, reading.0).await?;
+        second.end(device2, reading.1).await?;
+    }
+    // The last token's rows to the head, as users 0 and 1.
+    let mut last = vec![0u8; USERS * row];
+    fast.iter().zip(last.chunks_exact_mut(row)).for_each(|(fast, last)| last.copy_from_slice(&fast[(LENGTH - 1) * row..]));
+    second.room.streams.0 = upload(device2, last).await?;
+    let mut next = second.best(device2, &mut Times::new()).await?;
+    said[1].push([next[0], next[1]]);
+    for step in LENGTH..LENGTH + NEW - 1 {
+        // The other users know nothing and follow user 0 at the same place, which nobody reads.
+        let tokens: [usize; USERS] = std::array::from_fn(|u| next[u % 2]);
+        let mut times = Times::queued();
+        let streams = first.run(device, 0, embed(checkpoint, &tokens)?, &[step; USERS], &mut times, None).await?;
+        second.run(device2, 0, streams, &[step; USERS], &mut times, None).await?;
+        next = second.best(device2, &mut times).await?;
+        said[1].push([next[0], next[1]]);
+    }
+
+    let error = |got: &[u8], want: &[u8]| -> f64 {
+        let (mut off, mut all) = (0f64, 0f64);
+        for (g, w) in halves(got).into_iter().zip(halves(want)) {
+            let (g, w) = (f64::from(g.to_f32()), f64::from(w.to_f32()));
+            (off, all) = (off + (g - w) * (g - w), all + w * w);
+        }
+        let error = (off / all).sqrt();
+        if error.is_nan() { f64::INFINITY } else { error }
+    };
+    for p in 0..2 {
+        let mut errors: Vec<f64> = fast[p].chunks_exact(row).zip(slow[p].chunks_exact(row)).map(|(g, w)| error(g, w)).collect();
+        let tail = errors[LENGTH - 16..].iter().copied().fold(0f64, f64::max);
+        errors.sort_by(f64::total_cmp);
+        report.push((format!("read text {p}: streams after both chips, the median token's rms error over rms"), errors[LENGTH / 2]));
+        report.push((format!("read text {p}: the worst token's"), errors[LENGTH - 1]));
+        report.push((format!("read text {p}: the worst of the last 16 tokens'"), tail));
+        report.push((format!("read text {p}: control, the other text (must be large)"), error(&fast[p], &slow[1 - p])));
+        let same = said[0].iter().zip(&said[1]).take_while(|(a, b)| a[p] == b[p]).count();
+        report.push((format!("read text {p}: equal new tokens until the first other, of {NEW}"), same as f64));
+    }
+    for (what, seconds) in ["awaited", "queued"].iter().zip(seconds) {
+        report.push((format!("read tokens/s, 2 x {LENGTH} tokens, one chip after the other, {what}"), 2.0 * LENGTH as f64 / seconds));
+    }
+    let mut kinds: Vec<(&str, f64, usize)> = Vec::new();
+    for (name, time) in spans {
+        match kinds.iter_mut().find(|kind| kind.0 == name) {
+            Some(kind) => (kind.1, kind.2) = (kind.1 + time, kind.2 + 1),
+            None => kinds.push((name, time, 1)),
+        }
+    }
+    report.extend(kinds.into_iter().map(|(name, time, count)| (format!("read us, 2 x 128 tokens: {count} x {name}"), time)));
     Ok(report)
 }
 

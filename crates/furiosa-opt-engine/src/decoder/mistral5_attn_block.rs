@@ -72,23 +72,35 @@ impl Room {
 pub(super) struct Positions {
     offsets: HbmBuffer,
     biases: Vec<Bias2>,
+    /// The user whose tokens all 16 rows are; `None`: a row each of 16 users.
+    user: Option<usize>,
 }
 
 impl Positions {
     /// User `u`'s token is its `at[u]`th, counted from 0: it is cached there and sees the entries up to its own.
     pub(super) async fn new(device: &mut Device, at: &[usize; ROWS]) -> io::Result<Self> {
+        Self::of(device, at, None).await
+    }
+
+    /// Sixteen tokens of `user` from its `first`th on. The kernels treat them as 16 users' tokens: all are cached before
+    /// any attends, and each sees the entries up to its own.
+    pub(super) async fn prompt(device: &mut Device, user: usize, first: usize) -> io::Result<Self> {
+        Self::of(device, &std::array::from_fn(|row| first + row), Some(user)).await
+    }
+
+    async fn of(device: &mut Device, at: &[usize; ROWS], user: Option<usize>) -> io::Result<Self> {
         if let Some(at) = at.iter().find(|&&at| at >= ROOM / ENTRY) {
             return Err(io::Error::other(format!("token {at} is beyond the {} an attention block reads", ROOM / ENTRY)));
         }
-        let offsets = at.iter().enumerate().flat_map(|(u, at)| ((u * ROOM + at * ENTRY) as i32).to_le_bytes());
+        let offsets = at.iter().enumerate().flat_map(|(row, at)| ((user.unwrap_or(row) * ROOM + at * ENTRY) as i32).to_le_bytes());
         let offsets = upload(device, offsets.collect()).await?;
         let visible = at.iter().flat_map(|&at| (0..2048).map(move |entry| if entry <= at { 0f32 } else { -1e30 }));
         let all = upload(device, visible.flat_map(f32::to_le_bytes).collect()).await?;
         let mut biases = Vec::new();
-        for user in 0..ROWS {
-            biases.push(tensor(&all.alias(user * 2048 * 4..(user + 1) * 2048 * 4).map_err(other)?)?);
+        for row in 0..ROWS {
+            biases.push(tensor(&all.alias(row * 2048 * 4..(row + 1) * 2048 * 4).map_err(other)?)?);
         }
-        Ok(Self { offsets, biases })
+        Ok(Self { offsets, biases, user })
     }
 }
 
@@ -140,11 +152,12 @@ impl Attention {
                 q.push(tensor(&room.queries.alias(user * HEADS * 4..(user + 1) * HEADS * 4).map_err(other)?)?);
                 o.push(tensor(&room.attended.alias(user * HEADS * 2..(user + 1) * HEADS * 2).map_err(other)?)?);
             }
-            let (t, b) = (&room.tables[first..], &positions.biases[first..]);
+            let t = |row: usize| &room.tables[positions.user.unwrap_or(first + row)];
+            let b = &positions.biases[first..];
             let [o0, o1, o2, o3] = &mut o[..] else { unreachable!() };
             let args = (
-                &mut *device, &cache.keys, &cache.values, &t[0], &q[0], &b[0], &t[1], &q[1], &b[1], &t[2], &q[2], &b[2],
-                &t[3], &q[3], &b[3], o0, o1, o2, o3,
+                &mut *device, &cache.keys, &cache.values, t(0), &q[0], &b[0], t(1), &q[1], &b[1], t(2), &q[2], &b[2],
+                t(3), &q[3], &b[3], o0, o1, o2, o3,
             );
             timed!(times, "attention heads", attend_mqa4_blocks, args);
         }

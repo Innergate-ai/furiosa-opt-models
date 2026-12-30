@@ -192,6 +192,8 @@ pub(super) use timed;
 pub(super) struct Gdp {
     pub(super) weights: HbmBuffer,
     pub(super) taps: HbmBuffer,
+    /// The taps once each, for the prompt kernels.
+    pub(super) prompt_taps: HbmBuffer,
     pub(super) scales: HbmBuffer,
     pub(super) decays: HbmBuffer,
     pub(super) norm: HbmBuffer,
@@ -253,6 +255,7 @@ impl Gdp {
         }
         let gdp = Self {
             weights: upload(device, weights).await?,
+            prompt_taps: upload(device, le(floats(&taps).into_iter().step_by(8))).await?,
             taps: upload(device, taps).await?,
             scales: upload(device, le(scales)).await?,
             decays: upload(device, le(decays)).await?,
