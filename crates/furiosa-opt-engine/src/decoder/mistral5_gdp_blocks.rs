@@ -69,19 +69,19 @@ impl Block {
         match piece {
             0 => queries
                 .view()
-                .tile::<m![Blk], 1, m![1 # 16, Two, Hg, Hh, Tok, Kd]>(block)
+                .tile::<m![Blk], 1, m![Two, Hg, Hh, 1 # 16, Tok, Kd]>(block)
                 .to_dm_view(&mut device.tdma, self.q.view_mut()),
             1 => keys
                 .view()
-                .tile::<m![Blk], 1, m![1 # 16, Two, Hg, Hh, J, Kd]>(block)
+                .tile::<m![Blk], 1, m![Two, Hg, Hh, 1 # 16, J, Kd]>(block)
                 .to_dm_view(&mut device.tdma, self.k.view_mut()),
             2 => coefs
                 .view()
-                .tile::<m![Blk], 1, m![1 # 16, Two, Hg, Hh, CRow, J]>(block)
+                .tile::<m![Blk], 1, m![Two, Hg, Hh, 1 # 16, CRow, J]>(block)
                 .to_dm_view(&mut device.tdma, self.coefs.view_mut()),
             _ => values
                 .view()
-                .tile::<m![Blk], 1, m![1 # 16, Two, Hg, Hh, Vc, J, Vr]>(block)
+                .tile::<m![Blk], 1, m![Two, Hg, Hh, Vc, 1 # 16, J, Vr]>(block)
                 .to_dm_view(&mut device.tdma, self.v.view_mut()),
         }
     }
@@ -154,14 +154,24 @@ fn coef_row(device: &mut Device, coefs: &Dm<m![CRow, J]>, row: usize) -> Vrf<m![
         .to_vrf()
 }
 
-/// Row 35's first 8 values, the outputs' `p[3t+2]` per token.
+/// Row 35's first 8 values, the outputs' `p[3t+2]` per token. The row's chunk goes through DM and
+/// is renamed there from the keys' axis to the tokens' axis, since a register read by the tokens'
+/// stream must carry the tokens' name.
 fn coef_ptok(device: &mut Device, coefs: &Dm<m![CRow, J]>) -> Vrf<m![Tok]> {
+    let mut pdm: Dm<m![1, 1, J % 8]> = DmTensor::new();
     let x = coefs
         .view()
         .tile::<m![CRow], 1, m![1 # 36, J]>(35)
         .tile::<m![J / 8], 1, m![1 # 36, 1 # 3, J % 8]>(0);
-    // SAFETY: the row's first 8 values by another name.
-    let x: DmTensorView<'_, f32, Chip, Cl, Sl, m![1 # 36, Tok]> = unsafe { x.reshape() };
+    device
+        .main
+        .begin(x)
+        .fetch::<m![1], m![1, J % 8]>()
+        .collect::<m![1], m![1, J % 8]>()
+        .commit_trim::<m![1, J % 8]>()
+        .commit_view(pdm.view_mut());
+    // SAFETY: the 8 values by another name.
+    let x: DmTensorView<'_, f32, Chip, Cl, Sl, m![Tok]> = unsafe { pdm.view().reshape() };
     device
         .sub
         .begin(x)
@@ -401,12 +411,12 @@ pub fn gdp_recur_blocks(
             run_block(device, s, &cur, |device, piece| next.load(device, inputs, block + 1, piece));
         s = after;
         outs.view()
-            .to_hbm_view(&mut device.tdma, out.view_mut().tile::<m![Blk], 1, m![1 # 16, Two, Hg, Hh, Vc, Tok, Vr]>(block));
+            .to_hbm_view(&mut device.tdma, out.view_mut().tile::<m![Blk], 1, m![Two, Hg, Hh, Vc, Blk = 1 #{!} 16, Tok, Vr]>(block));
         cur = next;
     }
     let (after, outs) = run_block(device, s, &cur, |_, _| {});
     outs.view()
-        .to_hbm_view(&mut device.tdma, out.view_mut().tile::<m![Blk], 1, m![1 # 16, Two, Hg, Hh, Vc, Tok, Vr]>(15));
+        .to_hbm_view(&mut device.tdma, out.view_mut().tile::<m![Blk], 1, m![Two, Hg, Hh, Vc, Blk = 1 #{!} 16, Tok, Vr]>(15));
     after.view().to_hbm_view(&mut device.tdma, state.view_mut());
 }
 
