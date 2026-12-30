@@ -39,11 +39,12 @@ type Cl = m![1 # 2];
 /// One user a slice: 16 users, the cluster's other 240 slices padding.
 type Sl = m![Users # 256];
 /// One row of `Exp` values, a user a slice.
-type Row<D> = DmTensor<D, Chip, Cl, Sl, m![Exp]>;
+pub(super) type RowOf<C, S, D> = DmTensor<D, Chip, C, S, m![Exp]>;
+type Row<D> = RowOf<Cl, Sl, D>;
 /// A row's ten picks, one value padded to 8 bytes a pick.
-type PerPick<D> = DmTensor<D, Chip, Cl, Sl, m![Top, 1 # 2]>;
+type PerPick<C, S, D> = DmTensor<D, Chip, C, S, m![Top, 1 # 2]>;
 /// One value a row, padded to 8.
-type One1 = DmTensor<f32, Chip, Cl, Sl, m![1 # 8]>;
+type One1<C, S> = DmTensor<f32, Chip, C, S, m![1 # 8]>;
 
 /// A row's 512 FP32 logits, once a row.
 pub type RouteLogits = HbmTensor<f32, Chip, m![Users, Exp]>;
@@ -57,7 +58,7 @@ pub type RoutePicked = HbmTensor<i32, Chip, m![Users, Top, 1 # 8]>;
 pub type RouteWeights = HbmTensor<f32, Chip, m![Users, Top, 1 # 8]>;
 
 /// Reads a row's single value into the VRF, padded to 8.
-fn register1(device: &mut Device, x: &One1) -> VrfTensor<f32, Chip, Cl, Sl, m![1 # 8]> {
+fn register1<C: M, S: M>(device: &mut Device, x: &One1<C, S>) -> VrfTensor<f32, Chip, C, S, m![1 # 8]> {
     device
         .sub
         .begin(x.view())
@@ -69,22 +70,22 @@ fn register1(device: &mut Device, x: &One1) -> VrfTensor<f32, Chip, Cl, Sl, m![1
 /// One pick of [`route10_rows16`]: round `k` of the ten, returning the row's key with the `k`-th
 /// expert's key rewritten to `-1000.0`. Pick `k`'s rank and score land in `ranks10` and
 /// `scores10`, a value padded to 8 bytes a pick. See the module comment for each step's exactness.
-fn pick_round(
+fn pick_round<C: M, S: M>(
     device: &mut Device,
-    key: &Row<f32>,
-    s: &Row<f32>,
-    ranks: &Row<i32>,
-    ranks10: &mut PerPick<i32>,
-    scores10: &mut PerPick<f32>,
+    key: &RowOf<C, S, f32>,
+    s: &RowOf<C, S, f32>,
+    ranks: &RowOf<C, S, i32>,
+    ranks10: &mut PerPick<C, S, i32>,
+    scores10: &mut PerPick<C, S, f32>,
     k: usize,
-) -> Row<f32> {
+) -> RowOf<C, S, f32> {
     use BitReq::{Ignore, One, Zero};
     // The tag's bit 0: set where the comparison held.
     let chosen = TagGuard::matches([One, Ignore, Ignore, Ignore]);
     let rest = TagGuard::matches([Zero, Ignore, Ignore, Ignore]);
 
     // a. m = the row's max key, one value in the VRF.
-    let maximum: One1 = device
+    let maximum: One1<C, S> = device
         .main
         .begin(key.view())
         .fetch::<m![Exp / 8], m![Exp % 8]>()
@@ -102,7 +103,7 @@ fn pick_round(
     // b. r = the largest rank among the experts whose key equals m. The difference against m is
     // committed (a pass tags only the data it fetched), its zero comparison logged, and the rank
     // pass reuses the log: the rank where the tag holds, -1 elsewhere.
-    let distance: Row<f32> = device
+    let distance: RowOf<C, S, f32> = device
         .main
         .begin(key.view())
         .fetch::<m![Exp / 8], m![Exp % 8]>()
@@ -115,7 +116,7 @@ fn pick_round(
         .vector_final()
         .commit_trim::<m![Exp % 8]>()
         .commit();
-    let equal: VrfTensor<i4, Chip, Cl, Sl, m![Exp]> = device
+    let equal: VrfTensor<i4, Chip, C, S, m![Exp]> = device
         .main
         .begin(distance.view())
         .fetch::<m![Exp / 8], m![Exp % 8]>()
@@ -143,7 +144,7 @@ fn pick_round(
         .commit_trim::<m![1 # 2]>()
         .commit_view(ranks10.view_mut().tile::<m![Top], 1, m![Top = 1 #{!} Top, 1 # 2]>(k));
     // r in the VRF for the two passes below.
-    let r: VrfTensor<i32, Chip, Cl, Sl, m![1 # 8]> = device
+    let r: VrfTensor<i32, Chip, C, S, m![1 # 8]> = device
         .sub
         .begin(ranks10.view().tile::<m![Top], 1, m![Top = 1 # Top, 1 # 2]>(k))
         .fetch::<m![1], m![1 # 2]>()
@@ -152,7 +153,7 @@ fn pick_round(
 
     // c. sk = s at that expert: the rank minus r is committed, its zero comparison logged, and s
     // reuses the log: s where the rank equals r, +0.0 elsewhere.
-    let off: Row<i32> = device
+    let off: RowOf<C, S, i32> = device
         .main
         .begin(ranks.view())
         .fetch::<m![Exp / 8], m![Exp % 8]>()
@@ -163,7 +164,7 @@ fn pick_round(
         .vector_final()
         .commit_trim::<m![Exp % 8]>()
         .commit();
-    let at: VrfTensor<i4, Chip, Cl, Sl, m![Exp]> = device
+    let at: VrfTensor<i4, Chip, C, S, m![Exp]> = device
         .main
         .begin(off.view())
         .fetch::<m![Exp / 8], m![Exp % 8]>()
@@ -206,23 +207,18 @@ fn pick_round(
         .commit()
 }
 
-/// The 10 largest-key experts of 16 users' router rows in one launch, with their renormalized
-/// weights: `picked` the expert indices best first, `weights` the picks' sigmoid scores over their
-/// sum times 3.16, both one value padded to 8 a row.
-#[device(chip = 1)]
-pub fn route10_rows16(
+/// What a launch brings to HBM: a value padded to 8 a pick.
+pub(super) type Picks<C, S, D> = DmTensor<D, Chip, C, S, m![Top, 1 # 8]>;
+
+/// The choice of every row, a row a slice, in data memory: the experts and their weights.
+pub(super) fn choose<C: M, S: M>(
     device: &mut Device,
-    logits: &RouteLogits,
-    bias: &RouteBias,
-    ranks: &RouteRanks,
-    picked: &mut RoutePicked,
-    weights: &mut RouteWeights,
-) {
-    let logits: Row<f32> = logits.to_dm(&mut device.tdma);
-    let bias: Row<f32> = bias.to_dm(&mut device.tdma);
-    let ranks: Row<i32> = ranks.to_dm(&mut device.tdma);
+    logits: RowOf<C, S, f32>,
+    bias: RowOf<C, S, f32>,
+    ranks: RowOf<C, S, i32>,
+) -> (Picks<C, S, i32>, Picks<C, S, f32>) {
     // 1. s = sigmoid(logits), committed as FP32.
-    let s: Row<f32> = device
+    let s: RowOf<C, S, f32> = device
         .main
         .begin(logits.view())
         .fetch::<m![Exp / 8], m![Exp % 8]>()
@@ -237,13 +233,13 @@ pub fn route10_rows16(
         .commit();
     drop(logits);
     // key = s + bias: the bias row in the VRF (512 FP32 fit), then the add, committed as FP32.
-    let bias: VrfTensor<f32, Chip, Cl, Sl, m![Exp]> = device
+    let bias: VrfTensor<f32, Chip, C, S, m![Exp]> = device
         .sub
         .begin(bias.view())
         .fetch::<m![Exp / 8], m![Exp % 8]>()
         .collect::<m![Exp / 8], m![Exp % 8]>()
         .to_vrf();
-    let key: Row<f32> = device
+    let key: RowOf<C, S, f32> = device
         .main
         .begin(s.view())
         .fetch::<m![Exp / 8], m![Exp % 8]>()
@@ -258,8 +254,8 @@ pub fn route10_rows16(
         .commit();
     drop(bias);
     // 2. The ten picks: ten calls of one round, each rewriting the row's key.
-    let mut ranks10: PerPick<i32> = DmTensor::new();
-    let mut scores10: PerPick<f32> = DmTensor::new();
+    let mut ranks10: PerPick<C, S, i32> = DmTensor::new();
+    let mut scores10: PerPick<C, S, f32> = DmTensor::new();
     let key = pick_round(device, &key, &s, &ranks, &mut ranks10, &mut scores10, 0);
     let key = pick_round(device, &key, &s, &ranks, &mut ranks10, &mut scores10, 1);
     let key = pick_round(device, &key, &s, &ranks, &mut ranks10, &mut scores10, 2);
@@ -271,7 +267,7 @@ pub fn route10_rows16(
     let key = pick_round(device, &key, &s, &ranks, &mut ranks10, &mut scores10, 8);
     let _ = pick_round(device, &key, &s, &ranks, &mut ranks10, &mut scores10, 9);
     // 3. The total is the ten scores' one reduce, never carried across the rounds.
-    let total_dm: One1 = device
+    let total_dm: One1<C, S> = device
         .main
         .begin(scores10.view())
         .fetch::<m![Top], m![1 # 2]>()
@@ -287,7 +283,7 @@ pub fn route10_rows16(
     let total = register1(device, &total_dm);
     // The weights: each score over the total, then times 3.16. The division takes the FpDiv
     // stage, which admits no Fp op after it, so the multiplication is its own pass.
-    let divided: DmTensor<f32, Chip, Cl, Sl, m![Top, 1 # 8]> = device
+    let divided: DmTensor<f32, Chip, C, S, m![Top, 1 # 8]> = device
         .main
         .begin(scores10.view())
         .fetch::<m![Top], m![1 # 2]>()
@@ -300,7 +296,7 @@ pub fn route10_rows16(
         .vector_final()
         .commit_trim::<m![1 # 8]>()
         .commit();
-    let scaled: DmTensor<f32, Chip, Cl, Sl, m![Top, 1 # 8]> = device
+    let scaled: DmTensor<f32, Chip, C, S, m![Top, 1 # 8]> = device
         .main
         .begin(divided.view())
         .fetch::<m![Top], m![1 # 8]>()
@@ -313,8 +309,8 @@ pub fn route10_rows16(
         .vector_final()
         .commit_trim::<m![1 # 8]>()
         .commit();
-    // 4. The indices 511 - rank and both outputs to HBM, one value padded to 8 a row.
-    let indices: DmTensor<i32, Chip, Cl, Sl, m![Top, 1 # 8]> = device
+    // 4. The indices 511 - rank.
+    let indices: DmTensor<i32, Chip, C, S, m![Top, 1 # 8]> = device
         .main
         .begin(ranks10.view())
         .fetch::<m![Top], m![1 # 2]>()
@@ -329,6 +325,25 @@ pub fn route10_rows16(
         .vector_final()
         .commit_trim::<m![1 # 8]>()
         .commit();
+    (indices, scaled)
+}
+
+/// The 10 largest-key experts of 16 users' router rows in one launch, with their renormalized
+/// weights: `picked` the expert indices best first, `weights` the picks' sigmoid scores over their
+/// sum times 3.16, both one value padded to 8 a row.
+#[device(chip = 1)]
+pub fn route10_rows16(
+    device: &mut Device,
+    logits: &RouteLogits,
+    bias: &RouteBias,
+    ranks: &RouteRanks,
+    picked: &mut RoutePicked,
+    weights: &mut RouteWeights,
+) {
+    let logits: Row<f32> = logits.to_dm(&mut device.tdma);
+    let bias: Row<f32> = bias.to_dm(&mut device.tdma);
+    let ranks: Row<i32> = ranks.to_dm(&mut device.tdma);
+    let (indices, scaled) = choose(device, logits, bias, ranks);
     indices.view().to_hbm_view(&mut device.tdma, picked.view_mut());
     scaled.view().to_hbm_view(&mut device.tdma, weights.view_mut());
 }

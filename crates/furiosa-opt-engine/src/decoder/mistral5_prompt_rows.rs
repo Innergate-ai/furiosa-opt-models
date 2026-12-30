@@ -277,7 +277,7 @@ pub fn shared256(device: &mut Device, w1: &W1, w2: &W2, rows: &PromptRows, out: 
 }
 
 /// Twelve neighbouring outputs a slice, a prompt a cluster.
-type Up<D, E> = DmTensor<D, Chip, m![Two], m![Copy, Ring], E>;
+pub(super) type Up<D, E> = DmTensor<D, Chip, m![Two], m![Copy, Ring], E>;
 /// The first 256 rows of `mistral5_experts_sum::Normed`.
 pub type Latents = HbmTensor<bf16, Chip, m![Two, Blk, Tok, Latent]>;
 /// `mistral5_join::UpWeights`.
@@ -333,6 +333,24 @@ fn join_block(
         .commit_view(out.view_mut().tile::<m![Blk], 1, m![1 #{!} 16, Tok, Dozen]>(block));
 }
 
+/// The clusters' halves of a sum over their middle values, added.
+pub(super) fn both_halves(device: &mut Device, shared: &Halves) -> Up<f32, m![Blk, Dozen, Tok]> {
+    let halves: Up<f32, m![Half, Blk, Dozen, Tok]> = shared.to_dm(&mut device.tdma);
+    device
+        .main
+        .begin(halves.view())
+        .fetch::<m![Blk, Dozen, Half], m![Tok]>()
+        .collect::<m![Blk, Dozen, Half], m![Tok]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Blk, Dozen, Half, Tok / 4], m![Tok % 4]>()
+        .vector_intra_slice_reduce::<Half, m![Blk, Dozen, Tok / 4], m![Tok % 4]>(IntraSliceReduceOpF32::Add)
+        .vector_widen_concat::<m![Blk, Dozen], m![Tok]>()
+        .vector_final()
+        .commit_trim::<m![Tok]>()
+        .commit()
+}
+
 /// The end of a MoE block for 256 rows.
 #[device(chip = 1)]
 pub fn join256(device: &mut Device, latents: &Latents, up: &UpWeights, shared: &Halves, out: &mut Joined) {
@@ -350,20 +368,7 @@ pub fn join256(device: &mut Device, latents: &Latents, up: &UpWeights, shared: &
         .collect::<m![Tok, Latent / 256, Blk], m![Latent % 16]>()
         .commit_trim::<m![Latent % 16]>()
         .commit();
-    let halves: Up<f32, m![Half, Blk, Dozen, Tok]> = shared.to_dm(&mut device.tdma);
-    let shared: Up<f32, m![Blk, Dozen, Tok]> = device
-        .main
-        .begin(halves.view())
-        .fetch::<m![Blk, Dozen, Half], m![Tok]>()
-        .collect::<m![Blk, Dozen, Half], m![Tok]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Blk, Dozen, Half, Tok / 4], m![Tok % 4]>()
-        .vector_intra_slice_reduce::<Half, m![Blk, Dozen, Tok / 4], m![Tok % 4]>(IntraSliceReduceOpF32::Add)
-        .vector_widen_concat::<m![Blk, Dozen], m![Tok]>()
-        .vector_final()
-        .commit_trim::<m![Tok]>()
-        .commit();
+    let shared = both_halves(device, shared);
     let mut y: Up<bf16, m![Blk, Tok, Dozen]> = DmTensor::new();
     #[unroll]
     for block in 0..16 {

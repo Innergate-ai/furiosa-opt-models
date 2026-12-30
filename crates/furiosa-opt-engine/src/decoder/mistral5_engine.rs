@@ -13,6 +13,7 @@ use super::mistral5_head::{self as head, head32};
 use super::mistral5_layer::{self as layer, Bank, Moe, floats, halves, other, read};
 use super::mistral5_gdp_prompt::PromptRows;
 use super::mistral5_layer::{WIDE, WIDE_BYTES};
+use super::mistral5_prompt_dense::{self as dense_prompt, dense_end256, dense256};
 use super::mistral5_prompt_rows::{self as many, wide_read256, wide_write256};
 use super::mistral5_wide::{RowsHidden, RowsWide, Written, wide_read_rows16, wide_write_rows16};
 use super::qwen4_arena::tensor;
@@ -422,6 +423,8 @@ pub struct Stage {
     head: Option<Head>,
     /// Made by the first prompt.
     prompt: Option<PromptRoom>,
+    /// How far every user's last best token led the second.
+    leads: [f32; USERS],
 }
 
 impl Stage {
@@ -464,7 +467,7 @@ impl Stage {
         } else {
             None
         };
-        Ok(Self { blocks, room, head, prompt: None })
+        Ok(Self { blocks, room, head, prompt: None, leads: [0.0; USERS] })
     }
 
     /// Forgets every user.
@@ -562,7 +565,13 @@ impl Stage {
             let high = best(&slices);
             let run = (high * 2 * USERS + user) * 512 * 4;
             let run = head.logits.alias(run..run + 512 * 4).map_err(other)?;
-            *token = high * 512 + best(&floats(&read(device, &run).await?));
+            let run = floats(&read(device, &run).await?);
+            let low = best(&run);
+            *token = high * 512 + low;
+            let but = |values: &[f32], at: usize| {
+                values.iter().enumerate().filter(|&(i, _)| i != at).fold(f32::MIN, |largest, (_, &v)| largest.max(v))
+            };
+            self.leads[user] = run[low] - but(&run, low).max(but(&slices, high));
         }
         times.push(("host's best tokens", started.elapsed().as_secs_f64() * 1e6));
         Ok(tokens)
@@ -594,7 +603,7 @@ impl PromptRoom {
             result: alloc(device, size)?,
             gdp: gdp_read::Room::new(device).await?,
             attention: attn_prompt::PromptRoom::new(device).await?,
-            moe: layer::PromptRoom::new(device)?,
+            moe: layer::PromptRoom::new(device).await?,
         })
     }
 }
@@ -641,9 +650,9 @@ impl Stage {
         if self.prompt.is_none() {
             self.prompt = Some(PromptRoom::new(device).await?);
         }
-        let Self { blocks, room, prompt, .. } = self;
-        let (Some(prompt), Room { moe, scratch, .. }) = (prompt, room) else { unreachable!() };
-        let PromptRoom { streams: held, rows, routed, result, gdp, attention, moe: moe_prompt } = prompt;
+        let Self { blocks, prompt, .. } = self;
+        let Some(prompt) = prompt else { unreachable!() };
+        let PromptRoom { streams: held, rows, routed, result, gdp, attention, moe } = prompt;
         let size = streams.len();
         let groups = size / (STREAMS * WIDE_BYTES);
         let count = groups * WIDE;
@@ -687,18 +696,19 @@ impl Stage {
                 Forward::None => (),
                 Forward::Dense([w1, w2], reader, writer) => {
                     reader.read(device, &held.0, rows, count, times).await?;
-                    let (w1, w2): (dense::W1, dense::W2) = (tensor(w1)?, tensor(w2)?);
-                    for at in 0..count / USERS {
-                        let (f, mut half, mut u): (dense::RowsIn, dense::Scratch, dense::RowsOut) =
-                            (tensor(&part(rows, at, ROWS16)?)?, tensor(scratch)?, tensor(&part(result, at, ROWS16)?)?);
-                        timed!(times, "dense", dense16, (&mut *device, &w1, &w2, &f, &mut half, &mut u));
+                    let (w1, w2): (dense_prompt::W1, dense_prompt::W2) = (tensor(w1)?, tensor(w2)?);
+                    for at in 0..groups {
+                        let (f, mut sums): (PromptRows, many::Halves) = (tensor(&part(rows, at, WIDE_BYTES)?)?, tensor(&moe.halves)?);
+                        timed!(times, "dense", dense256, (&mut *device, &w1, &w2, &f, &mut sums));
+                        let (sums, mut u): (many::Halves, many::Joined) = (tensor(&moe.halves)?, tensor(&part(result, at, WIDE_BYTES)?)?);
+                        timed!(times, "end of the dense layer", dense_end256, (&mut *device, &sums, &mut u));
                     }
                     writer.read(device, held, result, count, times).await?;
                 }
                 Forward::Moe(weights, _, reader, writer) => {
                     // The router reads the streams from before the mixer: their rows wait in `routed`.
                     reader.read(device, &held.0, rows, count, times).await?;
-                    weights.read(device, moe, moe_prompt, (routed, rows, result), count, times).await?;
+                    weights.read(device, moe, (routed, rows, result), count, times).await?;
                     writer.read(device, held, result, count, times).await?;
                 }
             }
@@ -1011,6 +1021,8 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     // Every user has one of the two prompts; users 0 and 1 count.
     let mut slow = [Vec::new(), Vec::new()];
     let mut said: [Vec<[usize; 2]>; 2] = Default::default();
+    // How far the step's own tokens led.
+    let mut leads: Vec<[f32; 2]> = Vec::new();
     first.reset(device).await?;
     second.reset(device2).await?;
     let mut next = [0; USERS];
@@ -1025,6 +1037,7 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         if step + 1 >= LENGTH {
             next = second.best(device2, &mut times).await?;
             said[0].push([next[0], next[1]]);
+            leads.push([second.leads[0], second.leads[1]]);
         }
     }
 
@@ -1097,6 +1110,12 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         report.push((format!("read text {p}: control, the other text (must be large)"), error(&fast[p], &slow[1 - p])));
         let same = said[0].iter().zip(&said[1]).take_while(|(a, b)| a[p] == b[p]).count();
         report.push((format!("read text {p}: equal new tokens until the first other, of {NEW}"), same as f64));
+        if let Some(lead) = leads.get(same) {
+            report.push((format!("read text {p}: the lead of the step's token there, logits"), f64::from(lead[p])));
+        }
+        let mut leads: Vec<f32> = leads.iter().map(|lead| lead[p]).collect();
+        leads.sort_by(f32::total_cmp);
+        report.push((format!("read text {p}: the median lead"), f64::from(leads[NEW / 2])));
     }
     let lengths = [("awaited", CHUNK / 2), ("queued", CHUNK / 2), ("queued", LENGTH)];
     for ((what, length), seconds) in lengths.into_iter().zip(seconds) {

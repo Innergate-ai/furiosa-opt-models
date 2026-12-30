@@ -11,6 +11,7 @@ use super::mistral5_join::{self as join, join16};
 use super::mistral5_experts_prompt::{self as many, experts_prompt16x4};
 use super::mistral5_experts_sum::{self as summed, experts_sum512};
 use super::mistral5_prompt_blocks as sorted;
+use super::mistral5_prompt_dense::{self as router, router256};
 use super::mistral5_prompt_rows::{self as wide, join256, shared256};
 use super::mistral5_route::{self as route, route10_rows16};
 use super::mistral5_shared::{self as shared, shared16};
@@ -81,7 +82,7 @@ fn bytes(name: &str) -> io::Result<Vec<u8>> {
 pub(super) fn floats(bytes: &[u8]) -> Vec<f32> {
     bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
 }
-fn ints(bytes: &[u8]) -> Vec<i32> {
+pub(super) fn ints(bytes: &[u8]) -> Vec<i32> {
     bytes.chunks_exact(4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
 }
 pub(super) fn halves(bytes: &[u8]) -> Vec<bf16> {
@@ -177,6 +178,8 @@ pub(super) struct Moe {
     shared: [HbmBuffer; 2],
     norm: HbmBuffer,
     up: HbmBuffer,
+    /// The router's three as [`router256`] takes them.
+    prompt: [HbmBuffer; 3],
 }
 
 /// What goes from kernel to kernel, and the constants; every block of a chip uses the same.
@@ -223,6 +226,7 @@ const MADE: usize = sorted::LAUNCH_BLOCKS * sorted::BLOCK_ROWS * sorted::ROW_BYT
 
 /// [`Room`] for up to `mistral5_prompt_blocks::TOKENS` rows of prompts.
 pub(super) struct PromptRoom {
+    ranks: HbmBuffer,
     latent: HbmBuffer,
     /// The picks of all rows, and their weights.
     picks: HbmBuffer,
@@ -230,13 +234,15 @@ pub(super) struct PromptRoom {
     /// Every expert launch's rows, launch by launch.
     pool: HbmBuffer,
     normed: HbmBuffer,
-    halves: HbmBuffer,
+    pub(super) halves: HbmBuffer,
 }
 
 impl PromptRoom {
-    pub(super) fn new(device: &mut Device) -> io::Result<Self> {
+    pub(super) async fn new(device: &mut Device) -> io::Result<Self> {
+        let ranks: Vec<u8> = (0..EXPERTS as i32).rev().flat_map(i32::to_le_bytes).collect();
         let choice = sorted::TOKENS / ROWS * CHOICE;
         Ok(Self {
+            ranks: upload(device, ranks.repeat(WIDE)).await?,
             latent: alloc(device, sorted::TOKENS * LATENT * 2)?,
             picks: alloc(device, choice)?,
             weights: alloc(device, choice)?,
@@ -277,6 +283,11 @@ impl Moe {
             shared: [upload(device, bytes("w1.bf16")?).await?, upload(device, grouped).await?],
             norm: upload(device, bytes("norm.bf16")?.repeat(ROWS)).await?,
             up: upload(device, bytes("up.bf16")?).await?,
+            prompt: [
+                upload(device, bytes("gate.bf16")?).await?,
+                upload(device, bytes("down.bf16")?).await?,
+                upload(device, bytes("bias.f32")?.repeat(WIDE)).await?,
+            ],
         })
     }
 
@@ -308,7 +319,6 @@ impl Moe {
     pub(super) async fn read(
         &self,
         device: &mut Device,
-        room: &Room,
         prompt: &PromptRoom,
         (routed, f, out): (&HbmBuffer, &HbmBuffer, &HbmBuffer),
         rows: usize,
@@ -316,17 +326,16 @@ impl Moe {
     ) -> io::Result<()> {
         assert!(rows % WIDE == 0 && rows <= sorted::TOKENS, "{rows} rows");
         let part = |buffer: &HbmBuffer, at: usize, size: usize| buffer.alias(at * size..(at + 1) * size).map_err(other);
-        let (gate, down): (front::GateW, front::DownW) = (tensor(&self.gate)?, tensor(&self.down)?);
-        let (bias, ranks): (route::RouteBias, route::RouteRanks) = (tensor(&self.bias)?, tensor(&room.ranks)?);
-        for at in 0..rows / ROWS {
-            let r: front::RowsIn = tensor(&part(routed, at, ROWS * HIDDEN * 2)?)?;
-            let mut logits: front::Logits = tensor(&room.logits)?;
-            let mut latent: front::LatentOut = tensor(&part(&prompt.latent, at, ROWS * LATENT * 2)?)?;
-            timed!(times, "router front", front16, (&mut *device, &gate, &down, &r, &mut logits, &mut latent));
-            let logits: route::RouteLogits = tensor(&room.logits)?;
-            let mut picks: route::RoutePicked = tensor(&part(&prompt.picks, at, CHOICE)?)?;
-            let mut weights: route::RouteWeights = tensor(&part(&prompt.weights, at, CHOICE)?)?;
-            timed!(times, "choice", route10_rows16, (&mut *device, &logits, &bias, &ranks, &mut picks, &mut weights));
+        let [gate, down, bias] = &self.prompt;
+        let (gate, down): (router::Gate, router::Down) = (tensor(gate)?, tensor(down)?);
+        let (bias, ranks): (router::Bias, router::Ranks) = (tensor(bias)?, tensor(&prompt.ranks)?);
+        for at in 0..rows / WIDE {
+            let r: super::mistral5_gdp_prompt::PromptRows = tensor(&part(routed, at, WIDE_BYTES)?)?;
+            let mut latent: router::LatentOut = tensor(&part(&prompt.latent, at, WIDE * LATENT * 2)?)?;
+            let mut picks: router::Picked = tensor(&part(&prompt.picks, at, WIDE / ROWS * CHOICE)?)?;
+            let mut weights: router::Weights = tensor(&part(&prompt.weights, at, WIDE / ROWS * CHOICE)?)?;
+            let args = (&mut *device, &gate, &down, &bias, &ranks, &r, &mut latent, &mut picks, &mut weights);
+            timed!(times, "router", router256, args);
         }
 
         let started = Instant::now();
