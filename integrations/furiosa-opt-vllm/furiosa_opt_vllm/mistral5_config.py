@@ -62,6 +62,9 @@ def config(params: dict) -> dict:
         "bos_token_id": 1,
         "eos_token_id": 2,
         "tie_word_embeddings": params["tied_embeddings"],
+        # What the engine reads.
+        "hybrid_layer_pattern": params["hybrid_layer_pattern"],
+        "max_forget": params["residual"]["wide_residual"]["retention"]["max_forget"],
     }
 
 
@@ -70,8 +73,9 @@ def folder(model: Path, to: Path) -> None:
     text = json.dumps(config(json.loads((model / "params.json").read_text())), indent=1)
     to.mkdir(parents=True, exist_ok=True)
     (to / "config.json").write_text(text)
-    names = ["params.json", "tekken.json", "consolidated.safetensors.index.json"]
-    names += sorted(set(json.loads((model / names[2]).read_text())["weight_map"].values()))
+    # Not `params.json`: vLLM would read it in place of `config.json`, and refuse its quantization.
+    names = ["tekken.json", "consolidated.safetensors.index.json"]
+    names += sorted(set(json.loads((model / names[1]).read_text())["weight_map"].values()))
     for name in names:
         link = to / name
         if link.is_symlink():

@@ -58,7 +58,9 @@ impl Checkpoint {
             serde_json::from_slice(&std::fs::read(folder.join(name))?).map_err(io::Error::other)
         };
         let missing = |what: &str| io::Error::other(format!("the checkpoint has no {what}"));
-        let params = json("params.json")?;
+        // A folder made for vLLM has no `params.json`, by which it would take the folder for one of Mistral's formats that it
+        // knows: its `config.json` holds what is read here.
+        let params = json(if folder.join("params.json").exists() { "params.json" } else { "config.json" })?;
         let find = |name: &str| find(&params, name).ok_or_else(|| missing(name));
         let pattern = find("hybrid_layer_pattern")?.as_str().ok_or_else(|| missing("pattern"))?.as_bytes().to_vec();
         let forget = find("max_forget")?.as_f64().ok_or_else(|| missing("max_forget"))? as f32;
