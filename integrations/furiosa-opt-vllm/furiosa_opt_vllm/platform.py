@@ -64,6 +64,7 @@ class FuriosaPlatform(Platform):
         ModelRegistry.register_model(
             "Qwen4MoeForConditionalGeneration", "furiosa_opt_vllm.recurrent:Qwen4Moe"
         )
+        ModelRegistry.register_model("Mistral5ForCausalLM", "furiosa_opt_vllm.recurrent:Mistral5")
         from transformers import AutoConfig
         from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
@@ -73,6 +74,10 @@ class FuriosaPlatform(Platform):
             AutoConfig.register("qwen4_moe", qwen4_config.Qwen4MoeConfig)
             AutoConfig.register("qwen4_moe_text", qwen4_config.Qwen4MoeTextConfig)
             AutoConfig.register("qwen4_moe_vision", qwen4_config.Qwen4MoeVisionConfig)
+        if "mistral5_text" not in CONFIG_MAPPING:
+            from furiosa_opt_vllm.mistral5_config import Mistral5TextConfig
+
+            AutoConfig.register("mistral5_text", Mistral5TextConfig)
 
     @classmethod
     @override
@@ -141,13 +146,23 @@ class FuriosaPlatform(Platform):
             parallel_config.worker_cls = "furiosa_opt_vllm.worker.FuriosaWorker"
         if model_config and model_config.hf_text_config.model_type == "qwen4_moe_text":
             chunked_prompts(vllm_config.scheduler_config)
+        if model_config and model_config.hf_text_config.model_type == "mistral5_text":
+            from furiosa_opt_vllm import mistral5_config, scheduling
+
+            mistral5_config.fit_grammar()
+            mistral5_config.free_chat()
+
+            asynchronous = vllm_config.scheduler_config.async_scheduling
+            vllm_config.scheduler_config.scheduler_cls = (
+                scheduling.AsyncMistral5Scheduler if asynchronous else scheduling.Mistral5Scheduler
+            )
 
     @classmethod
     @override
     def update_block_size_for_backend(cls, vllm_config: VllmConfig) -> None:
         if (
             vllm_config.model_config
-            and vllm_config.model_config.hf_text_config.model_type in ("bamba", "qwen4_moe_text")
+            and vllm_config.model_config.hf_text_config.model_type in ("bamba", "qwen4_moe_text", "mistral5_text")
         ):
             from vllm.v1.attention.backend import AttentionBackend
 
@@ -218,13 +233,17 @@ class FuriosaPlatform(Platform):
         cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams
     ) -> None:
         # The engine's calls take token IDs and return each row's greedy token, not its scores.
+        from vllm.exceptions import VLLMValidationError
         from vllm.sampling_params import SamplingParams
 
         from furiosa_opt_vllm.generation import greedy
 
         if isinstance(params, SamplingParams) and not greedy(params):
-            raise Refused(
-                "sampling_params", "serves only greedy decoding, without logprobs or logit changes"
+            # vLLM answers any other exception with an empty HTTP 500.
+            raise VLLMValidationError(
+                "furiosa-opt-vllm serves only greedy decoding (temperature 0), without logprobs or "
+                + "logit changes, so no forced tool call or JSON answer either",
+                parameter="sampling_params",
             )
         if processed_inputs["type"] == "embeds":
             raise Refused("prompt_embeds", "takes token IDs, not prompt embeddings")
@@ -247,7 +266,13 @@ def chunked_prompts(scheduler: SchedulerConfig) -> None:
 
 def recurrent_state(model: ModelConfig, cache: CacheConfig) -> None:
     """Refuse recurrent layouts the engine cannot read and pin its float32 state dtypes."""
-    if model.hf_text_config.model_type not in ("mamba", "mamba2", "bamba", "qwen4_moe_text"):
+    if model.hf_text_config.model_type not in (
+        "mamba",
+        "mamba2",
+        "bamba",
+        "qwen4_moe_text",
+        "mistral5_text",
+    ):
         return
     if model.hf_text_config.model_type in ("mamba2", "bamba"):
         from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first

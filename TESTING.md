@@ -1,10 +1,10 @@
-# Testing the Mistral 5 Nano kernels on RNGD
+# Testing Mistral 5 Nano on RNGD
 
-This branch of Innergate's fork adds kernels for Mistral 5 Nano ("NemoChonk") to Furiosa's furiosa-opt-models. They are the `mistral5_*` files in [`crates/furiosa-opt-engine/src/decoder/`](crates/furiosa-opt-engine/src/decoder/). **The model can't be served yet:** there are single kernels, each with its own check, and no engine around them. For a model that runs, see the `qwen4` branch. This is not a Furiosa or Mistral product.
+This branch of Innergate's fork adds kernels for Mistral 5 Nano ("NemoChonk") to Furiosa's furiosa-opt-models, and an engine and server for two RNGD cards around them. They are the `mistral5_*` files in [`crates/furiosa-opt-engine/src/decoder/`](crates/furiosa-opt-engine/src/decoder/). It is work in progress: a prompt and its answer have 2,048 tokens together at most. This is not a Furiosa or Mistral product.
 
 ## What you need
 
-- An RNGD card with the driver of Furiosa SDK 2026.4 or later, and the packages in [the installation guide's prerequisites](docs/getting-started/installation.md#prerequisites) (Ubuntu 24.04, `uv`, `rustup`, the aarch64 toolchain).
+- An RNGD card (two to serve the model) with the driver of Furiosa SDK 2026.4 or later, and the packages in [the installation guide's prerequisites](docs/getting-started/installation.md#prerequisites) (Ubuntu 24.04, `uv`, `rustup`, the aarch64 toolchain).
 - `cargo-furiosa-opt` **0.9.0+g7c347e1a**, the version we test with. The installation guide installs the newest snapshot, which may refuse this branch's kernels.
 
 ```bash
@@ -50,3 +50,29 @@ FURIOSA_VISIBLE_CHIPS=0 python testing/check_kernels.py route gdp  # some
 | `head` | the output head, 32 rows (makes 1.6 GB of weights first) |
 
 A check prints its largest errors or the number of values that are off, and the microseconds of a second launch. The first launch of a kernel includes loading it.
+
+## Serve the model
+
+You need two cards and the checkpoint in Mistral's own format (`params.json`, `tekken.json`, `consolidated-*.safetensors`) from whoever may give it to you; we do not hand it out.
+
+```bash
+DEVICES=0,1 PORT=8000 bash testing/serve_nemochonk.sh /path/to/nemochonk-nano
+curl -s localhost:8000/v1/chat/completions -H 'content-type: application/json' -d '{"model": "nemochonk",
+  "messages": [{"role": "user", "content": "What is 17 * 23?"}], "reasoning_effort": "low", "max_tokens": 600}'
+```
+
+It listens on 127.0.0.1 without a key. Up to 32 requests run at once; more wait.
+
+- **Greedy only.** A request with a temperature, logprobs or penalties gets HTTP 400, and so does one that forces a tool call (`tool_choice` of `required` or a name) or a JSON answer. Tools with a free choice work.
+- **No prefix cache.** A follow-up question reads the whole conversation again.
+- **The same prompt may get another answer beside other users**, where two tokens are nearly equal: the experts' outputs are added in an order that depends on the batch.
+- `NEMO_LOG=1` prints every five seconds what either chip did.
+
+Measured through the server on two cards, pieces of ordinary text, 2026-12-30:
+
+| Load | Result |
+| --- | --- |
+| 32 prompts of 1,000 tokens at once | 2,550 to 2,940 tokens/s read |
+| 32 prompts of 2,000 tokens at once | 3,130 tokens/s read |
+| 32 users, 300 new tokens each | 526 tokens/s written, the start included |
+| 32 users, 1,000 tokens read and 300 written | 374 tokens/s written, 1,622 of both |

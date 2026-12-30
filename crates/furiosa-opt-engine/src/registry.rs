@@ -222,6 +222,11 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("MistralForCausalLM", &[]),
     ("MistralForCausalLMEagle", &[]),
     ("MistralLarge3ForCausalLM", &[]),
+    // NemoChonk Nano, text only; the name is ours (integrations/furiosa-opt-vllm's nemochonk_config).
+    (
+        "Mistral5ForCausalLM",
+        &[Implementation::of::<crate::decoder::mistral5_server::Server>()],
+    ),
     ("MistralLarge3ForCausalLMEagle", &[]),
     ("MistralModel", &[]),
     ("MixtralForCausalLM", &[]),

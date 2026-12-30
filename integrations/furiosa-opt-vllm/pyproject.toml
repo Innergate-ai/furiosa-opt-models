@@ -21,6 +21,8 @@ dependencies = [
     # A range, since vLLM-Omni (the omni extra) requires transformers below 5.15 over a
     # model-construction regression it reports in 5.15, while vLLM itself allows newer releases.
     "transformers>=5.14.1,<5.18",
+    # The first release with NemoChonk's reasoning efforts; 2.0 is not out.
+    "mistral-common[image]>=1.13,<2",
 ]
 
 [project.optional-dependencies]

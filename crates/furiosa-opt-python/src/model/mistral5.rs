@@ -1,23 +1,42 @@
-//! NemoChonk's (Mistral 5) kernel checks on the chip; the model's class joins them once it loads
-//! (innergate).
+//! NemoChonk's (Mistral 5) class, a `Decoder`, and its kernel checks on the chip (innergate).
 
 use super::super::tensor::Device;
 use super::super::{Context, Error};
-use super::Constructor;
+use super::{Constructor, Decoder};
 use furiosa_opt_engine as engine;
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
+use pyo3_stub_gen::derive::gen_stub_pyclass;
 use std::io;
 use std::sync::PoisonError;
 
 /// Adds the checks to `module`.
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<ForCausalLM>()?;
     module.add_function(pyo3::wrap_pyfunction!(check, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(ready, module)?)?;
     Ok(())
 }
 
-/// No decoder yet.
-pub(super) const CLASSES: &[(&str, Constructor)] = &[];
+/// The classes by name, each as the constructor of its objects.
+pub(super) const CLASSES: &[(&str, Constructor)] = &[("ForCausalLM", Decoder::object::<ForCausalLM>)];
+
+/// NemoChonk Nano's text model on two chips, then its greedy vocabulary head.
+#[gen_stub_pyclass]
+#[pyclass(frozen, extends = Decoder, module = "engine.mistral5")]
+#[derive(Default)]
+pub(super) struct ForCausalLM;
+
+/// Whether each user of `keys` (the first block of its first recurrent group) can be in a call that waits for nothing.
+/// With none ready, waits up to `seconds` for the first. `last`: the users of whose prompt one token is missing.
+#[pyo3::pyfunction]
+fn ready(py: Python<'_>, keys: Vec<u32>, last: Vec<bool>, seconds: f64) -> PyResult<Vec<bool>> {
+    if last.len() != keys.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err("`last` must have an entry a key"));
+    }
+    let patience = std::time::Duration::from_secs_f64(seconds.clamp(0.0, 1.0));
+    Ok(py.detach(|| engine::decoder::mistral5_server::ready(&keys, &last, patience)))
+}
 
 /// One kernel's check by name: (what, value) pairs, a second launch's microseconds among them.
 #[pyo3::pyfunction]
@@ -55,6 +74,7 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
                 "gdpback" => mistral5_gdp_prompt_back::check(device).await,
                 "gdpread" => mistral5_gdp_read::check(device).await,
                 "textread" => mistral5_engine::check_read(device).await,
+                "beside" => mistral5_engine::check_beside(device).await,
                 "expertsprompt" => mistral5_experts_prompt::check(device).await,
                 "expertssum" => mistral5_experts_sum::check(device).await,
                 "promptrows" => mistral5_prompt_rows::check(device).await,

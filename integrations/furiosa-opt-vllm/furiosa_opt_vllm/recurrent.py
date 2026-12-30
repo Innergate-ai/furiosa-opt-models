@@ -124,7 +124,6 @@ class GatedDelta(BaseModel):
         )
 
 
-@final
 class Qwen4Moe(torch.nn.Module, HasInnerState, IsHybrid):
     """vLLM's model class of a Qwen4 MoE checkpoint (gated delta-net layers between attention
     layers): it gives vLLM the delta-net state layout; the engine runs the model."""
@@ -169,3 +168,18 @@ class Qwen4Moe(torch.nn.Module, HasInnerState, IsHybrid):
     @override
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
         return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
+
+
+@final
+class Mistral5(Qwen4Moe):
+    """vLLM's model class of NemoChonk Nano. The engine's threads hold the state; vLLM only counts it, in pages of 1 MiB
+    like the attention's: 24 heads of 64 x 128 and the convolution's last three rows, which are 50,688 values, rounded
+    up."""
+
+    @classmethod
+    @override
+    def get_mamba_state_shape_from_config(
+        cls,
+        vllm_config: VllmConfig,
+    ) -> tuple[tuple[int, ...], tuple[int, int, int]]:
+        return (65536,), (24, 64, 128)
