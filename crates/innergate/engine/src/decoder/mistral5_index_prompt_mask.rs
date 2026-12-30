@@ -36,6 +36,8 @@ pub type Queries = HbmTensor<bf16, Chip, m![User, Rows, Heads, Dim]>;
 pub type Weights = HbmTensor<f32, Chip, m![User, Rows, Heads, Eight]>;
 /// The last entry that a row may see and a half, eight times.
 pub type Last = HbmTensor<f32, Chip, m![User, Rows, Eight]>;
+/// Every row's cut-off eight times.
+pub type Cut = HbmTensor<f32, Chip, m![User, Rows, Eight]>;
 /// Every entry's number in its user's room, as the slices hold them.
 pub type Places = HbmTensor<f32, Chip, m![User, Slc, Win, Eight]>;
 /// 0 where a row sees an entry, a large negative number elsewhere.
@@ -329,6 +331,98 @@ pub fn index_mask256(
     mask.view().cluster_tile::<m![User], 1, m![1 # 2]>(1).to_hbm_view(&mut device.tdma, mask1.view_mut());
 }
 
+/// Both users' masks where the cut-offs are known, the entries being any of a longer text.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn index_mask_cut(
+    device: &mut Device,
+    key0: &Keys,
+    key1: &Keys,
+    queries: &Queries,
+    weights: &Weights,
+    last: &Last,
+    places: &Places,
+    cut: &Cut,
+    mask0: &mut Mask,
+    mask1: &mut Mask,
+) {
+    let mut keys: Dm<f8e4m3, m![Win, Eight, Dim]> = DmTensor::new();
+    key0.view().to_dm_view(&mut device.tdma, keys.view_mut().cluster_tile::<m![User], 1, m![User = 1 #{!} 2]>(0));
+    key1.view().to_dm_view(&mut device.tdma, keys.view_mut().cluster_tile::<m![User], 1, m![User = 1 #{!} 2]>(1));
+    // SAFETY: 4 x 8 entries are 32 in order.
+    let keys: Dm<f8e4m3, m![Ent, Dim]> = unsafe { keys.reshape() };
+    let dots = dots(device, keys, queries);
+    let pieces: DmTensor<f32, Chip, m![User], m![Rows, Heads / 2], m![Heads % 2, Eight]> = weights.to_dm(&mut device.tdma);
+    let weights: Dm<f32, m![Rows, Heads, Eight]> = device
+        .main
+        .begin(pieces.view())
+        .fetch::<m![Heads % 2], m![Eight]>()
+        .switch::<m![Slc], m![Heads % 2, Rows, Heads / 2]>(SwitchConfig::Broadcast01 { slice1: 256, slice0: 1, time0: 1 })
+        .collect::<m![Heads % 2, Rows, Heads / 2], m![Eight]>()
+        .commit_trim::<m![Eight]>()
+        .commit();
+    let mut scores: Dm<f32, m![Rows, Ent]> = DmTensor::new();
+    #[unroll]
+    for part in 0..4 {
+        weigh(device, &dots, &weights, &mut scores, part);
+    }
+
+    let places: Dm<f32, m![Win, Eight]> = places.to_dm(&mut device.tdma);
+    // SAFETY: as the keys.
+    let places: Dm<f32, m![Ent]> = unsafe { places.reshape() };
+    let last: Dm<f32, m![Rows, Eight]> = last.to_dm(&mut device.tdma);
+    let last: Vrf<m![Rows, Eight]> =
+        device.sub.begin(last.view()).fetch::<m![Rows], m![Eight]>().collect::<m![Rows], m![Eight]>().to_vrf();
+    // SAFETY: a row's last entry stands in all eight lanes.
+    let last: Vrf<m![Rows, 1 # 8]> = unsafe { last.reshape() };
+    let later: Dm<f32, m![Rows, Ent]> = device
+        .main
+        .begin(places.view())
+        .fetch::<m![Rows, Ent / 8], m![Ent % 8]>()
+        .collect::<m![Rows, Ent / 8], m![Ent % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Rows, Ent / 4], m![Ent % 4]>()
+        .vector_fp_binary(FpBinaryOp::SubF, &last)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), -1e10f32)
+        .vector_widen_concat::<m![Rows, Ent / 8], m![Ent % 8]>()
+        .vector_clip(ClipBinaryOpF32::Min, 0.0f32)
+        .vector_final()
+        .commit_trim::<m![Ent % 8]>()
+        .commit();
+    drop(last);
+    let mut seen: Dm<f32, m![Rows, Ent]> = DmTensor::new();
+    #[unroll]
+    for part in 0..4 {
+        hide(device, &scores, &later, &mut seen, part);
+    }
+
+    let cut: Dm<f32, m![Rows, Eight]> = cut.to_dm(&mut device.tdma);
+    let cut: Vrf<m![Rows, Eight]> =
+        device.sub.begin(cut.view()).fetch::<m![Rows], m![Eight]>().collect::<m![Rows], m![Eight]>().to_vrf();
+    // SAFETY: a row's cut-off stands in all eight lanes.
+    let cut: Vrf<m![Rows, 1 # 8]> = unsafe { cut.reshape() };
+    let mask: Dm<f32, m![Rows, Ent]> = device
+        .main
+        .begin(seen.view())
+        .fetch::<m![Rows, Ent / 8], m![Ent % 8]>()
+        .collect::<m![Rows, Ent / 8], m![Ent % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Rows, Ent / 4], m![Ent % 4]>()
+        .vector_fp_binary(FpBinaryOp::SubF, &cut)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 1e18f32)
+        .vector_widen_concat::<m![Rows, Ent / 8], m![Ent % 8]>()
+        .vector_clip(ClipBinaryOpF32::Min, 0.0f32)
+        .vector_final()
+        .commit_trim::<m![Ent % 8]>()
+        .commit();
+    // SAFETY: as the keys.
+    let mask: Dm<f32, m![Rows, Win, Eight]> = unsafe { mask.reshape() };
+    mask.view().cluster_tile::<m![User], 1, m![1 # 2]>(0).to_hbm_view(&mut device.tdma, mask0.view_mut());
+    mask.view().cluster_tile::<m![User], 1, m![1 # 2]>(1).to_hbm_view(&mut device.tdma, mask1.view_mut());
+}
+
 /// Random keys, queries and weights: user 0's rows late in its room, user 1's among its first 2,048 entries. Every row's
 /// mask against an exact choice by the same scores in f64.
 pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
@@ -418,7 +512,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     ])
 }
 
-async fn up<D: MaterializableScalar, A: M>(device: &mut Device, values: Vec<D>) -> io::Result<HbmTensor<D, Chip, A>> {
+pub(super) async fn up<D: MaterializableScalar, A: M>(device: &mut Device, values: Vec<D>) -> io::Result<HbmTensor<D, Chip, A>> {
     assert_eq!(values.len(), A::SIZE);
     HostTensor::<D, A>::from_vec(values).to_hbm::<Chip, A>(&mut device.pdma).await.map_err(io::Error::other)
 }

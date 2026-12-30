@@ -731,7 +731,7 @@ impl Stage {
                     for at in 0..groups {
                         let (rows, result) = (part(rows, at, WIDE_BYTES)?, part(result, at, WIDE_BYTES)?);
                         let first = reading.done + at * gdp_read::TOKENS;
-                        weights.read(device, attention, cache, lists, first, &masks[at], &rows, &result, times).await?;
+                        weights.read(device, attention, cache, lists, first, (&masks[at], reading.fill), &rows, &result, times).await?;
                     }
                 }
             }
@@ -1363,6 +1363,13 @@ pub async fn check_long_read(device: &mut Device) -> io::Result<Vec<(String, f64
         let of = |user: usize, at: usize| &fast[user][(fills[user] + at) * row..][..row];
         if round == 1 {
             report.push(("long read tokens/s, one chip at a time".into(), 2.0 * count as f64 / seconds));
+            for (chip, stage) in [&first, &second].into_iter().enumerate() {
+                if let Some(room) = &stage.prompt {
+                    let choice = &room.attention.long.choice;
+                    report.push((format!("long read, chip {chip}: entries that user 0's last 128 rows chose together"), choice.listed[0] as f64));
+                    report.push((format!("long read, chip {chip}: counts of the whole text for a choice"), choice.rounds.0 as f64 / choice.rounds.1 as f64));
+                }
+            }
             let mut same = [[0usize; 4]; 2];
             let part = count.div_ceil(4);
             for user in 0..2 {

@@ -14,7 +14,11 @@ use super::mistral5_gdp_block::{Times, alloc, le, timed, upload};
 use super::mistral5_gdp_prompt::{Blk, Half, In, PromptRows, Quad, Spread, Sub, Tok, Two, random_rows, spread};
 use super::mistral5_index_front as index;
 use super::mistral5_index_prompt_front::indexfront256;
+use super::mistral5_attn_prompt_wide::{Totals, WideEntries, WideMask, attn_prompt_heads4};
+use super::mistral5_collect::{self as collect, collect_entries, collect_keys};
+use super::mistral5_index_prompt_mask::{self as chosen, index_mask_cut};
 use super::mistral5_pages::{self as pages, PAGE};
+use super::mistral5_prompt_choice::{ChoiceRoom, WIDE};
 use super::mistral5_layer::{halves, other, read};
 use super::qwen4_arena::tensor;
 use super::qwen4_attn::{D, G, Kv, P8, Ps};
@@ -424,7 +428,25 @@ pub(super) struct PromptRoom {
     masks: Vec<HbmBuffer>,
     /// What the indexer's front hands on: the queries, and the heads' weights.
     index: (HbmBuffer, HbmBuffer),
+    /// For texts longer than [`SEEN`] tokens.
+    pub(super) long: LongRoom,
 }
+
+/// What the attention over chosen entries hands from kernel to kernel.
+pub(super) struct LongRoom {
+    pub(super) choice: ChoiceRoom,
+    /// The keys and values of a window's entries, and their keys for the indexer, both users'.
+    entries: [HbmBuffer; 3],
+    masks: [HbmBuffer; 2],
+    /// The softmax so far, each twice for the turns: the largest score, the sum, the heads; `[user]`.
+    carried: [[HbmBuffer; 3]; 2],
+    /// The same before the first window: an entry of value 0 that no real score is below, so that filling, which sees
+    /// nothing, stays 0.
+    none: [HbmBuffer; 3],
+}
+
+/// The bytes of a user's largest scores, or sums.
+const CARRY: usize = 2 * TOKENS * 8 * 4;
 
 impl PromptRoom {
     pub(super) async fn new(device: &mut Device) -> io::Result<Self> {
@@ -434,18 +456,37 @@ impl PromptRoom {
         }
         let size = ROWS * HEADS * 2;
         let index = (alloc(device, ROWS * QUERY * 2)?, alloc(device, ROWS * 32 * 4)?);
-        Ok(Self { queries: alloc(device, size)?, gathered: alloc(device, size)?, masks, index })
+        let mut carried = Vec::new();
+        for _ in 0..2 {
+            carried.push([alloc(device, 2 * CARRY)?, alloc(device, 2 * CARRY)?, alloc(device, size)?]);
+        }
+        let long = LongRoom {
+            choice: ChoiceRoom::new(device).await?,
+            entries: [alloc(device, 2 * WIDE * ENTRY)?, alloc(device, 2 * WIDE * ENTRY)?, alloc(device, 2 * WIDE * KEY)?],
+            masks: [alloc(device, TOKENS * WIDE * 4)?, alloc(device, TOKENS * WIDE * 4)?],
+            carried: carried.try_into().map_err(|_| io::Error::other("two turns"))?,
+            none: [
+                upload(device, le(vec![-1e20; 2 * CARRY / 4])).await?,
+                upload(device, le(vec![1.0; 2 * CARRY / 4])).await?,
+                upload(device, vec![0; size]).await?,
+            ],
+        };
+        Ok(Self { queries: alloc(device, size)?, gathered: alloc(device, size)?, masks, index, long })
     }
 
-    /// Both users' masks for their entries from `first` on, a multiple of 128, the first `fill[user]` being filling.
-    pub(super) async fn masks(&self, device: &mut Device, first: usize, fill: [usize; 2]) -> io::Result<[HbmBuffer; 2]> {
+    /// Both users' masks for their entries from `first` on, a multiple of 128, the first `fill[user]` being filling; none
+    /// past [`SEEN`], where the rows choose what they see.
+    pub(super) async fn masks(&self, device: &mut Device, first: usize, fill: [usize; 2]) -> io::Result<Option<[HbmBuffer; 2]>> {
+        if first % TOKENS == 0 && first >= SEEN {
+            return Ok(None);
+        }
         let held = (first % TOKENS == 0).then(|| self.masks.get(first / TOKENS)).flatten();
         let held = held.ok_or_else(|| io::Error::other(format!("128 tokens from {first} on do not fit the attention")))?;
         let mut both = Vec::new();
         for fill in fill {
             both.push(if fill == 0 { held.alias(..).map_err(other)? } else { upload(device, mask(first, fill)).await? });
         }
-        both.try_into().map_err(|_| io::Error::other("two masks"))
+        both.try_into().map(Some).map_err(|_| io::Error::other("two masks"))
     }
 }
 
@@ -460,16 +501,17 @@ fn mask(first: usize, fill: usize) -> Vec<u8> {
 
 impl Attention {
     /// 128 tokens of the users who hold the pages `held`, from their `first`th on, a multiple of 128: `rows`
-    /// `[user, token, value]` to `out`, their keys and values cached; `masks` are the room's for these tokens.
+    /// `[user, token, value]` to `out`, their keys and values cached; `masks` are the room's for these
+    /// tokens, the first `fill[user]` of a user's entries being filling.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn read(
         &self,
         device: &mut Device,
-        room: &PromptRoom,
+        room: &mut PromptRoom,
         cache: &Cache,
         held: [&[u32]; 2],
         first: usize,
-        masks: &[HbmBuffer; 2],
+        (masks, fill): (&Option<[HbmBuffer; 2]>, [usize; 2]),
         rows: &HbmBuffer,
         out: &HbmBuffer,
         times: &mut Times,
@@ -502,6 +544,16 @@ impl Attention {
             timed!(times, "indexer front", indexfront256, args);
         }
 
+        let Some(masks) = masks else {
+            let Some(_) = &self.indexer else {
+                return Err(io::Error::other("a long text without an indexer"));
+            };
+            let gathered = self.read_chosen(device, room, cache, held, first, fill, times).await?;
+            let (o, wo): (BothGathered, BackW) = (tensor(&room.long.carried[gathered][2])?, tensor(&self.back)?);
+            let mut y: RowsOut = tensor(out)?;
+            timed!(times, "attention back", attn_prompt_back, (&mut *device, &o, &wo, &mut y));
+            return Ok(());
+        };
         let gathered = |at: usize| -> io::Result<Gathered> {
             let size = TOKENS * HEADS * 2;
             tensor(&room.gathered.alias(at * size..(at + 1) * size).map_err(other)?)
@@ -525,6 +577,62 @@ impl Attention {
         timed!(times, "attention back", attn_prompt_back, (&mut *device, &o, &wo, &mut y));
         Ok(())
     }
+
+    /// The heads over what each row chooses from its whole text, one softmax over all windows; says which turn of
+    /// `carried` has them.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_chosen(
+        &self,
+        device: &mut Device,
+        room: &mut PromptRoom,
+        cache: &Cache,
+        held: [&[u32]; 2],
+        first: usize,
+        fill: [usize; 2],
+        times: &mut Times,
+    ) -> io::Result<usize> {
+        let PromptRoom { queries, index, long, .. } = room;
+        let LongRoom { choice, entries: [keys, values, index_keys], masks, carried, none } = long;
+        let choice = choice.choose(device, &cache.index, held, first, fill, (&index.0, &index.1), times).await?;
+        let (iq, iw): (chosen::Queries, chosen::Weights) = (tensor(&index.0)?, tensor(&index.1)?);
+        let (last, cut): (chosen::Last, chosen::Cut) = (tensor(&choice.last)?, tensor(&choice.cut)?);
+        let half = |of: &HbmBuffer, size: usize, user: usize| {
+            of.alias(user * size..(user + 1) * size).map_err(other)
+        };
+        let q: PromptQueries = tensor(queries)?;
+        for (at, window) in choice.windows.iter().enumerate() {
+            let (from, places): (collect::Tables, chosen::Places) = (tensor(&window.entries)?, tensor(&window.places)?);
+            let mut all: collect::Entries = tensor(keys)?;
+            timed!(times, "collect the keys", collect_entries, (&mut *device, &cache.keys, &from, &mut all));
+            let mut all: collect::Entries = tensor(values)?;
+            timed!(times, "collect the values", collect_entries, (&mut *device, &cache.values, &from, &mut all));
+            let (from, mut all): (collect::Tables, collect::Keys) = (tensor(&window.keys)?, tensor(index_keys)?);
+            timed!(times, "collect the indexer's keys", collect_keys, (&mut *device, &cache.index, &from, &mut all));
+
+            let (k0, k1): (chosen::Keys, chosen::Keys) = (tensor(&half(index_keys, WIDE * KEY, 0)?)?, tensor(&half(index_keys, WIDE * KEY, 1)?)?);
+            let (mut m0, mut m1): (chosen::Mask, chosen::Mask) = (tensor(&masks[0])?, tensor(&masks[1])?);
+            let args = (&mut *device, &k0, &k1, &iq, &iw, &last, &places, &cut, &mut m0, &mut m1);
+            timed!(times, "masks of the chosen", index_mask_cut, args);
+
+            let (k0, k1): (WideEntries, WideEntries) = (tensor(&half(keys, WIDE * ENTRY, 0)?)?, tensor(&half(keys, WIDE * ENTRY, 1)?)?);
+            let (v0, v1): (WideEntries, WideEntries) = (tensor(&half(values, WIDE * ENTRY, 0)?)?, tensor(&half(values, WIDE * ENTRY, 1)?)?);
+            let (m0, m1): (WideMask, WideMask) = (tensor(&masks[0])?, tensor(&masks[1])?);
+            let before = if at == 0 { &*none } else { &carried[(at + 1) % 2] };
+            let after = &carried[at % 2];
+            let of = |turn: &[HbmBuffer; 3], user: usize| -> io::Result<(Totals, Totals, Gathered)> {
+                let (largest, sum) = (half(&turn[0], CARRY, user)?, half(&turn[1], CARRY, user)?);
+                Ok((tensor(&largest)?, tensor(&sum)?, tensor(&half(&turn[2], TOKENS * HEADS * 2, user)?)?))
+            };
+            let ((bm0, bs0, bo0), (bm1, bs1, bo1)) = (of(before, 0)?, of(before, 1)?);
+            let ((mut am0, mut as0, mut ao0), (mut am1, mut as1, mut ao1)) = (of(after, 0)?, of(after, 1)?);
+            let args = (
+                &mut *device, &q, &k0, &v0, &k1, &v1, &m0, &m1, &bm0, &bs0, &bo0, &bm1, &bs1, &bo1, &mut am0, &mut as0,
+                &mut ao0, &mut am1, &mut as1, &mut ao1,
+            );
+            timed!(times, "heads over a window", attn_prompt_heads4, args);
+        }
+        Ok((choice.windows.len() - 1) % 2)
+    }
 }
 
 /// Two prompts of 256 random rows over real weights (NEMO_ATTN) as users 6 and 7, in two rounds of 128 tokens, against
@@ -534,6 +642,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     const ROUNDS: usize = 2;
     let attention = Attention::load(device, &super::mistral5_attn_block::bytes, None).await?;
     let (mut step_room, room) = (Room::new(device, 16).await?, PromptRoom::new(device).await?);
+    let mut room = room;
     let (mut slow, fast) = (Cache::empty(device, 16).await?, Cache::empty(device, 16).await?);
     let held = own_pages();
     let run = HIDDEN * 2;
@@ -554,7 +663,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         let masks = room.masks(device, round * TOKENS, [0; 2]).await?;
         for time in 0..5 {
             let mut times = Times::new();
-            attention.read(device, &room, &fast, [&held[2 * PAIR], &held[2 * PAIR + 1]], round * TOKENS, &masks, &rows, &out, &mut times).await?;
+            attention.read(device, &mut room, &fast, [&held[2 * PAIR], &held[2 * PAIR + 1]], round * TOKENS, (&masks, [0; 2]), &rows, &out, &mut times).await?;
             if time > 0 {
                 spans.iter_mut().zip(&times.spans).for_each(|(all, (_, us))| all.push(*us));
                 spans[3].push(times.spans.iter().map(|(_, us)| us).sum());
