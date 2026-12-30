@@ -58,7 +58,7 @@ pub fn tables(picks: &[i32], out: &mut Vec<u8>) -> Result<usize, String> {
         let e = expert[i % live];
         let rows = &rows[i % live * BLOCK_ROWS..][..BLOCK_ROWS];
         put(at + b * 4, e * CODES);
-        put(at + 256 + b * 4, e * CODES / 8);
+        put(at + 256 + b * 4, e * CODES / 16);
         (0..PARTS).for_each(|part| put(at + 512 + (b * PARTS + part) * 4, e * 64));
         for (place, &row) in rows.iter().enumerate() {
             let row = if row == usize::MAX { rows[0] } else { row };
@@ -100,7 +100,7 @@ mod tests {
             let (launch, pass, b, inside) = (place / 2048, place / 512 % 4, place / 32 % 16, place % 32);
             let base = launch * LAUNCH_TABLES + pass * PASS_TABLES;
             assert_eq!(get(base + b * 4), e as usize * 1_572_864);
-            assert_eq!(get(base + 256 + b * 4), e as usize * 196_608);
+            assert_eq!(get(base + 256 + b * 4), e as usize * 98_304);
             (0..32).for_each(|part| assert_eq!(get(base + 512 + (b * 32 + part) * 4), e as usize * 64));
             assert_eq!(get(base + 2560 + (b * 32 + inside) * 4), at / PICKS * 1536);
         }

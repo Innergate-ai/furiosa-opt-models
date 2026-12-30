@@ -68,17 +68,17 @@ fn load_rows(
 fn up_tile(
     device: &mut Device,
     codes: &UpCodes,
-    scales: &Dm<f8e4m3, m![MidPart, In / 16]>,
+    scales: &Dm<f8e4m3, m![MidPart, In / 32]>,
     rows: &TrfTensor<bf16, Chip, Cl, Sl, m![Row], m![Group, In]>,
     h: &mut Dm<f32, m![Row, Group, MidPart]>,
     tile: usize,
 ) {
-    let scales: VrfTensor<f32, Chip, Cl, Sl, m![MidPart % 32, In / 16]> = device
+    let scales: VrfTensor<f32, Chip, Cl, Sl, m![MidPart % 32, In / 32]> = device
         .sub
-        .begin(scales.view().tile::<m![MidPart / 32], 1, m![MidPart % 32 # 128, In / 16]>(tile))
-        .fetch::<m![MidPart % 32, In / 128], m![In / 16 % 8]>()
+        .begin(scales.view().tile::<m![MidPart / 32], 1, m![MidPart % 32 # 128, In / 32]>(tile))
+        .fetch::<m![MidPart % 32, In / 256], m![In / 32 % 8]>()
         .fetch_cast::<f32>()
-        .collect::<m![MidPart % 32, In / 128], m![In / 16 % 8]>()
+        .collect::<m![MidPart % 32, In / 256], m![In / 32 % 8]>()
         .to_vrf();
     device
         .main
@@ -86,13 +86,13 @@ fn up_tile(
         .fetch::<m![Group, MidPart % 32, In / 64], m![In % 64]>()
         .fetch_table_lookup::<bf16>()
         .collect::<m![Group, MidPart % 32, In / 16], m![In % 16]>()
-        .contract_outer::<m![Group, MidPart % 32, In / 16], m![In % 16], _, _, _>(rows)
+        .contract_outer::<m![Group, MidPart % 32, In / 32], m![In % 32], _, _, _>(rows)
         .contract_packet::<m![1]>()
-        .contract_time::<m![Group, MidPart % 32, In / 16]>()
-        .contract_lane::<m![Group, MidPart % 32, In / 16], m![Row]>(LaneMode::Interleaved)
+        .contract_time::<m![Group, MidPart % 32, In / 32]>()
+        .contract_lane::<m![Group, MidPart % 32, In / 32], m![Row]>(LaneMode::Interleaved)
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Group, MidPart % 32, In / 16, Row / 4], m![Row % 4]>()
+        .vector_narrow_split::<m![Group, MidPart % 32, In / 32, Row / 4], m![Row % 4]>()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &scales)
         .vector_intra_slice_reduce::<In, m![Group, MidPart % 32, Row / 4], m![Row % 4]>(
             IntraSliceReduceOpF32::Add,
@@ -163,17 +163,17 @@ fn activate(
 fn down_tile(
     device: &mut Device,
     codes: &DownCodes,
-    scales: &Dm<f8e4m3, m![Out, MidPart / 16]>,
+    scales: &Dm<f8e4m3, m![Out, MidPart / 32]>,
     a: &TrfTensor<bf16, Chip, Cl, Sl, m![Row], m![Group, MidPart]>,
     y: &mut Sums,
     tile: usize,
 ) {
-    let scales: VrfTensor<f32, Chip, Cl, Sl, m![Out % 256, MidPart / 16]> = device
+    let scales: VrfTensor<f32, Chip, Cl, Sl, m![Out % 256, MidPart / 32]> = device
         .sub
-        .begin(scales.view().tile::<m![Out / 256], 1, m![Out % 256 # 768, MidPart / 16]>(tile))
-        .fetch::<m![Out % 256], m![MidPart / 16]>()
+        .begin(scales.view().tile::<m![Out / 256], 1, m![Out % 256 # 768, MidPart / 32]>(tile))
+        .fetch::<m![Out % 256 / 2], m![Out % 2, MidPart / 32]>()
         .fetch_cast::<f32>()
-        .collect::<m![Out % 256], m![MidPart / 16]>()
+        .collect::<m![Out % 256 / 2], m![Out % 2, MidPart / 32]>()
         .to_vrf();
     device
         .main
@@ -181,13 +181,13 @@ fn down_tile(
         .fetch::<m![Group, Out % 256, MidPart / 64], m![MidPart % 64]>()
         .fetch_table_lookup::<bf16>()
         .collect::<m![Group, Out % 256, MidPart / 16], m![MidPart % 16]>()
-        .contract_outer::<m![Group, Out % 256, MidPart / 16], m![MidPart % 16], _, _, _>(a)
+        .contract_outer::<m![Group, Out % 256, MidPart / 32], m![MidPart % 32], _, _, _>(a)
         .contract_packet::<m![1]>()
-        .contract_time::<m![Group, Out % 256, MidPart / 16]>()
-        .contract_lane::<m![Group, Out % 256, MidPart / 16], m![Row]>(LaneMode::Interleaved)
+        .contract_time::<m![Group, Out % 256, MidPart / 32]>()
+        .contract_lane::<m![Group, Out % 256, MidPart / 32], m![Row]>(LaneMode::Interleaved)
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Group, Out % 256, MidPart / 16, Row / 4], m![Row % 4]>()
+        .vector_narrow_split::<m![Group, Out % 256, MidPart / 32, Row / 4], m![Row % 4]>()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &scales)
         .vector_intra_slice_reduce::<MidPart, m![Group, Out % 256, Row / 4], m![Row % 4]>(IntraSliceReduceOpF32::Add)
         .vector_widen_concat::<m![Group, Out % 256], m![Row]>()
@@ -324,8 +324,8 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let codes1: Vec<f4e2m1> = (0..count).map(|_| f4e2m1::from_bits(next() as u8 & 15)).collect();
     let codes2: Vec<f4e2m1> = (0..count).map(|_| f4e2m1::from_bits(next() as u8 & 15)).collect();
     let mut scale = || f8e4m3::from_f32(1.0 / (1u32 << (next() % 7)) as f32);
-    let scales1: Vec<f8e4m3> = (0..count / 16).map(|_| scale()).collect();
-    let scales2: Vec<f8e4m3> = (0..count / 16).map(|_| scale()).collect();
+    let scales1: Vec<f8e4m3> = (0..count / 32).map(|_| scale()).collect();
+    let scales2: Vec<f8e4m3> = (0..count / 32).map(|_| scale()).collect();
     let mut gains = vec![0f32; MADE * 16];
     for e in 0..MADE {
         gains[e * 16..][..8].fill(0.5 + (next() % 1024) as f32 / 1024.0);
@@ -343,9 +343,9 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
 
     let piece = MidPart::SIZE * inp;
     let w1: W1Codes = put(device, lay(&codes1, piece, 8 * inp).repeat(times)).await?;
-    let s1: W1Scales = put(device, lay(&scales1, piece / 16, 64 * inp / 16).repeat(times)).await?;
+    let s1: W1Scales = put(device, scales1.repeat(times)).await?;
     let w2: W2Codes = put(device, lay(&codes2, piece, 64 * MidPart::SIZE).repeat(times)).await?;
-    let s2: W2Scales = put(device, lay(&scales2, piece / 16, 384 * MidPart::SIZE / 16).repeat(times)).await?;
+    let s2: W2Scales = put(device, scales2.repeat(times)).await?;
     let g: Gains = put(device, gains.repeat(times)).await?;
     let on_chip: PromptLatent = put(device, latent.clone()).await?;
     let mut tables = Vec::new();
@@ -354,9 +354,9 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         let rows: PromptRowOffsets = offsets(device, toks, inp * 2, 1).await?;
         tables.push((
             offsets(device, experts, codes, 1).await?,
-            offsets(device, experts, codes / 8, 1).await?,
+            offsets(device, experts, codes / 16, 1).await?,
             offsets(device, experts, codes, 1).await?,
-            offsets(device, experts, codes / 8, 1).await?,
+            offsets(device, experts, codes / 16, 1).await?,
             offsets(device, experts, 64, Part::SIZE).await?,
             rows,
         ));
@@ -386,10 +386,10 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         for m in 0..mid {
             let at = (e * mid + m) * inp;
             let h: f64 = (0..inp)
-                .step_by(16)
+                .step_by(32)
                 .map(|i| {
-                    let sum: f64 = (i..i + 16).map(|i| f64::from(codes1[at + i].to_f32()) * x[i]).sum();
-                    sum * f64::from(scales1[(at + i) / 16].to_f32())
+                    let sum: f64 = (i..i + 32).map(|i| f64::from(codes1[at + i].to_f32()) * x[i]).sum();
+                    sum * f64::from(scales1[(at + i) / 32].to_f32())
                 })
                 .sum();
             let t = bf16::from_f32((h * f64::from(gains[e * 16]) / 16.0).tanh() as f32).to_f32().max(0.0);
@@ -400,7 +400,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
             let (part, inside) = (m / MidPart::SIZE, m % MidPart::SIZE);
             for (o, want) in want.iter_mut().enumerate() {
                 let at = ((e * Part::SIZE + part) * outs + o) * MidPart::SIZE + inside;
-                *want += a * f64::from(codes2[at].to_f32()) * f64::from(scales2[at / 16].to_f32());
+                *want += a * f64::from(codes2[at].to_f32()) * f64::from(scales2[at / 32].to_f32());
             }
         }
         want.iter_mut().for_each(|y| *y *= f64::from(gains[e * 16 + 8]));

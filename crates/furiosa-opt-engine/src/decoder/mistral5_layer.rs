@@ -51,7 +51,7 @@ fn tables(blocks: &Blocks, shares: &[f32], out: &mut Vec<u8>) {
         let at = l * LAUNCH_TABLES + p * PASS_TABLES;
         let e = usize::from(blocks.expert[i]);
         put(at + b * 4, e * codes);
-        put(at + 256 + b * 4, e * codes / 8);
+        put(at + 256 + b * 4, e * codes / 16);
         (0..PARTS).for_each(|part| put(at + 512 + (b * PARTS + part) * 4, e * 64));
         for (place, &row) in blocks.row[i].iter().enumerate() {
             let at = at + 512 + PASS_BLOCKS * PARTS * 4 + (b * BLOCK_ROWS + place) * 4;
@@ -96,12 +96,11 @@ pub(super) struct Bank {
     gains: Vec<f32>,
 }
 
-/// The runs of a part's codes and scales in the bank, in bytes, matrix by matrix.
+/// The runs of a part's codes in the bank, in bytes, matrix by matrix; its scales are one.
 const CODE_RUNS: [usize; 2] = [8 * LATENT / 2, 64 * MID / PARTS / 2];
-const SCALE_RUNS: [usize; 2] = [64 * LATENT / 16, 384 * MID / PARTS / 16];
 
 impl Bank {
-    /// `fill(e, matrix)` gives expert `e`'s codes, two a byte, its E4M3 scales, one for 16 codes, both as [part, ...],
+    /// `fill(e, matrix)` gives expert `e`'s codes, two a byte, its E4M3 scales, one for 32 codes, both as [part, ...],
     /// and its gain; `None` leaves the expert 0.
     pub(super) fn new(
         fill: impl Fn(usize, usize) -> io::Result<Option<(Vec<u8>, Vec<u8>, f32)>> + Sync,
@@ -109,17 +108,17 @@ impl Bank {
         let size = PARTS * PIECE;
         let mut bank = Self {
             codes: std::array::from_fn(|_| vec![0; EXPERTS * size / 2]),
-            scales: std::array::from_fn(|_| vec![0; EXPERTS * size / 16]),
+            scales: std::array::from_fn(|_| vec![0; EXPERTS * size / 32]),
             gains: vec![0.0; EXPERTS * 16],
         };
         for m in 0..2 {
             let gains: Vec<f32> = (bank.codes[m].par_chunks_exact_mut(size / 2))
-                .zip(bank.scales[m].par_chunks_exact_mut(size / 16))
+                .zip(bank.scales[m].par_chunks_exact_mut(size / 32))
                 .enumerate()
                 .map(|(e, (codes, scales))| {
                     let Some((c, s, gain)) = fill(e, m)? else { return Ok(0.0) };
                     codes.copy_from_slice(&lay(&c, PIECE / 2, CODE_RUNS[m]));
-                    scales.copy_from_slice(&lay(&s, PIECE / 16, SCALE_RUNS[m]));
+                    scales.copy_from_slice(&s);
                     Ok(gain)
                 })
                 .collect::<io::Result<_>>()?;
@@ -138,7 +137,9 @@ fn case_bank() -> io::Result<Bank> {
     Bank::new(|e, m| {
         Ok(picked.iter().position(|&p| p as usize == e).map(|at| {
             let part = |file: &[u8], size: usize| file[at * size..][..size].to_vec();
-            (part(&files[m].0, size / 2), part(&files[m].1, size / 16), gains[at * 2 + m])
+            // The file has every scale twice, for 16 codes each.
+            let scales = part(&files[m].1, size / 16).into_iter().step_by(2).collect();
+            (part(&files[m].0, size / 2), scales, gains[at * 2 + m])
         }))
     })
 }

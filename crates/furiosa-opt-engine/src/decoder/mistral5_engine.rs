@@ -116,22 +116,21 @@ fn find<'a>(json: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::V
 }
 
 /// An expert's matrix in the checkpoint's format, [`rows`, ...] codes of two a byte and a power of two for 32 values,
-/// as the chip's: the codes, an E4M3 scale for 16 values, and the gain. The largest power becomes E4M3's 2^7.
+/// as the chip's: the codes, an E4M3 scale for each, and the gain. The largest power becomes E4M3's 2^7.
 fn chip_matrix(codes: Vec<u8>, powers: &[u8]) -> (Vec<u8>, Vec<u8>, f32) {
     // A block of zeros has no say, whatever its power.
     let live = |block: &[u8]| block.iter().any(|b| b & 0x77 != 0);
     let blocks = || codes.chunks_exact(SCALED / 2).zip(powers);
     let top = blocks().filter(|(block, _)| live(block)).map(|(_, &p)| i32::from(p) - 127).max().unwrap_or(0) - 7;
     let scales = blocks()
-        .flat_map(|(block, &p)| {
+        .map(|(block, &p)| {
             let e = i32::from(p) - 127 - top;
-            let scale = match e {
+            match e {
                 _ if !live(block) => 0,
                 -6..=7 => ((e + 7) << 3) as u8,
                 -9..=-7 => 1 << (e + 9),
                 _ => 0,
-            };
-            [scale; 2]
+            }
         })
         .collect();
     (codes, scales, 2f32.powi(top))
@@ -378,7 +377,7 @@ impl Block {
                 let powers = checkpoint.get(&format!("{name}_scale"), "U8")?;
                 let (codes, scales, gain) = chip_matrix(codes, &powers);
                 // The first matrix's parts are its rows' runs already.
-                Ok(Some(if m == 0 { (codes, scales, gain) } else { (by_part(&codes, 2048), by_part(&scales, 256), gain) }))
+                Ok(Some(if m == 0 { (codes, scales, gain) } else { (by_part(&codes, 2048), by_part(&scales, 128), gain) }))
             })?;
             let connection = format!("{p}.ffn_connection");
             let (shortcut, reader) = (format!("{p}.shortcut_moe_reader.read_logit"), format!("{connection}.reader.read_logit"));
@@ -1272,6 +1271,6 @@ mod tests {
         let (_, scales, gain) = chip_matrix(codes, &[127, 140, 121, 113, 110]);
         assert_eq!(gain, 2f32.powi(-7));
         // 2^7, 0, 2^1, 2^-7 (4 x 2^-9), 0
-        assert_eq!(scales, [112, 112, 0, 0, 64, 64, 4, 4, 0, 0]);
+        assert_eq!(scales, [112, 0, 64, 4, 0]);
     }
 }
