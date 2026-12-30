@@ -1233,7 +1233,7 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     }
     // Prompts of other lengths, in chunks of one group or in one: their streams, what the filling became, and the streams
     // of the tokens after them by the decode step, all against the step's from before.
-    for (lengths, groups) in [([200, 77], 1), ([200, 77], 8), ([131, 0], 8)] {
+    for (lengths, groups) in [([200, 77], 1), ([131, 0], 8), ([128, 80], 8), ([203, 77], 8), ([130, 82], 8), ([199, 101], 8)] {
         const AFTER: usize = 24;
         let what = format!("read {} and {} tokens, {groups} groups a chunk", lengths[0], lengths[1]);
         first.reset(device).await?;
@@ -1260,9 +1260,21 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
             let (filling, prompt) = got[p].split_at(fill[p] * row);
             let marks = filling.chunks_exact(2).filter(|value| value[0] != 0 || value[1] & 0x7f != 0).count();
             report.push((format!("{what}, text {p}: values of the filling that are not 0"), marks as f64));
-            let last = lengths[p] * row;
-            for (part, got, want) in [("prompt", prompt, &slow[p][..last]), ("after it", &after[p][..], &slow[p][last..][..AFTER * row])] {
+            for (part, from, got) in [("prompt", 0, prompt), ("after it", lengths[p], &after[p][..])] {
+                let want = &slow[p][from * row..][..got.len()];
                 let mut errors: Vec<f64> = got.chunks_exact(row).zip(want.chunks_exact(row)).map(|(g, w)| error(g, w)).collect();
+                // The worst tokens beside what changed last bits do to them in the step.
+                let mut worst: Vec<usize> = (0..errors.len()).collect();
+                worst.sort_by(|&a, &b| errors[b].total_cmp(&errors[a]));
+                for at in worst.into_iter().take(3) {
+                    let place = |user: usize| &slow[user][(from + at) * row..][..row];
+                    let mut moved: Vec<f64> = (p + 2..USERS).step_by(2).map(|user| error(place(user), place(p))).collect();
+                    moved.sort_by(f64::total_cmp);
+                    let name = format!("{what}, text {p}, {part}: number {}", from + at);
+                    report.push((format!("{name}: its error"), errors[at]));
+                    report.push((format!("{name}: last bits changed, middle of 7"), moved[3]));
+                    report.push((format!("{name}: last bits changed, most"), moved[6]));
+                }
                 errors.sort_by(f64::total_cmp);
                 if let Some(worst) = errors.last() {
                     report.push((format!("{what}, text {p}, {part}: the median token's error"), errors[errors.len() / 2]));
