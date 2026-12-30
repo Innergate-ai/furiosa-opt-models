@@ -72,7 +72,7 @@ Measured through the server on two cards, pieces of ordinary text, 2026-12-30:
 
 | Load | Result |
 | --- | --- |
-| 32 prompts of 1,000 tokens at once | 2,550 to 2,940 tokens/s read |
-| 32 prompts of 2,000 tokens at once | 3,130 tokens/s read |
-| 32 users, 300 new tokens each | 526 tokens/s written, the start included |
-| 32 users, 1,000 tokens read and 300 written | 374 tokens/s written, 1,622 of both |
+| 32 prompts of 1,000 tokens at once | 2,850 to 3,220 tokens/s read |
+| 32 prompts of 2,000 tokens at once | 3,390 tokens/s read |
+| 32 users, 300 new tokens each | 575 tokens/s written, the start included |
+| 32 users, 1,000 tokens read and 300 written | 403 tokens/s written, 1,748 of both |
