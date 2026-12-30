@@ -76,11 +76,14 @@ fn pair_state(memory: &Memory, pair: usize) -> io::Result<HbmBuffer> {
 
 /// Writes the last three tokens of prompt `which` of two into `decode`, the decode step's tails
 /// `[part, token, user / 8, output, user % 8]` in BF16, for `user`; zeros without a prompt. The convolution's window holds
-/// BF16 values: nothing is rounded.
-pub(super) fn decode_tail(prompt: Option<(&[f32], usize)>, decode: &mut [u8], user: usize) {
+/// BF16 values: nothing is rounded. The prompts' tails are as the chip has them, in FP32.
+pub(super) fn decode_tail(prompt: Option<(&[u8], usize)>, decode: &mut [u8], user: usize) {
     for part in 0..PARTS {
         for (token, col) in (0..3).flat_map(|token| (0..COLS).map(move |col| (token, col))) {
-            let value = prompt.map_or(0.0, |(prompt, which)| prompt[((part * 2 + which) * 4 + token + 1) * COLS + col]);
+            let value = prompt.map_or(0.0, |(prompt, which)| {
+                let from = ((part * 2 + which) * 4 + token + 1) * COLS + col;
+                f32::from_le_bytes(prompt[from * 4..][..4].try_into().expect("four bytes"))
+            });
             let to = (((part * 3 + token) * 2 + user / 8) * COLS + col) * 8 + user % 8;
             decode[to * 2..][..2].copy_from_slice(&bf16::from_f32(value).to_bits().to_le_bytes());
         }
@@ -291,7 +294,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
 
     // The next token by the decode step.
     let mut decode = read(device, &fast.tail).await?;
-    let tail = floats(&read(device, &tail).await?);
+    let tail = read(device, &tail).await?;
     (0..2).for_each(|which| decode_tail(Some((&tail, which)), &mut decode, 2 * PAIR_AT + which));
     fast.tail = upload(device, decode).await?;
     let next = upload(device, users(ALL)).await?;

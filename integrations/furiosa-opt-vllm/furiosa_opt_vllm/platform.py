@@ -147,7 +147,9 @@ class FuriosaPlatform(Platform):
         if model_config and model_config.hf_text_config.model_type == "qwen4_moe_text":
             chunked_prompts(vllm_config.scheduler_config)
         if model_config and model_config.hf_text_config.model_type == "mistral5_text":
-            from furiosa_opt_vllm import scheduling
+            from furiosa_opt_vllm import mistral5_config, scheduling
+
+            mistral5_config.fit_grammar()
 
             asynchronous = vllm_config.scheduler_config.async_scheduling
             vllm_config.scheduler_config.scheduler_cls = (

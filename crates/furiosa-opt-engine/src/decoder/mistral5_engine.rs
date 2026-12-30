@@ -435,6 +435,8 @@ pub struct Stage {
     leads: [f32; USERS],
     /// The entries of filling before every user's prompt in its attention's cache, a group's users each.
     fill: Vec<[usize; USERS]>,
+    /// What a user's move takes over the host.
+    moved: Vec<u8>,
 }
 
 impl Stage {
@@ -477,7 +479,7 @@ impl Stage {
         } else {
             None
         };
-        Ok(Self { blocks, room, head, prompt: None, leads: [0.0; USERS], fill: Vec::new() })
+        Ok(Self { blocks, room, head, prompt: None, leads: [0.0; USERS], fill: Vec::new(), moved: Vec::new() })
     }
 
     /// Forgets every user.
@@ -756,7 +758,7 @@ impl Stage {
                 let tail = tails.next().ok_or_else(|| io::Error::other("a recurrence without a tail"))?;
                 let memory = &mut memories[reading.group];
                 let mut decode = read(device, &memory.tail).await?;
-                let tail = floats(&read(device, tail).await?);
+                let tail = read(device, tail).await?;
                 (0..2).for_each(|which| gdp_read::decode_tail(Some((&tail, which)), &mut decode, 2 * reading.pair + which));
                 memory.tail = upload(device, decode).await?;
             }
@@ -765,15 +767,15 @@ impl Stage {
     }
 }
 
-/// The bytes at `from` of `parts` in one transfer.
-async fn fetch(device: &mut Device, parts: Vec<(&HbmBuffer, std::ops::Range<usize>)>) -> io::Result<Vec<Vec<u8>>> {
-    let mut bytes: Vec<Vec<u8>> = parts.iter().map(|(_, range)| vec![0; range.len()]).collect();
+/// The bytes of `parts` in one transfer, end to end in `into`.
+async fn fetch(device: &mut Device, parts: Vec<(&HbmBuffer, std::ops::Range<usize>)>, mut into: &mut [u8]) -> io::Result<()> {
     let mut pairs = Vec::with_capacity(parts.len());
-    for ((buffer, range), bytes) in parts.into_iter().zip(&mut bytes) {
-        pairs.push((buffer.slice(0, range).map_err(other)?, bytes.as_mut_slice()));
+    for (buffer, range) in parts {
+        let (bytes, rest) = into.split_at_mut(range.len());
+        pairs.push((buffer.slice(0, range).map_err(other)?, bytes));
+        into = rest;
     }
-    device.pdma.to_host(pairs).await.map_err(other)?;
-    Ok(bytes)
+    device.pdma.to_host(pairs).await.map_err(other)
 }
 
 /// The server's side of prompts: they are read into the group [`WAITING`], and a user's state moves to its place in a
@@ -802,7 +804,8 @@ impl Stage {
         group: usize,
         user: usize,
     ) -> io::Result<()> {
-        // What the place gets: the state of every recurrence, the entries of every attention.
+        // What the place gets: the state of every recurrence, the entries of every attention. Then the prompts' tails and
+        // the group's, of every recurrence.
         let (mut from, mut tails) = (Vec::new(), Vec::new());
         if let Some((reading, which)) = reading {
             let source = 2 * reading.pair + which;
@@ -824,38 +827,50 @@ impl Stage {
                 }
             }
         }
-        let count = tails.len();
+        let mut windows = Vec::new();
         for block in &self.blocks {
             if let Mixer::Gdp(_, memories) = &block.mixer {
-                tails.push((&memories[group].tail, 0..memories[group].tail.size()));
+                windows.push((&memories[group].tail, 0..memories[group].tail.size()));
             }
         }
-        let windows = tails.len() - count;
+        let sum = |parts: &[(&HbmBuffer, std::ops::Range<usize>)]| parts.iter().map(|(_, range)| range.len()).sum::<usize>();
+        let (states, prompts, all) = (sum(&from), sum(&tails), sum(&windows));
+        let window = windows.first().map_or(1, |(_, range)| range.len());
+        let tail = tails.first().map_or(1, |(_, range)| range.len());
         from.extend(tails);
-        let mut bytes = fetch(device, from).await?;
-        let mut decode = bytes.split_off(bytes.len() - windows);
-        let prompts: Vec<Vec<f32>> = bytes.split_off(bytes.len() - count).iter().map(|tail| floats(tail)).collect();
-        decode.par_iter_mut().enumerate().for_each(|(at, decode)| {
-            gdp_read::decode_tail(reading.map(|(_, which)| (&prompts[at][..], which)), decode, user);
+        from.extend(windows);
+        // A buffer of its own for every move cost more than the move.
+        self.moved.resize(self.moved.len().max(states + prompts + all), 0);
+        let moved = &mut self.moved[..states + prompts + all];
+        fetch(device, from, moved).await?;
+        let (mut states, rest) = moved.split_at_mut(states);
+        let (prompts, windows) = rest.split_at_mut(prompts);
+        let prompts: &[u8] = prompts;
+        windows.par_chunks_exact_mut(window).enumerate().for_each(|(at, window)| {
+            gdp_read::decode_tail(reading.map(|(_, which)| (&prompts[at * tail..][..tail], which)), window, user);
         });
-        let (mut decode, mut bytes) = (decode.iter(), bytes.iter());
-        let zeros = vec![0u8; gdp_read::STATE];
+        let zeros = vec![0u8; if reading.is_none() { gdp_read::STATE } else { 0 }];
         let entries = reading.map_or(0, |(reading, which)| reading.done - reading.fill[which]);
+        let mut next = |size: usize| -> &[u8] {
+            let (bytes, rest) = std::mem::take(&mut states).split_at_mut(size);
+            states = rest;
+            bytes
+        };
+        let mut windows = windows.chunks_exact(window);
         let mut pairs = Vec::new();
         for block in &mut self.blocks {
             match &mut block.mixer {
                 Mixer::Gdp(_, memories) => {
                     let gdp::Memory { state, tail } = &mut memories[group];
                     let state = state.slice_mut(0, user * gdp_read::STATE..(user + 1) * gdp_read::STATE).map_err(other)?;
-                    let own = if reading.is_some() { bytes.next().expect("fetched") } else { &zeros };
-                    pairs.push((&own[..], state));
-                    pairs.push((&decode.next().expect("fetched")[..], tail.slice_mut(0, ..).map_err(other)?));
+                    pairs.push((if reading.is_some() { next(gdp_read::STATE) } else { &zeros[..] }, state));
+                    pairs.push((windows.next().expect("one a recurrence"), tail.slice_mut(0, ..).map_err(other)?));
                 }
                 Mixer::Attention(_, caches) if entries > 0 => {
                     let at = user * attn::ROOM..user * attn::ROOM + entries * attn::ENTRY;
                     let attn::Cache { keys, values } = &mut caches[group];
-                    pairs.push((&bytes.next().expect("fetched")[..], keys.slice_mut(0, at.clone()).map_err(other)?));
-                    pairs.push((&bytes.next().expect("fetched")[..], values.slice_mut(0, at).map_err(other)?));
+                    pairs.push((next(entries * attn::ENTRY), keys.slice_mut(0, at.clone()).map_err(other)?));
+                    pairs.push((next(entries * attn::ENTRY), values.slice_mut(0, at).map_err(other)?));
                 }
                 Mixer::Attention(..) => (),
             }
@@ -1047,6 +1062,8 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         second.reset(&mut device2).await?;
         let (mut same, mut compared) = (0, 0);
         own.iter_mut().for_each(Vec::clear);
+        // How far each of its own tokens led.
+        let mut led = vec![Vec::new(); USERS];
         for step in 0..longest + new - 1 {
             // A user done with its tokens repeats the last at its place, which nobody reads.
             let at: [usize; USERS] = std::array::from_fn(|u| step.min(prompts[u].len() + new - 2));
@@ -1068,6 +1085,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
                 let at = (step + 1).checked_sub(prompts[user].len()).filter(|&at| at < new);
                 if let Some(at) = at {
                     own[user].push(token);
+                    led[user].push(second.leads[user]);
                     compared += 1;
                     same += usize::from(token == wanted[user][at]);
                 }
@@ -1102,6 +1120,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
                 report.push((format!("text us, queued: {name}"), time));
             }
         } else {
+            std::fs::write(case.join("leads.json"), serde_json::to_vec(&led).map_err(io::Error::other)?)?;
             std::fs::write(case.join("own.json"), serde_json::to_vec(&own).map_err(io::Error::other)?)?;
             steps = median;
         }
@@ -1342,7 +1361,7 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     }
     // Prompts of other lengths, in chunks of one group or in one: their streams, what the filling became, and the streams
     // of the tokens after them by the decode step, all against the step's from before.
-    for (lengths, groups) in [([200, 77], 1), ([131, 0], 8), ([128, 80], 8), ([203, 77], 8), ([130, 82], 8), ([199, 101], 8)] {
+    for (lengths, groups) in [([200, 77], 1), ([131, 0], 8), ([128, 80], 8), ([203, 77], 8), ([130, 82], 8), ([199, 101], 8), ([6, 13], 8), ([19, 9], 8), ([7, 0], 8)] {
         const AFTER: usize = 24;
         let what = format!("read {} and {} tokens, {groups} groups a chunk", lengths[0], lengths[1]);
         first.reset(device).await?;
@@ -1364,6 +1383,43 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
             let streams = first.run(device, 0, embed(checkpoint, &tokens)?, &at, &mut Times::queued(), None).await?;
             let streams = second.run(device2, 0, streams, &at, &mut Times::queued(), None).await?;
             after.iter_mut().zip(streams.chunks_exact(row)).for_each(|(after, row)| after.extend_from_slice(row));
+        }
+        // The same as the server does it: read into the places of nobody while the other group steps, then moved.
+        const PLACES: [usize; 2] = [5, 14];
+        let (chunks, fill) = embed_prompts(checkpoint, [&texts[0][..lengths[0]], &texts[1][..lengths[1]]], groups)?;
+        let mut reading = (first.begin_waiting(device, 3, fill).await?, second.begin_waiting(device2, 3, fill).await?);
+        let mut moved = [Vec::new(), Vec::new()];
+        for (at, chunk) in chunks.into_iter().enumerate() {
+            let streams = first.read(device, &mut reading.0, chunk, &mut Times::queued()).await?;
+            second.read(device2, &mut reading.1, streams, &mut Times::queued()).await?;
+            let streams = first.run(device, 1, embed(checkpoint, &[7; USERS])?, &[at; USERS], &mut Times::queued(), None).await?;
+            second.run(device2, 1, streams, &[at; USERS], &mut Times::queued(), None).await?;
+        }
+        for (which, &place) in PLACES.iter().enumerate() {
+            let started = Instant::now();
+            first.admit(device, Some((&reading.0, which)), 1, place).await?;
+            report.push((format!("{what}, text {which}: us to move it on a chip"), started.elapsed().as_secs_f64() * 1e6));
+            second.admit(device2, Some((&reading.1, which)), 1, place).await?;
+        }
+        for step in 0..AFTER {
+            let which = |u: usize| PLACES.iter().position(|&place| place == u);
+            let at: [usize; USERS] = std::array::from_fn(|u| which(u).map_or(0, |which| lengths[which] + step));
+            let tokens: [usize; USERS] = std::array::from_fn(|u| which(u).map_or(0, |which| texts[which][at[u]]));
+            let streams = first.run(device, 1, embed(checkpoint, &tokens)?, &at, &mut Times::queued(), None).await?;
+            let streams = second.run(device2, 1, streams, &at, &mut Times::queued(), None).await?;
+            for (moved, &place) in moved.iter_mut().zip(&PLACES) {
+                moved.extend_from_slice(&streams[place * row..][..row]);
+            }
+        }
+        for p in 0..2 {
+            let mut errors: Vec<f64> =
+                moved[p].chunks_exact(row).zip(after[p].chunks_exact(row)).map(|(g, w)| error(g, w)).collect();
+            let same = errors.iter().take_while(|&&error| error == 0.0).count();
+            report.push((format!("{what}, text {p}: moved, equal steps until the first other, of {AFTER}"), same as f64));
+            report.push((format!("{what}, text {p}: moved, the first step's error against the unmoved"), errors[0]));
+            errors.sort_by(f64::total_cmp);
+            report.push((format!("{what}, text {p}: moved, the median step's"), errors[AFTER / 2]));
+            report.push((format!("{what}, text {p}: moved, the worst step's"), errors[AFTER - 1]));
         }
         for p in 0..2 {
             let (filling, prompt) = got[p].split_at(fill[p] * row);

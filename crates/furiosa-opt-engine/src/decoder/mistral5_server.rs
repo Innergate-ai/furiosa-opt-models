@@ -181,6 +181,8 @@ struct Tally {
     chunks: (u32, usize, Duration),
     moves: (u32, Duration),
     waits: Duration,
+    /// The first chip's wait for room among the second's jobs.
+    handing: Duration,
 }
 
 /// The first chip's thread.
@@ -210,9 +212,11 @@ fn first(mut half: Half, files: &Files, shared: &Arc<Shared>, jobs: &SyncSender<
             let streams = chunks.pop_front().ok_or_else(|| other("a pair without chunks"))?;
             let rows = streams.len();
             let streams = half.chunk(pair, streams)?;
-            jobs.send(Job::Chunk { pair, streams }).map_err(gone)?;
-            shared.changed.notify_all();
             tally.chunks = (tally.chunks.0 + 1, tally.chunks.1 + rows, tally.chunks.2 + started.elapsed());
+            let handing = Instant::now();
+            jobs.send(Job::Chunk { pair, streams }).map_err(gone)?;
+            tally.handing += handing.elapsed();
+            shared.changed.notify_all();
             Ok(())
         };
         match turn {
@@ -223,8 +227,10 @@ fn first(mut half: Half, files: &Files, shared: &Arc<Shared>, jobs: &SyncSender<
             }
             Turn::Step { group, tokens, at } => {
                 let streams = half.step(group, &at, embed(files, &tokens)?)?;
-                jobs.send(Job::Step { group, at, streams }).map_err(gone)?;
                 tally.steps = (tally.steps.0 + 1, tally.steps.1 + USERS, tally.steps.2 + started.elapsed());
+                let handing = Instant::now();
+                jobs.send(Job::Step { group, at, streams }).map_err(gone)?;
+                tally.handing += handing.elapsed();
             }
             Turn::Begin { pair, prompts } => {
                 let (new, fill) = embed_prompts(files, [&prompts[0], &prompts[1]], CHUNK / 2 / TOKENS)?;
@@ -235,13 +241,22 @@ fn first(mut half: Half, files: &Files, shared: &Arc<Shared>, jobs: &SyncSender<
             }
             Turn::Chunk { pair } => read(&mut half, &mut chunks, pair)?,
         }
-        if log && shown.elapsed() > Duration::from_secs(5) {
-            let t = std::mem::take(&mut tally);
+        if log {
+            tally.show("first", &mut shown);
+        }
+    }
+}
+
+impl Tally {
+    /// Prints it every five seconds, and starts anew.
+    fn show(&mut self, chip: &str, shown: &mut Instant) {
+        if shown.elapsed() > Duration::from_secs(5) {
+            let t = std::mem::take(self);
             eprintln!(
-                "nemochonk: first chip in {:.1?}: {} steps in {:.1?}, {} chunks of {} rows in {:.1?}, {} moves in {:.1?}, waited {:.1?}",
-                shown.elapsed(), t.steps.0, t.steps.2, t.chunks.0, t.chunks.1 / ROW, t.chunks.2, t.moves.0, t.moves.1, t.waits
+                "nemochonk: {chip} chip in {:.1?}: {} steps in {:.1?}, {} chunks of {} rows in {:.1?}, {} moves in {:.1?}, waited {:.1?}, for the other chip {:.1?}",
+                shown.elapsed(), t.steps.0, t.steps.2, t.chunks.0, t.chunks.1 / ROW, t.chunks.2, t.moves.0, t.moves.1, t.waits, t.handing
             );
-            shown = Instant::now();
+            *shown = Instant::now();
         }
     }
 }
@@ -251,17 +266,33 @@ const ROW: usize = 3 * 3072 * 2;
 
 /// The second chip's thread.
 fn second(mut half: Half, shared: &Shared, jobs: Receiver<Job>) -> io::Result<()> {
+    let log = std::env::var_os("NEMO_LOG").is_some();
+    let (mut tally, mut shown, mut ended) = (Tally::default(), Instant::now(), Instant::now());
     for job in jobs {
+        let started = Instant::now();
+        tally.waits += started - ended;
         match job {
-            Job::Admit { from, group, row } => half.admit(from, group, row)?,
+            Job::Admit { from, group, row } => {
+                half.admit(from, group, row)?;
+                tally.moves = (tally.moves.0 + 1, tally.moves.1 + started.elapsed());
+            }
             Job::Begin { pair, fill } => half.begin(pair, fill)?,
-            Job::Chunk { pair, streams } => drop(half.chunk(pair, streams)?),
+            Job::Chunk { pair, streams } => {
+                let size = streams.len();
+                half.chunk(pair, streams)?;
+                tally.chunks = (tally.chunks.0 + 1, tally.chunks.1 + size, tally.chunks.2 + started.elapsed());
+            }
             Job::Step { group, at, streams } => {
                 half.step(group, &at, streams)?;
                 let tokens = block_on(half.stage.best(&mut half.device, &mut Times::queued()))?;
                 shared.lock().stepped(group, &tokens);
                 shared.changed.notify_all();
+                tally.steps = (tally.steps.0 + 1, tally.steps.1 + USERS, tally.steps.2 + started.elapsed());
             }
+        }
+        ended = Instant::now();
+        if log {
+            tally.show("second", &mut shown);
         }
     }
     Ok(())

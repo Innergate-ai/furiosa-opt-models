@@ -7,6 +7,7 @@ checkpoint's files, which the server loads.
 
 from __future__ import annotations
 
+import inspect
 import json
 import sys
 from pathlib import Path
@@ -81,6 +82,28 @@ def folder(model: Path, to: Path) -> None:
         if link.is_symlink():
             link.unlink()
         link.symlink_to((model / name).resolve(strict=True))
+
+
+def fit_grammar() -> None:
+    """Lets vLLM 0.31's Mistral parser call mistral-common 1.13, the first that knows this model's reasoning efforts: its
+    `get_lark_from_jinja` got a required argument, `force_tool_names`, that vLLM does not give, and no longer takes a named
+    tool as the mode. As mistral-common does itself: a named tool is required, alone and by its name; otherwise names are
+    not forced. Drop it with a vLLM that gives the argument."""
+    from mistral_common.protocol.instruct.tool_calls import ToolChoiceEnum
+    from mistral_common.guidance.grammar_factory import GrammarFactory
+
+    given = GrammarFactory.get_lark_from_jinja
+    argument = inspect.signature(given).parameters.get("force_tool_names")
+    if argument is None or argument.default is not inspect.Parameter.empty:
+        return
+
+    def fitted(self, *, mode, tools, force_tool_names: bool = False, **kwargs) -> str:  # noqa: ANN001, ANN003
+        if (named := getattr(mode, "function", None)) is not None:
+            tools = [tool for tool in tools or [] if tool.function.name == named.name]
+            mode, force_tool_names = ToolChoiceEnum.required, True
+        return given(self, mode=mode, tools=tools, force_tool_names=force_tool_names, **kwargs)
+
+    GrammarFactory.get_lark_from_jinja = fitted
 
 
 if __name__ == "__main__":
