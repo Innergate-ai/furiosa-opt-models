@@ -313,3 +313,98 @@ pub fn index_mask256(
     mask.view().cluster_tile::<m![User], 1, m![1 # 2]>(0).to_hbm_view(&mut device.tdma, mask0.view_mut());
     mask.view().cluster_tile::<m![User], 1, m![1 # 2]>(1).to_hbm_view(&mut device.tdma, mask1.view_mut());
 }
+
+/// Random keys, queries and weights: user 0's rows late in its room, user 1's among its first 2,048 entries. Every row's
+/// mask against an exact choice by the same scores in f64.
+pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    const FIRST: [usize; 2] = [ENTRIES - Rows::SIZE, 1000];
+    let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = |count: usize, scale: f32, middle: f32| -> Vec<f32> {
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 40) as f32 / (1u32 << 23) as f32 - 1.0) * scale + middle
+        };
+        (0..count).map(|_| next()).collect()
+    };
+    let rows = User::SIZE * Rows::SIZE;
+    let keys: Vec<f8e4m3> = random(User::SIZE * ENTRIES * Dim::SIZE, 1.7, 0.0).into_iter().map(f8e4m3::from_f32).collect();
+    let queries: Vec<bf16> = random(rows * Heads::SIZE * Dim::SIZE, 1.7, 0.0).into_iter().map(bf16::from_f32).collect();
+    // Some heads count against an entry.
+    let weights = random(rows * Heads::SIZE, 3.0, 1.0);
+    let row = |user: usize, row: usize| FIRST[user] + row;
+
+    let place = |slice: usize, i: usize| i / 8 * SEEN + slice * 8 + i % 8;
+    let places = (0..User::SIZE).flat_map(|_| (0..Slc::SIZE).flat_map(|s| (0..Ent::SIZE).map(move |i| place(s, i) as f32)));
+    let places: Places = up(device, places.collect()).await?;
+    let last = (0..rows).flat_map(|r| [row(r / Rows::SIZE, r % Rows::SIZE) as f32 + 0.5; 8]).collect();
+    let last: Last = up(device, last).await?;
+    let half = keys.len() / 2;
+    let (key0, key1): (Keys, Keys) = (up(device, keys[..half].to_vec()).await?, up(device, keys[half..].to_vec()).await?);
+    let q: Queries = up(device, queries.clone()).await?;
+    let w: Weights = up(device, weights.iter().flat_map(|w| [*w; 8]).collect()).await?;
+    let (mut us, mut masks) = (Vec::new(), Vec::new());
+    for _ in 0..3 {
+        let junk = vec![f32::from_bits(0xffff_ffff); Rows::SIZE * ENTRIES];
+        let (mut mask0, mut mask1): (Mask, Mask) = (up(device, junk.clone()).await?, up(device, junk).await?);
+        let started = std::time::Instant::now();
+        let args = (&mut *device, &key0, &key1, &q, &w, &last, &places, &mut mask0, &mut mask1);
+        launch(index_mask256, args).await.map_err(other)?;
+        us.push(started.elapsed().as_secs_f64() * 1e6);
+        masks.clear();
+        for mask in [mask0, mask1] {
+            masks.push(mask.to_host::<m![Slc, Rows, Win, Eight]>(&mut device.pdma).await.map_err(other)?.into_vec());
+        }
+    }
+
+    let (mut few, mut many, mut wrong, mut later, mut odd) = (usize::MAX, 0, 0, 0, 0);
+    let wide: Vec<f32> = keys.iter().map(|&k| f32::from(k)).collect();
+    for user in 0..User::SIZE {
+        for r in 0..Rows::SIZE {
+            let at = user * Rows::SIZE + r;
+            let score = |entry: usize| -> f64 {
+                let key = &wide[(user * ENTRIES + entry) * Dim::SIZE..][..Dim::SIZE];
+                (0..Heads::SIZE)
+                    .map(|h| {
+                        let q = &queries[(at * Heads::SIZE + h) * Dim::SIZE..][..Dim::SIZE];
+                        let dot: f64 = q.iter().zip(key).map(|(q, k)| f64::from(q.to_f32()) * f64::from(*k)).sum();
+                        dot.max(0.0) * f64::from(weights[at * Heads::SIZE + h])
+                    })
+                    .sum()
+            };
+            let mut best: Vec<(f64, usize)> = (0..=row(user, r)).map(|entry| (score(entry), entry)).collect();
+            best.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            best.truncate(SEEN);
+            let mut want = vec![false; ENTRIES];
+            best.iter().for_each(|&(_, entry)| want[entry] = true);
+            let mut seen = 0;
+            for slice in 0..Slc::SIZE {
+                for i in 0..Ent::SIZE {
+                    let mask = masks[user][(slice * Rows::SIZE + r) * Ent::SIZE + i];
+                    let entry = place(slice, i);
+                    odd += usize::from(mask != 0.0 && !(mask < -1e10));
+                    seen += usize::from(mask == 0.0);
+                    wrong += usize::from((mask == 0.0) != want[entry]);
+                    later += usize::from(mask == 0.0 && entry > row(user, r));
+                }
+            }
+            let off = seen as isize - best.len() as isize;
+            (few, many) = (few.min((off + SEEN as isize) as usize), many.max((off + SEEN as isize) as usize));
+        }
+    }
+    Ok(vec![
+        ("index mask, the fewest entries a row sees, 2048 is right".into(), few as f64),
+        ("index mask, the most".into(), many as f64),
+        ("index mask, entries a row where it is not the exact choice".into(), wrong as f64 / rows as f64),
+        ("index mask, entries seen that come after the row".into(), later as f64),
+        ("index mask, values neither 0 nor below -1e10".into(), odd as f64),
+        ("index mask us, third launch".into(), us[2]),
+    ])
+}
+
+async fn up<D: MaterializableScalar, A: M>(device: &mut Device, values: Vec<D>) -> io::Result<HbmTensor<D, Chip, A>> {
+    assert_eq!(values.len(), A::SIZE);
+    HostTensor::<D, A>::from_vec(values).to_hbm::<Chip, A>(&mut device.pdma).await.map_err(io::Error::other)
+}
