@@ -257,6 +257,15 @@ struct Loaded {
 }
 
 fn load(device: &mut Device, queries: &BlockQueries, keys: &BlockKeys, gates: &BlockGates, masks: &BlockMasks) -> Loaded {
+    // SAFETY: Blk = Blk / 2 x Blk2. Without the name the load finds no `Blk2` in the source, and gives both blocks of a
+    // slice the first one's values.
+    let (keys, queries, gates) = unsafe {
+        (
+            keys.view().reshape::<Chip, m![Two, Hg, Hh, Blk / 2, Blk2, J, Kd]>(),
+            queries.view().reshape::<Chip, m![Two, Hg, Hh, Blk / 2, Blk2, Tok, Kd]>(),
+            gates.view().reshape::<Chip, m![Two, Hg, Hh, Blk / 2, Blk2, Few, J]>(),
+        )
+    };
     Loaded {
         keys: keys.to_dm(&mut device.tdma),
         queries: queries.to_dm(&mut device.tdma),

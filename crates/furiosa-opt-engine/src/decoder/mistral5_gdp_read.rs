@@ -136,6 +136,35 @@ impl Gdp {
     }
 }
 
+/// A block's 36 rows of factors (`mistral5_gdp_blocks::BlockCoefs`) from its 24 keys, its 8 queries, and its decays
+/// followed by its betas.
+fn factors(keys: &[f64], queries: &[f64], gates: &[f64]) -> Vec<[f64; 24]> {
+    let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(a, b)| a * b).sum() };
+    let (key, (decays, betas)) = (|r: usize| &keys[r * 128..][..128], gates.split_at(24));
+    // The decays after sub-step `j` up to `r`.
+    let after = |r: usize, j: usize| -> f64 { decays[j + 1..=r].iter().product() };
+    let mut rows = vec![[0f64; 24]; 36];
+    for r in 0..24 {
+        rows[r][r] = 1.0;
+        for i in 0..r {
+            let l = betas[r] * after(r, i) * dot(key(r), key(i));
+            let above = rows[i];
+            rows[r].iter_mut().zip(above).for_each(|(w, above)| *w -= l * above);
+        }
+        rows[32][r] = decays[..=r].iter().product();
+        rows[33][r] = betas[r];
+        rows[34][r] = after(23, r);
+    }
+    for t in 0..8 {
+        let last = 3 * t + 2;
+        for j in 0..=last {
+            rows[24 + t][j] = after(last, j) * dot(&queries[t * 128..][..128], key(j));
+        }
+        rows[35][t] = rows[32][last];
+    }
+    rows
+}
+
 /// Two prompts of 256 random rows over block 0's real weights (NEMO_GDP) as users 6 and 7, in two rounds of 128 tokens,
 /// against the decode step a token at a time: the rows out, the states, and then one more token by the decode step from
 /// either memory.
@@ -233,6 +262,30 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         report.push((format!("prompt read, prompt {p}, state: rms error over rms"), own.1));
         let other = far(&made[p * half..][..half], &known[(1 - p) * half..][..half]);
         report.push((format!("prompt read, prompt {p}, state: control, rms (must be large)"), other.1));
+    }
+
+    // The factors of the last 128 tokens against the host's, from the keys, queries and gates on the chip.
+    let of = |bytes: Vec<u8>| -> Vec<f64> { floats(&bytes).into_iter().map(f64::from).collect() };
+    let (keys, queries) = (of(read(device, &room.made.keys).await?), of(read(device, &room.made.queries).await?));
+    let (gates, made) = (of(read(device, &room.made.gates).await?), of(read(device, &room.coefs).await?));
+    let names = ["the inverse", "X", "p", "b", "T of the last", "p of the tokens"];
+    // Of the even and of the odd blocks.
+    let mut worst = [[0f64; 6]; 2];
+    for at in 0..2 * HEADS * 16 {
+        let (k, q) = (&keys[at * 24 * 128..][..24 * 128], &queries[at * 8 * 128..][..8 * 128]);
+        for (row, want) in factors(k, q, &gates[at * 4 * 24..][..48]).iter().enumerate() {
+            let kind = [0, 1, 2, 3, 4, 5][if row < 24 { 0 } else if row < 32 { 1 } else { row - 30 }];
+            // The last row counts for the eight tokens only.
+            for (want, got) in want.iter().zip(&made[(at * 36 + row) * 24..]).take(if row == 35 { 8 } else { 24 }) {
+                let off = (want - got).abs();
+                worst[at % 2][kind] = if off.is_nan() { f64::INFINITY } else { worst[at % 2][kind].max(off) };
+            }
+        }
+    }
+    for (blocks, worst) in ["even", "odd"].iter().zip(worst) {
+        for (name, worst) in names.iter().zip(worst) {
+            report.push((format!("prompt factors, {blocks} blocks, {name}: largest error"), worst));
+        }
     }
 
     // The next token by the decode step.
