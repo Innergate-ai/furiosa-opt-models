@@ -222,6 +222,18 @@ pub fn gdp_prompt_front(
     last.view().to_hbm_view(&mut device.tdma, plain.view_mut());
 }
 
+/// `count` rows of values in -1..1, BF16.
+pub(super) fn random_rows(count: usize) -> Vec<u8> {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        ((state >> 32) % 65536) as f32 / 32768.0 - 1.0
+    };
+    (0..count * In::SIZE).flat_map(|_| bf16::from_f32(random()).to_bits().to_le_bytes()).collect()
+}
+
 /// Two prompts of 256 random rows over block 0's real weights (NEMO_GDP), in two launches, against `gdp_front16`
 /// a token at a time with the prompts as users 0 and 9: the largest difference over the values' root mean square.
 pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
@@ -232,15 +244,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let few: Vec<f32> = floats(&taps).into_iter().step_by(8).collect();
     let weights = upload(device, weights).await?;
     let (taps, few) = (upload(device, taps).await?, upload(device, le(few)).await?);
-    let mut state = 0x9e37_79b9_7f4a_7c15u64;
-    let mut random = || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        ((state >> 32) % 65536) as f32 / 32768.0 - 1.0
-    };
-    let rows: Vec<u8> =
-        (0..2 * TOKENS * In::SIZE).flat_map(|_| bf16::from_f32(random()).to_bits().to_le_bytes()).collect();
+    let rows = random_rows(2 * TOKENS);
     let row = |prompt: usize, token: usize| &rows[(prompt * TOKENS + token) * run..][..run];
 
     // A token at a time: [prompt][token][slice][output].

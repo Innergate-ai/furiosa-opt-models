@@ -190,22 +190,22 @@ pub(super) use timed;
 
 /// A block's weights on the chip.
 pub(super) struct Gdp {
-    weights: HbmBuffer,
-    taps: HbmBuffer,
-    scales: HbmBuffer,
-    decays: HbmBuffer,
-    norm: HbmBuffer,
-    wo: HbmBuffer,
+    pub(super) weights: HbmBuffer,
+    pub(super) taps: HbmBuffer,
+    pub(super) scales: HbmBuffer,
+    pub(super) decays: HbmBuffer,
+    pub(super) norm: HbmBuffer,
+    pub(super) wo: HbmBuffer,
 }
 
 /// What goes from kernel to kernel; every block of a chip uses the same.
 pub(super) struct Room {
-    activated: HbmBuffer,
-    plain: HbmBuffer,
-    keys: HbmBuffer,
-    channels: HbmBuffer,
-    gate: HbmBuffer,
-    o: HbmBuffer,
+    pub(super) activated: HbmBuffer,
+    pub(super) plain: HbmBuffer,
+    pub(super) keys: HbmBuffer,
+    pub(super) channels: HbmBuffer,
+    pub(super) gate: HbmBuffer,
+    pub(super) o: HbmBuffer,
 }
 
 impl Room {
@@ -223,8 +223,8 @@ impl Room {
 
 /// A block's memory of 16 users.
 pub(super) struct Memory {
-    state: HbmBuffer,
-    tail: HbmBuffer,
+    pub(super) state: HbmBuffer,
+    pub(super) tail: HbmBuffer,
 }
 
 impl Memory {
