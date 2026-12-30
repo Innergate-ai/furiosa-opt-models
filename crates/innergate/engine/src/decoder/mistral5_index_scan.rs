@@ -378,7 +378,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         })
         .collect();
     // From nearly all entries to nearly none.
-    let cuts: Vec<f32> = (0..rows).flat_map(|row| (0..Cuts::SIZE).map(move |cut| cut as f32 * 20.0 - 20.0 + row as f32 / 100.0)).collect();
+    let cuts: Vec<f32> = (0..rows).flat_map(|row| (0..Cuts::SIZE).map(move |cut| cut as f32 * 20.0 - 19.5 + row as f32 / 1000.0)).collect();
     let c: CutOffs = up(device, cuts.iter().flat_map(|cut| [*cut; 8]).collect()).await?;
     let one: Vec<f32> = scores
         .iter()

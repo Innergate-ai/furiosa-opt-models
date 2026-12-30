@@ -37,8 +37,9 @@ const BLOCK: usize = 2048;
 const PAGE: usize = BLOCK * (256 + 256 + 128);
 const ATTENTION: usize = 8;
 const RECURRENCES: usize = 32;
-/// The pages of an attention's pool, for all users together, 5 MiB a chip each.
-const PAGES: usize = 2 * (GROUPS + 1) * USERS + 1 + WINDOW / BLOCK;
+/// The pages of an attention's pool, for all users together, 5 MiB a chip each: six texts of the model's length. With 0.5 GiB
+/// of pages the chips had 20 and 18.5 GiB left (2026-12-30); these take 15.6.
+const PAGES: usize = 3200;
 /// What the scheduler may give out: not the filling's page, nor one for every place that steps with nobody in it. A user
 /// may take a page more than the scheduler counts, its filling being no whole pages; the blocks for its recurrences, which
 /// take none, make up for it.

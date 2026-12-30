@@ -14,7 +14,7 @@ use super::mistral5_gdp_block::{Times, alloc, le, timed, upload};
 use super::mistral5_gdp_prompt::{Blk, Half, In, PromptRows, Quad, Spread, Sub, Tok, Two, random_rows, spread};
 use super::mistral5_index_front as index;
 use super::mistral5_index_prompt_front::indexfront256;
-use super::mistral5_attn_prompt_wide::{WideEntries, WideMask, attn_prompt_heads4};
+use super::mistral5_attn_prompt_wide::{Totals, WideEntries, WideMask, attn_prompt_heads4};
 use super::mistral5_collect::{self as collect, collect_entries, collect_keys};
 use super::mistral5_index_prompt_mask::{self as chosen, index_mask_cut};
 use super::mistral5_pages::{self as pages, PAGE};
@@ -617,14 +617,18 @@ impl Attention {
             let (k0, k1): (WideEntries, WideEntries) = (tensor(&half(keys, WIDE * ENTRY, 0)?)?, tensor(&half(keys, WIDE * ENTRY, 1)?)?);
             let (v0, v1): (WideEntries, WideEntries) = (tensor(&half(values, WIDE * ENTRY, 0)?)?, tensor(&half(values, WIDE * ENTRY, 1)?)?);
             let (m0, m1): (WideMask, WideMask) = (tensor(&masks[0])?, tensor(&masks[1])?);
-            // Until the kernel carries its softmax from launch to launch.
-            if choice.windows.len() > 1 {
-                return Err(io::Error::other("more than 8,192 chosen entries"));
-            }
-            let _ = &none;
-            let (mut o0, mut o1): (Gathered, Gathered) =
-                (tensor(&half(&carried[at][2], TOKENS * HEADS * 2, 0)?)?, tensor(&half(&carried[at][2], TOKENS * HEADS * 2, 1)?)?);
-            let args = (&mut *device, &q, &k0, &v0, &k1, &v1, &m0, &m1, &mut o0, &mut o1);
+            let before = if at == 0 { &*none } else { &carried[(at + 1) % 2] };
+            let after = &carried[at % 2];
+            let of = |turn: &[HbmBuffer; 3], user: usize| -> io::Result<(Totals, Totals, Gathered)> {
+                let (largest, sum) = (half(&turn[0], CARRY, user)?, half(&turn[1], CARRY, user)?);
+                Ok((tensor(&largest)?, tensor(&sum)?, tensor(&half(&turn[2], TOKENS * HEADS * 2, user)?)?))
+            };
+            let ((bm0, bs0, bo0), (bm1, bs1, bo1)) = (of(before, 0)?, of(before, 1)?);
+            let ((mut am0, mut as0, mut ao0), (mut am1, mut as1, mut ao1)) = (of(after, 0)?, of(after, 1)?);
+            let args = (
+                &mut *device, &q, &k0, &v0, &k1, &v1, &m0, &m1, &bm0, &bs0, &bo0, &bm1, &bs1, &bo1, &mut am0, &mut as0,
+                &mut ao0, &mut am1, &mut as1, &mut ao1,
+            );
             timed!(times, "heads over a window", attn_prompt_heads4, args);
         }
         Ok((choice.windows.len() - 1) % 2)
