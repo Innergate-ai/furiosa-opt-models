@@ -356,14 +356,18 @@ impl Attention {
         }
 
         let last = positions.entries.iter().map(|&(_, at)| at).max().unwrap_or(0);
+        let started = std::time::Instant::now();
         index.ready(device, positions.group, &positions.held, last / TILE + 1).await?;
+        times.push(("tables of the tiles", started.elapsed().as_secs_f64() * 1e6));
         let tiles = &index.tiles[positions.group][..=last / TILE];
         let (q, w): (scores::Queries, scores::Weights) = (tensor(&index.queries)?, tensor(&index.weights)?);
         for (at, (_, table)) in tiles.iter().enumerate() {
             let mut out: scores::Scores = tensor(&index.scores.alias(at * SCORES..(at + 1) * SCORES).map_err(other)?)?;
             timed!(times, "indexer scores", index_scores16, (&mut *device, &*keys, table, &q, &w, &mut out));
         }
+        let started = std::time::Instant::now();
         times.finish().await?;
+        times.push(("wait for the indexer", started.elapsed().as_secs_f64() * 1e6));
         let started = std::time::Instant::now();
         let size = tiles.len() * SCORES;
         let (found, lists) = &mut index.moved;
@@ -387,8 +391,9 @@ impl Attention {
                 let held = &positions.held[row];
                 let (one, other) = lists.split_at_mut(LISTS / 2);
                 for (i, to) in one.chunks_exact_mut(4).enumerate() {
-                    // The rest of a short list is hidden, and must be readable.
-                    let place = places.get(i).map_or(from, |&place| from + place as usize);
+                    // The rest of a short list is hidden, and must be readable: the first page, for one entry over and over
+                    // reads far slower than many.
+                    let place = places.get(i).map_or(i % PAGE, |&place| from + place as usize);
                     let place = pages::entry(held, place);
                     to.copy_from_slice(&((place * ENTRY) as i32).to_le_bytes());
                 }

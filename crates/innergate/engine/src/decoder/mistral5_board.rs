@@ -25,7 +25,6 @@ const LONG: usize = 8;
 /// A prompt of more chunks waits for another, 1% of its own time, for a chunk takes as long with one text as with two.
 const LONGER: usize = 32;
 const PATIENCE: Duration = Duration::from_millis(10);
-const MOST_PATIENCE: Duration = Duration::from_secs(2);
 /// Tokens a prompt's rows come in groups of.
 const TOKENS: usize = 128;
 
@@ -326,7 +325,7 @@ impl Board {
             let second = self.partner(oldest);
             let long = chunks([oldest.prompt.len(), 0]);
             if self.patient && second.is_none() && long > LONGER {
-                let end = oldest.since? + (PATIENCE * long as u32).min(MOST_PATIENCE);
+                let end = oldest.since? + PATIENCE * long as u32;
                 if end > now {
                     until = Some(until.map_or(end, |other| other.min(end)));
                     return None;

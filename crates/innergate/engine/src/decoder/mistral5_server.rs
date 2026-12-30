@@ -134,9 +134,24 @@ struct Half {
     device: Device,
     stage: Stage,
     readings: [Option<Reading>; PAIRS],
-    /// Every so many chunks one runs a launch at a time and prints where its time went (`NEMO_SPANS`); 0: none.
+    /// Every so many chunks one runs a launch at a time and prints where its time went, and so does every so manieth
+    /// step (`NEMO_SPANS`); 0: none.
     spans: usize,
     chunks: usize,
+    steps: usize,
+}
+
+/// How often everything was done and how long it took, the longest first.
+fn sums(times: Times) -> String {
+    let mut sums: Vec<(&str, usize, f64)> = Vec::new();
+    for (name, us) in times.spans {
+        match sums.iter_mut().find(|sum| sum.0 == name) {
+            Some(sum) => (sum.1, sum.2) = (sum.1 + 1, sum.2 + us),
+            None => sums.push((name, 1, us)),
+        }
+    }
+    sums.sort_by(|a, b| b.2.total_cmp(&a.2));
+    sums.iter().map(|(name, times, us)| format!("{name} {times}x {:.1}", us / 1e3)).collect::<Vec<_>>().join(", ")
 }
 
 impl Half {
@@ -170,21 +185,19 @@ impl Half {
         }
         let (started, mut times) = (Instant::now(), Times::new());
         let out = block_on(self.stage.read(&mut self.device, reading, streams, &mut times))?;
-        let mut sums: Vec<(&str, usize, f64)> = Vec::new();
-        for (name, us) in times.spans {
-            match sums.iter_mut().find(|sum| sum.0 == name) {
-                Some(sum) => (sum.1, sum.2) = (sum.1 + 1, sum.2 + us),
-                None => sums.push((name, 1, us)),
-            }
-        }
-        sums.sort_by(|a, b| b.2.total_cmp(&a.2));
-        let sums: Vec<String> = sums.iter().map(|(name, times, us)| format!("{name} {times}x {:.1}", us / 1e3)).collect();
-        eprintln!("nemochonk: chunk {} of a chip, {:.1?} a launch at a time, ms: {}", self.chunks, started.elapsed(), sums.join(", "));
+        eprintln!("nemochonk: chunk {} of a chip, {:.1?} a launch at a time, ms: {}", self.chunks, started.elapsed(), sums(times));
         Ok(out)
     }
 
     fn step(&mut self, group: usize, at: &[usize; USERS], streams: Vec<u8>) -> io::Result<Vec<u8>> {
-        block_on(self.stage.run(&mut self.device, group, streams, at, &mut Times::queued(), None))
+        self.steps += 1;
+        // The launches stay queued: only the host's work and its waits have times.
+        let (started, mut times) = (Instant::now(), Times::queued());
+        let out = block_on(self.stage.run(&mut self.device, group, streams, at, &mut times, None))?;
+        if self.spans != 0 && self.steps % self.spans == 0 {
+            eprintln!("nemochonk: step {} of a chip, {:.1?}, on the host, ms: {}", self.steps, started.elapsed(), sums(times));
+        }
+        Ok(out)
     }
 
     /// The first runs of every kernel, whose results nobody uses.
@@ -415,7 +428,7 @@ impl Server {
         let half = |mut device: Device, range| -> io::Result<Half> {
             let stage = block_on(Stage::load(&mut device, &files, range, PAGES))?;
             let spans = std::env::var("NEMO_SPANS").ok().and_then(|spans| spans.parse().ok()).unwrap_or(0);
-            Ok(Half { device, stage, readings: Default::default(), spans, chunks: 0 })
+            Ok(Half { device, stage, readings: Default::default(), spans, chunks: 0, steps: 0 })
         };
         let open = |placement| Device::new(placement).map_err(other);
         // Another handle of the caller's device, for the thread.

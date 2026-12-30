@@ -25,24 +25,26 @@ struct Between {
     low: (f32, f64),
     high: (f32, f64),
     rank: f64,
+    /// Where to look first.
+    look: (f32, f32),
 }
+
+/// Where scores are.
+pub(super) const LOOK: (f32, f32) = (-512.0, 512.0);
 
 impl Between {
     fn new(entries: usize, rank: f64) -> Self {
         let low = (-FAR, entries as f64);
         // All, where there are not more.
-        Self { low, high: if entries as f64 <= rank { low } else { (FAR, 0.0) }, rank }
+        Self { low, high: if entries as f64 <= rank { low } else { (FAR, 0.0) }, rank, look: LOOK }
     }
 
     /// `n` cut-offs to count next.
     fn next(&self, n: usize) -> impl Iterator<Item = f32> + use<> {
         let (low, high) = (self.low.0, self.high.0);
         // Nothing is known yet: closer where scores are.
-        let first = low == -FAR && high == FAR;
-        (1..=n).map(move |i| {
-            let part = i as f32 / (n + 1) as f32;
-            if first { (part * 2.0 - 1.0) * 512.0 } else { low + (high - low) * part }
-        })
+        let (low, high) = if low == -FAR && high == FAR { self.look } else { (low, high) };
+        (1..=n).map(move |i| low + (high - low) * i as f32 / (n + 1) as f32)
     }
 
     fn learn(&mut self, cut: f32, above: f64) {
@@ -92,10 +94,17 @@ impl Search {
         Self { entries, ends: Vec::new(), rows }
     }
 
-    /// Goes by a sample of `size` entries first.
-    pub(super) fn sample(&mut self, size: usize) {
-        let end = |rank: f64| Between { low: (-FAR, size as f64), high: (FAR, 0.0), rank: rank.clamp(1.0, size as f64) };
-        let ends = self.entries.iter().map(|&entries| {
+    /// Goes by a sample of `size` entries first. `look`: where each half of the rows most likely has its cut-offs.
+    pub(super) fn sample(&mut self, size: usize, look: [(f32, f32); 2]) {
+        let half = self.entries.len().div_ceil(2);
+        let ends = self.entries.iter().enumerate().map(|(row, &entries)| {
+            let look = look[row / half];
+            let end = |rank: f64| Between {
+                low: (-FAR, size as f64),
+                high: (FAR, 0.0),
+                rank: rank.clamp(1.0, size as f64),
+                look,
+            };
             let rank = SEEN as f64 * size as f64 / entries.max(SEEN) as f64;
             // Neighbours have similar scores: a run of eight counts for less than eight.
             let off = 8.0 + 3.0 * rank.sqrt();
@@ -131,7 +140,7 @@ impl Search {
 
     /// Whether the sample can say no more about where the cut-offs are.
     pub(super) fn settled(&self) -> bool {
-        self.ends.iter().flatten().all(|end| end.low.1 - end.high.1 <= 8.0 + end.rank / 8.0 || end.high.0 - end.low.0 <= SAME)
+        self.ends.iter().zip(&self.entries).filter(|&(_, &entries)| entries > SEEN).flat_map(|(ends, _)| ends).all(|end| end.low.1 - end.high.1 <= 16.0 + end.rank / 4.0 || end.high.0 - end.low.0 <= SAME)
     }
 
     /// Ends the sample: [`CUTS`] cut-offs a row, of which the first most likely leaves more than [`SEEN`] entries above
@@ -210,6 +219,12 @@ mod tests {
             .collect()
     }
 
+    fn search_best(scores: &[f32]) -> f32 {
+        let mut all = scores.to_vec();
+        all.sort_by(|a, b| b.total_cmp(a));
+        all[SEEN]
+    }
+
     #[test]
     fn mistral5_cut_keeps_as_many_as_seen() {
         const LAUNCH: usize = 32768;
@@ -220,7 +235,10 @@ mod tests {
                 let size = launches(entries.div_ceil(LAUNCH)) * LAUNCH;
                 let step = entries / size;
                 let sample: Vec<f32> = scores.chunks(8 * step).flat_map(|run| run[..8].to_vec()).take(size).collect();
-                search.sample(size);
+                // A right place to look, a wrong one, and none.
+                let best = search_best(&scores);
+                let look = [(best - 9.0, best + 7.0), (best + 40.0, best + 60.0), LOOK][entries / 7 % 3];
+                search.sample(size, [look; 2]);
                 let mut sampled = 0;
                 while sampled < SAMPLED && !search.settled() {
                     let cuts = search.next();

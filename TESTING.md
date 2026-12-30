@@ -66,15 +66,17 @@ It listens on 127.0.0.1 without a key. Up to 32 requests run at once; more wait.
 - **Greedy only.** A request with a temperature, logprobs or penalties gets HTTP 400, and so does one that forces a tool call (`tool_choice` of `required` or a name) or a JSON answer. Tools with a free choice work.
 - **No prefix cache.** A follow-up question reads the whole conversation again.
 - **The same prompt may get another answer beside other users**, where two tokens are nearly equal: the experts' outputs are added in an order that depends on the batch.
-- `NEMO_LOG=1` prints every five seconds what either chip did.
+- **A long prompt that comes alone waits 1% of its reading time for another**, since two are read in the time of one.
+- `NEMO_LOG=1` prints every five seconds what either chip did; `NEMO_SPANS=16` where the time of every 16th chunk and step went, at a small cost.
 
 Measured through the server on two cards, pieces of ordinary text, 2026-12-30:
 
 | Load | Result |
 | --- | --- |
-| 32 prompts of 1,000 tokens at once | 2,850 to 3,220 tokens/s read |
-| 32 prompts of 2,000 tokens at once | 3,390 tokens/s read |
-| 32 users, 300 new tokens each | 575 tokens/s written, the start included |
-| 32 users, 1,000 tokens read and 300 written | 403 tokens/s written, 1,748 of both |
-| one prompt of 120,000 tokens | first token after 79 s, then 112 ms a token |
-| one prompt of 1,048,000 tokens | first token after 1,116 s, then 191 ms a token |
+| 32 prompts of 1,000 tokens at once | 2,820 to 3,340 tokens/s read |
+| 32 prompts of 2,000 tokens at once | 3,270 to 3,330 tokens/s read |
+| 32 users, 300 new tokens each | 566 tokens/s written, the start included |
+| 32 users, 1,000 tokens read and 300 written | 389 to 395 tokens/s written, 1,690 to 1,710 of both |
+| one prompt of 120,000 tokens | first token after 73 s, then 57 ms a token |
+| two prompts of 120,000 tokens at once | first tokens after 73 s, both |
+| one prompt of 1,048,000 tokens | first token after 867 s, then 136 ms a token |

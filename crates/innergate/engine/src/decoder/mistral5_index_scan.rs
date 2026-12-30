@@ -40,16 +40,13 @@ pub type Cut = HbmTensor<f32, Chip, m![User, Rows, Eight]>;
 /// Above 0 where a row chooses the entry.
 pub type Marks = HbmTensor<f32, Chip, m![User, Slc, Ent]>;
 
-/// The products of 128 rows' queries with every entry, those below 0 as 0, times the heads' weights, summed; hidden far
-/// below 0 where the entry comes after the row.
-fn scores(
+/// The products of 128 rows' queries with every entry, those below 0 as 0, times the heads' weights, summed.
+fn all_scores(
     device: &mut Device,
     pool: &HbmBuffer,
     tables: &Tables,
     queries: &Queries,
     weights: &Weights,
-    last: &Last,
-    places: &Places,
 ) -> Dm<f32, m![Rows, Ent]> {
     let keys: Dm<f8e4m3, m![Win, Eight, Dim]> = HbmTensorView::<f8e4m3, Chip, m![Eight, Dim]>::gather_buffer(pool)
         .by_byte_offsets(tables)
@@ -114,7 +111,20 @@ fn scores(
     weigh(device, &dots, &weights, &mut scores, 1);
     weigh(device, &dots, &weights, &mut scores, 2);
     weigh(device, &dots, &weights, &mut scores, 3);
+    scores
+}
 
+/// [`all_scores`], far below 0 where the entry comes after the row.
+fn scores(
+    device: &mut Device,
+    pool: &HbmBuffer,
+    tables: &Tables,
+    queries: &Queries,
+    weights: &Weights,
+    last: &Last,
+    places: &Places,
+) -> Dm<f32, m![Rows, Ent]> {
+    let scores = all_scores(device, pool, tables, queries, weights);
     let places: Dm<f32, m![Win, Eight]> = places.to_dm(&mut device.tdma);
     // SAFETY: as the keys.
     let places: Dm<f32, m![Ent]> = unsafe { places.reshape() };
@@ -254,6 +264,19 @@ fn count(
     counts.view().to_hbm_view(&mut device.tdma, out);
 }
 
+/// Every row's cut-offs in every slice.
+fn cut_offs(device: &mut Device, cuts: &CutOffs) -> Dm<f32, m![Rows, Cuts, Eight]> {
+    let pieces: DmTensor<f32, Chip, m![User], m![Rows, Cuts / 4], m![Cuts % 4, Eight]> = cuts.to_dm(&mut device.tdma);
+    device
+        .main
+        .begin(pieces.view())
+        .fetch::<m![Cuts % 4], m![Eight]>()
+        .switch::<m![Slc], m![Cuts % 4, Rows, Cuts / 4]>(SwitchConfig::Broadcast01 { slice1: 256, slice0: 1, time0: 1 })
+        .collect::<m![Cuts % 4, Rows, Cuts / 4], m![Eight]>()
+        .commit_trim::<m![Eight]>()
+        .commit()
+}
+
 /// How many of the tables' entries lie above every row's eight cut-offs.
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
@@ -269,15 +292,26 @@ pub fn index_count(
     out: &mut Counts,
 ) {
     let scores = scores(device, pool, tables, queries, weights, last, places);
-    let pieces: DmTensor<f32, Chip, m![User], m![Rows, Cuts / 4], m![Cuts % 4, Eight]> = cuts.to_dm(&mut device.tdma);
-    let cuts: Dm<f32, m![Rows, Cuts, Eight]> = device
-        .main
-        .begin(pieces.view())
-        .fetch::<m![Cuts % 4], m![Eight]>()
-        .switch::<m![Slc], m![Cuts % 4, Rows, Cuts / 4]>(SwitchConfig::Broadcast01 { slice1: 256, slice0: 1, time0: 1 })
-        .collect::<m![Cuts % 4, Rows, Cuts / 4], m![Eight]>()
-        .commit_trim::<m![Eight]>()
-        .commit();
+    let cuts = cut_offs(device, cuts);
+    #[unroll]
+    for part in 0..4 {
+        count(device, &scores, &cuts, out, part);
+    }
+}
+
+/// [`index_count`] where every row sees every entry.
+#[device(chip = 1)]
+pub fn index_count_all(
+    device: &mut Device,
+    pool: &HbmBuffer,
+    tables: &Tables,
+    queries: &Queries,
+    weights: &Weights,
+    cuts: &CutOffs,
+    out: &mut Counts,
+) {
+    let scores = all_scores(device, pool, tables, queries, weights);
+    let cuts = cut_offs(device, cuts);
     #[unroll]
     for part in 0..4 {
         count(device, &scores, &cuts, out, part);
@@ -299,6 +333,26 @@ pub fn index_mark(
     out: &mut Marks,
 ) {
     let scores = scores(device, pool, tables, queries, weights, last, places);
+    mark(device, &scores, cut, out);
+}
+
+/// [`index_mark`] where every row sees every entry.
+#[device(chip = 1)]
+pub fn index_mark_all(
+    device: &mut Device,
+    pool: &HbmBuffer,
+    tables: &Tables,
+    queries: &Queries,
+    weights: &Weights,
+    cut: &Cut,
+    out: &mut Marks,
+) {
+    let scores = all_scores(device, pool, tables, queries, weights);
+    mark(device, &scores, cut, out);
+}
+
+/// The largest difference of an entry's scores and the rows' cut-offs, to the store.
+fn mark(device: &mut Device, scores: &Dm<f32, m![Rows, Ent]>, cut: &Cut, out: &mut Marks) {
     let cut: Dm<f32, m![Rows, Eight]> = cut.to_dm(&mut device.tdma);
     let cut = eightfold(device, &cut);
     let marks: Dm<f32, m![Ent]> = device
@@ -436,6 +490,38 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     report.push(("index mark, entries that differ".into(), wrong as f64));
     report.push(("index count us, third launch".into(), us[0]));
     report.push(("index mark us, third launch".into(), us[1]));
+
+    // Without hiding: as with rows that see everything.
+    let every: Last = up(device, vec![1e6; rows * 8]).await?;
+    let (mut results, mut us) = (Vec::new(), [0.0; 2]);
+    let empty = [<m![User, Cuts / 2, Rows, Cuts % 2, 1 # 8]>::SIZE, <m![User, Slc, Ent]>::SIZE];
+    for all in [false, true, true] {
+        let (mut counts, mut marks): (Counts, Marks) = (up(device, vec![0.0; empty[0]]).await?, up(device, vec![0.0; empty[1]]).await?);
+        if all {
+            let started = std::time::Instant::now();
+            launch(index_count_all, (&mut *device, &pool, &tables, &q, &w, &c, &mut counts)).await.map_err(other)?;
+            us[0] = started.elapsed().as_secs_f64() * 1e6;
+            let started = std::time::Instant::now();
+            launch(index_mark_all, (&mut *device, &pool, &tables, &q, &w, &cut, &mut marks)).await.map_err(other)?;
+            us[1] = started.elapsed().as_secs_f64() * 1e6;
+        } else {
+            launch(index_count, (&mut *device, &pool, &tables, &q, &w, &every, &places, &c, &mut counts)).await.map_err(other)?;
+            launch(index_mark, (&mut *device, &pool, &tables, &q, &w, &every, &places, &cut, &mut marks)).await.map_err(other)?;
+        }
+        let counts = counts.to_host::<m![User, Cuts / 2, Rows, Cuts % 2, 1 # 8]>(&mut device.pdma).await.map_err(other)?.into_vec();
+        let marks = marks.to_host::<m![User, Slc, Ent]>(&mut device.pdma).await.map_err(other)?.into_vec();
+        let step = counts.len() / (rows * Cuts::SIZE);
+        results.push((counts.into_iter().step_by(step).collect::<Vec<f32>>(), marks));
+    }
+    let off = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(a, b)| a != b).count() as f64;
+    report.push(("counts that differ without hiding".into(), off(&results[0].0, &results[2].0)));
+    report.push(("marks that differ without hiding".into(), off(&results[0].1, &results[2].1)));
+    report.push(("control, counts that differ with hiding (must be many)".into(), {
+        let hidden: Vec<f32> = counts.iter().copied().step_by(counts.len() / (rows * Cuts::SIZE)).collect();
+        off(&hidden, &results[2].0)
+    }));
+    report.push(("count without hiding us".into(), us[0]));
+    report.push(("mark without hiding us".into(), us[1]));
 
     // Any order will do: entries 13 apart, the pool's 256 bytes being two keys.
     let size = [Dim::SIZE, 2 * Dim::SIZE];
