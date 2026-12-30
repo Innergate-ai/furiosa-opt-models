@@ -1,3 +1,5 @@
+> **Innergate's fork.** Our Qwen4-35B-A3B and Mistral 5 Nano kernels, engine and vLLM plugin are in `crates/innergate/` and `integrations/innergate-opt-vllm/`, beside Furiosa's own crates, which are unchanged. **To build and test ours, see [TESTING.md](TESTING.md) (Nano) and [TESTING-QWEN4.md](TESTING-QWEN4.md).** Everything below is Furiosa's text.
+
 <p align="center">
   <img src="docs/assets/furiosa.svg" alt="FuriosaAI" width="64">
 </p>
@@ -28,8 +30,6 @@
 > furiosa-opt-models is experimental. APIs, supported models and performance may change between versions without notice, and compatibility is not guaranteed until a stable release.
 
 ## Quickstart
-
-> **Innergate's fork.** Our Qwen4-35B-A3B and Mistral 5 Nano kernels, engine and vLLM plugin are in `crates/innergate/` and `integrations/innergate-opt-vllm/`, beside Furiosa's own crates, which are unchanged. **To build and test ours, see [TESTING.md](TESTING.md).** Everything below is Furiosa's text.
 
 With `cargo-furiosa-opt` installed ([Installation](https://developer.furiosa.ai/furiosa-opt-models/getting-started/installation/)), install the vLLM plugin from a clone of this repository and serve a checkpoint:
 

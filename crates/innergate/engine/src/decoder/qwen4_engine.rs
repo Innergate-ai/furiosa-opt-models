@@ -7646,13 +7646,20 @@ impl Qwen4 {
         self.share.as_ref().map(|(share, _)| share)
     }
 
-    /// Gives up the slots of the users `keys`, which ended.
-    pub(super) async fn forget(&self, keys: &std::collections::HashSet<u32>) {
-        for slot in &mut self.slots.lock().await.slots {
+    /// Gives up the slots of the users `keys`, which ended, and their cache pages: a slot that waited for its next user
+    /// with the pages of a long text left too few for the others (2026-12-29: 262,000 + 561,000 tokens ended the server).
+    pub(super) async fn forget(&self, keys: &std::collections::HashSet<u32>) -> io::Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let Slots { slots, pool, .. } = &mut *self.slots.lock().await;
+        for (at, slot) in slots.iter_mut().enumerate() {
             if slot.key.is_some_and(|key| keys.contains(&key)) {
                 slot.key = None;
+                pool.release(at)?;
             }
         }
+        Ok(())
     }
 
     /// Runs `sequences` on this engine's chip: the tokens of the call rows `kept`, in order.
