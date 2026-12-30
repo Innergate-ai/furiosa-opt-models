@@ -2,11 +2,12 @@
 //!
 //! [`dense256`] is `mistral5_dense` in the way of `mistral5_prompt_rows::shared256`, 24 middle values a slice; the
 //! clusters' halves of its sums meet in [`dense_end256`]. [`router256`] is `mistral5_front` and `mistral5_route` in one
-//! launch: a prompt a cluster, every slice two of the 512 logits and four of the 768 latent values from the same rows in
-//! its registers, then a row a slice for the choice.
+//! launch: a prompt a cluster, every slice two of the 512 logits and four of the 768 latent values in one pass of the
+//! rows past their weights (`mistral5_stream`), then a row a slice for the choice.
 
 use super::mistral5_gdp_block::{Times, alloc, timed, upload};
-use super::mistral5_gdp_prompt::{Blk, Half, In, PromptRows, Quad, Spread, Sub, Tok, Two, random_rows, spread};
+use super::mistral5_gdp_prompt::{Blk, Half, In, PromptRows, Quad, Sub, Tok, Two, random_rows};
+use super::mistral5_stream::{Lane, Lanes, OnceOf, lanes, lanes_of, once, sums, sums_of};
 use super::mistral5_layer::{floats, halves, ints, read};
 use super::mistral5_prompt_rows::{Copy, Dozen, Halves, Joined, Ring, Up, both_halves};
 use super::mistral5_route::{Exp, Top, choose, route_row10};
@@ -15,7 +16,7 @@ use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 use std::io;
 
-axes![Three = 3, Eight = 8, Duo = 2, Four = 4, Latent = 768];
+axes![Three = 3, Eight = 8, Four = 4, Latent = 768];
 
 type Chip = m![1];
 type Dm<D, E> = DmTensor<D, Chip, m![Half], m![Quad, Sub], E>;
@@ -25,102 +26,79 @@ type Middle = m![Two, Blk, Tok, Three, Eight];
 pub type W1 = HbmTensor<bf16, Chip, m![Half, Quad, Sub, Three, Eight, In]>;
 pub type W2 = HbmTensor<bf16, Chip, m![Half, Quad, Sub, Copy, Ring, Dozen, Three, Eight]>;
 
-/// Eight tokens' middle values.
-fn up_block(
-    device: &mut Device,
-    weights: &Dm<bf16, m![Three, Eight, In]>,
-    rows: &Spread,
-    h: &mut Dm<f32, Middle>,
-    prompt: usize,
-    block: usize,
-) {
-    let rows = rows
-        .view()
-        .tile::<m![Two], 1, m![1 # 2, Blk, Tok, In / 1024, In % 16]>(prompt)
-        .tile::<m![Blk], 1, m![1 # 2, 1 # 16, Tok, In / 1024, In % 16]>(block);
-    let lanes: TrfTensor<bf16, Chip, m![Half], m![Quad, Sub], m![Tok], m![In]> = device
-        .sub
-        .begin(rows)
-        .fetch::<m![Tok, In / 1024], m![In % 16]>()
-        .switch::<m![Quad, Sub], m![Tok, In / 1024, In / 16 % 64]>(SwitchConfig::Broadcast01 {
-            slice1: 64,
-            slice0: 1,
-            time0: 1,
-        })
-        .collect::<m![Tok, In / 16], m![In % 16]>()
-        .to_trf();
-    device
-        .main
-        .begin(weights.view())
-        .fetch::<m![Three, Eight, In / 16], m![In % 16]>()
-        .collect::<m![Three, Eight, In / 16], m![In % 16]>()
-        .contract_outer::<m![Three, Eight, In / 32], m![In % 32], _, _, _>(&lanes)
-        .contract_packet::<m![1]>()
-        .contract_time::<m![Three, Eight]>()
-        .contract_lane::<m![Three, Eight], m![Tok]>(LaneMode::Interleaved)
-        .transpose::<m![Three, Eight / 2, Tok], m![Eight % 2 # 8]>()
-        .commit_trim::<m![Eight % 2]>()
-        .commit_view(
-            h.view_mut()
-                .tile::<m![Two], 1, m![1 #{!} 2, Blk, Tok, Three, Eight]>(prompt)
-                .tile::<m![Blk], 1, m![1 #{!} 2, 1 #{!} 16, Tok, Three, Eight]>(block),
-        );
+/// Every slice's `w1` rows of its middle values `8 part ..`.
+fn eight_weights(device: &mut Device, w1: &W1, part: usize) -> Dm<bf16, m![Eight, In]> {
+    w1.view().tile::<m![Three], 1, m![Half, Quad, Sub, 1 # 3, Eight, In]>(part).to_dm(&mut device.tdma)
 }
 
-/// `bf16((16 bf16(max(tanh(h / 16), 0)))^2)`.
-fn activate(device: &mut Device, h: &Dm<f32, Middle>) -> Dm<bf16, Middle> {
-    let t: Dm<bf16, Middle> = device
+/// They go into the registers (named here and not at the load: `mistral5_gdp_prompt`).
+fn hold(device: &mut Device, w1: &Dm<bf16, m![Eight, In]>) -> Lanes {
+    // SAFETY: eight middle values are eight lanes.
+    lanes(device, unsafe { w1.view().reshape::<Chip, m![Half], m![Quad, Sub], m![Lane, In]>() })
+}
+
+/// `bf16((16 bf16(max(tanh(h / 16), 0)))^2)` of eight middle values.
+fn activate(device: &mut Device, h: &Dm<f32, m![Two, Blk, Tok, Lane]>, a: &mut Dm<bf16, Middle>, part: usize) {
+    let t: Dm<bf16, m![Two, Blk, Tok, Lane]> = device
         .main
         .begin(h.view())
-        .fetch::<m![Two, Blk, Tok, Three], m![Eight]>()
-        .collect::<m![Two, Blk, Tok, Three], m![Eight]>()
+        .fetch::<m![Two, Blk, Tok], m![Lane]>()
+        .collect::<m![Two, Blk, Tok], m![Lane]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Two, Blk, Tok, Three, Eight / 4], m![Eight % 4]>()
+        .vector_narrow_split::<m![Two, Blk, Tok, Lane / 4], m![Lane % 4]>()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0625f32)
         .vector_fp_unary(FpUnaryOp::Tanh)
-        .vector_widen_concat::<m![Two, Blk, Tok, Three], m![Eight]>()
+        .vector_widen_concat::<m![Two, Blk, Tok], m![Lane]>()
         .vector_clip(ClipBinaryOpF32::Max, 0.0f32)
         .vector_final()
-        .cast::<bf16, m![Eight # 16]>()
-        .commit_trim::<m![Eight]>()
+        .cast::<bf16, m![Lane # 16]>()
+        .commit_trim::<m![Lane]>()
         .commit();
+    // SAFETY: eight middle values are eight lanes.
+    let a = unsafe { a.view_mut().reshape::<Chip, m![Half], m![Quad, Sub], m![Two, Blk, Tok, Three, Lane]>() };
     device
         .main
         .begin(t.view())
-        .fetch::<m![Two, Blk, Tok, Three], m![Eight]>()
+        .fetch::<m![Two, Blk, Tok], m![Lane]>()
         .fetch_cast::<f32>()
-        .collect::<m![Two, Blk, Tok, Three], m![Eight]>()
+        .collect::<m![Two, Blk, Tok], m![Lane]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Two, Blk, Tok, Three, Eight / 4], m![Eight % 4]>()
+        .vector_narrow_split::<m![Two, Blk, Tok, Lane / 4], m![Lane % 4]>()
         .vector_stash()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 256.0f32)
-        .vector_widen_concat::<m![Two, Blk, Tok, Three], m![Eight]>()
+        .vector_widen_concat::<m![Two, Blk, Tok], m![Lane]>()
         .vector_final()
-        .cast::<bf16, m![Eight # 16]>()
-        .commit_trim::<m![Eight]>()
-        .commit()
+        .cast::<bf16, m![Lane # 16]>()
+        .commit_trim::<m![Lane]>()
+        .commit_view(a.tile::<m![Three], 1, m![Two, Blk, Tok, 1 #{!} 3, Lane]>(part));
 }
 
 /// The dense layer over 256 rows, before the clusters' halves are added.
 #[device(chip = 1)]
 pub fn dense256(device: &mut Device, w1: &W1, w2: &W2, rows: &PromptRows, out: &mut Halves) {
-    let rows = spread(device, rows);
-    let w1: Dm<bf16, m![Three, Eight, In]> = w1.to_dm(&mut device.tdma);
-    let mut h: Dm<f32, Middle> = DmTensor::new();
-    up_block(device, &w1, &rows, &mut h, 0, 0);
+    let rows = once(device, rows);
+    let mut a: Dm<bf16, Middle> = DmTensor::new();
+    // Eight middle values at a time: what comes next loads under the passes.
+    let first = eight_weights(device, w1, 0);
+    let held = hold(device, &first);
+    let second = eight_weights(device, w1, 1);
+    let h = sums(device, &rows, &held, 1.0);
+    // A load behind another one waits for it, and so would the pass after both: each goes behind the pass it may delay.
+    let third = eight_weights(device, w1, 2);
+    drop(held);
+    activate(device, &h, &mut a, 0);
+    let held = hold(device, &second);
+    let h = sums(device, &rows, &held, 1.0);
     let w2: Dm<bf16, m![Copy, Ring, Dozen, Three, Eight]> = w2.to_dm(&mut device.tdma);
-    #[unroll]
-    for block in 1..16 {
-        up_block(device, &w1, &rows, &mut h, 0, block);
-    }
-    #[unroll]
-    for block in 0..16 {
-        up_block(device, &w1, &rows, &mut h, 1, block);
-    }
-    let a = activate(device, &h);
+    drop(held);
+    activate(device, &h, &mut a, 1);
+    let held = hold(device, &third);
+    let h = sums(device, &rows, &held, 1.0);
+    drop(held);
+    activate(device, &h, &mut a, 2);
     let lanes: TrfTensor<bf16, Chip, m![Half], m![Quad, Sub], m![Tok], m![Two, Blk, Three, Eight # 16]> = device
         .sub
         .begin(a.view())
@@ -178,57 +156,6 @@ type Of<D, E> = DmTensor<D, Chip, m![Two], m![Quad, Sub], E>;
 type DownSl = m![Latent / 4 % 64, Latent / 256 # 4];
 /// A row a slice.
 type RowSl = m![Blk, Tok, 1 # 2];
-type Prompt = DmTensor<bf16, Chip, m![Two], m![Quad, In / 16 % 64], m![Blk, Tok, In / 1024, In % 16]>;
-
-/// Eight tokens' logits and latent values.
-#[allow(clippy::too_many_arguments)]
-fn router_block(
-    device: &mut Device,
-    gate: &Of<bf16, m![Duo, In]>,
-    down: &Of<bf16, m![Four, In]>,
-    rows: &Prompt,
-    logits: &mut Of<f32, m![Blk, Tok, Duo]>,
-    latent: &mut Of<bf16, m![Blk, Tok, Four]>,
-    block: usize,
-) {
-    let lanes: TrfTensor<bf16, Chip, m![Two], m![Quad, Sub], m![Tok], m![In]> = device
-        .sub
-        .begin(rows.view().tile::<m![Blk], 1, m![1 # 16, Tok, In / 1024, In % 16]>(block))
-        .fetch::<m![Tok, In / 1024], m![In % 16]>()
-        .switch::<m![Quad, Sub], m![Tok, In / 1024, In / 16 % 64]>(SwitchConfig::Broadcast01 {
-            slice1: 64,
-            slice0: 1,
-            time0: 1,
-        })
-        .collect::<m![Tok, In / 16], m![In % 16]>()
-        .to_trf();
-    device
-        .main
-        .begin(gate.view())
-        .fetch::<m![Duo, In / 16], m![In % 16]>()
-        .collect::<m![Duo, In / 16], m![In % 16]>()
-        .contract_outer::<m![Duo, In / 32], m![In % 32], _, _, _>(&lanes)
-        .contract_packet::<m![1]>()
-        .contract_time::<m![Duo]>()
-        .contract_lane::<m![Duo], m![Tok]>(LaneMode::Interleaved)
-        .transpose::<m![Tok], m![Duo # 8]>()
-        .commit_trim::<m![Duo]>()
-        .commit_view(logits.view_mut().tile::<m![Blk], 1, m![1 #{!} 16, Tok, Duo]>(block));
-    device
-        .main
-        .begin(down.view())
-        .fetch::<m![Four, In / 16], m![In % 16]>()
-        .collect::<m![Four, In / 16], m![In % 16]>()
-        .contract_outer::<m![Four, In / 32], m![In % 32], _, _, _>(&lanes)
-        .contract_packet::<m![1]>()
-        .contract_time::<m![Four]>()
-        .contract_lane::<m![Four], m![Tok]>(LaneMode::Interleaved)
-        .cast::<bf16, m![Tok # 16]>()
-        .transpose::<m![Tok], m![Four # 16]>()
-        .commit_trim::<m![Four]>()
-        .commit_view(latent.view_mut().tile::<m![Blk], 1, m![1 #{!} 16, Tok, Four]>(block));
-}
-
 /// The router's choice for 256 rows, and the rows the experts take.
 #[device(chip = 1)]
 #[allow(clippy::too_many_arguments)]
@@ -243,35 +170,38 @@ pub fn router256(
     picked: &mut Picked,
     weights: &mut Weights,
 ) {
-    let once: DmTensor<bf16, Chip, m![Two], m![Blk % 4, In / 16 % 64], m![Blk / 4, Tok, In / 1024, In % 16]> =
-        rows.to_dm(&mut device.tdma);
-    let rows: Prompt = device
+    let rows: OnceOf = rows.to_dm(&mut device.tdma);
+    // Lanes 0 and 1 are the logits', 2 to 5 the latent values'; nobody reads the other two, nor what the slices without
+    // latent values make of theirs.
+    let mut both: Of<bf16, m![Lane, In]> = DmTensor::new();
+    let of_gate = both.view_mut().tile::<m![Lane], 2, m![Lane = 2 #{!} 8, In]>(0);
+    // SAFETY: the same bytes under the weights' own names.
+    let of_gate = unsafe { of_gate.reshape::<Chip, m![Two], m![Exp / 2], m![Exp % 2 #{!} 8, In]>() };
+    gate.view().to_dm_view(&mut device.tdma, of_gate);
+    let of_down = both.view_mut().tile::<m![Lane], 4, m![Lane = 4 #{!} 8, In]>(2);
+    // SAFETY: as above.
+    let of_down = unsafe { of_down.reshape::<Chip, m![Two], DownSl, m![Latent % 4 #{!} 8, In]>() };
+    down.view().to_dm_view(&mut device.tdma, of_down);
+    let held = lanes_of(device, both.view());
+    let sums = sums_of(device, &rows, &held, 1.0);
+    drop(held);
+    let x = sums.view().tile::<m![Lane], 4, m![Blk, Tok, Lane = 4 # 8]>(2);
+    // SAFETY: four lanes are the four latent values.
+    let x = unsafe { x.reshape::<Chip, m![Two], m![Quad, Sub], m![Blk, Tok, Four # 8]>() };
+    let x: Of<bf16, m![Blk, Tok, Four]> = device
         .main
-        .begin(once.view())
-        .fetch::<m![Blk / 4, Tok, In / 1024], m![In % 16]>()
-        .switch::<m![Quad, In / 16 % 64], m![Blk / 4, Tok, In / 1024, Blk % 4]>(SwitchConfig::Broadcast1 {
-            slice1: 4,
-            slice0: 64,
-        })
-        .collect::<m![Blk / 4, Tok, In / 1024, Blk % 4], m![In % 16]>()
-        .commit_trim::<m![In % 16]>()
+        .begin(x)
+        .fetch::<m![Blk, Tok], m![Four]>()
+        .collect::<m![Blk, Tok], m![Four # 8]>()
+        .cast::<bf16, m![Four # 16]>()
+        .commit_trim::<m![Four]>()
         .commit();
-    let gate: DmTensor<bf16, Chip, m![Two], m![Exp / 2], m![Exp % 2, In]> = gate.to_dm(&mut device.tdma);
-    let down: DmTensor<bf16, Chip, m![Two], DownSl, m![Latent % 4, In]> = down.to_dm(&mut device.tdma);
-    // SAFETY (both): the same bytes under the slices' own names; the slices that hold no weights compute and are not read.
-    let gate: Of<bf16, m![Duo, In]> = unsafe { gate.reshape() };
-    let down: Of<bf16, m![Four, In]> = unsafe { down.reshape() };
-    let mut g: Of<f32, m![Blk, Tok, Duo]> = DmTensor::new();
-    let mut x: Of<bf16, m![Blk, Tok, Four]> = DmTensor::new();
-    #[unroll]
-    for block in 0..16 {
-        router_block(device, &gate, &down, &rows, &mut g, &mut x, block);
-    }
+    let g = sums.view().tile::<m![Lane], 2, m![Blk, Tok, Lane = 2 # 8]>(0);
     // SAFETY (both): back to the names of the outputs.
-    let g: DmTensor<f32, Chip, m![Two], m![Exp / 2], m![Blk, Tok, Exp % 2]> = unsafe { g.reshape() };
+    let g = unsafe { g.reshape::<Chip, m![Two], m![Exp / 2], m![Blk, Tok, Exp % 2 # 8]>() };
     let x: DmTensor<bf16, Chip, m![Two], DownSl, m![Blk, Tok, Latent % 4]> = unsafe { x.reshape() };
     let mut logits: DmTensor<f32, Chip, m![Two], RowSl, m![Exp]> = DmTensor::new();
-    g.view().to_dm_view(&mut device.tdma, logits.view_mut());
+    g.to_dm_view(&mut device.tdma, logits.view_mut());
     let mut whole: DmTensor<bf16, Chip, m![Two], RowSl, m![Latent]> = DmTensor::new();
     x.view().to_dm_view(&mut device.tdma, whole.view_mut());
     whole.view().to_hbm_view(&mut device.tdma, latent.view_mut());
