@@ -44,7 +44,7 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
     use engine::decoder::{
         mistral5_attend, mistral5_attn_block, mistral5_dense, mistral5_engine, mistral5_expert, mistral5_experts, mistral5_experts_prompt, mistral5_experts_sum, mistral5_front,
         mistral5_gdp, mistral5_gdp16, mistral5_gdp_block, mistral5_gdp_blocks, mistral5_gdp_flat, mistral5_gdp_prompt,
-        mistral5_gdp_prompt_back, mistral5_gdp_prompt_prep, mistral5_gdp_read, mistral5_prompt_dense, mistral5_prompt_rows, mistral5_attn_prompt, mistral5_head, mistral5_join,
+        mistral5_gdp_prompt_back, mistral5_gdp_prompt_prep, mistral5_gdp_read, mistral5_index_scores, mistral5_prompt_dense, mistral5_prompt_rows, mistral5_attn_prompt, mistral5_head, mistral5_join,
         mistral5_layer, mistral5_loads, mistral5_route, mistral5_shared,
         mistral5_wide,
     };
@@ -57,6 +57,7 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
                 "attend" => mistral5_attend::check(device).await,
                 "dense" => mistral5_dense::check(device).await,
                 "attnblock" => mistral5_attn_block::check(device).await,
+                "indexscores" => mistral5_index_scores::check(device).await,
                 "expert" => mistral5_expert::check(device).await,
                 "experts" => mistral5_experts::check(device).await,
                 "front" => mistral5_front::check(device).await,
