@@ -18,12 +18,12 @@ use std::io;
 
 axes![Blk = 16, Part = 32, Row = 8, In = 768, MidPart = 128, Out = 768, Two = 2, Eight = 8, Pass = 4, UGrp = 2, User = 8, Expert = 512, Tok = 16];
 
-type Chip = m![1];
-type Cl = m![Blk / 8];
-type Sl = m![Blk % 8, Part];
+pub(super) type Chip = m![1];
+pub(super) type Cl = m![Blk / 8];
+pub(super) type Sl = m![Blk % 8, Part];
 /// The slices that hold eight outputs each of a block's sums.
-type OutSl = m![Blk % 8, Out % 256 / 8];
-type Dm<D, E> = DmTensor<D, Chip, Cl, Sl, E>;
+pub(super) type OutSl = m![Blk % 8, Out % 256 / 8];
+pub(super) type Dm<D, E> = DmTensor<D, Chip, Cl, Sl, E>;
 
 /// An expert's bytes lie across its 32 slices in runs of 3 to 4 KB, one offset an expert: a gather with an offset a
 /// slice and its 48 KB in one run counts 42,267 cycles, this 25,000 (`mistral5_loads.rs`).
@@ -263,20 +263,20 @@ fn combine(
 }
 
 /// The bank.
-type Bank<'a> = (&'a W1Codes, &'a W1Scales, &'a W2Codes, &'a W2Scales, &'a Gains);
+pub(super) type Bank<'a> = (&'a W1Codes, &'a W1Scales, &'a W2Codes, &'a W2Scales, &'a Gains);
 /// A pass's byte offsets in `w1`, its scales, `w2`, its scales and the gains.
-type Tables<'a> = (&'a Offsets, &'a Offsets, &'a Offsets, &'a Offsets, &'a GainOffsets);
-type UpScales = Dm<f8e4m3, m![MidPart, In / 16]>;
-type DownScales = Dm<f8e4m3, m![Out, MidPart / 16]>;
+pub(super) type Tables<'a> = (&'a Offsets, &'a Offsets, &'a Offsets, &'a Offsets, &'a GainOffsets);
+pub(super) type UpScales = Dm<f8e4m3, m![MidPart, In / 16]>;
+pub(super) type DownScales = Dm<f8e4m3, m![Out, MidPart / 16]>;
 /// The codes of one tile.
-type UpCodes = Dm<f4e2m1, m![MidPart % 32, In]>;
-type DownCodes = Dm<f4e2m1, m![Out % 256, MidPart]>;
+pub(super) type UpCodes = Dm<f4e2m1, m![MidPart % 32, In]>;
+pub(super) type DownCodes = Dm<f4e2m1, m![Out % 256, MidPart]>;
 
-fn up_scales(device: &mut Device, bank: &Bank<'_>, at: &Tables<'_>) -> UpScales {
+pub(super) fn up_scales(device: &mut Device, bank: &Bank<'_>, at: &Tables<'_>) -> UpScales {
     bank.1.gather::<m![Expert], m![MidPart / 64, Part, MidPart % 64, In / 16]>().by_byte_offsets(at.1).to_dm(&mut device.tdma)
 }
 
-fn up_codes(device: &mut Device, bank: &Bank<'_>, at: &Tables<'_>, tile: usize) -> UpCodes {
+pub(super) fn up_codes(device: &mut Device, bank: &Bank<'_>, at: &Tables<'_>, tile: usize) -> UpCodes {
     bank.0
         .view()
         .tile::<m![MidPart / 32], 1, m![Expert, MidPart / 32 = 1 # 4, MidPart / 8 % 4, Part, MidPart % 8, In]>(tile)
@@ -285,11 +285,11 @@ fn up_codes(device: &mut Device, bank: &Bank<'_>, at: &Tables<'_>, tile: usize) 
         .to_dm(&mut device.tdma)
 }
 
-fn down_scales(device: &mut Device, bank: &Bank<'_>, at: &Tables<'_>) -> DownScales {
+pub(super) fn down_scales(device: &mut Device, bank: &Bank<'_>, at: &Tables<'_>) -> DownScales {
     bank.3.gather::<m![Expert], m![Out / 384, Part, Out % 384, MidPart / 16]>().by_byte_offsets(at.3).to_dm(&mut device.tdma)
 }
 
-fn down_codes(device: &mut Device, bank: &Bank<'_>, at: &Tables<'_>, tile: usize) -> DownCodes {
+pub(super) fn down_codes(device: &mut Device, bank: &Bank<'_>, at: &Tables<'_>, tile: usize) -> DownCodes {
     bank.2
         .view()
         .tile::<m![Out / 256], 1, m![Expert, Out / 256 = 1 # 3, Out / 64 % 4, Part, Out % 64, MidPart]>(tile)
@@ -329,7 +329,7 @@ macro_rules! pass {
     };
 }
 
-fn gain(device: &mut Device, gains: &Gains, at: &GainOffsets) -> Dm<f32, m![Two, Eight]> {
+pub(super) fn gain(device: &mut Device, gains: &Gains, at: &GainOffsets) -> Dm<f32, m![Two, Eight]> {
     gains.gather::<m![Expert], m![Two, Eight]>().by_byte_offsets(at).to_dm(&mut device.tdma)
 }
 

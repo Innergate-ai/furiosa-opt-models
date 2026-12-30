@@ -48,6 +48,7 @@ pub mod mistral5_dense;
 pub mod mistral5_expert;
 pub mod mistral5_engine;
 pub mod mistral5_experts;
+pub mod mistral5_experts_prompt;
 pub mod mistral5_front;
 pub mod mistral5_gdp;
 pub mod mistral5_gdp16;
