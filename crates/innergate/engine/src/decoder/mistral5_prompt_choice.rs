@@ -1,9 +1,14 @@
 //! What a prompt's rows attend to in a text of any length (innergate, 2026-12-30): 128 rows of two users find their
 //! cut-offs ([`super::mistral5_cut`]), mark the entries that any of them chooses, and the host lists these in windows of
 //! 8,192 for the attention. The kernels are `mistral5_index_scan`'s.
+//!
+//! A long text is scanned once: a sample gives cut-offs that leave a few entries too many, these are marked, and only the
+//! marked ones are counted for the exact cut-offs.
 
 use super::mistral5_attn_block::{ENTRY, KEY};
-use super::mistral5_cut::{CUTS, Search};
+use super::mistral5_collect::{self as collect, collect_keys};
+use super::mistral5_board::WINDOW;
+use super::mistral5_cut::{CUTS, SAMPLED, Search, launches};
 use super::mistral5_engine::fetch;
 use super::mistral5_gdp_block::{Times, alloc, le, timed, upload};
 use super::mistral5_layer::other;
@@ -30,7 +35,7 @@ const COUNTS: usize = 2 * ROWS * CUTS * 32;
 const MARKS: usize = 2 * ENTRIES * 4;
 /// Launches of the scan whose marks move at once.
 const MARKED: usize = 32;
-/// Rounds of the search over a whole text at most, the first after a sample not counted.
+/// Rounds of the search over a whole text at most.
 const ROUNDS: usize = 5;
 
 /// A launch's entries of both users.
@@ -47,20 +52,32 @@ pub(super) struct ChoiceRoom {
     tiles: Vec<Tile>,
     /// Places of a sample: all may be seen.
     open: HbmBuffer,
-    counts: HbmBuffer,
-    marks: HbmBuffer,
-    moved: HugeBuf,
+    results: Results,
+    /// The indexer's keys of every window's entries, `[window, user, entry]`.
+    pub(super) keys: HbmBuffer,
     /// For a check: how many entries the last launch's windows had, a user.
     pub(super) listed: [usize; 2],
     /// Rounds of counting over whole texts, and how often a text was read.
     pub(super) rounds: (usize, usize),
 }
 
+/// Launches of the scan: their entries and these' numbers.
+type Over<'a> = Vec<(&'a scan::Tables, &'a HbmBuffer)>;
+/// The rows' queries, heads' weights and last entries.
+type Asked<'a> = (&'a HbmBuffer, &'a HbmBuffer, &'a HbmBuffer);
+
+/// Where the scan's results wait and how they get to the host.
+struct Results {
+    counts: HbmBuffer,
+    marks: HbmBuffer,
+    moved: HugeBuf,
+}
+
 /// A window of the attention, both users' entries.
 pub(super) struct Window {
     /// Where the entries' keys and values start in the pools, and the indexer's keys.
     pub(super) entries: HbmBuffer,
-    pub(super) keys: HbmBuffer,
+    keys: HbmBuffer,
     /// Their numbers.
     pub(super) places: HbmBuffer,
 }
@@ -86,9 +103,12 @@ impl ChoiceRoom {
         Ok(Self {
             tiles: Vec::new(),
             open: upload(device, vec![0; 2 * ENTRIES * 4]).await?,
-            counts: alloc(device, MARKED * COUNTS)?,
-            marks: alloc(device, MARKED * MARKS)?,
-            moved: HugeBuf::new(MARKED * MARKS.max(COUNTS)),
+            results: Results {
+                counts: alloc(device, MARKED * COUNTS)?,
+                marks: alloc(device, MARKED * MARKS)?,
+                moved: HugeBuf::new(MARKED * MARKS.max(COUNTS)),
+            },
+            keys: alloc(device, WINDOW * 2 * KEY)?,
             listed: [0; 2],
             rounds: (0, 0),
         })
@@ -128,49 +148,6 @@ impl ChoiceRoom {
         Ok(())
     }
 
-    /// How many entries of `tiles` lie above each of `cuts`: `[user, row, cut]`.
-    #[allow(clippy::too_many_arguments)]
-    async fn count(
-        &mut self,
-        device: &mut Device,
-        pool: &HbmBuffer,
-        asked: (&HbmBuffer, &HbmBuffer, &HbmBuffer),
-        sample: Option<&scan::Tables>,
-        tiles: usize,
-        cuts: &[f32],
-        times: &mut Times,
-    ) -> io::Result<Vec<f64>> {
-        let (q, w, last): (scan::Queries, scan::Weights, scan::Last) = (tensor(asked.0)?, tensor(asked.1)?, tensor(asked.2)?);
-        let cuts: scan::CutOffs = tensor(&upload(device, eightfold(cuts)).await?)?;
-        let mut above = vec![0f64; 2 * ROWS * CUTS];
-        for first in (0..tiles).step_by(MARKED) {
-            let some = MARKED.min(tiles - first);
-            for at in 0..some {
-                let (tables, places) = match sample {
-                    Some(tables) => (tables, &self.open),
-                    None => (&self.tiles[first + at].tables, &self.tiles[first + at].places),
-                };
-                let places: scan::Places = tensor(places)?;
-                let mut out: scan::Counts = tensor(&self.counts.alias(at * COUNTS..(at + 1) * COUNTS).map_err(other)?)?;
-                let args = (&mut *device, pool, tables, &q, &w, &last, &places, &cuts, &mut out);
-                timed!(times, "count above the cut-offs", index_count, args);
-            }
-            times.finish().await?;
-            let started = Instant::now();
-            fetch(device, vec![(&self.counts, 0..some * COUNTS)], &mut self.moved[..some * COUNTS]).await?;
-            for counts in self.moved[..some * COUNTS].chunks_exact(COUNTS) {
-                // [user, two cut-offs, row, cut-off, 8 of which the first counts]
-                for (i, value) in counts.chunks_exact(32).enumerate() {
-                    let (user, part, row, cut) = (i / (ROWS * CUTS), i / (ROWS * 2) % (CUTS / 2), i / 2 % ROWS, i % 2);
-                    let more = f32::from_le_bytes([value[0], value[1], value[2], value[3]]);
-                    above[(user * ROWS + row) * CUTS + part * 2 + cut] += (f64::from(more) + ENTRIES as f64) / 2.0;
-                }
-            }
-            times.push(("counts to the host", started.elapsed().as_secs_f64() * 1e6));
-        }
-        Ok(above)
-    }
-
     /// The choice of the 128 rows from entry `first` on of the users who hold the pages `held`, whose first `fill`
     /// entries are filling. `asked`: the rows' queries and heads' weights for the indexer, whose keys are in `pool`.
     #[allow(clippy::too_many_arguments)]
@@ -192,54 +169,97 @@ impl ChoiceRoom {
         let last = upload(device, eightfold(&last)).await?;
         times.push(("tables to the chip", started.elapsed().as_secs_f64() * 1e6));
         let asked = (asked.0, asked.1, &last);
+        let whole: Over<'_> = self.tiles[..tiles].iter().map(|tile| (&tile.tables, &tile.places)).collect();
 
         // What a row may see: its user's entries up to its own.
         let sees = (0..2 * ROWS).map(|row| (first + row % ROWS + 1).saturating_sub(fill[row / ROWS]));
         let mut search = Search::new(sees);
+        self.rounds.1 += 1;
         let past = fill.map(|fill| first.saturating_sub(fill));
         if past.iter().any(|&past| past > ENTRIES) {
-            // Runs of eight spread over what lies before all the rows.
-            let mut tables = Vec::with_capacity(2 * SLICES * WINDOWS);
-            for user in 0..2 {
-                let runs = (past[user] / 8).max(1);
-                for run in 0..SLICES * WINDOWS {
-                    let entry = if past[user] < 8 { 0 } else { first - past[user] / 8 * 8 + run * runs / (SLICES * WINDOWS) * 8 };
-                    tables.push(pages::entry(held[user], entry) * KEY);
+            let size = launches(tiles);
+            let sample = sample(device, held, first, past, size).await?;
+            let over = sample.iter().map(|tables| (tables, &self.open)).collect();
+            search.sample(size * ENTRIES);
+            for _ in 0..SAMPLED {
+                if search.settled() {
+                    break;
                 }
-            }
-            let tables: scan::Tables = tensor(&upload(device, offsets(tables)).await?)?;
-            search.sample(ENTRIES);
-            for _ in 0..4 {
                 let cuts = search.next();
-                let above = self.count(device, pool, asked, Some(&tables), 1, &cuts, times).await?;
+                let above = self.results.count(device, pool, asked, &over, &cuts, times).await?;
                 search.sampled(&cuts, &above);
             }
             let cuts = search.whole();
-            let above = self.count(device, pool, asked, None, tiles, &cuts, times).await?;
+            let low: Vec<f32> = cuts.iter().copied().step_by(CUTS).collect();
+            let low = upload(device, eightfold(&low)).await?;
+            let lists = self.results.marked(device, pool, asked, &low, &whole, times).await?;
+            self.listed = [lists[0].len(), lists[1].len()];
+            let windows = gathered(device, pool, &self.keys, held, &lists, times).await?;
+            let listed = listed(device, &lists, windows.len()).await?;
+            let over = listed.iter().map(|(tables, places)| (tables, places)).collect();
+            let above = self.results.count(device, &self.keys, asked, &over, &cuts, times).await?;
             search.counted(&cuts, &above);
+            if let Some(cut) = search.between(&cuts, &above) {
+                return Ok(Choice { last, cut: upload(device, eightfold(&cut)).await?, windows });
+            }
         }
-        self.rounds.1 += 1;
         for _ in 0..ROUNDS {
             if search.done() {
                 break;
             }
             let cuts = search.next();
-            let above = self.count(device, pool, asked, None, tiles, &cuts, times).await?;
+            let above = self.results.count(device, pool, asked, &whole, &cuts, times).await?;
             search.counted(&cuts, &above);
             self.rounds.0 += 1;
         }
         let cut = upload(device, eightfold(&search.cuts())).await?;
-
         let lists = if end <= WIDE {
             fill.map(|fill| (fill.min(end) as u32..end as u32).collect())
         } else {
-            self.marked(device, pool, asked, &cut, tiles, times).await?
+            self.results.marked(device, pool, asked, &cut, &whole, times).await?
         };
         self.listed = [lists[0].len(), lists[1].len()];
-        let started = Instant::now();
-        let windows = windows(device, held, &lists).await?;
-        times.push(("windows to the chip", started.elapsed().as_secs_f64() * 1e6));
+        let windows = gathered(device, pool, &self.keys, held, &lists, times).await?;
         Ok(Choice { last, cut, windows })
+    }
+}
+
+impl Results {
+    /// How many entries of the launches `over` lie above each of `cuts`: `[user, row, cut]`.
+    async fn count(
+        &mut self,
+        device: &mut Device,
+        pool: &HbmBuffer,
+        asked: Asked<'_>,
+        over: &Over<'_>,
+        cuts: &[f32],
+        times: &mut Times,
+    ) -> io::Result<Vec<f64>> {
+        let (q, w, last): (scan::Queries, scan::Weights, scan::Last) = (tensor(asked.0)?, tensor(asked.1)?, tensor(asked.2)?);
+        let cuts: scan::CutOffs = tensor(&upload(device, eightfold(cuts)).await?)?;
+        let mut above = vec![0f64; 2 * ROWS * CUTS];
+        for over in over.chunks(MARKED) {
+            let some = over.len();
+            for (at, &(tables, places)) in over.iter().enumerate() {
+                let places: scan::Places = tensor(places)?;
+                let mut out: scan::Counts = tensor(&self.counts.alias(at * COUNTS..(at + 1) * COUNTS).map_err(other)?)?;
+                let args = (&mut *device, pool, tables, &q, &w, &last, &places, &cuts, &mut out);
+                timed!(times, "count above the cut-offs", index_count, args);
+            }
+            times.finish().await?;
+            let started = Instant::now();
+            fetch(device, vec![(&self.counts, 0..some * COUNTS)], &mut self.moved[..some * COUNTS]).await?;
+            for counts in self.moved[..some * COUNTS].chunks_exact(COUNTS) {
+                // [user, two cut-offs, row, cut-off, 8 of which the first counts]
+                for (i, value) in counts.chunks_exact(32).enumerate() {
+                    let (user, part, row, cut) = (i / (ROWS * CUTS), i / (ROWS * 2) % (CUTS / 2), i / 2 % ROWS, i % 2);
+                    let more = f32::from_le_bytes([value[0], value[1], value[2], value[3]]);
+                    above[(user * ROWS + row) * CUTS + part * 2 + cut] += (f64::from(more) + ENTRIES as f64) / 2.0;
+                }
+            }
+            times.push(("counts to the host", started.elapsed().as_secs_f64() * 1e6));
+        }
+        Ok(above)
     }
 
     /// The entries of each user that any row chooses, in order.
@@ -247,20 +267,20 @@ impl ChoiceRoom {
         &mut self,
         device: &mut Device,
         pool: &HbmBuffer,
-        asked: (&HbmBuffer, &HbmBuffer, &HbmBuffer),
+        asked: Asked<'_>,
         cut: &HbmBuffer,
-        tiles: usize,
+        over: &Over<'_>,
         times: &mut Times,
     ) -> io::Result<[Vec<u32>; 2]> {
         let (q, w, last): (scan::Queries, scan::Weights, scan::Last) = (tensor(asked.0)?, tensor(asked.1)?, tensor(asked.2)?);
         let cut: scan::Cut = tensor(cut)?;
         let mut lists = [Vec::new(), Vec::new()];
-        for first in (0..tiles).step_by(MARKED) {
-            let some = MARKED.min(tiles - first);
-            for (at, tile) in self.tiles[first..first + some].iter().enumerate() {
-                let places: scan::Places = tensor(&tile.places)?;
+        for (part, over) in over.chunks(MARKED).enumerate() {
+            let (first, some) = (part * MARKED, over.len());
+            for (at, &(tables, places)) in over.iter().enumerate() {
+                let places: scan::Places = tensor(places)?;
                 let mut out: scan::Marks = tensor(&self.marks.alias(at * MARKS..(at + 1) * MARKS).map_err(other)?)?;
-                let args = (&mut *device, pool, &tile.tables, &q, &w, &last, &places, &cut, &mut out);
+                let args = (&mut *device, pool, tables, &q, &w, &last, &places, &cut, &mut out);
                 timed!(times, "mark the chosen", index_mark, args);
             }
             times.finish().await?;
@@ -288,7 +308,73 @@ impl ChoiceRoom {
             times.push(("list of the chosen", started.elapsed().as_secs_f64() * 1e6));
         }
         Ok(lists)
+    }}
+
+/// The tables of a sample of `size` launches: runs of eight spread over what lies before all the rows.
+async fn sample(
+    device: &mut Device,
+    held: [&[u32]; 2],
+    first: usize,
+    past: [usize; 2],
+    size: usize,
+) -> io::Result<Vec<scan::Tables>> {
+    let mut sample = Vec::with_capacity(size);
+    for launch in 0..size {
+        let mut tables = Vec::with_capacity(2 * SLICES * WINDOWS);
+        for user in 0..2 {
+            let runs = (past[user] / 8).max(1);
+            for run in 0..SLICES * WINDOWS {
+                let at = (run * size + launch) * runs / (SLICES * WINDOWS * size);
+                let entry = if past[user] < 8 { 0 } else { first - past[user] / 8 * 8 + at * 8 };
+                tables.push(pages::entry(held[user], entry) * KEY);
+            }
+        }
+        sample.push(tensor(&upload(device, offsets(tables)).await?)?);
     }
+    Ok(sample)
+}
+
+/// The windows over `lists`, their entries' keys for the indexer side by side in `keys`.
+async fn gathered(
+    device: &mut Device,
+    pool: &HbmBuffer,
+    keys: &HbmBuffer,
+    held: [&[u32]; 2],
+    lists: &[Vec<u32>; 2],
+    times: &mut Times,
+) -> io::Result<Vec<Window>> {
+    let started = Instant::now();
+    let windows = windows(device, held, lists).await?;
+    times.push(("windows to the chip", started.elapsed().as_secs_f64() * 1e6));
+    for (at, window) in windows.iter().enumerate() {
+        let part = keys.alias(at * 2 * WIDE * KEY..(at + 1) * 2 * WIDE * KEY).map_err(other)?;
+        let (from, mut all): (collect::Tables, collect::Keys) = (tensor(&window.keys)?, tensor(&part)?);
+        timed!(times, "collect the indexer's keys", collect_keys, (&mut *device, pool, &from, &mut all));
+    }
+    Ok(windows)
+}
+
+/// The launches of the scan over what [`gathered`] put side by side.
+async fn listed(device: &mut Device, lists: &[Vec<u32>; 2], windows: usize) -> io::Result<Vec<(scan::Tables, HbmBuffer)>> {
+    let mut launches = Vec::with_capacity(windows.div_ceil(ENTRIES / WIDE));
+    for first in (0..windows).step_by(ENTRIES / WIDE) {
+        let (mut from, mut places) = (Vec::with_capacity(2 * SLICES * WINDOWS), Vec::with_capacity(2 * ENTRIES));
+        for user in 0..2 {
+            for slice in 0..SLICES {
+                for part in 0..WINDOWS {
+                    let entry = part * PAGE + slice * 8;
+                    let (window, place) = (first + entry / WIDE, entry % WIDE);
+                    // Nobody sees what lies past the last window, but it must be readable.
+                    let window = if window < windows { window } else { first };
+                    from.push(((window * 2 + user) * WIDE + place) * KEY);
+                    let number = |i: usize| lists[user].get(first * WIDE + entry + i).map_or(NOBODY, |&entry| entry as f32);
+                    places.extend((0..8).map(number));
+                }
+            }
+        }
+        launches.push((tensor(&upload(device, offsets(from)).await?)?, upload(device, le(places)).await?));
+    }
+    Ok(launches)
 }
 
 async fn windows(device: &mut Device, held: [&[u32]; 2], lists: &[Vec<u32>; 2]) -> io::Result<Vec<Window>> {

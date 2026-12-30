@@ -15,7 +15,7 @@ use super::mistral5_gdp_prompt::{Blk, Half, In, PromptRows, Quad, Spread, Sub, T
 use super::mistral5_index_front as index;
 use super::mistral5_index_prompt_front::indexfront256;
 use super::mistral5_attn_prompt_wide::{Totals, WideEntries, WideMask, attn_prompt_heads4};
-use super::mistral5_collect::{self as collect, collect_entries, collect_keys};
+use super::mistral5_collect::{self as collect, collect_entries};
 use super::mistral5_index_prompt_mask::{self as chosen, index_mask_cut};
 use super::mistral5_pages::{self as pages, PAGE};
 use super::mistral5_prompt_choice::{ChoiceRoom, WIDE};
@@ -435,8 +435,8 @@ pub(super) struct PromptRoom {
 /// What the attention over chosen entries hands from kernel to kernel.
 pub(super) struct LongRoom {
     pub(super) choice: ChoiceRoom,
-    /// The keys and values of a window's entries, and their keys for the indexer, both users'.
-    entries: [HbmBuffer; 3],
+    /// The keys and values of a window's entries, both users'.
+    entries: [HbmBuffer; 2],
     masks: [HbmBuffer; 2],
     /// The softmax so far, each twice for the turns: the largest score, the sum, the heads; `[user]`.
     carried: [[HbmBuffer; 3]; 2],
@@ -462,7 +462,7 @@ impl PromptRoom {
         }
         let long = LongRoom {
             choice: ChoiceRoom::new(device).await?,
-            entries: [alloc(device, 2 * WIDE * ENTRY)?, alloc(device, 2 * WIDE * ENTRY)?, alloc(device, 2 * WIDE * KEY)?],
+            entries: [alloc(device, 2 * WIDE * ENTRY)?, alloc(device, 2 * WIDE * ENTRY)?],
             masks: [alloc(device, TOKENS * WIDE * 4)?, alloc(device, TOKENS * WIDE * 4)?],
             carried: carried.try_into().map_err(|_| io::Error::other("two turns"))?,
             none: [
@@ -592,8 +592,9 @@ impl Attention {
         times: &mut Times,
     ) -> io::Result<usize> {
         let PromptRoom { queries, index, long, .. } = room;
-        let LongRoom { choice, entries: [keys, values, index_keys], masks, carried, none } = long;
-        let choice = choice.choose(device, &cache.index, held, first, fill, (&index.0, &index.1), times).await?;
+        let LongRoom { choice, entries: [keys, values], masks, carried, none } = long;
+        let chosen_by = choice.choose(device, &cache.index, held, first, fill, (&index.0, &index.1), times).await?;
+        let (index_keys, choice) = (&choice.keys, chosen_by);
         let (iq, iw): (chosen::Queries, chosen::Weights) = (tensor(&index.0)?, tensor(&index.1)?);
         let (last, cut): (chosen::Last, chosen::Cut) = (tensor(&choice.last)?, tensor(&choice.cut)?);
         let half = |of: &HbmBuffer, size: usize, user: usize| {
@@ -606,10 +607,9 @@ impl Attention {
             timed!(times, "collect the keys", collect_entries, (&mut *device, &cache.keys, &from, &mut all));
             let mut all: collect::Entries = tensor(values)?;
             timed!(times, "collect the values", collect_entries, (&mut *device, &cache.values, &from, &mut all));
-            let (from, mut all): (collect::Tables, collect::Keys) = (tensor(&window.keys)?, tensor(index_keys)?);
-            timed!(times, "collect the indexer's keys", collect_keys, (&mut *device, &cache.index, &from, &mut all));
 
-            let (k0, k1): (chosen::Keys, chosen::Keys) = (tensor(&half(index_keys, WIDE * KEY, 0)?)?, tensor(&half(index_keys, WIDE * KEY, 1)?)?);
+            let index_keys = index_keys.alias(at * 2 * WIDE * KEY..(at + 1) * 2 * WIDE * KEY).map_err(other)?;
+            let (k0, k1): (chosen::Keys, chosen::Keys) = (tensor(&half(&index_keys, WIDE * KEY, 0)?)?, tensor(&half(&index_keys, WIDE * KEY, 1)?)?);
             let (mut m0, mut m1): (chosen::Mask, chosen::Mask) = (tensor(&masks[0])?, tensor(&masks[1])?);
             let args = (&mut *device, &k0, &k1, &iq, &iw, &last, &places, &cut, &mut m0, &mut m1);
             timed!(times, "masks of the chosen", index_mask_cut, args);

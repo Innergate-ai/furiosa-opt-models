@@ -134,6 +134,9 @@ struct Half {
     device: Device,
     stage: Stage,
     readings: [Option<Reading>; PAIRS],
+    /// Every so many chunks one runs a launch at a time and prints where its time went (`NEMO_SPANS`); 0: none.
+    spans: usize,
+    chunks: usize,
 }
 
 impl Half {
@@ -161,7 +164,23 @@ impl Half {
 
     fn chunk(&mut self, pair: usize, streams: Vec<u8>) -> io::Result<Vec<u8>> {
         let reading = self.readings[pair].as_mut().ok_or_else(|| other("a chunk of no prompt"))?;
-        block_on(self.stage.read(&mut self.device, reading, streams, &mut Times::queued()))
+        self.chunks += 1;
+        if self.spans == 0 || self.chunks % self.spans != 0 {
+            return block_on(self.stage.read(&mut self.device, reading, streams, &mut Times::queued()));
+        }
+        let (started, mut times) = (Instant::now(), Times::new());
+        let out = block_on(self.stage.read(&mut self.device, reading, streams, &mut times))?;
+        let mut sums: Vec<(&str, usize, f64)> = Vec::new();
+        for (name, us) in times.spans {
+            match sums.iter_mut().find(|sum| sum.0 == name) {
+                Some(sum) => (sum.1, sum.2) = (sum.1 + 1, sum.2 + us),
+                None => sums.push((name, 1, us)),
+            }
+        }
+        sums.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let sums: Vec<String> = sums.iter().map(|(name, times, us)| format!("{name} {times}x {:.1}", us / 1e3)).collect();
+        eprintln!("nemochonk: chunk {} of a chip, {:.1?} a launch at a time, ms: {}", self.chunks, started.elapsed(), sums.join(", "));
+        Ok(out)
     }
 
     fn step(&mut self, group: usize, at: &[usize; USERS], streams: Vec<u8>) -> io::Result<Vec<u8>> {
@@ -225,6 +244,7 @@ fn first(mut half: Half, files: &Files, shared: &Arc<Shared>, jobs: &SyncSender<
     // The prompts of the pairs that are being read, and their next rows.
     let mut prompts: [([Vec<usize>; 2], usize); PAIRS] = Default::default();
     let gone = |_| other("the second chip's thread has ended");
+    shared.lock().patient = true;
     loop {
         let started = Instant::now();
         let turn = {
@@ -236,7 +256,13 @@ fn first(mut half: Half, files: &Files, shared: &Arc<Shared>, jobs: &SyncSender<
                 if let Some(turn) = board.turn() {
                     break turn;
                 }
-                board = shared.changed.wait(board).unwrap_or_else(PoisonError::into_inner);
+                board = match board.waits {
+                    Some(end) => {
+                        let left = end.saturating_duration_since(Instant::now());
+                        shared.changed.wait_timeout(board, left).unwrap_or_else(PoisonError::into_inner).0
+                    }
+                    None => shared.changed.wait(board).unwrap_or_else(PoisonError::into_inner),
+                };
             }
         };
         tally.waits += started.elapsed();
@@ -388,7 +414,8 @@ impl Server {
         }
         let half = |mut device: Device, range| -> io::Result<Half> {
             let stage = block_on(Stage::load(&mut device, &files, range, PAGES))?;
-            Ok(Half { device, stage, readings: Default::default() })
+            let spans = std::env::var("NEMO_SPANS").ok().and_then(|spans| spans.parse().ok()).unwrap_or(0);
+            Ok(Half { device, stage, readings: Default::default(), spans, chunks: 0 })
         };
         let open = |placement| Device::new(placement).map_err(other);
         // Another handle of the caller's device, for the thread.

@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::time::{Duration, Instant};
 
 /// Users a step, groups of them that step in turn, and a prompt's tokens a chunk, as the engine has them.
 pub(super) const USERS: usize = 16;
@@ -21,6 +22,10 @@ const BEHIND: usize = 2;
 pub(super) const PAIRS: usize = USERS / 2;
 /// A pair with more chunks to come than this lets others in between: a text of a million tokens takes minutes.
 const LONG: usize = 8;
+/// A prompt of more chunks waits for another, 1% of its own time, for a chunk takes as long with one text as with two.
+const LONGER: usize = 32;
+const PATIENCE: Duration = Duration::from_millis(10);
+const MOST_PATIENCE: Duration = Duration::from_secs(2);
 /// Tokens a prompt's rows come in groups of.
 const TOKENS: usize = 128;
 
@@ -45,12 +50,21 @@ pub(super) struct User {
     prompt: Vec<usize>,
     /// Whether `prompt` has all of it.
     whole: bool,
+    /// When the first chip first could have begun it.
+    since: Option<Instant>,
     /// The next step's input and where it goes, once the prompt's last token is here.
     next: Option<(usize, usize)>,
     /// Tokens no call has taken yet.
     made: VecDeque<i32>,
     /// The last token a call took, and the position a call brings it back with.
     taken: (i32, usize),
+}
+
+impl User {
+    /// Whether its prompt waits to be read.
+    fn waits(&self) -> bool {
+        self.phase == Phase::Prompt && self.whole && !self.prompt.is_empty()
+    }
 }
 
 /// A place that nobody needs any more.
@@ -99,6 +113,10 @@ pub(super) struct Board {
     behind: usize,
     /// Whether a group stepped since the last chunk of a prompt.
     stepped: [bool; GROUPS],
+    /// Whether a long prompt waits a little for another to be read with.
+    pub(super) patient: bool,
+    /// The end of such a wait.
+    pub(super) waits: Option<Instant>,
     pub(super) failed: Option<String>,
     pub(super) closing: bool,
 }
@@ -119,6 +137,7 @@ impl Board {
                 phase: Phase::Prompt,
                 prompt: Vec::new(),
                 whole: false,
+                since: None,
                 next: None,
                 made: VecDeque::new(),
                 taken: (0, 0),
@@ -282,21 +301,42 @@ impl Board {
         }
     }
 
-    /// Begins to read the prompt that waits longest.
-    fn begin(&mut self) -> Option<Turn> {
-        let pair = self.pairs.iter().position(|pair| pair.users == [None; 2])?;
-        // The oldest, and of the others the one that is nearest to it in length, if it is near: the shorter one waits for
-        // the longer.
-        let waits = |user: &&User| user.phase == Phase::Prompt && user.whole && !user.prompt.is_empty();
-        let oldest = self.users.values().filter(waits).min_by_key(|user| user.number)?;
+    /// The user whose prompt is read with `oldest`'s: of the others that wait the one that is nearest to it in length, if
+    /// it is near, for the shorter one waits for the longer.
+    fn partner(&self, oldest: &User) -> Option<u64> {
         let groups = |user: &User| user.prompt.len().div_ceil(TOKENS);
         let near = |user: &&User| {
             let (a, b) = (chunks([user.prompt.len(), 0]), chunks([oldest.prompt.len(), 0]));
             a.abs_diff(b) <= LONG.max(a.min(b) / 4)
         };
-        let second = (self.users.values().filter(waits).filter(|user| user.number != oldest.number).filter(near))
-            .min_by_key(|user| (groups(user).abs_diff(groups(oldest)), user.number));
-        let users = [Some(oldest.number), second.map(|user| user.number)];
+        let others = self.users.values().filter(|user| user.waits() && user.number != oldest.number);
+        others.filter(near).min_by_key(|user| (groups(user).abs_diff(groups(oldest)), user.number)).map(|user| user.number)
+    }
+
+    /// Begins to read the prompt that waits longest.
+    fn begin(&mut self) -> Option<Turn> {
+        let pair = self.pairs.iter().position(|pair| pair.users == [None; 2])?;
+        let waits = |user: &&User| user.waits();
+        let now = Instant::now();
+        self.users.values_mut().filter(|user| waits(&&**user)).for_each(|user| _ = user.since.get_or_insert(now));
+        let mut until: Option<Instant> = None;
+        let mut turn: Vec<&User> = self.users.values().filter(waits).collect();
+        turn.sort_by_key(|user| user.number);
+        let found = turn.into_iter().find_map(|oldest| {
+            let second = self.partner(oldest);
+            let long = chunks([oldest.prompt.len(), 0]);
+            if self.patient && second.is_none() && long > LONGER {
+                let end = oldest.since? + (PATIENCE * long as u32).min(MOST_PATIENCE);
+                if end > now {
+                    until = Some(until.map_or(end, |other| other.min(end)));
+                    return None;
+                }
+            }
+            Some((oldest.number, second))
+        });
+        self.waits = until;
+        let (oldest, second) = found?;
+        let users = [Some(oldest), second];
         let prompts = users.map(|number| {
             let mut prompt = Vec::new();
             for user in self.users.values_mut().filter(|user| Some(user.number) == number) {
@@ -486,5 +526,23 @@ mod tests {
         board.leave(4);
         assert_eq!(board.turn(), Some(Turn::Free(Place::Pair(0))));
         assert!(board.turn().is_none_or(|turn| !matches!(turn, Turn::Chunk { .. })));
+    }
+
+    #[test]
+    fn mistral5_board_lets_a_long_prompt_wait_for_another() {
+        let long = |tokens: usize| vec![5i64; tokens];
+        let mut board = Board { patient: true, ..Board::default() };
+        let mut comes = |board: &mut Board, key: u32, tokens: usize| {
+            board.take(key, &long(tokens), 0, false).unwrap();
+            assert!(!board.ready(key, true));
+        };
+        comes(&mut board, 1, 200_000);
+        assert_eq!(board.turn(), None);
+        assert!(board.waits.is_some());
+        comes(&mut board, 2, 500);
+        assert!(matches!(board.turn(), Some(Turn::Begin { prompts, .. }) if prompts[0].len() == 500 && prompts[1].is_empty()));
+        comes(&mut board, 3, 190_000);
+        assert!(matches!(board.turn(), Some(Turn::Begin { prompts, .. }) if prompts.each_ref().map(Vec::len) == [200_000, 190_000]));
+        assert!(board.waits.is_none());
     }
 }
