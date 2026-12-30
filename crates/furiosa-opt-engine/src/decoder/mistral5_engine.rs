@@ -424,6 +424,8 @@ pub struct Stage {
     prompt: Option<PromptRoom>,
     /// How far every user's last best token led the second.
     leads: [f32; USERS],
+    /// The entries of filling before every user's prompt in its attention's cache, a group's users each.
+    fill: Vec<[usize; USERS]>,
 }
 
 impl Stage {
@@ -466,11 +468,12 @@ impl Stage {
         } else {
             None
         };
-        Ok(Self { blocks, room, head, prompt: None, leads: [0.0; USERS] })
+        Ok(Self { blocks, room, head, prompt: None, leads: [0.0; USERS], fill: Vec::new() })
     }
 
     /// Forgets every user.
     pub async fn reset(&mut self, device: &mut Device) -> io::Result<()> {
+        self.fill.clear();
         for block in &mut self.blocks {
             match &mut block.mixer {
                 Mixer::Gdp(_, memories) => {
@@ -504,7 +507,8 @@ impl Stage {
         held.0 = upload(device, streams).await?;
         times.push(("streams to the chip", started.elapsed().as_secs_f64() * 1e6));
         let started = Instant::now();
-        let positions = attn::Positions::new(device, at).await?;
+        let fill = self.fill.get(group).copied().unwrap_or([0; USERS]);
+        let positions = attn::Positions::new(device, &std::array::from_fn(|user| at[user] + fill[user]), &fill).await?;
         times.push(("positions to the chip", started.elapsed().as_secs_f64() * 1e6));
         for block in &mut self.blocks {
             block.reader.run(device, &held.0, rows, times).await?;
@@ -620,20 +624,25 @@ pub struct Reading {
     group: usize,
     /// The users are `2 pair` and `2 pair + 1`.
     pair: usize,
-    /// The tokens read so far, of either.
+    /// The rows read so far, of either.
     done: usize,
+    /// The rows of filling before either prompt. The chip reads groups of 128 rows; what a prompt lacks stands before it as
+    /// rows of zeros. They leave a recurrence that begins at zeros as it is, and every other block makes zeros of them;
+    /// only the attention must not look at them.
+    fill: [usize; 2],
     /// The convolutions' tails of the stage's recurrences.
     tails: Vec<HbmBuffer>,
 }
 
 impl Stage {
     /// Begins the prompts of users `2 pair` and `2 pair + 1` of `group`, of whom the stage must know nothing yet.
-    pub async fn begin(&self, device: &mut Device, group: usize, pair: usize) -> io::Result<Reading> {
+    /// Their first `fill` rows are filling.
+    pub async fn begin(&self, device: &mut Device, group: usize, pair: usize, fill: [usize; 2]) -> io::Result<Reading> {
         let mut tails = Vec::new();
         for _ in self.blocks.iter().filter(|block| matches!(block.mixer, Mixer::Gdp(..))) {
             tails.push(gdp_read::empty_tail(device).await?);
         }
-        Ok(Reading { group, pair, done: 0, tails })
+        Ok(Reading { group, pair, done: 0, fill, tails })
     }
 
     /// The next tokens of both prompts, up to [`CHUNK`]: groups of 128 of the one and 128 of the other, their streams
@@ -657,6 +666,14 @@ impl Stage {
         let count = groups * WIDE;
         assert!(size == groups * STREAMS * WIDE_BYTES && (1..=CHUNK).contains(&count), "{size} bytes of streams");
         let uploaded = upload(device, streams).await?;
+        let place = |row: usize| (row / gdp_read::TOKENS % 2, reading.done + row / WIDE * gdp_read::TOKENS + row % gdp_read::TOKENS);
+        let fill: Vec<bool> = (0..count).map(place).map(|(prompt, at)| at < reading.fill[prompt]).collect();
+        let mut masks = Vec::new();
+        if blocks.iter().any(|block| matches!(block.mixer, Mixer::Attention(..))) {
+            for at in 0..groups {
+                masks.push(attention.masks(device, reading.done + at * gdp_read::TOKENS, reading.fill).await?);
+            }
+        }
         let mut tails = reading.tails.iter();
         // The first block reads the upload; the writers' turns are between the room's two.
         let mut first = Some(uploaded);
@@ -680,7 +697,7 @@ impl Stage {
                     for at in 0..groups {
                         let (rows, result) = (part(rows, at, WIDE_BYTES)?, part(result, at, WIDE_BYTES)?);
                         let first = reading.done + at * gdp_read::TOKENS;
-                        weights.read(device, attention, cache, reading.pair, first, &rows, &result, times).await?;
+                        weights.read(device, attention, cache, reading.pair, first, &masks[at], &rows, &result, times).await?;
                     }
                 }
             }
@@ -707,7 +724,7 @@ impl Stage {
                 Forward::Moe(weights, _, reader, writer) => {
                     // The router reads the streams from before the mixer: their rows wait in `routed`.
                     reader.read(device, &held.0, rows, count, times).await?;
-                    weights.read(device, moe, (routed, rows, result), count, times).await?;
+                    weights.read(device, moe, (routed, rows, result), &fill, times).await?;
                     writer.read(device, held, result, count, times).await?;
                 }
             }
@@ -720,6 +737,10 @@ impl Stage {
 
     /// Ends the prompts: the decode step goes on from here.
     pub async fn end(&mut self, device: &mut Device, reading: Reading) -> io::Result<()> {
+        if self.fill.len() <= reading.group {
+            self.fill.resize(reading.group + 1, [0; USERS]);
+        }
+        self.fill[reading.group][2 * reading.pair..][..2].copy_from_slice(&reading.fill);
         let mut tails = reading.tails.iter();
         for block in &mut self.blocks {
             if let Mixer::Gdp(_, memories) = &mut block.mixer {
@@ -1020,7 +1041,7 @@ fn read_pipeline(
             let mut out = Vec::new();
             for (pair, streams) in streams {
                 out.push(block_on(async {
-                    let mut reading = second.begin(device2, group, pair).await?;
+                    let mut reading = second.begin(device2, group, pair, [0; 2]).await?;
                     let streams = second.read(device2, &mut reading, streams, &mut Times::queued()).await?;
                     second.end(device2, reading).await?;
                     io::Result::Ok(streams)
@@ -1031,7 +1052,7 @@ fn read_pipeline(
         for (pair, tokens) in prompts.iter().enumerate() {
             let streams = embed(checkpoint, tokens)?;
             let streams = block_on(async {
-                let mut reading = first.begin(device, group, pair).await?;
+                let mut reading = first.begin(device, group, pair, [0; 2]).await?;
                 let streams = first.read(device, &mut reading, streams, &mut Times::queued()).await?;
                 first.end(device, reading).await?;
                 io::Result::Ok(streams)
@@ -1044,6 +1065,29 @@ fn read_pipeline(
         drop(to_second);
         reader.join().map_err(|_| io::Error::other("the second chip's thread panicked"))?
     })
+}
+
+/// The streams of both prompts in chunks of `groups` groups at most, each `[group, prompt, token, stream, value]`, and the
+/// rows of filling before either.
+fn embed_prompts(checkpoint: &Checkpoint, prompts: [&[usize]; 2], groups: usize) -> io::Result<(Vec<Vec<u8>>, [usize; 2])> {
+    const TOKENS: usize = gdp_read::TOKENS;
+    let rows = prompts[0].len().max(prompts[1].len()).next_multiple_of(TOKENS);
+    let fill = prompts.map(|prompt| rows - prompt.len());
+    let mut chunks = Vec::new();
+    for first in (0..rows).step_by(groups * TOKENS) {
+        let mut chunk = Vec::new();
+        for group in (first..rows.min(first + groups * TOKENS)).step_by(TOKENS) {
+            for (prompt, &fill) in prompts.iter().zip(&fill) {
+                let zeros = fill.saturating_sub(group).min(TOKENS);
+                chunk.resize(chunk.len() + zeros * STREAMS * HIDDEN * 2, 0);
+                if zeros < TOKENS {
+                    chunk.extend(embed(checkpoint, &prompt[group + zeros - fill..group + TOKENS - fill])?);
+                }
+            }
+        }
+        chunks.push(chunk);
+    }
+    Ok((chunks, fill))
 }
 
 /// Two prompts of 256 tokens, the case's texts end to end, read in one chunk and by the decode step a token at a
@@ -1109,7 +1153,7 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     for (round, (length, queue)) in [(CHUNK / 2, false), (CHUNK / 2, true), (LENGTH, true)].into_iter().enumerate() {
         first.reset(device).await?;
         second.reset(device2).await?;
-        let mut reading = (first.begin(device, 0, 0).await?, second.begin(device2, 0, 0).await?);
+        let mut reading = (first.begin(device, 0, 0, [0; 2]).await?, second.begin(device2, 0, 0, [0; 2]).await?);
         let started = Instant::now();
         let tokens = chunk(length);
         let mut times = if queue { Times::queued() } else { Times::new() };
@@ -1186,6 +1230,46 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         let mut leads: Vec<f32> = leads.iter().map(|lead| lead[p]).collect();
         leads.sort_by(f32::total_cmp);
         report.push((format!("read text {p}: the median lead"), f64::from(leads[NEW / 2])));
+    }
+    // Prompts of other lengths, in chunks of one group or in one: their streams, what the filling became, and the streams
+    // of the tokens after them by the decode step, all against the step's from before.
+    for (lengths, groups) in [([200, 77], 1), ([200, 77], 8), ([131, 0], 8)] {
+        const AFTER: usize = 24;
+        let what = format!("read {} and {} tokens, {groups} groups a chunk", lengths[0], lengths[1]);
+        first.reset(device).await?;
+        second.reset(device2).await?;
+        let (chunks, fill) = embed_prompts(checkpoint, [&texts[0][..lengths[0]], &texts[1][..lengths[1]]], groups)?;
+        let mut reading = (first.begin(device, 0, 0, fill).await?, second.begin(device2, 0, 0, fill).await?);
+        let mut got = [Vec::new(), Vec::new()];
+        for chunk in chunks {
+            let streams = first.read(device, &mut reading.0, chunk, &mut Times::queued()).await?;
+            let streams = second.read(device2, &mut reading.1, streams, &mut Times::queued()).await?;
+            streams.chunks_exact(gdp_read::TOKENS * row).enumerate().for_each(|(at, rows)| got[at % 2].extend_from_slice(rows));
+        }
+        first.end(device, reading.0).await?;
+        second.end(device2, reading.1).await?;
+        let mut after = [Vec::new(), Vec::new()];
+        for step in 0..AFTER {
+            let at: [usize; USERS] = std::array::from_fn(|u| lengths[u % 2] + step);
+            let tokens: [usize; USERS] = std::array::from_fn(|u| texts[u % 2][at[u]]);
+            let streams = first.run(device, 0, embed(checkpoint, &tokens)?, &at, &mut Times::queued(), None).await?;
+            let streams = second.run(device2, 0, streams, &at, &mut Times::queued(), None).await?;
+            after.iter_mut().zip(streams.chunks_exact(row)).for_each(|(after, row)| after.extend_from_slice(row));
+        }
+        for p in 0..2 {
+            let (filling, prompt) = got[p].split_at(fill[p] * row);
+            let marks = filling.chunks_exact(2).filter(|value| value[0] != 0 || value[1] & 0x7f != 0).count();
+            report.push((format!("{what}, text {p}: values of the filling that are not 0"), marks as f64));
+            let last = lengths[p] * row;
+            for (part, got, want) in [("prompt", prompt, &slow[p][..last]), ("after it", &after[p][..], &slow[p][last..][..AFTER * row])] {
+                let mut errors: Vec<f64> = got.chunks_exact(row).zip(want.chunks_exact(row)).map(|(g, w)| error(g, w)).collect();
+                errors.sort_by(f64::total_cmp);
+                if let Some(worst) = errors.last() {
+                    report.push((format!("{what}, text {p}, {part}: the median token's error"), errors[errors.len() / 2]));
+                    report.push((format!("{what}, text {p}, {part}: the worst token's"), *worst));
+                }
+            }
+        }
     }
     // Sixteen users' prompts, both chips at work; every pair has the same two, so every pair's streams must be the same.
     first.reset(device).await?;

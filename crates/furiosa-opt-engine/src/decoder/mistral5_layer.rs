@@ -322,9 +322,10 @@ impl Moe {
         device: &mut Device,
         prompt: &PromptRoom,
         (routed, f, out): (&HbmBuffer, &HbmBuffer, &HbmBuffer),
-        rows: usize,
+        fill: &[bool],
         times: &mut Times,
     ) -> io::Result<()> {
+        let rows = fill.len();
         assert!(rows % WIDE == 0 && rows <= sorted::TOKENS, "{rows} rows");
         let part = |buffer: &HbmBuffer, at: usize, size: usize| buffer.alias(at * size..(at + 1) * size).map_err(other);
         let [gate, down, bias] = &self.prompt;
@@ -344,7 +345,7 @@ impl Moe {
         let waited = started.elapsed().as_secs_f64() * 1e6;
         let picks: Vec<i32> = ints(&fetched).into_iter().step_by(8).collect();
         let mut bytes = Vec::new();
-        let launches = sorted::tables(&picks, &mut bytes).map_err(io::Error::other)?;
+        let launches = sorted::tables(&picks, fill, &mut bytes).map_err(io::Error::other)?;
         let uploaded = upload(device, bytes).await?;
         times.push(("reading the picks", waited));
         times.push(("host's choice of blocks", started.elapsed().as_secs_f64() * 1e6 - waited));

@@ -77,24 +77,25 @@ pub(super) struct Positions {
 }
 
 impl Positions {
-    /// User `u`'s token is its `at[u]`th, counted from 0: it is cached there and sees the entries up to its own.
-    pub(super) async fn new(device: &mut Device, at: &[usize; ROWS]) -> io::Result<Self> {
-        Self::of(device, at, None).await
+    /// User `u`'s token takes the entry `at[u]`, counted from 0, and sees the entries from `from[u]` up to its own.
+    pub(super) async fn new(device: &mut Device, at: &[usize; ROWS], from: &[usize; ROWS]) -> io::Result<Self> {
+        Self::of(device, at, from, None).await
     }
 
     /// Sixteen tokens of `user` from its `first`th on. The kernels treat them as 16 users' tokens: all are cached before
     /// any attends, and each sees the entries up to its own.
     pub(super) async fn prompt(device: &mut Device, user: usize, first: usize) -> io::Result<Self> {
-        Self::of(device, &std::array::from_fn(|row| first + row), Some(user)).await
+        Self::of(device, &std::array::from_fn(|row| first + row), &[0; ROWS], Some(user)).await
     }
 
-    async fn of(device: &mut Device, at: &[usize; ROWS], user: Option<usize>) -> io::Result<Self> {
+    async fn of(device: &mut Device, at: &[usize; ROWS], from: &[usize; ROWS], user: Option<usize>) -> io::Result<Self> {
         if let Some(at) = at.iter().find(|&&at| at >= ROOM / ENTRY) {
             return Err(io::Error::other(format!("token {at} is beyond the {} an attention block reads", ROOM / ENTRY)));
         }
         let offsets = at.iter().enumerate().flat_map(|(row, at)| ((user.unwrap_or(row) * ROOM + at * ENTRY) as i32).to_le_bytes());
         let offsets = upload(device, offsets.collect()).await?;
-        let visible = at.iter().flat_map(|&at| (0..2048).map(move |entry| if entry <= at { 0f32 } else { -1e30 }));
+        let sees = |from: usize, at: usize, entry: usize| if (from..=at).contains(&entry) { 0f32 } else { -1e30 };
+        let visible = at.iter().zip(from).flat_map(|(&at, &from)| (0..2048).map(move |entry| sees(from, at, entry)));
         let all = upload(device, visible.flat_map(f32::to_le_bytes).collect()).await?;
         let mut biases = Vec::new();
         for row in 0..ROWS {
@@ -173,7 +174,7 @@ impl Attention {
 pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let attention = Attention::load(device, &bytes).await?;
     let rows = upload(device, bytes("a.bf16")?).await?;
-    let positions = Positions::new(device, &std::array::from_fn(|user| FIRST + user)).await?;
+    let positions = Positions::new(device, &std::array::from_fn(|user| FIRST + user), &[0; ROWS]).await?;
     let (keys, values) = (bytes("keys.f8")?, bytes("values.f8")?);
     let room = Room::new(device).await?;
     let out = alloc(device, ROWS * HIDDEN * 2)?;

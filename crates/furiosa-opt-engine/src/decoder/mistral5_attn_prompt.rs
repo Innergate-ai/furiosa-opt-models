@@ -331,12 +331,13 @@ pub fn attn_prompt_heads(
     value0: &Entries,
     key1: &Entries,
     value1: &Entries,
-    mask: &Mask,
+    mask0: &Mask,
+    mask1: &Mask,
     out0: &mut Gathered,
     out1: &mut Gathered,
 ) {
-    let gathered0 = attend(device, queries, key0, value0, mask, 0);
-    let gathered1 = attend(device, queries, key1, value1, mask, 1);
+    let gathered0 = attend(device, queries, key0, value0, mask0, 0);
+    let gathered1 = attend(device, queries, key1, value1, mask1, 1);
     gathered0.view().to_hbm_view(&mut device.tdma, out0.view_mut());
     gathered1.view().to_hbm_view(&mut device.tdma, out1.view_mut());
 }
@@ -424,20 +425,36 @@ impl PromptRoom {
     pub(super) async fn new(device: &mut Device) -> io::Result<Self> {
         let mut masks = Vec::new();
         for first in (0..SEEN).step_by(TOKENS) {
-            // [slice, token, entry of the slice]
-            let sees = (0..SEEN / 8).flat_map(|slice| {
-                (0..TOKENS).flat_map(move |token| (0..8).map(move |entry| slice * 8 + entry <= first + token))
-            });
-            masks.push(upload(device, le(sees.map(|sees| if sees { 0f32 } else { -1e30 }))).await?);
+            masks.push(upload(device, mask(first, 0)).await?);
         }
         let size = ROWS * HEADS * 2;
         Ok(Self { queries: alloc(device, size)?, gathered: alloc(device, size)?, masks })
     }
+
+    /// Both users' masks for their entries from `first` on, a multiple of 128, the first `fill[user]` being filling.
+    pub(super) async fn masks(&self, device: &mut Device, first: usize, fill: [usize; 2]) -> io::Result<[HbmBuffer; 2]> {
+        let held = (first % TOKENS == 0).then(|| self.masks.get(first / TOKENS)).flatten();
+        let held = held.ok_or_else(|| io::Error::other(format!("128 tokens from {first} on do not fit the attention")))?;
+        let mut both = Vec::new();
+        for fill in fill {
+            both.push(if fill == 0 { held.alias(..).map_err(other)? } else { upload(device, mask(first, fill)).await? });
+        }
+        both.try_into().map_err(|_| io::Error::other("two masks"))
+    }
+}
+
+/// `[slice, token, entry of the slice]`: 128 tokens from entry `first` on see what came before them; tokens after `fill`
+/// entries of filling do not see those. The filling sees itself, whose values are 0, so its results are 0.
+fn mask(first: usize, fill: usize) -> Vec<u8> {
+    let sees = |at: usize, entry: usize| entry <= at && (at < fill || entry >= fill);
+    let sees = (0..SEEN / 8)
+        .flat_map(|slice| (0..TOKENS).flat_map(move |token| (0..8).map(move |entry| sees(first + token, slice * 8 + entry))));
+    le(sees.map(|sees| if sees { 0f32 } else { -1e30 }))
 }
 
 impl Attention {
     /// 128 tokens of users `2 pair` and `2 pair + 1`, from their `first`th on, a multiple of 128: `rows`
-    /// `[user, token, value]` to `out`, their keys and values cached.
+    /// `[user, token, value]` to `out`, their keys and values cached; `masks` are the room's for these tokens.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn read(
         &self,
@@ -446,12 +463,11 @@ impl Attention {
         cache: &Cache,
         pair: usize,
         first: usize,
+        masks: &[HbmBuffer; 2],
         rows: &HbmBuffer,
         out: &HbmBuffer,
         times: &mut Times,
     ) -> io::Result<()> {
-        let mask = (first % TOKENS == 0).then(|| room.masks.get(first / TOKENS)).flatten();
-        let mask = mask.ok_or_else(|| io::Error::other(format!("128 tokens from {first} on do not fit the attention")))?;
         let user = |at: usize| (2 * pair + at) * ROOM;
         let added = |pool: &HbmBuffer, at: usize| -> io::Result<Added> {
             let from = user(at) + first * ENTRY;
@@ -464,7 +480,8 @@ impl Attention {
         let args = (&mut *device, &wq, &wkv, &a, &mut q, &mut k0, &mut k1, &mut v0, &mut v1);
         timed!(times, "attention front", attn_prompt_front, args);
 
-        let (q, mask): (PromptQueries, Mask) = (tensor(&room.queries)?, tensor(mask)?);
+        let q: PromptQueries = tensor(&room.queries)?;
+        let (m0, m1): (Mask, Mask) = (tensor(&masks[0])?, tensor(&masks[1])?);
         let entries = |pool: &HbmBuffer, at: usize| -> io::Result<Entries> {
             tensor(&pool.alias(user(at)..user(at) + ROOM).map_err(other)?)
         };
@@ -477,7 +494,7 @@ impl Attention {
             tensor(&room.gathered.alias(at * size..(at + 1) * size).map_err(other)?)
         };
         let (mut o0, mut o1) = (gathered(0)?, gathered(1)?);
-        let args = (&mut *device, &q, &k0, &v0, &k1, &v1, &mask, &mut o0, &mut o1);
+        let args = (&mut *device, &q, &k0, &v0, &k1, &v1, &m0, &m1, &mut o0, &mut o1);
         timed!(times, "attention heads", attn_prompt_heads, args);
 
         let (o, wo): (BothGathered, BackW) = (tensor(&room.gathered)?, tensor(&self.back)?);
@@ -510,9 +527,10 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
             attention.run(device, &step_room, &mut slow, &positions, &rows, &out, &mut Times::new()).await?;
         }
         want.extend(halves(&read(device, &out).await?));
+        let masks = room.masks(device, round * TOKENS, [0; 2]).await?;
         for time in 0..5 {
             let mut times = Times::new();
-            attention.read(device, &room, &fast, PAIR, round * TOKENS, &rows, &out, &mut times).await?;
+            attention.read(device, &room, &fast, PAIR, round * TOKENS, &masks, &rows, &out, &mut times).await?;
             if time > 0 {
                 spans.iter_mut().zip(&times.spans).for_each(|(all, (_, us))| all.push(*us));
                 spans[3].push(times.spans.iter().map(|(_, us)| us).sum());

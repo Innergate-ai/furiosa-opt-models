@@ -22,13 +22,16 @@ pub const PASS_TABLES: usize = 256 + 256 + PASS_BLOCKS * PARTS * 4 + PASS_BLOCKS
 pub const LAUNCH_TABLES: usize = PASSES * PASS_TABLES;
 
 /// `picks` holds `PICKS` experts a row. Writes the tables of every launch, then the byte offsets of the picks' rows among
-/// the launches' results, always for `TOKENS` rows; returns the launches.
-pub fn tables(picks: &[i32], out: &mut Vec<u8>) -> Result<usize, String> {
-    if picks.is_empty() || picks.len() % PICKS != 0 || picks.len() > TOKENS * PICKS {
-        return Err(format!("{} picks", picks.len()));
+/// the launches' results, always for `TOKENS` rows; returns the launches. The rows `fill` marks all hold the same values
+/// (`mistral5_engine::Reading`): only the first of them goes to its experts, and the others take its results.
+pub fn tables(picks: &[i32], fill: &[bool], out: &mut Vec<u8>) -> Result<usize, String> {
+    if picks.is_empty() || picks.len() % PICKS != 0 || picks.len() > TOKENS * PICKS || fill.len() * PICKS != picks.len() {
+        return Err(format!("{} picks of {} rows", picks.len(), fill.len()));
     }
+    let model = fill.iter().position(|&fill| fill);
+    let copies = |row: usize| fill[row] && model != Some(row);
     let mut count = [0usize; EXPERTS];
-    for &e in picks {
+    for (_, &e) in picks.iter().enumerate().filter(|(at, _)| !copies(at / PICKS)) {
         *usize::try_from(e).ok().and_then(|e| count.get_mut(e)).ok_or_else(|| format!("the router chose expert {e}"))? += 1;
     }
     // The next free place of every expert.
@@ -45,10 +48,19 @@ pub fn tables(picks: &[i32], out: &mut Vec<u8>) -> Result<usize, String> {
     let (blocks, places) = out.split_at_mut(launches * LAUNCH_TABLES);
     let mut rows = vec![usize::MAX; live * BLOCK_ROWS];
     for (at, (&e, to)) in picks.iter().zip(places.chunks_exact_mut(4)).enumerate() {
+        if copies(at / PICKS) {
+            continue;
+        }
         let place = next[e as usize];
         next[e as usize] += 1;
         rows[place] = at / PICKS;
         to.copy_from_slice(&((place * ROW_BYTES) as i32).to_le_bytes());
+    }
+    if let Some(model) = model {
+        let size = PICKS * 4;
+        for row in (model + 1..fill.len()).filter(|&row| fill[row]) {
+            places.copy_within(model * size..(model + 1) * size, row * size);
+        }
     }
     let mut put = |at: usize, value: usize| blocks[at..at + 4].copy_from_slice(&(value as i32).to_le_bytes());
     for i in 0..launches * LAUNCH_BLOCKS {
@@ -87,7 +99,7 @@ mod tests {
     /// Reads the tables back: every pick finds its row in a block of its expert, alone in its place.
     fn check(picks: &[i32]) -> usize {
         let mut out = vec![1; 7];
-        let launches = tables(picks, &mut out).unwrap();
+        let launches = tables(picks, &vec![false; picks.len() / PICKS], &mut out).unwrap();
         assert!(launches <= MAX_LAUNCHES);
         assert_eq!(out.len(), launches * LAUNCH_TABLES + TOKENS * PICKS * 4);
         let get = |at: usize| i32::from_le_bytes(out[at..at + 4].try_into().unwrap()) as usize;
@@ -131,13 +143,40 @@ mod tests {
         assert_eq!(check(&all), 18);
     }
 
+    /// Rows of filling cost one row's experts, and every one of them reads that row's results.
+    #[test]
+    fn mistral5_prompt_blocks_fill_once() {
+        let real = picks(512, |_, pick, random| pick * 51 + random % 51);
+        let fill: Vec<bool> = (0..512).map(|row| row % 256 < 100).collect();
+        let mut all = real.clone();
+        for row in (0..512).filter(|&row| fill[row]) {
+            (0..PICKS).for_each(|pick| all[row * PICKS + pick] = pick as i32 * 7);
+        }
+        let mut out = Vec::new();
+        let launches = tables(&all, &fill, &mut out).unwrap();
+        let get = |at: usize| i32::from_le_bytes(out[at..at + 4].try_into().unwrap()) as usize;
+        let place = |row: usize, pick: usize| get(launches * LAUNCH_TABLES + (row * PICKS + pick) * 4) / ROW_BYTES;
+        let mut taken = std::collections::HashSet::new();
+        for row in 0..512 {
+            for pick in 0..PICKS {
+                let place = place(row, pick);
+                let base = place / 2048 * LAUNCH_TABLES + place / 512 % 4 * PASS_TABLES;
+                assert_eq!(get(base + place / 32 % 16 * 4), all[row * PICKS + pick] as usize * CODES);
+                let from = get(base + 2560 + place % 512 * 4) / ROW_BYTES;
+                assert_eq!(from, if fill[row] { 0 } else { row });
+                assert_eq!(taken.insert(place), !fill[row] || row == 0);
+            }
+        }
+    }
+
     #[test]
     fn mistral5_prompt_blocks_refuse() {
         let mut out = Vec::new();
-        assert!(tables(&[], &mut out).is_err());
-        assert!(tables(&[0; 11], &mut out).is_err());
-        assert!(tables(&[512; 10], &mut out).is_err());
-        assert!(tables(&[-1; 10], &mut out).is_err());
+        assert!(tables(&[], &[], &mut out).is_err());
+        assert!(tables(&[0; 11], &[false], &mut out).is_err());
+        assert!(tables(&[0; 20], &[false], &mut out).is_err());
+        assert!(tables(&[512; 10], &[false], &mut out).is_err());
+        assert!(tables(&[-1; 10], &[false], &mut out).is_err());
     }
 
     #[test]
@@ -148,11 +187,11 @@ mod tests {
         let mut us: Vec<f64> = (0..200)
             .map(|_| {
                 let started = std::time::Instant::now();
-                tables(&picks, &mut out).unwrap();
+                tables(&picks, &[false; TOKENS], &mut out).unwrap();
                 started.elapsed().as_secs_f64() * 1e6
             })
             .collect();
         us.sort_by(f64::total_cmp);
-        println!("{} launches, {:.0} us", tables(&picks, &mut out).unwrap(), us[100]);
+        println!("{} launches, {:.0} us", tables(&picks, &[false; TOKENS], &mut out).unwrap(), us[100]);
     }
 }
