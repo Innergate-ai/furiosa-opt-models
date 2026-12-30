@@ -51,10 +51,10 @@ pub type Coef = HbmTensor<f32, Chip, m![Heads, Dim]>;
 pub type KeyCoef = HbmTensor<f32, Chip, m![Dim]>;
 /// Every user's byte offset into the index pool.
 pub type Offsets = HbmTensor<i32, Chip, m![Grp, Row]>;
-/// The 16 users' queries, FP32.
-pub type Query = HbmTensor<f32, Chip, m![Grp, Row, Heads, Dim]>;
-/// The 16 users' head weights: `wi` in the first four of eight slots.
-pub type HeadWeights = HbmTensor<f32, Chip, m![Grp, Row, Dim % 8]>;
+/// The 16 users' queries as `index_scores16` takes them.
+pub type Query = HbmTensor<bf16, Chip, m![Heads, Grp, Row, Dim]>;
+/// The 16 users' head weights, each eight times in a row, as `index_scores16` takes them.
+pub type HeadWeights = HbmTensor<f32, Chip, m![Grp, Row, Dim % 32]>;
 
 /// The 16 rows in every contraction slice's DM: loaded once, spread over the cluster's slices and
 /// switch-broadcast to all 256, as `mistral5_attn_ends::load_rows` does.
@@ -255,7 +255,7 @@ pub fn indexfront(
         .vector_widen_concat::<m![Heads, Dim / 8], m![Dim % 8]>()
         .vector_final()
         .to_vrf();
-    let qi: Local<m![Heads, Dim]> = device
+    let qi: DmTensor<bf16, Chip, ClU, SlU, m![Heads, Dim]> = device
         .main
         .begin(per_y.view().tile::<m![Kind], 1, m![1 # 2, Heads, Dim]>(0))
         .fetch::<m![Heads, Dim / 8], m![Dim % 8]>()
@@ -267,6 +267,7 @@ pub fn indexfront(
         .vector_fp_binary(FpBinaryOp::AddF, &offset)
         .vector_widen_concat::<m![Heads, Dim / 8], m![Dim % 8]>()
         .vector_final()
+        .cast::<bf16, m![Dim % 8 # 16]>()
         .commit_trim::<m![Dim % 8]>()
         .commit();
 
@@ -347,11 +348,11 @@ pub fn indexfront(
         .commit();
     // --- the stores. ---
     qi.view().to_hbm_view(&mut device.tdma, query.view_mut());
-    // wi = y[640..648], the first four of eight slots the head weights.
+    // y[640..672]: `P` has every head's row eight times.
     let second = per_y.view().tile::<m![Kind], 1, m![1 # 2, Heads, Dim]>(1);
     second
         .tile::<m![Heads], 1, m![1 # 2, 1 # 4, Dim]>(1)
-        .tile::<m![Dim / 8], 1, m![1 # 2, 1 # 4, 1 # 16, Dim % 8]>(0)
+        .tile::<m![Dim / 32], 1, m![1 # 2, 1 # 4, 1 # 4, Dim % 32]>(0)
         .to_hbm_view(&mut device.tdma, head_weights.view_mut());
     let ki_fp8 = convert(device, ki);
     HbmTensorViewMut::<f8e4m3, Chip, m![Dim]>::scatter_buffer(index_pool)
@@ -376,7 +377,10 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let mut rounded = |count: usize, scale: f64, middle: f64| -> Vec<bf16> {
         (0..count).map(|_| bf16::from_f32((next() * scale + middle) as f32)).collect()
     };
-    let p = rounded(Out::SIZE * In::SIZE, (In::SIZE as f64).powf(-0.5), 0.0);
+    let mut p = rounded(Out::SIZE * In::SIZE, (In::SIZE as f64).powf(-0.5), 0.0);
+    for row in 640..672 {
+        p.copy_within((640 + (row - 640) / 8 * 8) * In::SIZE..(641 + (row - 640) / 8 * 8) * In::SIZE, row * In::SIZE);
+    }
     let a = rounded(USERS * In::SIZE, 1.0, 0.1);
     let mut plain = |count, scale, middle| rounded(count, scale, middle).into_iter().map(bf16::to_f32).collect::<Vec<f32>>();
     let (c0, c1) = (plain(512, 0.3, 0.0), plain(512, 0.5, 0.0));
@@ -386,14 +390,14 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
 
     let (mut want_q, mut want_w, mut want_k) = (Vec::new(), Vec::new(), Vec::new());
     for a in wide_a.chunks_exact(In::SIZE) {
-        let y: Vec<f64> = wide_p.chunks_exact(In::SIZE).take(644).map(|p| p.iter().zip(a).map(|(p, a)| p * a).sum()).collect();
+        let y: Vec<f64> = wide_p.chunks_exact(In::SIZE).take(672).map(|p| p.iter().zip(a).map(|(p, a)| p * a).sum()).collect();
         let norm = |x: &[f64]| {
             let mean = x.iter().sum::<f64>() / x.len() as f64;
             (mean, (x.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / x.len() as f64 + f64::from(EPS)).sqrt().recip())
         };
         let (m, r) = norm(a);
         want_q.extend((0..512).map(|j| (y[j] - m * f64::from(c1[j])) * r + f64::from(c0[j])));
-        want_w.extend_from_slice(&y[640..644]);
+        want_w.extend_from_slice(&y[640..672]);
         let (m, s) = norm(&y[512..640]);
         want_k.extend((0..Dim::SIZE).map(|d| (y[512 + d] - m) * s * f64::from(kw[d]) + f64::from(kb[d])));
     }
@@ -410,8 +414,8 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let junk = f32::from_bits(0xffff_ffff);
     let (mut us, mut last) = (Vec::new(), None);
     for _ in 0..3 {
-        let mut query: Query = upload(device, vec![junk; want_q.len()]).await?;
-        let mut head_weights: HeadWeights = upload(device, vec![junk; USERS * 8]).await?;
+        let mut query: Query = upload(device, vec![bf16::from_bits(0xffff); want_q.len()]).await?;
+        let mut head_weights: HeadWeights = upload(device, vec![junk; USERS * 32]).await?;
         let filler = vec![0xffu8; ENTRIES * ENTRY];
         device.pdma.to_hbm(vec![(&filler[..], pool.slice_mut(0, ..).map_err(other)?)]).await.map_err(other)?;
         let started = std::time::Instant::now();
@@ -422,7 +426,8 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     }
     let (query, head_weights) = last.expect("three launches");
     let query = query.to_host::<m![Grp, Row, Heads, Dim]>(&mut device.pdma).await.map_err(other)?.into_vec();
-    let head_weights = head_weights.to_host::<m![Grp, Row, Dim % 8]>(&mut device.pdma).await.map_err(other)?.into_vec();
+    let query = query.into_iter().map(bf16::to_f32);
+    let head_weights = head_weights.to_host::<m![Grp, Row, Dim % 32]>(&mut device.pdma).await.map_err(other)?.into_vec();
     let mut keys = vec![0u8; ENTRIES * ENTRY];
     pool.slice(0, ..).map_err(other)?.to_host(&mut device.pdma).output(&mut keys).await.map_err(other)?;
 
@@ -452,7 +457,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let elsewhere = elsewhere.map(|(_, entry)| entry.iter().filter(|&&byte| byte != 0xff).count()).sum::<usize>();
     Ok(vec![
         ("index front, queries: largest error over rms".into(), worst(&mut query.into_iter(), &want_q)),
-        ("index front, head weights: largest error over rms".into(), worst(&mut head_weights.chunks_exact(8).flat_map(|w| w[..4].to_vec()), &want_w)),
+        ("index front, head weights: largest error over rms".into(), worst(&mut head_weights.into_iter(), &want_w)),
         (format!("index front, keys that differ, of {}", want_k.len()), differ as f64),
         ("index front, keys: most steps of FP8 apart".into(), f64::from(steps)),
         ("index front, pool bytes changed elsewhere".into(), elsewhere as f64),

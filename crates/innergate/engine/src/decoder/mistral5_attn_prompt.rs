@@ -468,7 +468,10 @@ impl Attention {
         out: &HbmBuffer,
         times: &mut Times,
     ) -> io::Result<()> {
-        let user = |at: usize| (2 * pair + at) * ROOM;
+        if cache.index.is_some() {
+            return Err(io::Error::other("the indexer's keys of a prompt read in chunks are not cached yet"));
+        }
+        let user = |at: usize| (2 * pair + at) * cache.room * ENTRY;
         let added = |pool: &HbmBuffer, at: usize| -> io::Result<Added> {
             let from = user(at) + first * ENTRY;
             tensor(&pool.alias(from..from + TOKENS * ENTRY).map_err(other)?)
@@ -509,9 +512,9 @@ impl Attention {
 pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     const PAIR: usize = 3;
     const ROUNDS: usize = 2;
-    let attention = Attention::load(device, &super::mistral5_attn_block::bytes).await?;
-    let (step_room, room) = (Room::new(device).await?, PromptRoom::new(device).await?);
-    let (mut slow, fast) = (Cache::empty(device).await?, Cache::empty(device).await?);
+    let attention = Attention::load(device, &super::mistral5_attn_block::bytes, SEEN).await?;
+    let (mut step_room, room) = (Room::new(device, SEEN).await?, PromptRoom::new(device).await?);
+    let (mut slow, fast) = (Cache::empty(device, SEEN).await?, Cache::empty(device, SEEN).await?);
     let run = HIDDEN * 2;
     let all = random_rows(ROUNDS * ROWS);
     let out = alloc(device, ROWS * run)?;
@@ -521,10 +524,10 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         let rows = upload(device, all[round * ROWS * run..][..ROWS * run].to_vec()).await?;
         for at in 0..ROWS / 16 {
             let (user, token) = (2 * PAIR + at / 8, round * TOKENS + at % 8 * 16);
-            let positions = Positions::prompt(device, user, token).await?;
+            let positions = Positions::prompt(device, user, token, SEEN).await?;
             let part = |of: &HbmBuffer| of.alias(at * 16 * run..(at + 1) * 16 * run).map_err(other);
             let (rows, out) = (part(&rows)?, part(&out)?);
-            attention.run(device, &step_room, &mut slow, &positions, &rows, &out, &mut Times::new()).await?;
+            attention.run(device, &mut step_room, &mut slow, &positions, &rows, &out, &mut Times::new()).await?;
         }
         want.extend(halves(&read(device, &out).await?));
         let masks = room.masks(device, round * TOKENS, [0; 2]).await?;

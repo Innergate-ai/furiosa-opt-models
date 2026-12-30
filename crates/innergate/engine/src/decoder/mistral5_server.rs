@@ -348,7 +348,7 @@ impl Server {
             return Err(other(format!("the checkpoint has {count} blocks")));
         }
         let half = |mut device: Device, range| -> io::Result<Half> {
-            let stage = block_on(Stage::load(&mut device, &files, range))?;
+            let stage = block_on(Stage::load(&mut device, &files, range, WINDOW))?;
             Ok(Half { device, stage, readings: Default::default() })
         };
         let open = |placement| Device::new(placement).map_err(other);
