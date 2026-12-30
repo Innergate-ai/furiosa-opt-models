@@ -11,9 +11,6 @@
 //! window of `scores: [Blk, Tok, Win, P8, G]`. [`over_entries4`] then reduces over `Win` AND `P8` in
 //! the slice and over the slices, for the largest score and the sum of the exponentials, so the
 //! softmax is over all 8,192. The value contraction sums over `Win`, `P8` and the slices.
-//!
-//! The `#[unroll]` loops live in the device kernel (they need a device body); the per-window score
-//! pass and the rest of a user are plain helpers, as `front_block` and `attend` are.
 
 use super::mistral5_attn_prompt::{Gathered, HeadDm, HeadVrf, HeadsOut, PromptQueries};
 use super::mistral5_gdp_prompt::{Blk, Tok, Two};
@@ -94,20 +91,48 @@ fn load_q(
         .to_dm(&mut device.tdma)
 }
 
-/// One window's score pass: the window's keys and mask, committed into the window's `scores`.
+/// A window's keys and mask. A load runs under the pass written just before it, so the next window's follow a window's
+/// score pass.
+fn load_window(
+    device: &mut Device,
+    keys: &WideEntries,
+    mask: &WideMask,
+    window: usize,
+) -> (HeadDm<f8e4m3, m![P8, D]>, HeadDm<f32, m![Blk, Tok, P8]>) {
+    // A slice's run of `Win` is unbroken in the HBM, so the tile reads once.
+    let keys = keys.view().tile::<m![Win], 1, m![1 # 4, Ps, P8, D]>(window).to_dm(&mut device.tdma);
+    (keys, mask.view().tile::<m![Win], 1, m![Ps, Blk, Tok, 1 # 4, P8]>(window).to_dm(&mut device.tdma))
+}
+
+/// A user's scores, window by window.
+fn score_user(
+    device: &mut Device,
+    queries: &PromptQueries,
+    user: usize,
+    keys: &WideEntries,
+    mask: &WideMask,
+) -> HeadDm<f32, m![Blk, Tok, Win, P8, G]> {
+    let mut scores: HeadDm<f32, m![Blk, Tok, Win, P8, G]> = DmTensor::new();
+    let q = load_q(device, queries, user);
+    let next = load_window(device, keys, mask, 0);
+    score_window(device, &q, next, &mut scores, 0);
+    let next = load_window(device, keys, mask, 1);
+    score_window(device, &q, next, &mut scores, 1);
+    let next = load_window(device, keys, mask, 2);
+    score_window(device, &q, next, &mut scores, 2);
+    let next = load_window(device, keys, mask, 3);
+    score_window(device, &q, next, &mut scores, 3);
+    scores
+}
+
+/// One window's score pass, committed into the window's `scores`.
 fn score_window(
     device: &mut Device,
     q: &DmTensor<bf16, Chip, m![Kv], m![G, D / 8], m![Blk, Tok, D % 8]>,
-    keys: &WideEntries,
-    mask: &WideMask,
+    (keys, mask): (HeadDm<f8e4m3, m![P8, D]>, HeadDm<f32, m![Blk, Tok, P8]>),
     scores: &mut HeadDm<f32, m![Blk, Tok, Win, P8, G]>,
     window: usize,
 ) {
-    // The window's keys: a slice's run of `Win` is unbroken in the HBM, so the tile reads once.
-    let keys: HeadDm<f8e4m3, m![P8, D]> = keys
-        .view()
-        .tile::<m![Win], 1, m![1 # 4, Ps, P8, D]>(window)
-        .to_dm(&mut device.tdma);
     let keys: HeadDm<bf16, m![P8, D]> = Convert::<bf16>::default().forward(device, keys);
     let keys: TrfTensor<bf16, Chip, m![Kv], m![Ps], m![P8], m![D / 8, D % 8 # 16]> = device
         .sub
@@ -115,11 +140,7 @@ fn score_window(
         .fetch::<m![P8, D / 8], m![D % 8]>()
         .collect::<m![P8, D / 8], m![D % 8 # 16]>()
         .to_trf();
-    // The window's mask, 4 KB in the VRF.
-    let mask: HeadDm<f32, m![Blk, Tok, P8]> = mask
-        .view()
-        .tile::<m![Win], 1, m![Ps, Blk, Tok, 1 # 4, P8]>(window)
-        .to_dm(&mut device.tdma);
+    // 4 KB in the VRF.
     let mask: HeadVrf<m![Blk, Tok, P8]> = device
         .sub
         .begin(mask.view())
@@ -371,20 +392,10 @@ pub fn attn_prompt_heads4(
     sum_after1: &mut Totals,
     heads_after1: &mut Gathered,
 ) {
-    let q0 = load_q(device, queries, 0);
-    let mut scores0: HeadDm<f32, m![Blk, Tok, Win, P8, G]> = DmTensor::new();
-    #[unroll]
-    for window in 0..Win::SIZE {
-        score_window(device, &q0, key0, mask0, &mut scores0, window);
-    }
-    finish_user(device, value0, scores0, largest0, sum0, heads0, largest_after0, sum_after0, heads_after0);
-    let q1 = load_q(device, queries, 1);
-    let mut scores1: HeadDm<f32, m![Blk, Tok, Win, P8, G]> = DmTensor::new();
-    #[unroll]
-    for window in 0..Win::SIZE {
-        score_window(device, &q1, key1, mask1, &mut scores1, window);
-    }
-    finish_user(device, value1, scores1, largest1, sum1, heads1, largest_after1, sum_after1, heads_after1);
+    let scores = score_user(device, queries, 0, key0, mask0);
+    finish_user(device, value0, scores, largest0, sum0, heads0, largest_after0, sum_after0, heads_after0);
+    let scores = score_user(device, queries, 1, key1, mask1);
+    finish_user(device, value1, scores, largest1, sum1, heads1, largest_after1, sum_after1, heads_after1);
 }
 
 /// Random queries, keys, values and masks: three launches over 24,576 entries, each on top of the one before, against one

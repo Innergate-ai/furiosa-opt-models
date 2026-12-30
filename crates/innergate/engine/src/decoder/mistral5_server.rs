@@ -31,10 +31,11 @@ const CALL_ROWS: usize = 4096;
 const TOKENS: usize = 128;
 const _: () = assert!(CHUNK == 2 * ROWS && USERS == engine::USERS && GROUPS == engine::GROUPS);
 
-/// What the scheduler counts, in place of the memory, which the chips' threads hold: a page of an attention's pool (a
-/// token's key, value and key for the indexer), or a user's state of a recurrence, rounded up.
+/// What the scheduler counts, in place of the memory, which the chips' threads hold: a page of an attention's pool, or a
+/// user's state of a recurrence, rounded up. The bytes are what vLLM makes of the config, a key and a value of 256 in BF16
+/// a token, and must be the same; the pools hold them in FP8, with a key of 128 for the indexer.
 const BLOCK: usize = 2048;
-const PAGE: usize = BLOCK * (256 + 256 + 128);
+const PAGE: usize = BLOCK * 256 * 2 * 2;
 const ATTENTION: usize = 8;
 const RECURRENCES: usize = 32;
 /// The pages of an attention's pool, for all users together, 5 MiB a chip each: six texts of the model's length. With 0.5 GiB
