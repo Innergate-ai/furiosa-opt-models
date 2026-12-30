@@ -654,7 +654,7 @@ pub struct Reading {
     /// The users are `2 pair` and `2 pair + 1`.
     pair: usize,
     /// The rows read so far, of either.
-    done: usize,
+    pub(super) done: usize,
     /// The rows of filling before either prompt. The chip reads groups of 128 rows; what a prompt lacks stands before it as
     /// rows of zeros. They leave a recurrence that begins at zeros as it is, and every other block makes zeros of them;
     /// only the attention must not look at them.
@@ -767,6 +767,14 @@ impl Stage {
         let out = read(device, &held.0.alias(..size).map_err(other)?).await?;
         times.finish().await?;
         Ok(out)
+    }
+
+    /// Gives back the attentions' memory of a place of `group` whose user has left; [`WAITING`]'s are the pairs' places.
+    pub fn free(&mut self, group: usize, user: usize) {
+        self.pages.release(group * USERS + user);
+        if let Some(fill) = self.fill.get_mut(group) {
+            fill[user] = 0;
+        }
     }
 
     /// Ends the prompts: the decode step goes on from here.
