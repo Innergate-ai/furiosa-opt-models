@@ -103,14 +103,16 @@ fn mask_vrf(device: &mut Device, masks: &Dm<m![Masks, Jr, J]>, which: usize) -> 
 }
 
 /// One gate row (`which` of [`Few`]) into the VRF as `[Blk2, Jr]`: the gates' last axis is the
-/// sub-step, relabelled `Jr` so it lines up with the T matrix's rows.
-fn gate_row(device: &mut Device, gates: &Dm<m![Blk2, Few, Jr]>, which: usize) -> Vrf<m![Blk2, Jr]> {
-    device
+/// sub-step, read as `J` and relabelled `Jr` to line up with the T matrix's rows.
+fn gate_row(device: &mut Device, gates: &Dm<m![Blk2, Few, J]>, which: usize) -> Vrf<m![Blk2, Jr]> {
+    let x: Vrf<m![Blk2, J]> = device
         .sub
-        .begin(gates.view().tile::<m![Few], 1, m![Blk2, 1 # Few, Jr]>(which))
-        .fetch::<m![Blk2, Jr / 8], m![Jr % 8]>()
-        .collect::<m![Blk2, Jr / 8], m![Jr % 8]>()
-        .to_vrf()
+        .begin(gates.view().tile::<m![Few], 1, m![Blk2, 1 # Few, J]>(which))
+        .fetch::<m![Blk2, J / 8], m![J % 8]>()
+        .collect::<m![Blk2, J / 8], m![J % 8]>()
+        .to_vrf();
+    // SAFETY: J = Jr, the sub-step by another name.
+    unsafe { x.reshape::<Chip, Cl, Sl, m![Blk2, Jr]>() }
 }
 
 /// The pair's keys' dots with `rows`' 8 rows a block: the contraction's scattered `[Blk2, Tok, J,
@@ -169,6 +171,82 @@ fn pack8(device: &mut Device, unit: &Dm<m![Eq8, Ln8]>, dots: &Dm<m![Blk2, Tok, J
     out
 }
 
+/// The first column of `t` gathered: each of the `[Blk2, By8, Eq8]` scalars, in lane 0 of a flit,
+/// packed by the unit table into `[Blk2, Jr]`.
+fn pack_b(device: &mut Device, unit: &Dm<m![Eq8, Ln8]>, x: &Vrf<m![Blk2, By8, Eq8, { One }]>) -> Dm<m![Blk2, Jr]> {
+    let packed: Dm<m![Blk2, By8, Ln8]> = device
+        .main
+        .begin(unit.view())
+        .fetch::<m![Blk2, By8, Eq8], m![Ln8]>()
+        .collect::<m![Blk2, By8, Eq8], m![Ln8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Blk2, By8, Eq8, Ln8 / 4], m![Ln8 % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), x)
+        .vector_intra_slice_reduce::<Eq8, m![Blk2, By8, Ln8 / 4], m![Ln8 % 4]>(IntraSliceReduceOpF32::Add)
+        .vector_widen_concat::<m![Blk2, By8], m![Ln8]>()
+        .vector_final()
+        .commit_trim::<m![Ln8]>()
+        .commit();
+    // SAFETY: By8 x Ln8 = Jr, in order.
+    unsafe { packed.reshape() }
+}
+
+/// The 8 tokens' `p[3t + 2]`, each a lane-0 scalar of the strided fetch, packed by the unit table
+/// into the dense `[Blk2, Eq8]`.
+fn pack_tok(device: &mut Device, unit: &Dm<m![Eq8, Ln8]>, x: &Vrf<m![Blk2, Eq8, { One }]>) -> Dm<m![Blk2, Eq8]> {
+    let packed: Dm<m![Blk2, Ln8]> = device
+        .main
+        .begin(unit.view())
+        .fetch::<m![Blk2, Eq8], m![Ln8]>()
+        .collect::<m![Blk2, Eq8], m![Ln8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Blk2, Eq8, Ln8 / 4], m![Ln8 % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), x)
+        .vector_intra_slice_reduce::<Eq8, m![Blk2, Ln8 / 4], m![Ln8 % 4]>(IntraSliceReduceOpF32::Add)
+        .vector_widen_concat::<m![Blk2], m![Ln8]>()
+        .vector_final()
+        .commit_trim::<m![Ln8]>()
+        .commit();
+    // SAFETY: Ln8 = Eq8, 8 values by another name.
+    unsafe { packed.reshape::<Chip, Cl, Sl, m![Blk2, Eq8]>() }
+}
+
+/// `x`'s `[Blk2, J]` row committed to `coefs`' row `row`.
+fn copy_row(
+    device: &mut Device,
+    x: DmTensorView<'_, f32, Chip, Cl, Sl, m![Blk2, J]>,
+    coefs: &mut Dm<m![Blk2, CRow, J]>,
+    row: usize,
+) {
+    device
+        .main
+        .begin(x)
+        .fetch::<m![Blk2, J / 8], m![J % 8]>()
+        .collect::<m![Blk2, J / 8], m![J % 8]>()
+        .commit_trim::<m![J % 8]>()
+        .commit_view(coefs.view_mut().tile::<m![CRow], 1, m![Blk2, 1 #{!} CRow, J]>(row));
+}
+
+/// `coefs`' W, rows 0..24, the row axis named `Jr` as the T matrix's.
+fn w_view(coefs: &Dm<m![Blk2, CRow, J]>) -> DmTensorView<'_, f32, Chip, Cl, Sl, m![Blk2, Jr # 36, J]> {
+    // SAFETY: the tile's 24 rows by another name.
+    unsafe { coefs.view().tile::<m![CRow], 24, m![Blk2, CRow = 24 # 36, J]>(0).reshape() }
+}
+
+/// [`w_view`] mutably, for the commits.
+fn w_view_mut(coefs: &mut Dm<m![Blk2, CRow, J]>) -> DmTensorViewMut<'_, f32, Chip, Cl, Sl, m![Blk2, Jr #{!} 36, J]> {
+    // SAFETY: as above.
+    unsafe { coefs.view_mut().tile::<m![CRow], 24, m![Blk2, CRow = 24 #{!} 36, J]>(0).reshape() }
+}
+
+/// `coefs`' X, rows 24..32, the row axis named `Tok` as the queries' and `tv_tok`'s.
+fn x_tile_mut(coefs: &mut Dm<m![Blk2, CRow, J]>) -> DmTensorViewMut<'_, f32, Chip, Cl, Sl, m![Blk2, Tok #{!} 36, J]> {
+    // SAFETY: the tile's 8 rows by another name.
+    unsafe { coefs.view_mut().tile::<m![CRow], 8, m![Blk2, CRow = 8 #{!} 36, J]>(X_ROW).reshape() }
+}
+
 /// The pair's 24 sub-steps' keys and queries, gates and masks in the DM.
 struct Loaded {
     keys: Dm<m![Blk2, J, Kd]>,
@@ -200,9 +278,6 @@ pub fn gdp_block_coefs(
 ) {
     let loaded = load(device, queries, keys, gates, masks);
     let Loaded { keys, queries, gates, masks, unit } = loaded;
-    // SAFETY: the gates' last axis is the sub-step, relabelled `Jr` so it lines up with the T
-    // matrix's rows.
-    let gates: Dm<m![Blk2, Few, Jr]> = unsafe { gates.reshape() };
 
     // `step[r, j]`: `G[r]` below the diagonal, 1 elsewhere.
     let gv = gate_row(device, &gates, 0);
@@ -292,5 +367,223 @@ pub fn gdp_block_coefs(
     drop(rows);
     let qk = pack8(device, &unit, &dots);
     drop(dots);
-    let _ = (&t, &kk, &qk);
+
+    let mut coefs: Dm<m![Blk2, CRow, J]> = DmTensor::new();
+
+    // `scaled[r, j] = b[r] T[r, j] (k_r . k_j)`.
+    let tv: Vrf<m![Blk2, Jr, J]> = device
+        .sub
+        .begin(t.view())
+        .fetch::<m![Blk2, Jr, J / 8], m![J % 8]>()
+        .collect::<m![Blk2, Jr, J / 8], m![J % 8]>()
+        .to_vrf();
+    let bv = gate_row(device, &gates, 1);
+    let scaled: Dm<m![Blk2, Jr, J]> = device
+        .main
+        .begin(kk.view())
+        .fetch::<m![Blk2, Jr, J / 8], m![J % 8]>()
+        .collect::<m![Blk2, Jr, J / 8], m![J % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Blk2, Jr, J / 4], m![J % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &tv)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &bv)
+        .vector_widen_concat::<m![Blk2, Jr, J / 8], m![J % 8]>()
+        .vector_final()
+        .commit_trim::<m![J % 8]>()
+        .commit();
+    drop(tv);
+    drop(bv);
+
+    // The triangular matrix: `-L` below the diagonal, ones on it, so its inverse by rows is `W`.
+    let below = mask_vrf(device, &masks, 0);
+    let unit_m = mask_vrf(device, &masks, 3);
+    let lower: Dm<m![Blk2, Jr, J]> = device
+        .main
+        .begin(scaled.view())
+        .fetch::<m![Blk2, Jr, J / 8], m![J % 8]>()
+        .collect::<m![Blk2, Jr, J / 8], m![J % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Blk2, Jr, J / 4], m![J % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &below)
+        .vector_fp_binary_with_mode(FpBinaryOp::SubF, BinaryArgMode::Mode10, &unit_m)
+        .vector_widen_concat::<m![Blk2, Jr, J / 8], m![J % 8]>()
+        .vector_final()
+        .commit_trim::<m![J % 8]>()
+        .commit();
+    drop(below);
+    drop(unit_m);
+
+    // `W = lower^{-1}` by rows: row r starts as the unit row, which the diagonal's one picks up.
+    device
+        .main
+        .begin(masks.view().tile::<m![Masks], 1, m![1 # Masks, Jr, J]>(3))
+        .fetch::<m![Blk2, Jr, J / 8], m![J % 8]>()
+        .collect::<m![Blk2, Jr, J / 8], m![J % 8]>()
+        .commit_trim::<m![J % 8]>()
+        .commit_view(w_view_mut(&mut coefs));
+    for r in 1..Jr::SIZE {
+        let row: Vrf<m![Blk2, Jr]> = device
+            .sub
+            // SAFETY: a row's 24 columns, named as the rows they weigh.
+            .begin(unsafe { lower.view().reshape::<Chip, Cl, Sl, m![Blk2, J, Jr]>() }
+                .tile::<m![J], 1, m![Blk2, 1 # J, Jr]>(r))
+            .fetch::<m![Blk2, Jr / 8], m![Jr % 8]>()
+            .collect::<m![Blk2, Jr / 8], m![Jr % 8]>()
+            .to_vrf();
+        let inverse: Dm<m![Blk2, J]> = device
+            .main
+            .begin(w_view(&coefs))
+            .fetch::<m![Blk2, Jr, J / 8], m![J % 8]>()
+            .collect::<m![Blk2, Jr, J / 8], m![J % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Blk2, Jr, J / 4], m![J % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &row)
+            .vector_intra_slice_reduce::<Jr, m![Blk2, J / 4], m![J % 4]>(IntraSliceReduceOpF32::Add)
+            .vector_widen_concat::<m![Blk2, J / 8], m![J % 8]>()
+            .vector_final()
+            .commit_trim::<m![J % 8]>()
+            .commit();
+        device
+            .main
+            .begin(inverse.view())
+            .fetch::<m![Blk2, J / 8], m![J % 8]>()
+            .collect::<m![Blk2, J / 8], m![J % 8]>()
+            .commit_trim::<m![J % 8]>()
+            .commit_view(coefs.view_mut().tile::<m![CRow], 1, m![Blk2, 1 #{!} CRow, J]>(r));
+    }
+
+    // `X[t, j] = T[3t + 2, j] (q_t . k_j)` for `j <= 3t + 2`.
+    // SAFETY: Jr = Tok x By8, the sub-step within a token.
+    let t_tok: DmTensorView<'_, f32, Chip, Cl, Sl, m![Blk2, Tok, By8, J]> =
+        unsafe { t.view().reshape::<Chip, Cl, Sl, m![Blk2, Tok, By8, J]>() };
+    let tv_tok: Vrf<m![Blk2, Tok, J]> = device
+        .sub
+        .begin(t_tok.tile::<m![By8], 1, m![Blk2, Tok, 1 # By8, J]>(2))
+        .fetch::<m![Blk2, Tok, J / 8], m![J % 8]>()
+        .collect::<m![Blk2, Tok, J / 8], m![J % 8]>()
+        .to_vrf();
+    // SAFETY: Jr = By8 x Tok; group 0 is the 8 token rows of mask 2.
+    let upto_v: DmTensorView<'_, f32, Chip, Cl, Sl, m![1 # Masks, By8, Tok, J]> = unsafe {
+        masks
+            .view()
+            .tile::<m![Masks], 1, m![1 # Masks, Jr, J]>(2)
+            .reshape::<Chip, Cl, Sl, m![1 # Masks, By8, Tok, J]>()
+    };
+    let upto: Vrf<m![Tok, J]> = device
+        .sub
+        .begin(upto_v.tile::<m![By8], 1, m![1 # Masks, 1 # By8, Tok, J]>(0))
+        .fetch::<m![Tok, J / 8], m![J % 8]>()
+        .collect::<m![Tok, J / 8], m![J % 8]>()
+        .to_vrf();
+    device
+        .main
+        .begin(qk.view())
+        .fetch::<m![Blk2, Tok, J / 8], m![J % 8]>()
+        .collect::<m![Blk2, Tok, J / 8], m![J % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Blk2, Tok, J / 4], m![J % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &tv_tok)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &upto)
+        .vector_widen_concat::<m![Blk2, Tok, J / 8], m![J % 8]>()
+        .vector_final()
+        .commit_trim::<m![J % 8]>()
+        .commit_view(x_tile_mut(&mut coefs));
+    drop(tv_tok);
+    drop(upto);
+
+    // `p[r] = G[0] T[r, 0]`, the first column of `t` packed and scaled by `G[0]`.
+    // SAFETY: Jr = By8 x Eq8.
+    let t_col: DmTensorView<'_, f32, Chip, Cl, Sl, m![Blk2, By8, Eq8, J]> =
+        unsafe { t.view().reshape::<Chip, Cl, Sl, m![Blk2, By8, Eq8, J]>() };
+    let firsts_v: Vrf<m![Blk2, By8, Eq8, { One }]> = device
+        .sub
+        .begin(t_col.tile::<m![J], 1, m![Blk2, By8, Eq8, 1 # J]>(0))
+        .fetch::<m![Blk2, By8, Eq8], One>()
+        .collect::<m![Blk2, By8, Eq8], One>()
+        .to_vrf();
+    let firsts = pack_b(device, &unit, &firsts_v);
+    let g0: Vrf<m![Blk2, { One }]> = device
+        .sub
+        .begin(
+            gates
+                .view()
+                .tile::<m![Few], 1, m![Blk2, 1 # Few, J]>(0)
+                .tile::<m![J], 1, m![Blk2, 1 # Few, 1 # J]>(0),
+        )
+        .fetch::<m![Blk2], One>()
+        .collect::<m![Blk2], One>()
+        .to_vrf();
+    let p: Dm<m![Blk2, Jr]> = device
+        .main
+        .begin(firsts.view())
+        .fetch::<m![Blk2, Jr / 8], m![Jr % 8]>()
+        .collect::<m![Blk2, Jr / 8], m![Jr % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Blk2, Jr / 4], m![Jr % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &g0)
+        .vector_widen_concat::<m![Blk2, Jr / 8], m![Jr % 8]>()
+        .vector_final()
+        .commit_trim::<m![Jr % 8]>()
+        .commit();
+    // SAFETY: Jr = J, 24 values by another name.
+    copy_row(
+        device,
+        unsafe { p.view().reshape::<Chip, Cl, Sl, m![Blk2, J]>() },
+        &mut coefs,
+        P_ROW,
+    );
+    // Row 33 `b`, row 34 `T[23]`: the gates' row 1 and t's row 23, each committed as a row. The
+    // gates' row reads its sub-step axis out as `J`, the coefs' column axis.
+    device
+        .main
+        .begin(gates.view().tile::<m![Few], 1, m![Blk2, 1 # Few, J]>(1))
+        .fetch::<m![Blk2, J / 8], m![J % 8]>()
+        .collect::<m![Blk2, J / 8], m![J % 8]>()
+        .commit_trim::<m![J % 8]>()
+        .commit_view(coefs.view_mut().tile::<m![CRow], 1, m![Blk2, 1 #{!} CRow, J]>(B_ROW));
+    device
+        .main
+        .begin(t.view().tile::<m![Jr], 1, m![Blk2, 1 # Jr, J]>(Jr::SIZE - 1))
+        .fetch::<m![Blk2, J / 8], m![J % 8]>()
+        .collect::<m![Blk2, J / 8], m![J % 8]>()
+        .commit_trim::<m![J % 8]>()
+        .commit_view(coefs.view_mut().tile::<m![CRow], 1, m![Blk2, 1 #{!} CRow, J]>(E_ROW));
+
+    // Row 35: `p[3t + 2]` in the first 8 values. The sub-step axis rides the fetch's time (a
+    // strided flit at a time), the unit table packs the lane-0 scalars. SAFETY: Jr = Eq8 x By8.
+    let p_g: DmTensorView<'_, f32, Chip, Cl, Sl, m![Blk2, Eq8, By8]> =
+        unsafe { p.view().reshape::<Chip, Cl, Sl, m![Blk2, Eq8, By8]>() };
+    let p_tok_v: Vrf<m![Blk2, Eq8, { One }]> = device
+        .sub
+        .begin(p_g.tile::<m![By8], 1, m![Blk2, Eq8, 1 # By8]>(2))
+        .fetch::<m![Blk2, Eq8], One>()
+        .collect::<m![Blk2, Eq8], One>()
+        .to_vrf();
+    let p_tok = pack_tok(device, &unit, &p_tok_v);
+    device
+        .main
+        .begin(p_tok.view())
+        .fetch::<m![Blk2, Eq8 / 8], m![Eq8 % 8]>()
+        .collect::<m![Blk2, Eq8 / 8], m![Eq8 % 8]>()
+        .commit_trim::<m![Eq8 % 8]>()
+        .commit_view(unsafe {
+            coefs.view_mut()
+                .tile::<m![CRow], 1, m![Blk2, 1 #{!} CRow, J]>(PT_ROW)
+                // SAFETY: J = By8 x Eq8; group 0 is the row's first 8 columns, as the Eq8 axis the
+                // commit's packet lines up with.
+                .reshape::<Chip, Cl, Sl, m![Blk2, 1 #{!} CRow, By8, Eq8]>()
+                .tile::<m![By8], 1, m![Blk2, 1 #{!} CRow, 1 #{!} By8, Eq8]>(0)
+        });
+
+    // SAFETY: Blk = Blk / 2 x Blk2, so the destination's block axis reads as the pair and the
+    // block within it, naming the source's partitioning and element axes alike.
+    coefs.view().to_hbm_view(
+        &mut device.tdma,
+        unsafe { out.view_mut().reshape::<Chip, m![Two, Hg, Hh, Blk / 2, Blk2, CRow, J]>() },
+    );
 }
