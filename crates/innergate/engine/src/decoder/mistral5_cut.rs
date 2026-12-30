@@ -9,10 +9,13 @@ use super::mistral5_pick::SEEN;
 
 /// Cut-offs a row in a launch.
 pub(super) const CUTS: usize = 8;
+/// Rounds of the search in a sample.
+pub(super) const SAMPLED: usize = 4;
 /// No score is as far from 0: real ones lie within +-400.
 const FAR: f32 = 4096.0;
-/// Counts this close around [`SEEN`] are close enough to go between them.
-const CLOSE: f64 = 128.0;
+/// Counts this close around [`SEEN`] are close enough to go between them: the numbers of entries above a cut-off fall
+/// about evenly in the logarithm.
+const CLOSE: f64 = 512.0;
 /// Scores this close are the same.
 const SAME: f32 = 1e-2;
 
@@ -56,15 +59,21 @@ impl Between {
         self.low.1 - self.high.1 <= CLOSE || self.high.0 - self.low.0 <= SAME
     }
 
-    /// The cut-off with `rank` entries above it, by the straight line between the two.
+    /// The cut-off with `rank` entries above it, by the logarithm's straight line between the two.
     fn cut(&self) -> f32 {
         let (low, high) = (self.low, self.high);
-        if low.1 - high.1 > CLOSE || low.1 <= high.1 {
-            // Many entries of one score, and no room for all; or all.
+        if low.1 <= high.1 || low.1 - high.1 > CLOSE && high.0 - low.0 <= SAME {
+            // All; or many entries of one score, and no room for all.
             return high.0;
         }
-        low.0 + (high.0 - low.0) * ((low.1 - self.rank) / (low.1 - high.1)) as f32
+        let part = (low.1 / self.rank).ln() / (low.1 / high.1.max(1.0)).ln();
+        low.0 + (high.0 - low.0) * part.clamp(0.0, 1.0) as f32
     }
+}
+
+/// Launches of a sample from a text of `tiles` launches: about 256 of a sample's entries are among the best.
+pub(super) fn launches(tiles: usize) -> usize {
+    (tiles / 8).clamp(1, 4)
 }
 
 /// The search of some rows.
@@ -100,7 +109,15 @@ impl Search {
         if self.ends.is_empty() {
             return self.rows.iter().flat_map(|row| row.next(CUTS)).collect();
         }
-        self.ends.iter().flat_map(|[a, b]| a.next(CUTS / 2).chain(b.next(CUTS / 2))).collect()
+        let mut cuts = Vec::with_capacity(self.ends.len() * CUTS);
+        for [a, b] in &self.ends {
+            if (a.low.0, a.high.0) == (b.low.0, b.high.0) {
+                cuts.extend(a.next(CUTS));
+            } else {
+                cuts.extend(a.next(CUTS / 2).chain(b.next(CUTS / 2)));
+            }
+        }
+        cuts
     }
 
     /// What [`Self::next`]'s cut-offs have above them in the sample.
@@ -117,7 +134,7 @@ impl Search {
         let ends = std::mem::take(&mut self.ends);
         ends.iter()
             .flat_map(|[a, b]| {
-                let (low, high) = (a.low.0.max(-512.0), b.high.0.min(512.0));
+                let (low, high) = (a.cut().max(-512.0), b.cut().min(512.0));
                 (0..CUTS).map(move |i| low + (high - low) * i as f32 / (CUTS - 1) as f32)
             })
             .collect()
@@ -169,15 +186,16 @@ mod tests {
 
     #[test]
     fn mistral5_cut_keeps_as_many_as_seen() {
-        const SAMPLE: usize = 32768;
-        for (entries, most) in [(2049, 5), (5000, 5), (32768, 5), (131_072, 3), (1 << 20, 3)] {
+        const LAUNCH: usize = 32768;
+        for (entries, most) in [(2049, 5), (5000, 5), (32768, 5), (131_072, 1), (400_000, 1), (1 << 20, 1)] {
             let scores = scores(entries, entries as u64);
             let mut search = Search::new(std::iter::once(entries));
-            if entries > SAMPLE {
-                let step = entries / SAMPLE;
-                let sample: Vec<f32> = scores.chunks(8 * step).flat_map(|run| run[..8].to_vec()).take(SAMPLE).collect();
-                search.sample(SAMPLE);
-                for _ in 0..4 {
+            if entries > LAUNCH {
+                let size = launches(entries.div_ceil(LAUNCH)) * LAUNCH;
+                let step = entries / size;
+                let sample: Vec<f32> = scores.chunks(8 * step).flat_map(|run| run[..8].to_vec()).take(size).collect();
+                search.sample(size);
+                for _ in 0..SAMPLED {
                     let cuts = search.next();
                     search.sampled(&cuts, &above(&sample, &cuts));
                 }

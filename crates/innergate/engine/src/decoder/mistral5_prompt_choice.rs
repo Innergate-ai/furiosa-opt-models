@@ -3,7 +3,7 @@
 //! 8,192 for the attention. The kernels are `mistral5_index_scan`'s.
 
 use super::mistral5_attn_block::{ENTRY, KEY};
-use super::mistral5_cut::{CUTS, Search};
+use super::mistral5_cut::{CUTS, SAMPLED, Search, launches};
 use super::mistral5_engine::fetch;
 use super::mistral5_gdp_block::{Times, alloc, le, timed, upload};
 use super::mistral5_layer::other;
@@ -128,14 +128,14 @@ impl ChoiceRoom {
         Ok(())
     }
 
-    /// How many entries of `tiles` lie above each of `cuts`: `[user, row, cut]`.
+    /// How many entries of the first `tiles` launches, or of a sample of as many, lie above each of `cuts`: `[user, row, cut]`.
     #[allow(clippy::too_many_arguments)]
     async fn count(
         &mut self,
         device: &mut Device,
         pool: &HbmBuffer,
         asked: (&HbmBuffer, &HbmBuffer, &HbmBuffer),
-        sample: Option<&scan::Tables>,
+        sample: &[scan::Tables],
         tiles: usize,
         cuts: &[f32],
         times: &mut Times,
@@ -146,7 +146,7 @@ impl ChoiceRoom {
         for first in (0..tiles).step_by(MARKED) {
             let some = MARKED.min(tiles - first);
             for at in 0..some {
-                let (tables, places) = match sample {
+                let (tables, places) = match sample.get(first + at) {
                     Some(tables) => (tables, &self.open),
                     None => (&self.tiles[first + at].tables, &self.tiles[first + at].places),
                 };
@@ -199,24 +199,30 @@ impl ChoiceRoom {
         let past = fill.map(|fill| first.saturating_sub(fill));
         if past.iter().any(|&past| past > ENTRIES) {
             // Runs of eight spread over what lies before all the rows.
-            let mut tables = Vec::with_capacity(2 * SLICES * WINDOWS);
-            for user in 0..2 {
-                let runs = (past[user] / 8).max(1);
-                for run in 0..SLICES * WINDOWS {
-                    let entry = if past[user] < 8 { 0 } else { first - past[user] / 8 * 8 + run * runs / (SLICES * WINDOWS) * 8 };
-                    tables.push(pages::entry(held[user], entry) * KEY);
+            let size = launches(tiles);
+            let mut sample = Vec::with_capacity(size);
+            for launch in 0..size {
+                let mut tables = Vec::with_capacity(2 * SLICES * WINDOWS);
+                for user in 0..2 {
+                    let runs = (past[user] / 8).max(1);
+                    for run in 0..SLICES * WINDOWS {
+                        let at = (run * size + launch) * runs / (SLICES * WINDOWS * size);
+                        let entry = if past[user] < 8 { 0 } else { first - past[user] / 8 * 8 + at * 8 };
+                        tables.push(pages::entry(held[user], entry) * KEY);
+                    }
                 }
+                sample.push(tensor(&upload(device, offsets(tables)).await?)?);
             }
-            let tables: scan::Tables = tensor(&upload(device, offsets(tables)).await?)?;
-            search.sample(ENTRIES);
-            for _ in 0..4 {
+            search.sample(size * ENTRIES);
+            for _ in 0..SAMPLED {
                 let cuts = search.next();
-                let above = self.count(device, pool, asked, Some(&tables), 1, &cuts, times).await?;
+                let above = self.count(device, pool, asked, &sample, size, &cuts, times).await?;
                 search.sampled(&cuts, &above);
             }
             let cuts = search.whole();
-            let above = self.count(device, pool, asked, None, tiles, &cuts, times).await?;
+            let above = self.count(device, pool, asked, &[], tiles, &cuts, times).await?;
             search.counted(&cuts, &above);
+            self.rounds.0 += 1;
         }
         self.rounds.1 += 1;
         for _ in 0..ROUNDS {
@@ -224,7 +230,7 @@ impl ChoiceRoom {
                 break;
             }
             let cuts = search.next();
-            let above = self.count(device, pool, asked, None, tiles, &cuts, times).await?;
+            let above = self.count(device, pool, asked, &[], tiles, &cuts, times).await?;
             search.counted(&cuts, &above);
             self.rounds.0 += 1;
         }
