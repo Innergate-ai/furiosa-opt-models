@@ -23,7 +23,7 @@ pub(super) const CLASSES: &[(&str, Constructor)] = &[];
 #[pyo3::pyfunction]
 fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f64)>, Error> {
     use engine::decoder::{
-        mistral5_attend, mistral5_attn_block, mistral5_dense, mistral5_engine, mistral5_expert, mistral5_experts, mistral5_experts_sum, mistral5_front,
+        mistral5_attend, mistral5_attn_block, mistral5_dense, mistral5_engine, mistral5_expert, mistral5_experts, mistral5_experts_prompt, mistral5_experts_sum, mistral5_front,
         mistral5_gdp, mistral5_gdp16, mistral5_gdp_block, mistral5_gdp_blocks, mistral5_gdp_flat, mistral5_gdp_prompt,
         mistral5_gdp_prompt_back, mistral5_gdp_prompt_prep, mistral5_gdp_read, mistral5_head, mistral5_join,
         mistral5_layer, mistral5_loads, mistral5_route, mistral5_shared,
@@ -55,6 +55,7 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
                 "gdpback" => mistral5_gdp_prompt_back::check(device).await,
                 "gdpread" => mistral5_gdp_read::check(device).await,
                 "textread" => mistral5_engine::check_read(device).await,
+                "expertsprompt" => mistral5_experts_prompt::check(device).await,
                 "expertssum" => mistral5_experts_sum::check(device).await,
                 "text" => mistral5_engine::check(device).await,
                 "shared" => mistral5_shared::check(device).await,
