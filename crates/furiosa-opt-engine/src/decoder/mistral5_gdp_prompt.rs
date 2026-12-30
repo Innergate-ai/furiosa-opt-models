@@ -34,11 +34,11 @@ pub type PromptActivated = HbmTensor<f32, Chip, m![Half, Quad, Sub, Two, Blk, To
 pub type PromptPlain = HbmTensor<f32, Chip, m![Half, Quad, Sub, Two, Blk, Tok, Col % 8]>;
 
 /// Where the rows wait: 24 KB a slice.
-type Spread = DmTensor<bf16, Chip, m![Half], m![Quad, In / 16 % 64], m![Two, Blk, Tok, In / 1024, In % 16]>;
+pub(super) type Spread = DmTensor<bf16, Chip, m![Half], m![Quad, In / 16 % 64], m![Two, Blk, Tok, In / 1024, In % 16]>;
 
 /// Every row over 64 slices, once each quarter of a cluster. The load brings each row to a cluster once, a slice taking
 /// one of four blocks; copies made by the load read the memory again for every slice, 158k cycles.
-fn spread(device: &mut Device, rows: &PromptRows) -> Spread {
+pub(super) fn spread(device: &mut Device, rows: &PromptRows) -> Spread {
     let once: DmTensor<bf16, Chip, m![Half], m![Blk % 4, In / 16 % 64], m![Two, Blk / 4, Tok, In / 1024, In % 16]> =
         rows.to_dm(&mut device.tdma);
     device
