@@ -8,7 +8,7 @@ use furiosa_opt_std::prelude::*;
 use crate::tensor::map::ConstMapping;
 
 /// The leading named axis of a tile's element mapping, and the axis behind it if there is one.
-pub trait LeadingAxis: M {
+pub trait LeadingAxis: M + Sized {
     type Axis: AxisName;
     type InnerAxis: AxisName;
     /// The mapping's part of the leading axis.

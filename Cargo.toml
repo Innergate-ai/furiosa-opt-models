@@ -13,8 +13,8 @@ exclude = ["vendor"]
 # branch `next`. CI and the install guide install the tip with `cargo binstall --git`, which takes no
 # revision, so a snapshot cut to `next` and the bump of this pin land together.
 [workspace.dependencies]
-furiosa-opt-std = { git = "https://github.com/furiosa-ai/furiosa-opt-preview", rev = "4cb75e58fa81c3370eb3491b183afca2e92d2817" }
-furiosa-opt-rt = { git = "https://github.com/furiosa-ai/furiosa-opt-preview", rev = "4cb75e58fa81c3370eb3491b183afca2e92d2817" }
+furiosa-opt-std = { git = "https://github.com/furiosa-ai/furiosa-opt-preview", rev = "23031dbcbe0c6f74508d5910e75ad0c6e5f968f4" }
+furiosa-opt-rt = { git = "https://github.com/furiosa-ai/furiosa-opt-preview", rev = "23031dbcbe0c6f74508d5910e75ad0c6e5f968f4" }
 
 # The same revision's host runtime with one change, described in its Cargo.toml.
 [patch."https://github.com/furiosa-ai/furiosa-opt-preview"]

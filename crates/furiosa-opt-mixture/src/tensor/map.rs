@@ -713,7 +713,7 @@ impl ConstMap {
 }
 
 /// Compile-time structural reflection for every `furiosa_mapping::M` expression.
-pub trait ConstMapping: M + 'static {
+pub trait ConstMapping: M + Sized + 'static {
     type Live: M;
     const MAP: ConstMap;
 }
