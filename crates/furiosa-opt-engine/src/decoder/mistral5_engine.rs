@@ -18,6 +18,7 @@ use super::mistral5_prompt_rows::{self as many, wide_read256, wide_write256};
 use super::mistral5_wide::{RowsHidden, RowsWide, Written, wide_read_rows16, wide_write_rows16};
 use super::qwen4_arena::tensor;
 use furiosa_opt_std::prelude::*;
+use super::qwen4_hugebuf::HugeBuf;
 use furiosa_opt_std::runtime::HbmBuffer;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -436,7 +437,7 @@ pub struct Stage {
     /// The entries of filling before every user's prompt in its attention's cache, a group's users each.
     fill: Vec<[usize; USERS]>,
     /// What a user's move takes over the host.
-    moved: Vec<u8>,
+    moved: Option<HugeBuf>,
 }
 
 impl Stage {
@@ -479,7 +480,7 @@ impl Stage {
         } else {
             None
         };
-        Ok(Self { blocks, room, head, prompt: None, leads: [0.0; USERS], fill: Vec::new(), moved: Vec::new() })
+        Ok(Self { blocks, room, head, prompt: None, leads: [0.0; USERS], fill: Vec::new(), moved: None })
     }
 
     /// Forgets every user.
@@ -840,8 +841,11 @@ impl Stage {
         from.extend(tails);
         from.extend(windows);
         // A buffer of its own for every move cost more than the move.
-        self.moved.resize(self.moved.len().max(states + prompts + all), 0);
-        let moved = &mut self.moved[..states + prompts + all];
+        let bytes = states + prompts + all;
+        if self.moved.as_ref().is_none_or(|moved| moved.len() < bytes) {
+            self.moved = Some(HugeBuf::new(bytes));
+        }
+        let moved = &mut self.moved.as_mut().expect("made above")[..bytes];
         fetch(device, from, moved).await?;
         let (mut states, rest) = moved.split_at_mut(states);
         let (prompts, windows) = rest.split_at_mut(prompts);
