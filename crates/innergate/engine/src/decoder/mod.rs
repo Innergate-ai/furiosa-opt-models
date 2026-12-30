@@ -73,7 +73,6 @@ pub mod mistral5_gdp_prompt;
 pub mod mistral5_gdp_prompt_back;
 pub mod mistral5_gdp_prompt_prep;
 pub mod mistral5_head;
-pub mod mistral5_attn_prompt_wide;
 pub mod mistral5_index_front;
 pub mod mistral5_index_prompt_mask;
 pub mod mistral5_index_prompt_front;

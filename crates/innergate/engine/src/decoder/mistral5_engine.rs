@@ -1406,6 +1406,15 @@ pub async fn check_long_read(device: &mut Device) -> io::Result<Vec<(String, f64
             report.push((format!("long read, user {user}: next tokens of the decode step after it, of {STEPS}"), same as f64));
         }
     }
+    // What the chips have left beside the weights and the caches of this check.
+    for (chip, device) in [device, &mut device2].into_iter().enumerate() {
+        const PIECE: usize = 256 << 20;
+        let mut taken = Vec::new();
+        while let Ok(buffer) = HbmBuffer::alloc(device, PIECE) {
+            taken.push(buffer);
+        }
+        report.push((format!("long read, chip {chip}: GiB of memory left"), taken.len() as f64 / 4.0));
+    }
     Ok(report)
 }
 
