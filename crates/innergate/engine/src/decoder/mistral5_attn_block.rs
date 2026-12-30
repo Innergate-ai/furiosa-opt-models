@@ -5,6 +5,7 @@
 
 use super::mistral5_attend::{PickedTable, Table2Kv, attend_mqa4_blocks, attend_mqa4_picked};
 use super::mistral5_attn_ends::{self as ends, attn_back16, attn_front16};
+use super::mistral5_engine::fetch;
 use super::mistral5_gdp_block::{Read, Times, alloc, le, timed, upload};
 use super::mistral5_index_front::{self as index, indexfront};
 use super::mistral5_index_scores::{self as scores, index_scores16};
@@ -14,6 +15,7 @@ pub(super) use super::mistral5_pick::SEEN;
 use super::mistral5_shared::RowsIn;
 use super::qwen4_arena::tensor;
 use super::qwen4_attn::{AttendedRows, Query};
+use super::qwen4_hugebuf::HugeBuf;
 use super::qwen4_kvattn_decode::Bias2;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
@@ -103,17 +105,29 @@ pub(super) struct Room {
     queries: HbmBuffer,
     attended: HbmBuffer,
     tables: Vec<Table2Kv>,
-    index: Option<IndexRoom>,
+    pub(super) index: Option<IndexRoom>,
 }
 
 /// What the indexer's kernels hand on, and the host's work on their scores.
-struct IndexRoom {
+pub(super) struct IndexRoom {
     queries: HbmBuffer,
     weights: HbmBuffer,
-    /// Where every tile's keys lie, and its scores.
-    tiles: Vec<(scores::Tables, HbmBuffer)>,
+    /// Where every tile's keys lie.
+    tiles: Vec<scores::Tables>,
+    /// The tiles' scores one after the other, [`SCORES`] bytes each.
+    scores: HbmBuffer,
+    /// Every row's list of entries, twice: a list a cluster.
+    lists: HbmBuffer,
+    /// The host's side of `scores` and of `lists`.
+    moved: (HugeBuf, HugeBuf),
     pickers: Vec<(Picker, Vec<f32>, Vec<u32>)>,
+    /// The first row's choices, block by block, for a check that wants them.
+    pub(super) chosen: Option<Vec<Vec<u32>>>,
 }
+
+/// The bytes of a tile's scores, and of a row's lists.
+const SCORES: usize = ROWS * TILE * 4;
+const LISTS: usize = 2 * SEEN * 4;
 
 impl Room {
     /// For users with room for `room` tokens each: [`SEEN`], or a multiple of [`TILE`].
@@ -133,14 +147,17 @@ impl Room {
             for first in (0..room).step_by(TILE) {
                 // [a slice's 16 tokens, user]
                 let table = (0..TILE / 16).flat_map(|run| (0..ROWS).map(move |user| ((user * room + first + run * 16) * KEY) as i32));
-                let table = tensor(&upload(device, table.flat_map(i32::to_le_bytes).collect()).await?)?;
-                tiles.push((table, alloc(device, ROWS * TILE * 4)?));
+                tiles.push(tensor(&upload(device, table.flat_map(i32::to_le_bytes).collect()).await?)?);
             }
             index = Some(IndexRoom {
                 queries: alloc(device, ROWS * QUERY * 2)?,
                 weights: alloc(device, ROWS * 32 * 4)?,
+                scores: alloc(device, tiles.len() * SCORES)?,
+                lists: alloc(device, ROWS * LISTS)?,
+                moved: (HugeBuf::new(tiles.len() * SCORES), HugeBuf::new(ROWS * LISTS)),
                 tiles,
                 pickers: (0..ROWS).map(|_| Default::default()).collect(),
+                chosen: None,
             });
         }
         Ok(Self { queries: alloc(device, ROWS * HEADS * 4)?, attended: alloc(device, ROWS * HEADS * 2)?, tables, index })
@@ -314,31 +331,33 @@ impl Attention {
         let last = positions.entries.iter().map(|&(_, at)| at).max().unwrap_or(0);
         let tiles = &index.tiles[..=last / TILE];
         let (q, w): (scores::Queries, scores::Weights) = (tensor(&index.queries)?, tensor(&index.weights)?);
-        for (table, out) in tiles {
-            let mut out: scores::Scores = tensor(out)?;
+        for (at, table) in tiles.iter().enumerate() {
+            let mut out: scores::Scores = tensor(&index.scores.alias(at * SCORES..(at + 1) * SCORES).map_err(other)?)?;
             timed!(times, "indexer scores", index_scores16, (&mut *device, &*keys, table, &q, &w, &mut out));
         }
         times.finish().await?;
         let started = std::time::Instant::now();
-        let mut found = Vec::new();
-        for (_, out) in tiles {
-            found.push(floats(&read(device, out).await?));
+        let size = tiles.len() * SCORES;
+        let (found, lists) = &mut index.moved;
+        fetch(device, vec![(&index.scores, 0..size)], &mut found[..size]).await?;
+        // SAFETY: any bits are an `f32`; the memory is a page's start or a `Vec`'s, and what is not aligned is refused.
+        let (before, found, _) = unsafe { found[..size].align_to::<f32>() };
+        if !before.is_empty() {
+            return Err(io::Error::other("the scores' memory is not aligned"));
         }
         times.push(("indexer scores to the host", started.elapsed().as_secs_f64() * 1e6));
         let started = std::time::Instant::now();
-        let list = SEEN * 4;
-        let mut lists = vec![0u8; ROWS * 2 * list];
-        (lists.par_chunks_exact_mut(2 * list).zip(&mut index.pickers).zip(&positions.entries).enumerate()).for_each(
+        (lists.par_chunks_exact_mut(LISTS).zip(&mut index.pickers).zip(&positions.entries).enumerate()).for_each(
             |(row, ((lists, (picker, scores, places)), &(from, at)))| {
                 // [tile, a slice's 16 tokens, row, token]
                 scores.clear();
                 for run in 0..=at / 16 {
-                    let of = &found[run * 16 / TILE][(run % (TILE / 16) * ROWS + row) * 16..][..16];
+                    let of = &found[(run * ROWS + row) * 16..][..16];
                     scores.extend_from_slice(of);
                 }
                 picker.pick(&[&scores[from..=at]], places);
                 let base = positions.user.unwrap_or(row) * cache.room;
-                let (one, other) = lists.split_at_mut(list);
+                let (one, other) = lists.split_at_mut(LISTS / 2);
                 for (i, to) in one.chunks_exact_mut(4).enumerate() {
                     // The rest of a short list is hidden, and must be readable.
                     let place = places.get(i).map_or(0, |&place| from + place as usize);
@@ -348,9 +367,13 @@ impl Attention {
             },
         );
         times.push(("host's choice of entries", started.elapsed().as_secs_f64() * 1e6));
+        if let Some(chosen) = &mut index.chosen {
+            chosen.push(index.pickers[0].2.clone());
+        }
         let started = std::time::Instant::now();
-        let lists = upload(device, lists).await?;
-        let tables = (0..ROWS).map(|row| tensor(&lists.alias(row * 2 * list..(row + 1) * 2 * list).map_err(other)?));
+        // The launches that read the last block's lists are done: `finish` awaited them.
+        device.pdma.to_hbm(vec![(&lists[..], index.lists.slice_mut(0, ..).map_err(other)?)]).await.map_err(other)?;
+        let tables = (0..ROWS).map(|row| tensor(&index.lists.alias(row * LISTS..(row + 1) * LISTS).map_err(other)?));
         let tables = tables.collect::<io::Result<_>>()?;
         times.push(("lists to the chip", started.elapsed().as_secs_f64() * 1e6));
         Ok(Some(tables))

@@ -779,7 +779,7 @@ impl Stage {
 }
 
 /// The bytes of `parts` in one transfer, end to end in `into`.
-async fn fetch(device: &mut Device, parts: Vec<(&HbmBuffer, std::ops::Range<usize>)>, mut into: &mut [u8]) -> io::Result<()> {
+pub(super) async fn fetch(device: &mut Device, parts: Vec<(&HbmBuffer, std::ops::Range<usize>)>, mut into: &mut [u8]) -> io::Result<()> {
     let mut pairs = Vec::with_capacity(parts.len());
     for (buffer, range) in parts {
         let (bytes, rest) = into.split_at_mut(range.len());
@@ -1200,6 +1200,18 @@ pub async fn check_long(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     first.reset(device).await?;
     second.reset(&mut device2).await?;
 
+    // The reference's choice of every attention block for its last tokens, [token, entry] a byte each.
+    let attention = shapes(&checkpoint.pattern)?.iter().enumerate().filter(|(_, s)| s.attention).map(|(i, _)| i).collect::<Vec<_>>();
+    let mut keep = Vec::new();
+    for block in &attention {
+        let file = File::open(case.join(format!("b{block}.attn.keep.npy")))?;
+        let mut rows = vec![0u8; shown * text.len()];
+        let from = file.metadata()?.len().checked_sub(rows.len() as u64).ok_or_else(|| io::Error::other("a short keep file"))?;
+        file.read_exact_at(&mut rows, from)?;
+        keep.push(rows);
+    }
+    let mut chosen = vec![(0usize, 0usize); attention.len()];
+
     let part = text.len().div_ceil(4);
     let (mut same, mut lost) = (vec![0usize; 4], vec![0f64; 4]);
     let (mut worst, mut squares) = (vec![0f64; blocks], vec![0f64; blocks]);
@@ -1211,11 +1223,23 @@ pub async fn check_long(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         let mut times = Times::queued();
         let mut seen = last.map(|_| Vec::new());
         let at16 = [at; USERS];
+        for stage in [&mut first, &mut second] {
+            if let Some(index) = &mut stage.room.attention.index {
+                index.chosen = last.filter(|_| at >= attn::SEEN).map(|_| Vec::new());
+            }
+        }
         let streams = embed(&checkpoint, &[token as usize; USERS])?;
         let streams = first.run(device, 0, streams, &at16, &mut times, seen.as_mut()).await?;
         second.run(&mut device2, 0, streams, &at16, &mut times, seen.as_mut()).await?;
         let said = second.best(&mut device2, &mut times).await?;
-        steps[usize::from(at >= attn::SEEN)].push((started.elapsed().as_secs_f64() * 1e6, times.spans));
+        let took = started.elapsed().as_secs_f64() * 1e6;
+        let of = [&mut first, &mut second].into_iter().filter_map(|stage| stage.room.attention.index.as_mut()?.chosen.take());
+        for ((places, keep), (same, all)) in of.flatten().zip(&keep).zip(&mut chosen) {
+            let keep = &keep[last.expect("chosen at the last tokens only") * text.len()..];
+            *same += places.iter().filter(|&&place| keep[place as usize] != 0).count();
+            *all += places.len();
+        }
+        steps[usize::from(at >= attn::SEEN)].push((took, times.spans));
         unlike[0] += said.iter().filter(|&&token| token != said[0]).count();
         let right = said[0] == next[at] as usize;
         same[at / part] += usize::from(right);
@@ -1248,6 +1272,9 @@ pub async fn check_long(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         let mean = (squares / shown as f64).sqrt();
         report.push((format!("long streams after block {block}: rms error over rms of the last {shown} tokens"), mean));
         report.push((format!("long streams after block {block}: worst token"), worst));
+    }
+    for (block, (same, all)) in attention.iter().zip(chosen) {
+        report.push((format!("long entries chosen by block {block} as the reference's, of {all}: share"), same as f64 / all as f64));
     }
     for (what, mut steps) in ["up to 2048 tokens", "past 2048"].into_iter().zip(steps) {
         if steps.is_empty() {
