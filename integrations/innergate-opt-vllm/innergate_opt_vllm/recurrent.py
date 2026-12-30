@@ -172,7 +172,7 @@ class Qwen4Moe(torch.nn.Module, HasInnerState, IsHybrid):
 
 @final
 class Mistral5(Qwen4Moe):
-    """vLLM's model class of NemoChonk Nano. The engine's threads hold the state; vLLM only counts it, in pages of 1 MiB
+    """vLLM's model class of NemoChonk Nano. The engine's threads hold the state; vLLM only counts it, in pages of 2 MiB
     like the attention's: 24 heads of 64 x 128 and the convolution's last three rows, which are 50,688 values, rounded
     up."""
 
@@ -182,4 +182,4 @@ class Mistral5(Qwen4Moe):
         cls,
         vllm_config: VllmConfig,
     ) -> tuple[tuple[int, ...], tuple[int, int, int]]:
-        return (65536,), (24, 64, 128)
+        return (327680,), (24, 64, 128)
