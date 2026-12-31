@@ -13,6 +13,7 @@
 use super::mistral5_board::{Begin, Board, CHIPS, From, PAIRS, Part, Place, ROWS, Turn, USERS, WINDOW, lone};
 use super::mistral5_engine::pair::{Common, Half, Twins, mailed};
 use super::mistral5_prefix::Keep;
+use super::mistral5_sample::Sampling;
 use super::mistral5_engine::{self as engine, CHUNK, Checkpoint as Files, Reading, block_on, embed, embed_chunk, filling};
 use super::mistral5_pair::{Pair, heard};
 use super::mistral5_gdp_block::Times;
@@ -104,9 +105,9 @@ impl Shared {
 static OPEN: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
 
 /// Tells of a new user, or one that starts anew, whose first call brings only what follows `prompt`; see [`Board::introduce`].
-pub fn introduce(key: u32, prompt: Vec<usize>) {
+pub fn introduce(key: u32, prompt: Vec<usize>, how: Option<Sampling>) {
     if let Some(shared) = OPEN.lock().unwrap_or_else(PoisonError::into_inner).clone() {
-        shared.lock().introduce(key, prompt);
+        shared.lock().introduce(key, prompt, how);
     }
 }
 
@@ -214,7 +215,8 @@ impl Stepper {
             }
             Turn::Free(place @ (Place::Row { chip, .. } | Place::Pair { chip, .. })) if *chip == side => free(half, *place),
             Turn::Admit { .. } | Turn::Free(_) | Turn::Drop { .. } | Turn::Read(_) | Turn::Wave { .. } => (),
-            Turn::Step { tokens, at } => {
+            Turn::Step { tokens, at, how } => {
+                half.stage.how = how[side];
                 let next = self.step(half, &tokens[side], &at[side])?;
                 shared.lock().stepped(side, &next);
                 shared.changed.notify_all();

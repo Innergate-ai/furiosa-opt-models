@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import secrets
 from typing import TYPE_CHECKING
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -102,6 +103,10 @@ class _Mistral5:
     ahead = True
     family = "mistral5"
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._seeds: dict[str, int] = {}
+
     def schedule(self, *args, **kwargs):
         output = super().schedule(*args, **kwargs)
         engine = importlib.import_module("furiosa_opt_engine.mistral5")
@@ -112,13 +117,25 @@ class _Mistral5:
         for req_id in output.num_scheduled_tokens:
             request = self.requests[req_id]
             if req_id in begun:
-                engine.introduce(self._key(request), list(request.all_token_ids[: begun[req_id]]))
+                known = list(request.all_token_ids[: begun[req_id]])
+                engine.introduce(self._key(request), known, self._sampling(request))
             if req_id in begun or request.num_output_tokens == 0:
                 pages, states = self.kv_cache_manager.get_block_ids(req_id)[:2]
                 engine.numbers(self._key(request), pages, states)
         return output
 
+    def _sampling(self, request: Request) -> tuple[float, float, int, float, int] | None:
+        """How the engine draws the request's tokens; none if it takes the best."""
+        params = request.sampling_params
+        if params is None or params.temperature == 0:
+            return None
+        # Without a seed any will do, but one: a request that starts anew goes on as before.
+        seed = params.seed if params.seed is not None else self._seeds.setdefault(request.request_id, secrets.randbits(64))
+        return params.temperature, params.top_p, max(params.top_k, 0), params.min_p, seed % 2**64
+
     def _not_ready(self) -> frozenset[str]:
+        for gone in self._seeds.keys() - self.requests.keys():
+            del self._seeds[gone]
         for gone in NUMBERS.keys() - self.requests.keys():
             del NUMBERS[gone]
         return super()._not_ready()

@@ -20,6 +20,7 @@ from vllm.v1.sample.logits_processor import BUILTIN_LOGITS_PROCESSORS
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.structured_output.utils import apply_grammar_bitmask
 
+from innergate_opt_vllm import scheduling
 from innergate_opt_vllm.device import read
 from innergate_opt_vllm.replay import Replay
 from innergate_opt_vllm.runner import Argmax, Logits, Runner, Tokens
@@ -123,9 +124,14 @@ def flush(runner: Runner) -> None:
 
 
 def greedy(params: SamplingParams) -> bool:
+    return params.sampling_type == SamplingType.GREEDY and drawn(params)
+
+
+def drawn(params: SamplingParams) -> bool:
+    """Whether nothing but temperature, top-p, top-k, min-p and a seed shape the draw, and nobody asks for scores: what
+    NemoChonk's engine does itself, as its chips step ahead of vLLM."""
     return (
-        params.sampling_type == SamplingType.GREEDY
-        and params.logprobs is None
+        params.logprobs is None
         and params.prompt_logprobs is None
         and params.prompt_logprob_token_ids is None
         and params.logprob_token_ids is None
@@ -274,7 +280,7 @@ def device_argmax(
     unmodified = all(
         type(proc) in BUILTIN_LOGITS_PROCESSORS for proc in runner.input_batch.logitsprocs.all
     ) and all(
-        params is not None and greedy(params)
-        for params in (runner.requests[req_id].sampling_params for req_id in scheduled)
+        params is not None and (greedy(params) or req_id in scheduling.NUMBERS)
+        for req_id, params in ((req_id, runner.requests[req_id].sampling_params) for req_id in scheduled)
     )
     return model if runner.pooler is None and unmodified else None

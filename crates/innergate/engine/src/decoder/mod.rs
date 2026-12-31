@@ -78,6 +78,7 @@ pub mod mistral5_gdp_prep;
 pub mod mistral5_gdp_read;
 mod mistral5_pages;
 mod mistral5_prefix;
+pub mod mistral5_sample;
 mod mistral5_prompt_choice;
 mod mistral5_pick;
 pub mod mistral5_prompt_blocks;

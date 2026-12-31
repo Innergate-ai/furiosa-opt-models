@@ -147,6 +147,7 @@ impl Half {
     ) -> io::Result<[usize; USERS]> {
         let Self { seat, stage } = self;
         let positions = stage.enter(&mut seat.chip, group, streams, at, times).await?;
+        let users_at = *at;
         let Stage { blocks, room, .. } = &mut *stage;
         let mut chosen = false;
         for at in 0..blocks.len() {
@@ -174,7 +175,7 @@ impl Half {
                 seen.push(read(&mut seat.chip, &room.streams.0).await?);
             }
         }
-        stage.best(&mut seat.chip, times).await
+        stage.next(&mut seat.chip, &users_at, times).await
     }
 
     /// A chunk of this chip's two prompts, as [`Stage::read`], through all blocks; without one it only lends its half of

@@ -4,6 +4,7 @@
 //! A step's streams go from the first chip to the second over the host. Every launch is awaited: this is the version
 //! that must be right; overlapping comes after it.
 
+use super::mistral5_sample::Sampling;
 use super::mistral5_attn_block::{self as attn, Attention};
 use super::mistral5_attn_prompt as attn_prompt;
 use super::mistral5_dense::{self as dense, dense16};
@@ -616,6 +617,10 @@ pub struct Stage {
     moved: Option<HugeBuf>,
     /// Which pages of every attention's pool a user has.
     pub(super) pages: Pages,
+    /// How each user of the group that steps draws its tokens; without, it takes the best.
+    pub(super) how: [Option<Sampling>; USERS],
+    /// The logits of a step's users, for those who draw.
+    logits: Vec<u8>,
 }
 
 impl Stage {
@@ -674,7 +679,7 @@ impl Stage {
         } else {
             None
         };
-        Ok(Self { blocks, room, head, prompt: None, leads: [0.0; USERS], moved: None, pages: Pages::new(pages, PLACES) })
+        Ok(Self { blocks, room, head, prompt: None, leads: [0.0; USERS], moved: None, pages: Pages::new(pages, PLACES), how: [None; USERS], logits: Vec::new() })
     }
 
     /// Forgets every user.
@@ -744,6 +749,34 @@ impl Stage {
         let positions = attn::Positions::new(device, at, &[0; USERS], lists, group).await?;
         times.push(("positions to the chip", started.elapsed().as_secs_f64() * 1e6));
         Ok(positions)
+    }
+
+    /// The next token of each user after the last [`Stage::run`]: the best, the lowest of equals, or as `how` says.
+    /// `positions`: of these tokens' users, for the draw.
+    pub(super) async fn next(&mut self, device: &mut Device, positions: &[usize; USERS], times: &mut Times) -> io::Result<[usize; USERS]> {
+        let mut tokens = self.best(device, times).await?;
+        let Some(head) = self.head.as_ref().filter(|_| self.how.iter().any(Option::is_some)) else { return Ok(tokens) };
+        let started = Instant::now();
+        // [token / 512, row, token % 512]: the first 16 of 32 rows are the users'.
+        const RUN: usize = USERS * 512 * 4;
+        self.logits.resize(512 * RUN, 0);
+        let parts = (0..512).map(|high| (&head.logits, 2 * high * RUN..(2 * high + 1) * RUN)).collect();
+        fetch(device, parts, &mut self.logits).await?;
+        let (logits, how) = (&self.logits, &self.how);
+        tokens.par_iter_mut().enumerate().for_each(|(user, token)| {
+            let Some(how) = how[user] else { return };
+            let run = |high: usize| &logits[high * RUN + user * 512 * 4..][..512 * 4];
+            let value = |bytes: &[u8]| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let tops: Vec<f32> = (0..512).map(|high| run(high).chunks_exact(4).map(value).fold(f32::MIN, f32::max)).collect();
+            let least = how.least(tops.iter().copied().fold(f32::MIN, f32::max), &tops);
+            let mut near = Vec::with_capacity(1 << 14);
+            for high in (0..512).filter(|&high| tops[high] >= least) {
+                near.extend(run(high).chunks_exact(4).map(value).enumerate().map(|(low, logit)| ((high * 512 + low) as u32, logit)).filter(|&(_, logit)| logit >= least));
+            }
+            *token = how.draw(&mut near, positions[user]);
+        });
+        times.push(("host's draws", started.elapsed().as_secs_f64() * 1e6));
+        Ok(tokens)
     }
 
     /// The best next token of each user, the lowest of equals, after the last [`Stage::run`].

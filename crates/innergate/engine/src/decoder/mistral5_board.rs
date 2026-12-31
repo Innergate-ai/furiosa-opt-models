@@ -4,6 +4,7 @@
 
 use super::mistral5_pages::texts;
 use super::mistral5_prefix::{Keep, Prefixes, Slot};
+use super::mistral5_sample::Sampling;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 
@@ -64,6 +65,8 @@ pub(super) struct User {
     taken: (i32, usize),
     /// Told by [`Board::introduce`], and no call has come yet.
     introduced: bool,
+    /// How it draws its tokens; without, it takes the best.
+    how: Option<Sampling>,
     /// The scheduler's numbers for the prompt's pages and for the states after them; 0 for none.
     pages: Vec<u32>,
     states: Vec<u32>,
@@ -113,8 +116,8 @@ pub(super) struct From {
 pub(super) enum Turn {
     /// Moves a user to its place on its chip: from its place in a pair, or with no token read.
     Admit { chip: usize, from: Option<(usize, usize)>, row: usize },
-    /// A step of both: every place's token and position.
-    Step { tokens: [[usize; USERS]; CHIPS], at: [[usize; USERS]; CHIPS] },
+    /// A step of both: every place's token and position, and how it draws the next.
+    Step { tokens: [[usize; USERS]; CHIPS], at: [[usize; USERS]; CHIPS], how: [[Option<Sampling>; USERS]; CHIPS] },
     /// A chunk of both; one of them may have nothing to read.
     Read([Option<Part>; CHIPS]),
     /// Two chunks of one lone prompt, the first by the chip `ahead`, the next by the other: each has a pair for it. With the
@@ -197,7 +200,7 @@ impl Board {
     pub(super) fn take(&mut self, key: u32, tokens: &[i64], cached: usize, keep: bool) -> io::Result<()> {
         let introduced = self.users.get_mut(&key).is_some_and(|user| std::mem::take(&mut user.introduced));
         if cached == 0 && !introduced {
-            self.introduce(key, Vec::new());
+            self.introduce(key, Vec::new(), None);
             self.users.entry(key).and_modify(|user| user.introduced = false);
         }
         let user = self.users.get_mut(&key).ok_or_else(|| io::Error::other("a continued user has left the chips"))?;
@@ -223,7 +226,7 @@ impl Board {
 
     /// A new user, or one that starts anew, whose first call brings only what follows `prompt`: the scheduler has found
     /// that much in its cache.
-    pub(super) fn introduce(&mut self, key: u32, prompt: Vec<usize>) {
+    pub(super) fn introduce(&mut self, key: u32, prompt: Vec<usize>, how: Option<Sampling>) {
         self.leave(key);
         self.count += 1;
         let user = User {
@@ -235,6 +238,7 @@ impl Board {
             made: VecDeque::new(),
             taken: (0, 0),
             introduced: true,
+            how,
             pages: Vec::new(),
             states: Vec::new(),
             texts: Vec::new(),
@@ -387,13 +391,15 @@ impl Board {
     /// The step of all who are in their places, noted as under way.
     fn step(&mut self) -> Turn {
         let (mut tokens, mut at, mut numbers) = ([[0; USERS]; CHIPS], [[0; USERS]; CHIPS], [[0; USERS]; CHIPS]);
+        let mut how = [[None; USERS]; CHIPS];
         for (chip, row, user) in self.placed() {
+            how[chip][row] = user.how;
             if let Some(next) = user.next.filter(|&(_, at)| at < WINDOW) {
                 ((tokens[chip][row], at[chip][row]), numbers[chip][row]) = (next, user.number);
             }
         }
         self.under_way = numbers.map(Some);
-        Turn::Step { tokens, at }
+        Turn::Step { tokens, at, how }
     }
 
     /// A place for a user whose first step is due, the oldest first.
@@ -707,7 +713,7 @@ mod tests {
                     let [one, two] = parts.map(part);
                     format!("read {one} {two}")
                 }
-                Turn::Step { at, tokens } => {
+                Turn::Step { at, tokens, .. } => {
                     (0..CHIPS).for_each(|chip| board.stepped(chip, &tokens[chip].map(|token| token + 1)));
                     format!("step at {} {} | {} {}", at[0][0], at[0][1], at[1][0], at[1][1])
                 }
@@ -1029,7 +1035,7 @@ mod tests {
     fn mistral5_board_goes_on_after_what_was_read() {
         let mut board = Board::default();
         let mut turn = |board: &mut Board, key: u32, found: usize, length: usize| {
-            board.introduce(key, vec![5; found]);
+            board.introduce(key, vec![5; found], None);
             let numbers = |first: u32| -> Vec<u32> { (0..(length / PAGE) as u32).map(|at| first + at).collect() };
             board.numbers(key, &numbers(100), &numbers(200));
             board.take(key, &vec![5; length - found], found, false).unwrap();
@@ -1045,7 +1051,7 @@ mod tests {
         assert_eq!(turn(&mut board, 4, 6 * PAGE, 7 * PAGE + 1), ["wave 0 0 0=14337 after 6"]);
         assert_eq!(turn(&mut board, 5, 7 * PAGE, 7 * PAGE + 1), ["read 0=14337+0 after 7 -"]);
         // Another text under the same numbers is read from its start, whatever the scheduler found.
-        board.introduce(6, vec![6; 7 * PAGE]);
+        board.introduce(6, vec![6; 7 * PAGE], None);
         board.numbers(6, &(100..107).collect::<Vec<_>>(), &(200..207).collect::<Vec<_>>());
         board.take(6, &[6; 10], 7 * PAGE, false).unwrap();
         assert!(!board.ready(6, true));
@@ -1093,7 +1099,7 @@ mod tests {
                     let hashes = texts(talk);
                     let given: [Vec<u32>; 2] = [1, 2].map(|kind| hashes.iter().map(|&text| number(text.wrapping_mul(kind) | 1)).collect());
                     let found = random(hashes.len() + 1) * PAGE;
-                    board.introduce(key, talk[..found].to_vec());
+                    board.introduce(key, talk[..found].to_vec(), None);
                     board.numbers(key, &given[0], &given[1]);
                     let rest: Vec<i64> = talk[found..].iter().map(|&token| token as i64).collect();
                     if rest.is_empty() {
