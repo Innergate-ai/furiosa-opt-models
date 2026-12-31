@@ -1,7 +1,10 @@
 //! Who holds which pages of the attentions' pools for NemoChonk (Mistral 5) (innergate, 2026-12-30): a user's entries
 //! lie in pages of [`PAGE`] entries, any pages, and every attention block of a chip has its pool laid out the same. A
 //! text of the model's full length and many short ones share a pool, and a user moves by handing over its list.
+//! Users with the same beginning share its pages, and pages of texts that have ended are kept under the scheduler's block
+//! numbers until it gives the number to another text or a user needs the room.
 
+use std::collections::HashMap;
 use std::io;
 
 /// Where rows behind a prompt's end go, whose entries nobody sees: the same page for everybody, and never given out.
@@ -14,19 +17,106 @@ pub(super) struct Pages {
     /// The next page to give last.
     free: Vec<u32>,
     held: Vec<Vec<u32>>,
+    /// How many hold a page: places, and the kept block.
+    holders: Vec<u32>,
+    kept: HashMap<u32, Kept>,
+    clock: u64,
+}
+
+/// A whole page of a text under the scheduler's number for it.
+struct Kept {
+    /// Of all tokens up to the page's end: the number alone does not say whose text it is.
+    text: u64,
+    page: u32,
+    used: u64,
+}
+
+/// The hash of a text up to the end of each of its whole pages.
+pub(super) fn texts(tokens: &[usize]) -> Vec<u64> {
+    let mix = |hash: u64, token: usize| {
+        let hash = (hash ^ token as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        hash ^ hash >> 29
+    };
+    let page = |hash: &mut u64, page: &[usize]| {
+        *hash = page.iter().fold(*hash, |hash, &token| mix(hash, token));
+        Some(*hash)
+    };
+    tokens.chunks_exact(PAGE).scan(0x6a09_e667_f3bc_c908, page).collect()
 }
 
 impl Pages {
     /// Of a pool of `pages`, one of which is the filling's.
     pub(super) fn new(pages: usize, places: usize) -> Self {
-        Self { free: (FILLING + 1..pages as u32).rev().collect(), held: vec![Vec::new(); places] }
+        Self { free: (FILLING + 1..pages as u32).rev().collect(), held: vec![Vec::new(); places], holders: vec![0; pages], kept: HashMap::new(), clock: 0 }
+    }
+
+    /// A page for one holder; if none is free, the one of the kept that nobody has used for longest.
+    fn give(&mut self) -> Option<u32> {
+        if self.free.is_empty() {
+            let alone = self.kept.iter().filter(|(_, kept)| self.holders[kept.page as usize] == 1);
+            let block = *alone.min_by_key(|(_, kept)| kept.used)?.0;
+            self.forget(block);
+        }
+        let page = self.free.pop()?;
+        self.holders[page as usize] = 1;
+        Some(page)
+    }
+
+    fn drop(&mut self, page: u32) {
+        if page != FILLING {
+            self.holders[page as usize] -= 1;
+            if self.holders[page as usize] == 0 {
+                self.free.push(page);
+            }
+        }
+    }
+
+    /// Keeps the whole page `at` of `place`, whose text up to its end is `text`, as the scheduler's `block`.
+    pub(super) fn keep(&mut self, place: usize, at: usize, block: u32, text: u64) {
+        let page = self.held[place][at];
+        if page == FILLING {
+            return;
+        }
+        self.clock += 1;
+        if let Some(kept) = self.kept.get_mut(&block).filter(|kept| kept.text == text) {
+            // Read twice: the first stays.
+            kept.used = self.clock;
+            return;
+        }
+        self.forget(block);
+        self.holders[page as usize] += 1;
+        self.kept.insert(block, Kept { text, page, used: self.clock });
+    }
+
+    fn forget(&mut self, block: u32) {
+        if let Some(kept) = self.kept.remove(&block) {
+            self.drop(kept.page);
+        }
+    }
+
+    /// How many of a text's first pages are here, by the scheduler's `blocks` for them and the text's [`texts`].
+    pub(super) fn found(&self, blocks: &[u32], texts: &[u64]) -> usize {
+        let here = |(block, text): &(&u32, &u64)| self.kept.get(block).is_some_and(|kept| kept.text == **text);
+        blocks.iter().zip(texts).take_while(here).count()
+    }
+
+    /// `place` gives up what it holds and begins with the pages of `blocks`, all of them [`Pages::found`].
+    pub(super) fn share(&mut self, place: usize, blocks: &[u32]) {
+        self.release(place);
+        self.clock += 1;
+        for block in blocks {
+            let kept = self.kept.get_mut(block).expect("a block that was found");
+            kept.used = self.clock;
+            self.holders[kept.page as usize] += 1;
+            self.held[place].push(kept.page);
+        }
     }
 
     /// Gives `place` what it lacks for `entries` entries, of which those from `end` on are filling.
     pub(super) fn ensure(&mut self, place: usize, end: usize, entries: usize) -> io::Result<()> {
         while self.held[place].len() * PAGE < entries {
             let filling = self.held[place].len() * PAGE >= end;
-            let page = if filling { Some(FILLING) } else { self.free.pop() };
+            let page = if filling { Some(FILLING) } else { self.give() };
             self.held[place].push(page.ok_or_else(|| io::Error::other("the attentions' memory has no free page"))?);
         }
         Ok(())
@@ -34,7 +124,7 @@ impl Pages {
 
     pub(super) fn release(&mut self, place: usize) {
         let held = std::mem::take(&mut self.held[place]);
-        self.free.extend(held.into_iter().rev().filter(|&page| page != FILLING));
+        held.into_iter().rev().for_each(|page| self.drop(page));
     }
 
     /// The prompt of `place` has ended: its steps' entries come where its filling was.
@@ -89,5 +179,87 @@ mod tests {
         pages.release(0);
         pages.ensure(1, PAGE, 2 * PAGE).unwrap();
         assert_eq!(pages.of(1), &[2, 0]);
+    }
+
+    #[test]
+    fn mistral5_pages_shared() {
+        const ALL: usize = usize::MAX;
+        let mut pages = Pages::new(6, 3);
+        let mut text: Vec<usize> = (0..2 * PAGE + 7).collect();
+        let hashes = texts(&text);
+        assert_eq!(hashes.len(), 2);
+        pages.ensure(0, ALL, text.len()).unwrap();
+        (0..2).for_each(|at| pages.keep(0, at, 70 + at as u32, hashes[at]));
+        assert_eq!(pages.found(&[70, 71], &hashes), 2);
+        assert_eq!(pages.found(&[71, 70], &hashes), 0);
+        // Another beginning changes every page's hash, another end only what follows it.
+        text[PAGE] += 1;
+        assert_eq!(pages.found(&[70, 71], &texts(&text)), 1);
+        text[0] += 1;
+        assert_eq!(pages.found(&[70, 71], &texts(&text)), 0);
+        // Two hold the same pages, and go on in their own.
+        pages.share(1, &[70, 71]);
+        pages.ensure(1, ALL, 2 * PAGE + 1).unwrap();
+        assert_eq!(pages.of(0)[..2], pages.of(1)[..2]);
+        assert_ne!(pages.of(0)[2], pages.of(1)[2]);
+        // What somebody holds is not given away, though it is kept too.
+        pages.ensure(2, ALL, PAGE).unwrap();
+        assert!(pages.ensure(2, ALL, 2 * PAGE).is_err());
+        (0..3).for_each(|place| pages.release(place));
+        // Kept pages outlast their users, until the room is needed: the one used last goes last.
+        assert_eq!(pages.found(&[70, 71], &hashes), 2);
+        pages.share(1, &[70]);
+        pages.release(1);
+        pages.ensure(0, ALL, 4 * PAGE).unwrap();
+        assert_eq!((pages.found(&[70], &hashes), pages.found(&[71], &hashes[1..])), (1, 0));
+        // A number that goes to another text.
+        pages.release(0);
+        pages.ensure(0, ALL, PAGE).unwrap();
+        pages.keep(0, 0, 70, 5);
+        assert_eq!((pages.found(&[70], &hashes), pages.found(&[70], &[5])), (0, 1));
+    }
+
+    /// Users come, share, go on and leave at random: every page is somebody's, kept or free, and nobody writes a page
+    /// that another holds.
+    #[test]
+    fn mistral5_pages_at_random() {
+        let mut seed = 7u64;
+        let mut next = move |below: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % below
+        };
+        let mut pages = Pages::new(20, 6);
+        let mut shared = 0;
+        for _ in 0..200_000 {
+            let place = next(6);
+            match next(4) {
+                0 => pages.release(place),
+                1 => {
+                    let blocks: Vec<u32> = (0..1 + next(4) as u32).map(|at| at + 8 * next(2) as u32).collect();
+                    let hashes: Vec<u64> = blocks.iter().map(|&block| u64::from(block)).collect();
+                    let found = pages.found(&blocks, &hashes);
+                    pages.share(place, &blocks[..found]);
+                    shared += found;
+                }
+                2 => {
+                    let (had, more) = (pages.of(place).len(), next(3) * PAGE);
+                    let _ = pages.ensure(place, usize::MAX, had * PAGE + more);
+                    // New pages are the place's alone.
+                    assert!(pages.of(place)[had..].iter().all(|&page| pages.holders[page as usize] == 1));
+                }
+                _ if !pages.of(place).is_empty() => {
+                    let at = next(pages.of(place).len());
+                    let block = at as u32 + 8 * next(2) as u32;
+                    pages.keep(place, at, block, u64::from(block));
+                }
+                _ => (),
+            }
+            let mut holders = vec![0; 20];
+            pages.held.iter().flatten().for_each(|&page| holders[page as usize] += 1);
+            pages.kept.values().for_each(|kept| holders[kept.page as usize] += 1);
+            assert_eq!(holders, pages.holders);
+            assert_eq!(pages.free.len(), holders[1..].iter().filter(|&&holders| holders == 0).count());
+        }
+        assert!(shared > 1000, "{shared}");
     }
 }
