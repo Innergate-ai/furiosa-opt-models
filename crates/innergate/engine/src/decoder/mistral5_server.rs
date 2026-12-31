@@ -171,24 +171,57 @@ impl Stepper {
         Ok(next)
     }
 
-    /// Between two blocks of a chunk: a step, if it is time and somebody wants one.
-    fn between(&mut self, half: &mut Half, shared: &Shared) -> io::Result<()> {
-        let turn = match &self.aside {
-            Aside::Tells(to) => {
-                let due = self.last.elapsed() >= self.every;
-                let turn = if due { shared.lock().between().map(Arc::new) } else { None };
-                to.send(turn.clone()).map_err(|_| other("the second chip's thread has ended"))?;
-                turn
-            }
-            Aside::Hears(from) => heard(from)?,
-        };
-        let Some(Turn::Step { tokens, at }) = turn.as_deref() else { return Ok(()) };
+    /// Between two blocks of a chunk: users come and go, and all step if it is time. `readings`: of all pairs but the chunk's.
+    fn between(&mut self, half: &mut Half, readings: &[Option<Reading>; PAIRS], shared: &Shared) -> io::Result<()> {
+        loop {
+            let turn = match &self.aside {
+                Aside::Tells(to) => {
+                    let turn = shared.lock().between(self.last.elapsed() >= self.every).map(Arc::new);
+                    to.send(turn.clone()).map_err(|_| other("the second chip's thread has ended"))?;
+                    turn
+                }
+                Aside::Hears(from) => heard(from)?,
+            };
+            let Some(turn) = turn else { return Ok(()) };
+            self.tally.between += u32::from(matches!(*turn, Turn::Step { .. }));
+            self.users(half, readings, &turn, shared)?;
+        }
+    }
+
+    /// Does this chip's part of a `turn` that reads no prompt.
+    fn users(&mut self, half: &mut Half, readings: &[Option<Reading>; PAIRS], turn: &Turn, shared: &Shared) -> io::Result<()> {
         let side = half.seat.side;
-        let next = self.step(half, &tokens[side], &at[side])?;
-        shared.lock().stepped(side, &next);
-        shared.changed.notify_all();
-        self.tally.between += 1;
+        match turn {
+            Turn::Admit { chip, from, row } if *chip == side => {
+                let started = Instant::now();
+                admit(half, readings, *from, *row)?;
+                self.tally.moves = (self.tally.moves.0 + 1, self.tally.moves.1 + started.elapsed());
+            }
+            Turn::Free(place @ (Place::Row { chip, .. } | Place::Pair { chip, .. })) if *chip == side => free(half, *place),
+            Turn::Admit { .. } | Turn::Free(_) | Turn::Read(_) | Turn::Wave { .. } => (),
+            Turn::Step { tokens, at } => {
+                let next = self.step(half, &tokens[side], &at[side])?;
+                shared.lock().stepped(side, &next);
+                shared.changed.notify_all();
+            }
+        }
         Ok(())
+    }
+}
+
+/// Gives a user its place among those who step: from its place in a pair, or with no token read.
+fn admit(half: &mut Half, readings: &[Option<Reading>; PAIRS], from: Option<(usize, usize)>, row: usize) -> io::Result<()> {
+    let reading = match from {
+        Some((pair, which)) => Some((readings[pair].as_ref().ok_or_else(|| other("a prompt that nobody read"))?, which)),
+        None => None,
+    };
+    block_on(half.stage.admit(&mut half.seat.chip, reading, STEPS, row))
+}
+
+fn free(half: &mut Half, place: Place) {
+    match place {
+        Place::Row { row, .. } => half.stage.free(STEPS, row),
+        Place::Pair { pair, .. } => (0..2).for_each(|which| half.stage.free(engine::WAITING, 2 * pair + which)),
     }
 }
 
@@ -217,16 +250,6 @@ fn sums(times: Times) -> String {
 }
 
 impl Side {
-    fn admit(&mut self, from: Option<(usize, usize)>, row: usize) -> io::Result<()> {
-        let reading = match from {
-            Some((pair, which)) => {
-                Some((self.readings[pair].as_ref().ok_or_else(|| other("a prompt that nobody read"))?, which))
-            }
-            None => None,
-        };
-        block_on(self.half.stage.admit(&mut self.half.seat.chip, reading, STEPS, row))
-    }
-
     fn begin(&mut self, pair: usize, prompts: [Vec<usize>; 2]) -> io::Result<()> {
         let fill = filling([prompts[0].len(), prompts[1].len()]);
         self.prompts[pair] = (prompts, 0);
@@ -234,17 +257,10 @@ impl Side {
         Ok(())
     }
 
-    fn free(&mut self, place: Place) {
-        match place {
-            Place::Row { row, .. } => self.half.stage.free(STEPS, row),
-            Place::Pair { pair, .. } => (0..2).for_each(|which| self.half.stage.free(engine::WAITING, 2 * pair + which)),
-        }
-    }
-
     /// The next rows of `pair`, or only this chip's half of the experts for the other's.
     /// Users decode in between if `shared` has them.
     fn chunk(&mut self, pair: Option<usize>, shared: Option<&Shared>) -> io::Result<()> {
-        let (started, stepped) = (Instant::now(), self.own.tally.steps.1);
+        let (started, stepped) = (Instant::now(), self.own.tally.steps.1 + self.own.tally.moves.1);
         self.own.tally.count += 1;
         let mut own = None;
         if let Some(pair) = pair {
@@ -256,23 +272,27 @@ impl Side {
             let read = |length: usize, fill: usize, end: usize| end.saturating_sub(fill).min(length);
             self.own.tally.tokens += (0..2).map(|p| read(lengths[p], fill.rows[p], end) - read(lengths[p], fill.rows[p], *next)).sum::<usize>();
             *next = end;
-            own = Some((self.readings[pair].as_mut().ok_or_else(|| other("a chunk of no prompt"))?, streams));
+            own = Some((self.readings[pair].take().ok_or_else(|| other("a chunk of no prompt"))?, streams));
         }
         let alone = self.own.spans != 0 && self.own.tally.count % self.own.spans == 0;
         let mut times = if alone { Times::new() } else { Times::queued() };
         let common = self.own.common.clone();
-        let mut between = |half: &mut Half, _: &Common| shared.map_or(Ok(()), |shared| self.own.between(half, shared));
-        block_on(self.half.read(&common, own, false, &mut between, &mut times))?;
+        let mut between = |half: &mut Half, _: &Common| shared.map_or(Ok(()), |shared| self.own.between(half, &self.readings, shared));
+        let now = own.as_mut().map(|(reading, streams)| (reading, std::mem::take(streams)));
+        block_on(self.half.read(&common, now, false, &mut between, &mut times))?;
+        if let (Some(pair), Some((reading, _))) = (pair, own) {
+            self.readings[pair] = Some(reading);
+        }
         if alone {
             eprintln!("nemochonk: a chunk of chip {}, {:.1?} a launch at a time, ms: {}", self.half.seat.side, started.elapsed(), sums(times));
         }
-        self.own.tally.chunks = (self.own.tally.chunks.0 + 1, self.own.tally.chunks.1 + (started.elapsed() - (self.own.tally.steps.1 - stepped)));
+        self.own.tally.chunks = (self.own.tally.chunks.0 + 1, self.own.tally.chunks.1 + started.elapsed().saturating_sub(self.own.tally.steps.1 + self.own.tally.moves.1 - stepped));
         Ok(())
     }
 
     /// This chip's of two chunks of the lone prompt in `pair`: the next, or the one after it unless this chip is ahead.
     fn wave(&mut self, pair: usize, ahead: usize, shared: Option<&Shared>) -> io::Result<()> {
-        let (started, stepped) = (Instant::now(), self.own.tally.steps.1);
+        let (started, stepped) = (Instant::now(), self.own.tally.steps.1 + self.own.tally.moves.1);
         self.own.tally.count += 1;
         let (prompts, next) = &mut self.prompts[pair];
         let fill = filling([prompts[0].len(), 0]);
@@ -285,14 +305,15 @@ impl Side {
         self.own.tally.tokens += own - fill.rows[0].saturating_sub(first).min(own);
         let alone = self.own.spans != 0 && self.own.tally.count % self.own.spans == 0;
         let mut times = if alone { Times::new() } else { Times::queued() };
-        let reading = self.readings[pair].as_mut().ok_or_else(|| other("a chunk of no prompt"))?;
+        let mut reading = self.readings[pair].take().ok_or_else(|| other("a chunk of no prompt"))?;
         let common = self.own.common.clone();
-        let mut between = |half: &mut Half, _: &Common| shared.map_or(Ok(()), |shared| self.own.between(half, shared));
-        block_on(self.half.wave(&common, reading, streams, ahead, counts, false, &mut between, &mut times))?;
+        let mut between = |half: &mut Half, _: &Common| shared.map_or(Ok(()), |shared| self.own.between(half, &self.readings, shared));
+        block_on(self.half.wave(&common, &mut reading, streams, ahead, counts, false, &mut between, &mut times))?;
+        self.readings[pair] = Some(reading);
         if alone {
             eprintln!("nemochonk: two chunks of a text, chip {}, {:.1?} a launch at a time, ms: {}", self.half.seat.side, started.elapsed(), sums(times));
         }
-        self.own.tally.chunks = (self.own.tally.chunks.0 + 1, self.own.tally.chunks.1 + (started.elapsed() - (self.own.tally.steps.1 - stepped)));
+        self.own.tally.chunks = (self.own.tally.chunks.0 + 1, self.own.tally.chunks.1 + started.elapsed().saturating_sub(self.own.tally.steps.1 + self.own.tally.moves.1 - stepped));
         Ok(())
     }
 
@@ -300,13 +321,6 @@ impl Side {
     fn act(&mut self, turn: &Turn, shared: &Shared) -> io::Result<()> {
         let side = self.half.seat.side;
         match turn {
-            Turn::Admit { chip, from, row } if *chip == side => {
-                let started = Instant::now();
-                self.admit(*from, *row)?;
-                self.own.tally.moves = (self.own.tally.moves.0 + 1, self.own.tally.moves.1 + started.elapsed());
-            }
-            Turn::Free(place @ (Place::Row { chip, .. } | Place::Pair { chip, .. })) if *chip == side => self.free(*place),
-            Turn::Admit { .. } | Turn::Free(_) => (),
             Turn::Read(parts) => {
                 if let Some(Part { pair, begin: Some(prompts) }) = &parts[side] {
                     self.begin(*pair, prompts.clone())?;
@@ -319,11 +333,7 @@ impl Side {
                 }
                 self.wave(pairs[side], *ahead, Some(shared))?;
             }
-            Turn::Step { tokens, at } => {
-                let next = self.own.step(&mut self.half, &tokens[side], &at[side])?;
-                shared.lock().stepped(side, &next);
-                shared.changed.notify_all();
-            }
+            _ => self.own.users(&mut self.half, &self.readings, turn, shared)?,
         }
         if self.log {
             self.own.tally.show(side, &mut self.shown);
@@ -342,12 +352,12 @@ impl Side {
                 reading.done = far;
             }
             self.chunk(Some(0), None)?;
-            self.admit(Some((0, 0)), 0)?;
+            admit(&mut self.half, &self.readings, Some((0, 0)), 0)?;
             let mut at = [0; USERS];
             at[0] = if far == 0 { 0 } else { far + TOKENS };
             self.own.step(&mut self.half, &[1; USERS], &at)?;
-            (0..USERS).for_each(|row| self.free(Place::Row { chip: 0, row }));
-            self.free(Place::Pair { chip: 0, pair: 0 });
+            (0..USERS).for_each(|row| free(&mut self.half, Place::Row { chip: 0, row }));
+            free(&mut self.half, Place::Pair { chip: 0, pair: 0 });
         }
         // Either chip alone.
         for side in 0..CHIPS {
@@ -356,7 +366,7 @@ impl Side {
                 self.begin(0, [vec![1; 2 * TOKENS], vec![]])?;
             }
             self.chunk(own.then_some(0), None)?;
-            self.free(Place::Pair { chip: side, pair: 0 });
+            free(&mut self.half, Place::Pair { chip: side, pair: 0 });
         }
         // Both chips with one text, as if from its start and from the middle of a long one.
         for far in [0, FAR] {
@@ -365,7 +375,7 @@ impl Side {
                 reading.done = far;
             }
             self.wave(0, 0, None)?;
-            self.free(Place::Pair { chip: 0, pair: 0 });
+            free(&mut self.half, Place::Pair { chip: 0, pair: 0 });
         }
         Ok(())
     }
