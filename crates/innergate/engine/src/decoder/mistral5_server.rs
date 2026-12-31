@@ -112,9 +112,9 @@ pub fn introduce(key: u32, prompt: Vec<usize>, how: Option<Sampling>) {
 }
 
 /// The scheduler's block numbers for a user's pages, and for the states after them; see [`Board::numbers`].
-pub fn numbers(key: u32, pages: &[u32], states: &[u32]) {
+pub fn numbers(key: u32, pages: &[u32], states: &[u32], every: usize) {
     if let Some(shared) = OPEN.lock().unwrap_or_else(PoisonError::into_inner).clone() {
-        shared.lock().numbers(key, pages, states);
+        shared.lock().numbers(key, pages, states, every);
     }
 }
 

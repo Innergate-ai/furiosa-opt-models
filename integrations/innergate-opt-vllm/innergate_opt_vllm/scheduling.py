@@ -106,6 +106,9 @@ class _Mistral5:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._seeds: dict[str, int] = {}
+        interval = self.cache_config.prefix_cache_retention_interval
+        # Without an interval vLLM keeps the state after every block.
+        self._every = 1 if interval is None else interval // self.block_size
 
     def schedule(self, *args, **kwargs):
         output = super().schedule(*args, **kwargs)
@@ -121,7 +124,7 @@ class _Mistral5:
                 engine.introduce(self._key(request), known, self._sampling(request))
             if req_id in begun or request.num_output_tokens == 0:
                 pages, states = self.kv_cache_manager.get_block_ids(req_id)[:2]
-                engine.numbers(self._key(request), pages, states)
+                engine.numbers(self._key(request), pages, states, self._every)
         return output
 
     def _sampling(self, request: Request) -> tuple[float, float, int, float, int] | None:

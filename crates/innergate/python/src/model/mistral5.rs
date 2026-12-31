@@ -56,10 +56,10 @@ fn introduce(py: Python<'_>, key: u32, prompt: Vec<usize>, sampling: Option<(f32
 }
 
 /// The scheduler's block numbers for a user's whole pages and for the states after them, 0 for none, before the call that
-/// ends its prompt.
+/// ends its prompt. The state after every `every` pages is kept too, for texts that will part from this one; 0: none.
 #[pyo3::pyfunction]
-fn numbers(py: Python<'_>, key: u32, pages: Vec<u32>, states: Vec<u32>) {
-    py.detach(|| engine::decoder::mistral5_server::numbers(key, &pages, &states));
+fn numbers(py: Python<'_>, key: u32, pages: Vec<u32>, states: Vec<u32>, every: usize) {
+    py.detach(|| engine::decoder::mistral5_server::numbers(key, &pages, &states, every));
 }
 
 /// One kernel's check by name: (what, value) pairs, a second launch's microseconds among them.

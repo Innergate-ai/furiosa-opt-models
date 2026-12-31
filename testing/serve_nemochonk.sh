@@ -4,7 +4,10 @@
 # PORT     default 8000
 # CTX      longest prompt plus answer in tokens; default and at most 1048576, all users share the memory of a few such texts
 # FOLDER   where a config.json for vLLM and links to MODEL_DIR's files go; default ~/.cache/nemochonk-serve
-# Run it in the Python environment the vLLM plugin was installed into. Requests must be greedy (temperature 0), text only.
+# NEMO_STATE_EVERY  a prompt's running state is kept after every so many tokens (a multiple of 2048), about 36 MB of host memory each, for later
+#          texts with the same start; default 16384. --no-enable-prefix-caching turns all reuse off.
+# Run it in the Python environment the vLLM plugin was installed into. Text only; a request takes temperature, top_p, top_k, min_p and seed
+# (without a temperature: 0); no logprobs, penalties or grammars.
 set -euo pipefail
 MODEL=${1:?usage: serve_nemochonk.sh MODEL_DIR [vllm args]}; shift
 DEVICES=${DEVICES:-0,1}; PORT=${PORT:-8000}; CTX=${CTX:-1048576}; FOLDER=${FOLDER:-$HOME/.cache/nemochonk-serve}
@@ -13,5 +16,5 @@ python -m innergate_opt_vllm.mistral5_config "$MODEL" "$FOLDER"
 export VLLM_ENABLE_V1_MULTIPROCESSING=0 FURIOSA_VISIBLE_CHIPS=$DEVICES FURIOSA_PAIR=$DEVICES
 exec vllm serve "$FOLDER" --host 127.0.0.1 --port "$PORT" --served-model-name nemochonk \
   --config-format hf --tokenizer-mode mistral --generation-config vllm --override-generation-config '{"temperature": 0}' \
-  --max-model-len "$CTX" --block-size 2048 --max-num-seqs 32 --max-num-batched-tokens 4096 --no-enable-prefix-caching \
+  --max-model-len "$CTX" --block-size 2048 --max-num-seqs 32 --max-num-batched-tokens 4096 --enable-prefix-caching --prefix-cache-retention-interval ${NEMO_STATE_EVERY:-16384} \
   --reasoning-parser mistral --enable-auto-tool-choice --tool-call-parser mistral "$@"

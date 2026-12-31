@@ -160,6 +160,8 @@ pub(super) struct Board {
     pairs: [[Pair; PAIRS]; CHIPS],
     /// What the chips keep of texts that were read.
     prefixes: Prefixes,
+    /// The state after every so many pages of a prompt is kept too; 0: none but where prompts part and end.
+    every: usize,
     /// Places whose users have left.
     left: VecDeque<Place>,
     /// A chip's pairs being read and their chunks to come, the next first.
@@ -248,7 +250,9 @@ impl Board {
 
     /// The scheduler's numbers for a user's pages and the states after them so far. It takes numbers away again when it
     /// needs a state no more: what it once gave counts.
-    pub(super) fn numbers(&mut self, key: u32, pages: &[u32], states: &[u32]) {
+    /// `every`: so many pages the scheduler looks for a state to have been kept, besides where prompts part and end.
+    pub(super) fn numbers(&mut self, key: u32, pages: &[u32], states: &[u32], every: usize) {
+        self.every = every;
         let Some(user) = self.users.get_mut(&key) else { return };
         for (own, given) in [(&mut user.pages, pages), (&mut user.states, states)] {
             own.resize(own.len().max(given.len()), 0);
@@ -483,9 +487,11 @@ impl Board {
             let whole = user.texts.len();
             let number = |numbers: &[u32], at: usize| numbers.get(at).copied().filter(|&number| number != 0);
             let pages = (start..whole).filter_map(|at| Some((at, number(&user.pages, at)?, user.texts[at])));
-            // Where the same prompt with another end goes on, and where this one parts from what others have read.
+            // Where the same prompt with another end goes on, where this one parts from what others have read, and every so
+            // often, for the first that will part from it.
             let parts = self.prefixes.here(&user.texts, &user.pages).into_iter().max().unwrap_or(0);
-            let mut ends = vec![parts, whole];
+            let mut ends: Vec<usize> = (1..whole).filter(|end| self.every > 0 && end % self.every == 0).chain([parts, whole]).collect();
+            ends.sort_unstable();
             ends.dedup();
             let state = |end: usize| Some((end, number(&user.states, end.checked_sub(1)?)?, user.texts[end - 1], Slot::default()));
             Keep { pages: pages.collect(), states: ends.into_iter().filter(|&end| end > start).filter_map(state).collect() }
@@ -1037,7 +1043,7 @@ mod tests {
         let mut turn = |board: &mut Board, key: u32, found: usize, length: usize| {
             board.introduce(key, vec![5; found], None);
             let numbers = |first: u32| -> Vec<u32> { (0..(length / PAGE) as u32).map(|at| first + at).collect() };
-            board.numbers(key, &numbers(100), &numbers(200));
+            board.numbers(key, &numbers(100), &numbers(200), 0);
             board.take(key, &vec![5; length - found], found, false).unwrap();
             assert!(!board.ready(key, true));
             let told = run(board, 9);
@@ -1052,7 +1058,7 @@ mod tests {
         assert_eq!(turn(&mut board, 5, 7 * PAGE, 7 * PAGE + 1), ["read 0=14337+0 after 7 -"]);
         // Another text under the same numbers is read from its start, whatever the scheduler found.
         board.introduce(6, vec![6; 7 * PAGE], None);
-        board.numbers(6, &(100..107).collect::<Vec<_>>(), &(200..207).collect::<Vec<_>>());
+        board.numbers(6, &(100..107).collect::<Vec<_>>(), &(200..207).collect::<Vec<_>>(), 0);
         board.take(6, &[6; 10], 7 * PAGE, false).unwrap();
         assert!(!board.ready(6, true));
         assert_eq!(run(&mut board, 1), ["wave 0 0 0=14346"]);
@@ -1100,7 +1106,7 @@ mod tests {
                     let given: [Vec<u32>; 2] = [1, 2].map(|kind| hashes.iter().map(|&text| number(text.wrapping_mul(kind) | 1)).collect());
                     let found = random(hashes.len() + 1) * PAGE;
                     board.introduce(key, talk[..found].to_vec(), None);
-                    board.numbers(key, &given[0], &given[1]);
+                    board.numbers(key, &given[0], &given[1], [0, 1, 4][seed as usize % 3]);
                     let rest: Vec<i64> = talk[found..].iter().map(|&token| token as i64).collect();
                     if rest.is_empty() {
                         board.leave(key);
