@@ -98,6 +98,10 @@ impl Times {
         Self { spans: Vec::new(), queue: Some(Vec::new()) }
     }
 
+    pub(super) fn queues(&self) -> bool {
+        self.queue.is_some()
+    }
+
     pub(super) fn push(&mut self, span: (&'static str, f64)) {
         self.spans.push(span);
     }

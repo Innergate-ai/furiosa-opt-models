@@ -95,6 +95,7 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
                 "attnprompt" => mistral5_attn_prompt::check(device).await,
                 "promptdense" => mistral5_prompt_dense::check(device).await,
                 "text" => mistral5_engine::check(device).await,
+                "textpair" => mistral5_engine::pair::check(device).await,
                 "shared" => mistral5_shared::check(device).await,
                 "join" => mistral5_join::check(device).await,
                 "layer" => mistral5_layer::check(device).await,

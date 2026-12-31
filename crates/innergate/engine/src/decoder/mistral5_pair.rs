@@ -8,19 +8,21 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, Placement};
 use std::io;
 
-pub(super) struct Pair<'a> {
-    pub(super) joint: &'a mut Device,
+pub(super) struct Pair {
+    pub(super) joint: Device,
     pub(super) chips: [Device; 2],
 }
 
-impl<'a> Pair<'a> {
-    /// The chips of `joint`, a device of the two that `FURIOSA_PAIR` names.
-    pub(super) fn open(joint: &'a mut Device) -> io::Result<Self> {
-        let numbers = joint.placement().chips.clone();
+impl Pair {
+    /// The chips of `joint`, a device of the two that `FURIOSA_PAIR` names, and another handle of it.
+    pub(super) fn open(joint: &Device) -> io::Result<Self> {
+        let placement = joint.placement().clone();
+        let numbers = placement.chips.clone();
         let [one, two] = numbers[..] else {
             return Err(io::Error::other(format!("{} chips, not a pair", numbers.len())));
         };
         let chip = |number| Device::new(Placement { chips: vec![number], pes: 0..8 }).map_err(other);
+        let joint = furiosa_opt_rt::twin(|| Device::new(placement)).map_err(other)?;
         Ok(Self { chips: [chip(one)?, chip(two)?], joint })
     }
 }
@@ -34,8 +36,8 @@ pub(super) struct Both {
 }
 
 impl Both {
-    pub(super) fn new(pair: &mut Pair<'_>, len: usize) -> io::Result<Self> {
-        let joint = HbmBuffer::alloc(pair.joint, len).map_err(other)?;
+    pub(super) fn new(pair: &mut Pair, len: usize) -> io::Result<Self> {
+        let joint = HbmBuffer::alloc(&pair.joint, len).map_err(other)?;
         let address = joint.addr();
         // SAFETY: the memory lives as long as `joint`, beside which the sides are kept; one thread submits every launch.
         let side = |chip: &Device| unsafe { furiosa_opt_rt::at_address(address, || HbmBuffer::alloc(chip, len)) };

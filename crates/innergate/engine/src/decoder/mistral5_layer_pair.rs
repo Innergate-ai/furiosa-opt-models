@@ -79,7 +79,7 @@ pub(super) struct PairRoom {
 
 impl PairRoom {
     /// The chips' `rooms` keep the router's latent rows in memory of both from here on.
-    pub(super) async fn new(pair: &mut Pair<'_>, rooms: [&mut Room; 2]) -> io::Result<Self> {
+    pub(super) async fn new(pair: &mut Pair, rooms: [&mut Room; 2]) -> io::Result<Self> {
         let latent = Both::new(pair, ROWS * LATENT * 2)?;
         for (room, side) in rooms.into_iter().zip(&latent.sides) {
             room.latent = side.alias(..).map_err(other)?;
@@ -104,27 +104,17 @@ impl PairRoom {
     }
 }
 
-/// Both chips' rows `r` to every user's choice, as [`Moe::route`], and the experts' rows to both chips.
-pub(super) async fn route(
-    pair: &mut Pair<'_>,
-    moes: [&Moe; 2],
-    rooms: [&Room; 2],
-    between: &PairRoom,
-    r: [&HbmBuffer; 2],
-    times: &mut Times,
-) -> io::Result<()> {
-    for side in 0..2 {
-        moes[side].route(&mut pair.chips[side], rooms[side], r[side], times).await?;
-    }
+/// The experts' rows of either chip's [`Moe::route`] to both chips.
+pub(super) async fn gather(pair: &mut Pair, between: &PairRoom, times: &mut Times) -> io::Result<()> {
     let own: exchange::OwnRows = pairs::tensor(&between.latent.joint)?;
     let mut all: exchange::AllRows = pairs::tensor(&between.all.joint)?;
-    timed!(times, "latents to both", gather32, (&mut *pair.joint, &own, &mut all));
+    timed!(times, "latents to both", gather32, (&mut pair.joint, &own, &mut all));
     Ok(())
 }
 
-/// Both chips' rows `f` to the block's results, after [`route`]; how many blocks the experts took.
+/// Both chips' rows `f` to the block's results, after [`gather`]; how many blocks the experts took.
 pub(super) async fn run(
-    pair: &mut Pair<'_>,
+    pair: &mut Pair,
     moes: [&Moe; 2],
     rooms: [&Room; 2],
     between: &PairRoom,
@@ -211,7 +201,7 @@ pub(super) async fn run(
     };
     let (first, second, third) = (part(0)?, part(1)?, part(2)?);
     let mut total: exchange::Totals = pairs::tensor(&between.total.joint)?;
-    timed!(times, "sums of both", meet32, (&mut *pair.joint, &first, &second, &third, &mut total));
+    timed!(times, "sums of both", meet32, (&mut pair.joint, &first, &second, &third, &mut total));
     for side in 0..2 {
         let (moe, device) = (moes[side], &mut pair.chips[side]);
         let z: join::Total = tensor(&between.total.sides[side])?;
@@ -254,7 +244,10 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     for run_at in 0..13 {
         let mut times = if run_at < 3 { Times::new() } else { Times::queued() };
         let started = Instant::now();
-        route(&mut pair, moes, rooms, &between, r, &mut times).await?;
+        for side in 0..2 {
+            moes[side].route(&mut pair.chips[side], rooms[side], r[side], &mut times).await?;
+        }
+        gather(&mut pair, &between, &mut times).await?;
         let blocks = run(&mut pair, moes, rooms, &between, f, out, &mut times).await?;
         times.finish().await?;
         whole.push(started.elapsed().as_secs_f64() * 1e6);
