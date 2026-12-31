@@ -18,21 +18,56 @@ const PARTS: usize = 32;
 pub const ROW_BYTES: usize = 768 * 2;
 const CODES: usize = 4096 * 768 / 2;
 /// A pass's offsets of its codes, scales, gains (a slice each) and rows.
-pub const PASS_TABLES: usize = 256 + 256 + PASS_BLOCKS * PARTS * 4 + PASS_BLOCKS * BLOCK_ROWS * 4;
+pub const PASS_TABLES: usize = WHOLE.pass_tables();
 pub const LAUNCH_TABLES: usize = PASSES * PASS_TABLES;
 
-/// `picks` holds `PICKS` experts a row. Writes the tables of every launch, then the byte offsets of the picks' rows among
-/// the launches' results, always for `TOKENS` rows; returns the launches. The rows `fill` marks all hold the same values
-/// (`mistral5_engine::Reading`): only the first of them goes to its experts, and the others take its results.
-pub fn tables(picks: &[i32], fill: &[bool], out: &mut Vec<u8>) -> Result<usize, String> {
-    if picks.is_empty() || picks.len() % PICKS != 0 || picks.len() > TOKENS * PICKS || fill.len() * PICKS != picks.len() {
-        return Err(format!("{} picks of {} rows", picks.len(), fill.len()));
+/// How a kernel cuts its experts: the blocks of a pass, an expert's slices, and its bytes of codes in a matrix.
+#[derive(Clone, Copy)]
+pub struct Cut {
+    pub pass_blocks: usize,
+    pub parts: usize,
+    pub codes: usize,
+}
+
+/// `mistral5_experts_prompt`'s.
+pub const WHOLE: Cut = Cut { pass_blocks: PASS_BLOCKS, parts: PARTS, codes: CODES };
+/// `mistral5_experts_half_prompt`'s: half of every expert, twice the blocks.
+pub const HALVES: Cut = Cut { pass_blocks: 2 * PASS_BLOCKS, parts: PARTS / 2, codes: CODES / 2 };
+/// The launches of two chips' chunks together at most.
+pub const MAX_SHARED: usize = 14;
+const _: () = assert!(2 * TOKENS * PICKS + EXPERTS * (BLOCK_ROWS - 1) <= MAX_SHARED * PASSES * HALVES.pass_blocks * BLOCK_ROWS);
+
+impl Cut {
+    pub const fn pass_tables(self) -> usize {
+        256 + 256 + self.pass_blocks * self.parts * 4 + self.pass_blocks * BLOCK_ROWS * 4
     }
-    let model = fill.iter().position(|&fill| fill);
-    let copies = |row: usize| fill[row] && model != Some(row);
+}
+
+/// Which expert every block has and which rows (`usize::MAX`: none), and the place of every pick's row.
+struct Sorted {
+    expert: Vec<usize>,
+    rows: Vec<usize>,
+    /// Chip by chip, a pick each.
+    places: Vec<Vec<usize>>,
+}
+
+/// The picks and the filling of every chip that reads; a chip's rows count from `TOKENS` times its number.
+fn sort(chips: &[(&[i32], &[bool])]) -> Result<Sorted, String> {
     let mut count = [0usize; EXPERTS];
-    for (_, &e) in picks.iter().enumerate().filter(|(at, _)| !copies(at / PICKS)) {
-        *usize::try_from(e).ok().and_then(|e| count.get_mut(e)).ok_or_else(|| format!("the router chose expert {e}"))? += 1;
+    let model = |fill: &[bool]| fill.iter().position(|&fill| fill);
+    for (picks, fill) in chips {
+        if picks.len() % PICKS != 0 || picks.len() > TOKENS * PICKS || fill.len() * PICKS != picks.len() {
+            return Err(format!("{} picks of {} rows", picks.len(), fill.len()));
+        }
+        let first = model(fill);
+        for (_, picks) in picks.chunks_exact(PICKS).enumerate().filter(|&(row, _)| !fill[row] || first == Some(row)) {
+            for &e in picks {
+                *usize::try_from(e).ok().and_then(|e| count.get_mut(e)).ok_or_else(|| format!("the router chose expert {e}"))? += 1;
+            }
+        }
+    }
+    if count.iter().all(|&count| count == 0) {
+        return Err("no picks".into());
     }
     // The next free place of every expert.
     let mut next = [0usize; EXPERTS];
@@ -41,43 +76,75 @@ pub fn tables(picks: &[i32], fill: &[bool], out: &mut Vec<u8>) -> Result<usize, 
         next[e] = expert.len() * BLOCK_ROWS;
         expert.extend(std::iter::repeat_n(e, count.div_ceil(BLOCK_ROWS)));
     }
-    let live = expert.len();
-    let launches = live.div_ceil(LAUNCH_BLOCKS);
-    out.clear();
-    out.resize(launches * LAUNCH_TABLES + TOKENS * PICKS * 4, 0);
-    let (blocks, places) = out.split_at_mut(launches * LAUNCH_TABLES);
-    let mut rows = vec![usize::MAX; live * BLOCK_ROWS];
-    for (at, (&e, to)) in picks.iter().zip(places.chunks_exact_mut(4)).enumerate() {
-        if copies(at / PICKS) {
-            continue;
+    let mut rows = vec![usize::MAX; expert.len() * BLOCK_ROWS];
+    let mut all = Vec::with_capacity(chips.len());
+    for (chip, (picks, fill)) in chips.iter().enumerate() {
+        let first = model(fill);
+        let mut places = Vec::with_capacity(picks.len());
+        for (row, picks) in picks.chunks_exact(PICKS).enumerate() {
+            match first {
+                Some(first) if fill[row] && row != first => places.extend_from_within(first * PICKS..(first + 1) * PICKS),
+                _ => places.extend(picks.iter().map(|&e| {
+                    let place = next[e as usize];
+                    next[e as usize] += 1;
+                    rows[place] = chip * TOKENS + row;
+                    place
+                })),
+            }
         }
-        let place = next[e as usize];
-        next[e as usize] += 1;
-        rows[place] = at / PICKS;
-        to.copy_from_slice(&((place * ROW_BYTES) as i32).to_le_bytes());
+        all.push(places);
     }
-    if let Some(model) = model {
-        let size = PICKS * 4;
-        for row in (model + 1..fill.len()).filter(|&row| fill[row]) {
-            places.copy_within(model * size..(model + 1) * size, row * size);
-        }
+    Ok(Sorted { expert, rows, places: all })
+}
+
+/// Writes the launches' tables, their rows numbered by `own`, and returns how many there are.
+fn write(sorted: &Sorted, cut: Cut, own: impl Fn(usize) -> usize, places: &[&[usize]], out: &mut Vec<u8>) -> usize {
+    let (live, launch_blocks) = (sorted.expert.len(), PASSES * cut.pass_blocks);
+    let launches = live.div_ceil(launch_blocks);
+    out.clear();
+    out.resize(launches * PASSES * cut.pass_tables() + places.len() * TOKENS * PICKS * 4, 0);
+    let (blocks, after) = out.split_at_mut(launches * PASSES * cut.pass_tables());
+    for (places, out) in places.iter().zip(after.chunks_exact_mut(TOKENS * PICKS * 4)) {
+        let bytes = places.iter().zip(out.chunks_exact_mut(4));
+        bytes.for_each(|(&place, to)| to.copy_from_slice(&((place * ROW_BYTES) as i32).to_le_bytes()));
     }
     let mut put = |at: usize, value: usize| blocks[at..at + 4].copy_from_slice(&(value as i32).to_le_bytes());
-    for i in 0..launches * LAUNCH_BLOCKS {
-        let b = i % PASS_BLOCKS;
-        let at = i / LAUNCH_BLOCKS * LAUNCH_TABLES + i % LAUNCH_BLOCKS / PASS_BLOCKS * PASS_TABLES;
+    for i in 0..launches * launch_blocks {
+        let b = i % cut.pass_blocks;
+        let at = i / cut.pass_blocks * cut.pass_tables();
         // The blocks after the last repeat the first ones, and a block's free places its first row.
-        let e = expert[i % live];
-        let rows = &rows[i % live * BLOCK_ROWS..][..BLOCK_ROWS];
-        put(at + b * 4, e * CODES);
-        put(at + 256 + b * 4, e * CODES / 16);
-        (0..PARTS).for_each(|part| put(at + 512 + (b * PARTS + part) * 4, e * 64));
+        let e = sorted.expert[i % live];
+        let rows = &sorted.rows[i % live * BLOCK_ROWS..][..BLOCK_ROWS];
+        put(at + b * 4, e * cut.codes);
+        put(at + 256 + b * 4, e * cut.codes / 16);
+        (0..cut.parts).for_each(|part| put(at + 512 + (b * cut.parts + part) * 4, e * 64));
         for (place, &row) in rows.iter().enumerate() {
-            let row = if row == usize::MAX { rows[0] } else { row };
-            put(at + 512 + PASS_BLOCKS * PARTS * 4 + (b * BLOCK_ROWS + place) * 4, row * ROW_BYTES);
+            let row = own(if row == usize::MAX { rows[0] } else { row });
+            put(at + 512 + cut.pass_blocks * cut.parts * 4 + (b * BLOCK_ROWS + place) * 4, row * ROW_BYTES);
         }
     }
+    launches
+}
+
+/// For `mistral5_experts_half_prompt` and `mistral5_meet_prompt`: the tables of two chips that read a chunk each, of any
+/// lengths, one of them perhaps none. Each chip finds its own rows first, the other's from row `TOKENS` on; behind the
+/// launches' tables lie the byte offsets of its own picks' rows, then of the other's, always for `TOKENS` rows each.
+pub fn shared_tables(picks: [&[i32]; 2], fill: [&[bool]; 2], out: [&mut Vec<u8>; 2]) -> Result<usize, String> {
+    let sorted = sort(&[(picks[0], fill[0]), (picks[1], fill[1])])?;
+    let mut launches = 0;
+    for (chip, out) in out.into_iter().enumerate() {
+        let places: [&[usize]; 2] = [&sorted.places[chip], &sorted.places[1 - chip]];
+        launches = write(&sorted, HALVES, |row| row ^ (chip * TOKENS), &places, out);
+    }
     Ok(launches)
+}
+
+/// `picks` holds `PICKS` experts a row. Writes the tables of every launch, then the byte offsets of the picks' rows among
+/// the launches' results, always for `TOKENS` rows; returns the launches. The rows `fill` marks all hold the same values
+/// (`mistral5_engine::Reading`): only the first of them goes to its experts, and the others take its results.
+pub fn tables(picks: &[i32], fill: &[bool], out: &mut Vec<u8>) -> Result<usize, String> {
+    let sorted = sort(&[(picks, fill)])?;
+    Ok(write(&sorted, WHOLE, |row| row, &[&sorted.places[0]], out))
 }
 
 #[cfg(test)]
@@ -167,6 +234,53 @@ mod tests {
                 assert_eq!(taken.insert(place), !fill[row] || row == 0);
             }
         }
+    }
+
+    /// Every pick of either chip lands in a block of its expert, alone, with its row as that chip counts it, and either
+    /// chip finds it there.
+    #[test]
+    fn mistral5_shared_blocks_hold_every_pick() {
+        for (rows, base) in [([2048, 2048], 51), ([512, 2048], 51), ([0, 768], 51), ([256, 0], 51), ([2048, 2048], 3)] {
+            let one = picks(rows[0], |_, pick, random| pick * base + random % base);
+            let two = picks(rows[1], |_, pick, random| pick * base + random / 7 % base);
+            // Filling, whose rows all choose what the first of them does.
+            let fill: [Vec<bool>; 2] = std::array::from_fn(|chip| (0..rows[chip]).map(|row| chip == 1 && row % 256 < 57).collect());
+            let mut both = [one, two];
+            for row in (0..rows[1]).filter(|row| row % 256 < 57) {
+                both[1].copy_within(0..PICKS, row * PICKS);
+            }
+            let (mut a, mut b) = (vec![3; 5], Vec::new());
+            let launches = shared_tables([&both[0], &both[1]], [&fill[0], &fill[1]], [&mut a, &mut b]).unwrap();
+            assert!(launches <= MAX_SHARED);
+            let launch_tables = PASSES * HALVES.pass_tables();
+            assert_eq!(HALVES.pass_tables(), 512 + 2048 + 4096);
+            let mut found = [std::collections::HashMap::new(), std::collections::HashMap::new()];
+            for (chip, out) in [&a, &b].into_iter().enumerate() {
+                assert_eq!(out.len(), launches * launch_tables + 2 * TOKENS * PICKS * 4);
+                let get = |at: usize| i32::from_le_bytes(out[at..at + 4].try_into().unwrap()) as usize;
+                for whose in 0..2 {
+                    let of = chip ^ whose;
+                    let mut taken = std::collections::HashSet::new();
+                    for (at, &e) in both[of].iter().enumerate() {
+                        let place = get(launches * launch_tables + (whose * TOKENS * PICKS + at) * 4) / ROW_BYTES;
+                        // [pass, block, row], 32 blocks of 32 rows a pass
+                        let base = place / 1024 * HALVES.pass_tables();
+                        let b = place / 32 % 32;
+                        assert_eq!(get(base + b * 4), e as usize * (2048 * 768 / 2));
+                        assert_eq!(get(base + 256 + b * 4), e as usize * (2048 * 768 / 32));
+                        (0..16).for_each(|part| assert_eq!(get(base + 512 + (b * 16 + part) * 4), e as usize * 64));
+                        let row = if fill[of][at / PICKS] { 0 } else { at / PICKS };
+                        assert_eq!(get(base + 2560 + (b * 32 + place % 32) * 4), (whose * TOKENS + row) * ROW_BYTES);
+                        assert_eq!(taken.insert(place), !fill[of][at / PICKS] || at < PICKS);
+                        assert_eq!(*found[chip].entry((of, at)).or_insert(place), place);
+                    }
+                }
+            }
+            // A row's place is the same on both chips: the halves of its sum meet.
+            assert_eq!(found[0], found[1]);
+        }
+        let mut out = (Vec::new(), Vec::new());
+        assert!(shared_tables([&[], &[]], [&[], &[]], [&mut out.0, &mut out.1]).is_err());
     }
 
     #[test]

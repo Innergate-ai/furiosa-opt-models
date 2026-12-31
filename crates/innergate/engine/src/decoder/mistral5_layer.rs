@@ -230,24 +230,29 @@ impl Room {
     }
 }
 
+/// The `at`th `size` bytes of `buffer`.
+pub(super) fn part(buffer: &HbmBuffer, at: usize, size: usize) -> io::Result<HbmBuffer> {
+    buffer.alias(at * size..(at + 1) * size).map_err(other)
+}
+
 /// The rows of a launch that takes a prompt's rows one by one, and their bytes.
 pub(super) const WIDE: usize = 256;
 pub(super) const WIDE_BYTES: usize = WIDE * HIDDEN * 2;
 /// The rows of a launch of the experts' sums.
-const SUMMED: usize = 512;
+pub(super) const SUMMED: usize = 512;
 /// Every row an expert launch makes.
 const MADE: usize = sorted::LAUNCH_BLOCKS * sorted::BLOCK_ROWS * sorted::ROW_BYTES;
 
 /// [`Room`] for up to `mistral5_prompt_blocks::TOKENS` rows of prompts.
 pub(super) struct PromptRoom {
-    ranks: HbmBuffer,
-    latent: HbmBuffer,
+    pub(super) ranks: HbmBuffer,
+    pub(super) latent: HbmBuffer,
     /// The picks of all rows, and their weights.
-    picks: HbmBuffer,
-    weights: HbmBuffer,
+    pub(super) picks: HbmBuffer,
+    pub(super) weights: HbmBuffer,
     /// Every expert launch's rows, launch by launch.
-    pool: HbmBuffer,
-    normed: HbmBuffer,
+    pub(super) pool: HbmBuffer,
+    pub(super) normed: HbmBuffer,
     pub(super) halves: HbmBuffer,
 }
 
@@ -327,20 +332,16 @@ impl Moe {
         Ok(())
     }
 
-    /// A prompt's rows: `routed`, the router's, and `f`, the experts', to the block's result; `rows` of them, a multiple
-    /// of [`WIDE`].
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn read(
+    /// A prompt's `rows` rows `routed`, a multiple of [`WIDE`], to their choices and the experts' rows in `prompt`.
+    pub(super) async fn route_rows(
         &self,
         device: &mut Device,
         prompt: &PromptRoom,
-        (routed, f, out): (&HbmBuffer, &HbmBuffer, &HbmBuffer),
-        fill: &[bool],
+        routed: &HbmBuffer,
+        rows: usize,
         times: &mut Times,
     ) -> io::Result<()> {
-        let rows = fill.len();
         assert!(rows % WIDE == 0 && rows <= sorted::TOKENS, "{rows} rows");
-        let part = |buffer: &HbmBuffer, at: usize, size: usize| buffer.alias(at * size..(at + 1) * size).map_err(other);
         let [gate, down, bias] = &self.prompt;
         let (gate, down): (router::Gate, router::Down) = (tensor(gate)?, tensor(down)?);
         let (bias, ranks): (router::Bias, router::Ranks) = (tensor(bias)?, tensor(&prompt.ranks)?);
@@ -352,7 +353,43 @@ impl Moe {
             let args = (&mut *device, &gate, &down, &bias, &ranks, &r, &mut latent, &mut picks, &mut weights);
             timed!(times, "router", router256, args);
         }
+        Ok(())
+    }
 
+    /// The rows `f` through the shared expert, and the experts' normed sums of `prompt`, to the block's result.
+    pub(super) async fn end_rows(
+        &self,
+        device: &mut Device,
+        prompt: &PromptRoom,
+        (f, out): (&HbmBuffer, &HbmBuffer),
+        rows: usize,
+        times: &mut Times,
+    ) -> io::Result<()> {
+        let (shared_w1, shared_w2): (wide::W1, wide::W2) = (tensor(&self.shared[0])?, tensor(&self.shared[1])?);
+        let up: wide::UpWeights = tensor(&self.up)?;
+        for at in 0..rows / WIDE {
+            let f: super::mistral5_gdp_prompt::PromptRows = tensor(&part(f, at, WIDE_BYTES)?)?;
+            let mut halves: wide::Halves = tensor(&prompt.halves)?;
+            timed!(times, "shared expert", shared256, (&mut *device, &shared_w1, &shared_w2, &f, &mut halves));
+            let halves: wide::Halves = tensor(&prompt.halves)?;
+            let normed: wide::Latents = tensor(&part(&prompt.normed, at, WIDE * LATENT * 2)?)?;
+            let mut u: wide::Joined = tensor(&part(out, at, WIDE_BYTES)?)?;
+            timed!(times, "end of the experts", join256, (&mut *device, &normed, &up, &halves, &mut u));
+        }
+        Ok(())
+    }
+
+    /// A prompt's rows `f` to the block's result, after [`Moe::route_rows`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn read(
+        &self,
+        device: &mut Device,
+        prompt: &PromptRoom,
+        (f, out): (&HbmBuffer, &HbmBuffer),
+        fill: &[bool],
+        times: &mut Times,
+    ) -> io::Result<()> {
+        let rows = fill.len();
         let started = Instant::now();
         let fetched = read(device, &prompt.picks.alias(..rows / ROWS * CHOICE).map_err(other)?).await?;
         let waited = started.elapsed().as_secs_f64() * 1e6;
@@ -401,19 +438,7 @@ impl Moe {
             let mut normed: summed::Normed = tensor(&part(&prompt.normed, at, SUMMED * LATENT * 2)?)?;
             timed!(times, "sums", experts_sum512, (&mut *device, &pool, &offsets, &weights, &norm, &mut normed));
         }
-
-        let (shared_w1, shared_w2): (wide::W1, wide::W2) = (tensor(&self.shared[0])?, tensor(&self.shared[1])?);
-        let up: wide::UpWeights = tensor(&self.up)?;
-        for at in 0..rows / WIDE {
-            let f: super::mistral5_gdp_prompt::PromptRows = tensor(&part(f, at, WIDE_BYTES)?)?;
-            let mut halves: wide::Halves = tensor(&prompt.halves)?;
-            timed!(times, "shared expert", shared256, (&mut *device, &shared_w1, &shared_w2, &f, &mut halves));
-            let halves: wide::Halves = tensor(&prompt.halves)?;
-            let normed: wide::Latents = tensor(&part(&prompt.normed, at, WIDE * LATENT * 2)?)?;
-            let mut u: wide::Joined = tensor(&part(out, at, WIDE_BYTES)?)?;
-            timed!(times, "end of the experts", join256, (&mut *device, &normed, &up, &halves, &mut u));
-        }
-        Ok(())
+        self.end_rows(device, prompt, (f, out), rows, times).await
     }
 
     /// The experts' rows `f` to the block's result, after [`Moe::route`]: one token of each user.

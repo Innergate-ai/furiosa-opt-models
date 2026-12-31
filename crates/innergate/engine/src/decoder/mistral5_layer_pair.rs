@@ -6,7 +6,12 @@ use super::mistral5_blocks::{self, BLOCK_ROWS, Blocks, EXPERTS, PICKS, ROWS};
 use super::mistral5_experts_half::{self as half, halves32x1, halves32x2, halves32x4};
 use super::mistral5_gdp_block::{Times, alloc, timed, upload};
 use super::mistral5_join::{self as join, join_total16};
-use super::mistral5_layer::{CHOICE, HIDDEN, LATENT, MID, Moe, Room, bytes, case_bank, compare, floats, halves, ints, other, read};
+use super::mistral5_experts_half_prompt::{self as many, halves_prompt32x4};
+use super::mistral5_layer::{
+    CHOICE, HIDDEN, LATENT, MID, Moe, PromptRoom, Room, SUMMED, bytes, case_bank, compare, floats, halves, ints, other, part, read,
+};
+use super::mistral5_meet_prompt::{self as prompts, meet512, theirs512, theirs2048};
+use super::mistral5_prompt_blocks::{self as sorted, HALVES, MAX_SHARED, ROW_BYTES, TOKENS};
 use super::mistral5_meet::{self as exchange, gather32, meet32};
 use super::mistral5_pair::{self as pairs, Both, Pair};
 use super::mistral5_shared::{self as shared, shared16};
@@ -196,10 +201,10 @@ pub(super) async fn run(
         timed!(times, "shared expert", shared16, (&mut *device, &w1, &w2, &f, &mut scratch, &mut sums));
     }
 
-    let part = |l: usize| -> io::Result<exchange::Partials> {
+    let sums = |l: usize| -> io::Result<exchange::Partials> {
         pairs::tensor(if l < blocks.launches { &between.parts[l].joint } else { &between.zeros.joint })
     };
-    let (first, second, third) = (part(0)?, part(1)?, part(2)?);
+    let (first, second, third) = (sums(0)?, sums(1)?, sums(2)?);
     let mut total: exchange::Totals = pairs::tensor(&between.total.joint)?;
     timed!(times, "sums of both", meet32, (&mut pair.joint, &first, &second, &third, &mut total));
     for side in 0..2 {
@@ -211,6 +216,152 @@ pub(super) async fn run(
         timed!(times, "end of the experts", join_total16, (&mut *device, &z, &norm, &up, &shared, &mut u));
     }
     Ok(blocks.live)
+}
+
+/// The rows a launch of the experts makes.
+const MADE: usize = PASSES * HALVES.pass_blocks * sorted::BLOCK_ROWS * ROW_BYTES;
+/// The offsets of a chip's picks' rows among them.
+const PICKED: usize = TOKENS * PICKS * 4;
+
+/// What goes between the chips while they read prompts.
+pub(super) struct PairPromptRoom {
+    /// The experts' rows of both: a chip's own, then the other's.
+    latents: Both,
+    weights: Both,
+    pool: Both,
+    /// Where a chip's own picks' rows are, then the other's.
+    picked: Both,
+    normed: Both,
+}
+
+impl PairPromptRoom {
+    /// The chips' `rooms` keep what the launches of both need in memory of both from here on.
+    pub(super) fn new(pair: &mut Pair, rooms: [&mut PromptRoom; 2]) -> io::Result<Self> {
+        let room = Self {
+            latents: Both::new(pair, 2 * TOKENS * ROW_BYTES)?,
+            weights: Both::new(pair, TOKENS / ROWS * CHOICE)?,
+            pool: Both::new(pair, MAX_SHARED * MADE)?,
+            picked: Both::new(pair, 2 * PICKED)?,
+            normed: Both::new(pair, TOKENS * ROW_BYTES)?,
+        };
+        for (side, own) in rooms.into_iter().enumerate() {
+            own.latent = part(&room.latents.sides[side], 0, TOKENS * ROW_BYTES)?;
+            own.weights = room.weights.sides[side].alias(..).map_err(other)?;
+            own.normed = room.normed.sides[side].alias(..).map_err(other)?;
+            own.pool = room.pool.sides[side].alias(..).map_err(other)?;
+        }
+        Ok(room)
+    }
+}
+
+/// The experts' norm of a block in memory of both chips.
+pub(super) async fn shared_norm(pair: &mut Pair, moe: &Moe) -> io::Result<Both> {
+    let norm = read(&mut pair.chips[0], &moe.norm.alias(..ROW_BYTES).map_err(other)?).await?;
+    let both = Both::new(pair, ROW_BYTES)?;
+    for (chip, side) in pair.chips.iter_mut().zip(&both.sides) {
+        let mut to = side.alias(..).map_err(other)?;
+        chip.pdma.to_hbm(vec![(&norm[..], to.slice_mut(0, ..).map_err(other)?)]).await.map_err(other)?;
+    }
+    Ok(both)
+}
+
+/// Both chips' rows `f` to the block's results, after each chip's [`Moe::route_rows`]: `fill` marks either chip's rows of
+/// filling, and its lengths are the chips' rows, perhaps none on one. `norm` is the experts' norm in memory of both.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn read_rows(
+    pair: &mut Pair,
+    moes: [&Moe; 2],
+    rooms: [&PromptRoom; 2],
+    between: &PairPromptRoom,
+    norm: &Both,
+    (f, out): ([&HbmBuffer; 2], [&HbmBuffer; 2]),
+    fill: [&[bool]; 2],
+    times: &mut Times,
+) -> io::Result<()> {
+    let rows = [fill[0].len(), fill[1].len()];
+    let most = rows[0].max(rows[1]);
+    let of = |half: usize, size: usize| part(&between.latents.joint, half * (TOKENS * ROW_BYTES / size), size);
+    if most <= 512 {
+        let own: prompts::Rows<prompts::R512> = pairs::tensor(&of(0, 512 * ROW_BYTES)?)?;
+        let mut theirs: prompts::Rows<prompts::R512> = pairs::tensor(&of(1, 512 * ROW_BYTES)?)?;
+        timed!(times, "latents to both", theirs512, (&mut pair.joint, &own, &mut theirs));
+    } else {
+        let own: prompts::Rows<prompts::R2048> = pairs::tensor(&of(0, TOKENS * ROW_BYTES)?)?;
+        let mut theirs: prompts::Rows<prompts::R2048> = pairs::tensor(&of(1, TOKENS * ROW_BYTES)?)?;
+        timed!(times, "latents to both", theirs2048, (&mut pair.joint, &own, &mut theirs));
+    }
+
+    let started = Instant::now();
+    let [one, two] = &mut pair.chips;
+    let picks = async |device: &mut Device, side: usize| -> io::Result<Vec<i32>> {
+        if rows[side] == 0 {
+            return Ok(Vec::new());
+        }
+        let fetched = read(device, &rooms[side].picks.alias(..rows[side] / ROWS * CHOICE).map_err(other)?).await?;
+        // One value in 8 a pick.
+        Ok(ints(&fetched).into_iter().step_by(8).collect())
+    };
+    let picks = tokio::try_join!(picks(one, 0), picks(two, 1))?;
+    let waited = started.elapsed().as_secs_f64() * 1e6;
+    let (mut first, mut second) = (Vec::new(), Vec::new());
+    let launches = sorted::shared_tables([&picks.0, &picks.1], fill, [&mut first, &mut second]).map_err(io::Error::other)?;
+    let blocks = launches * PASSES * HALVES.pass_tables();
+    let picked = [first.split_off(blocks), second.split_off(blocks)];
+    // Every launch of both that read the last layer's offsets came before the picks just read.
+    let put = async |device: &mut Device, tables: Vec<u8>, side: usize| -> io::Result<HbmBuffer> {
+        let mut to = between.picked.sides[side].alias(..).map_err(other)?;
+        device.pdma.to_hbm(vec![(&picked[side][..], to.slice_mut(0, ..).map_err(other)?)]).await.map_err(other)?;
+        upload(device, tables).await
+    };
+    let uploaded = tokio::try_join!(put(one, first, 0), put(two, second, 1))?;
+    let uploaded = [uploaded.0, uploaded.1];
+    times.push(("reading the picks", waited));
+    times.push(("host's choice of blocks", started.elapsed().as_secs_f64() * 1e6 - waited));
+
+    for side in 0..2 {
+        let (moe, device, uploaded) = (moes[side], &mut pair.chips[side], &uploaded[side]);
+        let (w1, w2): (half::W1Codes, half::W2Codes) = (tensor(&moe.codes[0])?, tensor(&moe.codes[1])?);
+        let (s1, s2): (half::W1Scales, half::W2Scales) = (tensor(&moe.scales[0])?, tensor(&moe.scales[1])?);
+        let gains: half::Gains = tensor(&moe.gains)?;
+        let latents: many::PromptLatent = tensor(&between.latents.sides[side])?;
+        for l in 0..launches {
+            let mut passes = Vec::new();
+            for p in 0..PASSES {
+                let base = (l * PASSES + p) * HALVES.pass_tables();
+                let of = |at: usize, size: usize| uploaded.alias(base + at..base + at + size).map_err(other);
+                let codes: half::Offsets = tensor(&of(0, PASS_BLOCKS * 4)?)?;
+                let scales: half::Offsets = tensor(&of(SCALES, PASS_BLOCKS * 4)?)?;
+                let of_gains: half::GainOffsets = tensor(&of(GAINS, PASS_BLOCKS * PARTS * 4)?)?;
+                let rows: many::PromptRowOffsets = tensor(&of(TAKEN, PASS_BLOCKS * sorted::BLOCK_ROWS * 4)?)?;
+                passes.push((codes, scales, of_gains, rows));
+            }
+            let pass = |p: usize| {
+                let (codes, scales, gains, rows) = &passes[p];
+                (codes, scales, codes, scales, gains, rows)
+            };
+            let mut made: many::RowsOut = tensor(&part(&between.pool.sides[side], l, MADE)?)?;
+            let args =
+                (&mut *device, &w1, &s1, &w2, &s2, &gains, &latents, pass(0), pass(1), pass(2), pass(3), &mut made);
+            timed!(times, "experts", halves_prompt32x4, args);
+        }
+    }
+
+    let pool: prompts::Pool = pairs::tensor(&between.pool.joint)?;
+    let norm: prompts::Norm = pairs::tensor(&norm.joint)?;
+    let offsets = |whose: usize, at: usize| -> io::Result<prompts::At> {
+        let whose = part(&between.picked.joint, whose, PICKED)?;
+        pairs::tensor(&part(&whose, at, SUMMED * PICKS * 4)?)
+    };
+    for at in 0..most.div_ceil(SUMMED) {
+        let (own, theirs) = (offsets(0, at)?, offsets(1, at)?);
+        let weights: prompts::Weights = pairs::tensor(&part(&between.weights.joint, at, SUMMED / ROWS * CHOICE)?)?;
+        let mut normed: prompts::Normed = pairs::tensor(&part(&between.normed.joint, at, SUMMED * ROW_BYTES)?)?;
+        timed!(times, "sums of both", meet512, (&mut pair.joint, &pool, &own, &theirs, &weights, &norm, &mut normed));
+    }
+    for side in 0..2 {
+        moes[side].end_rows(&mut pair.chips[side], rooms[side], (f[side], out[side]), rows[side], times).await?;
+    }
+    Ok(())
 }
 
 /// The case of `mistral5_layer` with its 16 users on the one chip and the same in another order on the other: the block's
