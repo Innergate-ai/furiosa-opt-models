@@ -2,7 +2,12 @@
 //! every expert's 4,096 middle values on a chip, so that a pass holds 32 blocks in place of 16 and loads as many bytes.
 //! A chip's outputs are its half of the sums: the chips add them up once a layer.
 
+use super::mistral5_experts::{offsets, put};
+use super::qwen4_arena::tensor;
 use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::{HbmBuffer, launch};
+use rayon::prelude::*;
+use std::io;
 
 axes![Blk = 32, Part = 16, Row = 8, In = 768, MidPart = 128, Out = 768, Two = 2, Eight = 8, Pass = 4, UGrp = 4, User = 8, Expert = 512, Tok = 32];
 
@@ -372,3 +377,134 @@ pub fn halves32x4(
     finish(device, &rounded, places, at_places, out);
 }
 
+/// Random experts and rows: either half's sums against the host's f64 sums with the kernel's roundings, and the median
+/// microseconds of launches 2 to 10.
+pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    const MADE: usize = 8;
+    const PLACES: usize = Pass::SIZE * Row::SIZE;
+    let other = |e: furiosa_opt_std::Error| io::Error::other(e.to_string());
+    let (mid, inp, outs, users) = (Part::SIZE * MidPart::SIZE, In::SIZE, Out::SIZE, UGrp::SIZE * User::SIZE);
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 32) as usize
+    };
+    let times = Expert::SIZE / MADE;
+    let latent: Vec<bf16> = (0..Tok::SIZE * inp).map(|_| bf16::from_f32((next() % 65536) as f32 / 32768.0 - 1.0)).collect();
+    let picked: Vec<Vec<usize>> = (0..Pass::SIZE).map(|_| (0..Blk::SIZE).map(|_| next() % Expert::SIZE).collect()).collect();
+    let toks: Vec<Vec<usize>> = (0..Pass::SIZE).map(|_| (0..Blk::SIZE * Row::SIZE).map(|_| next() % Tok::SIZE).collect()).collect();
+    let taken: Vec<bf16> = (0..Blk::SIZE * users * PLACES)
+        .map(|_| bf16::from_f32(if next() % 2 == 0 { 0.0 } else { (next() % 1024) as f32 / 1024.0 }))
+        .collect();
+    let gains: Vec<f32> = (0..MADE)
+        .flat_map(|_| [0.5 + (next() % 1024) as f32 / 1024.0, 0.01 + (next() % 1024) as f32 / 65536.0])
+        .flat_map(|gain| [gain; 8])
+        .collect();
+    let rows: Latent = put(device, latent.clone()).await?;
+    let g: Gains = put(device, gains.repeat(times)).await?;
+    let places: PlaceWeights = put(device, taken.clone()).await?;
+    let blocks: Vec<usize> = (0..Blk::SIZE).collect();
+    let at_places: GainOffsets = offsets(device, &blocks, users * PLACES * 2, Part::SIZE).await?;
+    let mut tables = Vec::new();
+    for (experts, toks) in picked.iter().zip(&toks) {
+        let codes = mid * inp / 2;
+        tables.push((
+            offsets(device, experts, codes, 1).await?,
+            offsets(device, experts, codes / 16, 1).await?,
+            offsets(device, experts, codes, 1).await?,
+            offsets(device, experts, codes / 16, 1).await?,
+            offsets(device, experts, 64, Part::SIZE).await?,
+            offsets(device, toks, inp * 2, 1).await?,
+        ));
+    }
+    let pass = |p: usize| {
+        let at = &tables[p];
+        (&at.0, &at.1, &at.2, &at.3, &at.4, &at.5)
+    };
+    // `values` of [expert, part, `piece`] as [expert, run, part, `run`].
+    let lay = |values: &[f4e2m1], run: usize| -> Vec<f4e2m1> {
+        let piece = values.len() / MADE / Part::SIZE;
+        let expert = |expert: &[f4e2m1]| -> Vec<f4e2m1> {
+            (0..piece).step_by(run).flat_map(|at| expert.chunks_exact(piece).flat_map(move |part| &part[at..at + run])).copied().collect()
+        };
+        values.chunks_exact(Part::SIZE * piece).flat_map(expert).collect()
+    };
+    let size = Blk::SIZE * users * outs * 4;
+    let buffer = HbmBuffer::alloc(device, size).map_err(other)?;
+    let mut report = Vec::new();
+    for half in 0..2 {
+        // [expert, part, middle, in] and [expert, part, out, middle]
+        let count = MADE * mid * inp;
+        let codes: [Vec<f4e2m1>; 2] = std::array::from_fn(|_| (0..count).map(|_| f4e2m1::from_bits(next() as u8 & 15)).collect());
+        let scales: [Vec<f8e4m3>; 2] =
+            std::array::from_fn(|_| (0..count / 32).map(|_| f8e4m3::from_f32(1.0 / (1u32 << (next() % 7)) as f32)).collect());
+        let w1: W1Codes = put(device, lay(&codes[0], 8 * inp).repeat(times)).await?;
+        let s1: W1Scales = put(device, scales[0].repeat(times)).await?;
+        let w2: W2Codes = put(device, lay(&codes[1], 64 * MidPart::SIZE).repeat(times)).await?;
+        let s2: W2Scales = put(device, scales[1].repeat(times)).await?;
+        let mut us = Vec::new();
+        for _ in 0..10 {
+            let mut out: Partial = tensor(&buffer)?;
+            let started = std::time::Instant::now();
+            let args =
+                (&mut *device, &w1, &s1, &w2, &s2, &g, &rows, pass(0), pass(1), pass(2), pass(3), &places, &at_places, &mut out);
+            launch(halves32x4, args).await.map_err(other)?;
+            us.push(started.elapsed().as_secs_f64() * 1e6);
+        }
+        us.remove(0);
+        us.sort_by(f64::total_cmp);
+        let mut bytes = vec![0u8; size];
+        buffer.slice(0, ..).map_err(other)?.to_host(&mut device.pdma).output(&mut bytes).await.map_err(other)?;
+
+        let wide: [Vec<f64>; 2] = std::array::from_fn(|w| {
+            let scaled = |(at, code): (usize, &f4e2m1)| f64::from(code.to_f32()) * f64::from(scales[w][at / 32].to_f32());
+            codes[w].iter().enumerate().map(scaled).collect()
+        });
+        let row = |expert: usize, tok: usize| -> Vec<f64> {
+            let x: Vec<f64> = latent[tok * inp..][..inp].iter().map(|x| f64::from(x.to_f32())).collect();
+            let mut y = vec![0f64; outs];
+            for m in 0..mid {
+                let h: f64 = wide[0][(expert * mid + m) * inp..][..inp].iter().zip(&x).map(|(w, x)| w * x).sum();
+                let t = bf16::from_f32((h * f64::from(gains[expert * 16]) / 16.0).tanh() as f32).to_f32().max(0.0);
+                let a = f64::from(bf16::from_f32((16.0 * t) * (16.0 * t)).to_f32());
+                let (part, inside) = (m / MidPart::SIZE, m % MidPart::SIZE);
+                let down = &wide[1][(expert * Part::SIZE + part) * outs * MidPart::SIZE..][..outs * MidPart::SIZE];
+                y.iter_mut().enumerate().for_each(|(o, y)| *y += a * down[o * MidPart::SIZE + inside]);
+            }
+            y.iter().map(|y| f64::from(bf16::from_f32((y * f64::from(gains[expert * 16 + 8])) as f32).to_f32())).collect()
+        };
+        // [pass, block, row]
+        let want: Vec<Vec<f64>> = (0..PLACES * Blk::SIZE)
+            .into_par_iter()
+            .map(|at| {
+                let (pass, place) = (at / (Blk::SIZE * Row::SIZE), at % (Blk::SIZE * Row::SIZE));
+                row(picked[pass][place / Row::SIZE] % MADE, toks[pass][place])
+            })
+            .collect();
+        let of = |at: usize| -> (f64, usize) {
+            let (b, u) = (at / users, at % users);
+            let mut sums = vec![0f64; outs];
+            for place in 0..PLACES {
+                let w = f64::from(taken[(b * users + u) * PLACES + place].to_f32());
+                let y = &want[(place / Row::SIZE * Blk::SIZE + b) * Row::SIZE + place % Row::SIZE];
+                sums.iter_mut().zip(y).for_each(|(sum, y)| *sum += w * y);
+            }
+            let rms = (sums.iter().map(|y| y * y).sum::<f64>() / outs as f64).sqrt();
+            let error = |(o, want): (usize, &f64)| {
+                let at = ((((b * 16 + o % 256 / 16) * users + u) * 3 + o / 256) * 16 + o % 16) * 4;
+                (f64::from(f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])) - want).abs() / rms
+            };
+            let errors: Vec<f64> = sums.iter().enumerate().map(error).collect();
+            // A NaN counts as wrong.
+            let off = errors.iter().filter(|&&error| !(error <= 0.005)).count();
+            (errors.iter().fold(0.0, |most, &error| if error.is_nan() { f64::INFINITY } else { error.max(most) }), off)
+        };
+        let errors: Vec<(f64, usize)> = (0..Blk::SIZE * users).into_par_iter().map(of).collect();
+        report.push((format!("half {half}: largest error over rms"), errors.iter().map(|error| error.0).fold(0.0, f64::max)));
+        report.push((format!("half {half}: sums off (of {})", Blk::SIZE * users * outs), errors.iter().map(|error| error.1).sum::<usize>() as f64));
+        report.push((format!("half {half}: us, median of 9, 128 blocks"), us[4]));
+    }
+    Ok(report)
+}
