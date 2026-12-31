@@ -151,6 +151,9 @@ class FuriosaPlatform(Platform):
 
             mistral5_config.fit_grammar()
             mistral5_config.free_chat()
+            if vllm_config.cache_config.enable_prefix_caching:
+                # A state is a cache block at the end of a page, and the engine saves it there.
+                vllm_config.cache_config.mamba_cache_mode = "align"
 
             asynchronous = vllm_config.scheduler_config.async_scheduling
             vllm_config.scheduler_config.scheduler_cls = (

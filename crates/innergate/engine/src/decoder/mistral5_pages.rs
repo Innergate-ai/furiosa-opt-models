@@ -21,6 +21,8 @@ pub(super) struct Pages {
     holders: Vec<u32>,
     kept: HashMap<u32, Kept>,
     clock: u64,
+    /// Kept pages that went because a user needed the room: none, if the board makes room as it should.
+    pub(super) evicted: usize,
 }
 
 /// A whole page of a text under the scheduler's number for it.
@@ -47,7 +49,7 @@ pub(super) fn texts(tokens: &[usize]) -> Vec<u64> {
 impl Pages {
     /// Of a pool of `pages`, one of which is the filling's.
     pub(super) fn new(pages: usize, places: usize) -> Self {
-        Self { free: (FILLING + 1..pages as u32).rev().collect(), held: vec![Vec::new(); places], holders: vec![0; pages], kept: HashMap::new(), clock: 0 }
+        Self { free: (FILLING + 1..pages as u32).rev().collect(), held: vec![Vec::new(); places], holders: vec![0; pages], kept: HashMap::new(), clock: 0, evicted: 0 }
     }
 
     /// A page for one holder; if none is free, the one of the kept that nobody has used for longest.
@@ -56,10 +58,17 @@ impl Pages {
             let alone = self.kept.iter().filter(|(_, kept)| self.holders[kept.page as usize] == 1);
             let block = *alone.min_by_key(|(_, kept)| kept.used)?.0;
             self.forget(block);
+            self.evicted += 1;
         }
         let page = self.free.pop()?;
         self.holders[page as usize] = 1;
         Some(page)
+    }
+
+    /// Pages that nobody holds.
+    #[cfg(test)]
+    pub(super) fn spare(&self) -> usize {
+        self.free.len()
     }
 
     fn drop(&mut self, page: u32) {

@@ -314,6 +314,22 @@ impl Half {
     }
 }
 
+/// The recurrences' states that chip `sender` left for the other in its last chunk of a wave, as [`Stage::save`] gives them:
+/// they are on the host already.
+pub(in crate::decoder) fn mailed(half: &Half, common: &Common, sender: usize) -> io::Result<Vec<u8>> {
+    let (mut states, mut tails) = (Vec::new(), Vec::new());
+    for (at, block) in half.stage.blocks.iter().enumerate() {
+        if let Mixer::Gdp(..) = block.mixer {
+            let mail = common.mail[at][sender].lock().map_err(|_| io::Error::other("the other chip's thread panicked"))?;
+            let (state, tail) = mail[..gdp_read::STATE + gdp_read::TAIL].split_at(gdp_read::STATE);
+            states.extend_from_slice(state);
+            tails.extend(gdp_read::one_tail(tail, 0));
+        }
+    }
+    states.append(&mut tails);
+    Ok(states)
+}
+
 impl Twins {
     /// The model on the two chips of `device`, with room for `pages` pages of keys and values a chip.
     pub fn load(device: &Device, checkpoint: &Checkpoint, pages: usize) -> io::Result<Self> {

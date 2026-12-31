@@ -10,8 +10,9 @@
 //!
 //! [`super::mistral5_board`] knows who is where and decides.
 
-use super::mistral5_board::{Board, CHIPS, PAIRS, Part, Place, ROWS, Turn, USERS, WINDOW, lone};
-use super::mistral5_engine::pair::{Common, Half, Twins};
+use super::mistral5_board::{Begin, Board, CHIPS, From, PAIRS, Part, Place, ROWS, Turn, USERS, WINDOW, lone};
+use super::mistral5_engine::pair::{Common, Half, Twins, mailed};
+use super::mistral5_prefix::Keep;
 use super::mistral5_engine::{self as engine, CHUNK, Checkpoint as Files, Reading, block_on, embed, embed_chunk, filling};
 use super::mistral5_pair::{Pair, heard};
 use super::mistral5_gdp_block::Times;
@@ -101,6 +102,20 @@ impl Shared {
 
 /// The open server, for the scheduler.
 static OPEN: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
+
+/// Tells of a new user, or one that starts anew, whose first call brings only what follows `prompt`; see [`Board::introduce`].
+pub fn introduce(key: u32, prompt: Vec<usize>) {
+    if let Some(shared) = OPEN.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+        shared.lock().introduce(key, prompt);
+    }
+}
+
+/// The scheduler's block numbers for a user's pages, and for the states after them; see [`Board::numbers`].
+pub fn numbers(key: u32, pages: &[u32], states: &[u32]) {
+    if let Some(shared) = OPEN.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+        shared.lock().numbers(key, pages, states);
+    }
+}
 
 /// Whether each of the users `keys` can be in a call that does not wait. With none ready, waits up to `patience` for the
 /// first. `keys` are all the users the scheduler runs: the others are dropped. `last`: those of whose prompt one token is
@@ -198,7 +213,7 @@ impl Stepper {
                 self.tally.moves = (self.tally.moves.0 + 1, self.tally.moves.1 + started.elapsed());
             }
             Turn::Free(place @ (Place::Row { chip, .. } | Place::Pair { chip, .. })) if *chip == side => free(half, *place),
-            Turn::Admit { .. } | Turn::Free(_) | Turn::Read(_) | Turn::Wave { .. } => (),
+            Turn::Admit { .. } | Turn::Free(_) | Turn::Drop { .. } | Turn::Read(_) | Turn::Wave { .. } => (),
             Turn::Step { tokens, at } => {
                 let next = self.step(half, &tokens[side], &at[side])?;
                 shared.lock().stepped(side, &next);
@@ -232,6 +247,8 @@ struct Side {
     readings: [Option<Reading>; PAIRS],
     /// The prompts of the pairs that are being read, and their next rows.
     prompts: [([Vec<usize>; 2], usize); PAIRS],
+    /// What stays of them.
+    keep: [[Keep; 2]; PAIRS],
     log: bool,
     shown: Instant,
 }
@@ -250,10 +267,55 @@ fn sums(times: Times) -> String {
 }
 
 impl Side {
-    fn begin(&mut self, pair: usize, prompts: [Vec<usize>; 2]) -> io::Result<()> {
-        let fill = filling([prompts[0].len(), prompts[1].len()]);
-        self.prompts[pair] = (prompts, 0);
-        self.readings[pair] = Some(block_on(self.half.stage.begin_waiting(&mut self.half.seat.chip, pair, fill))?);
+    fn begin(&mut self, pair: usize, begin: Begin) -> io::Result<()> {
+        let Begin { prompts, from, keep } = begin;
+        let started = Instant::now();
+        let Half { seat, stage } = &mut self.half;
+        let mut reading = block_on(stage.begin_waiting(&mut seat.chip, pair, filling([prompts[0].len(), prompts[1].len()])))?;
+        let mut next = 0;
+        if let Some(From { pages, texts, state }) = from {
+            // The board says so, and the chip has done all its jobs before.
+            if stage.pages.found(&pages, &texts) != pages.len() {
+                return Err(other(format!("chip {} lacks pages of a text that it should have", seat.side)));
+            }
+            // The other chip may still be about to save it.
+            let state = state.wait(Duration::from_secs(60)).ok_or_else(|| other("a text's state did not come"))?;
+            next = pages.len() * BLOCK;
+            block_on(stage.resume(&mut seat.chip, &mut reading, next, &state, &pages))?;
+            if self.log {
+                eprintln!("nemochonk: chip {} goes on after {next} of {} tokens, {:.1?}", seat.side, prompts[0].len(), started.elapsed());
+            }
+        }
+        (self.prompts[pair], self.keep[pair]) = ((prompts, next), keep);
+        self.readings[pair] = Some(reading);
+        Ok(())
+    }
+
+    /// Two prompts of which nothing stays, from their start.
+    fn begin_new(&mut self, pair: usize, prompts: [Vec<usize>; 2]) -> io::Result<()> {
+        self.begin(pair, Begin { prompts, from: None, keep: Default::default() })
+    }
+
+    /// Keeps what the board counts on of the rows of `pair` after the first `from`, which have just been read; as a wave with
+    /// `ahead`, whose chunks' states lie on the host.
+    fn stays(&mut self, pair: usize, from: usize, ahead: Option<usize>) -> io::Result<()> {
+        let Some(reading) = &self.readings[pair] else { return Ok(()) };
+        let (end, side) = (reading.done(), self.half.seat.side);
+        let within = |count: usize| (from + 1..=end).contains(&(count * BLOCK));
+        let mut fills = Vec::new();
+        for (which, keep) in self.keep[pair].iter().enumerate() {
+            for &(at, number, text) in keep.pages.iter().filter(|page| within(page.0 + 1)) {
+                self.half.stage.pages.keep(engine::WAITING * USERS + 2 * pair + which, at, number, text);
+            }
+            fills.extend(keep.states.iter().filter(|state| within(state.0)).map(|&(count, .., ref slot)| (which, count * BLOCK, slot)));
+        }
+        for (which, rows, slot) in fills {
+            match ahead {
+                Some(ahead) if ahead != side => (),
+                Some(ahead) => slot.fill(mailed(&self.half, &self.own.common, if rows == from + CHUNK { ahead } else { 1 - ahead })?),
+                None => slot.fill(block_on(self.half.stage.save(&mut self.half.seat.chip, reading, which))?),
+            }
+        }
         Ok(())
     }
 
@@ -262,9 +324,10 @@ impl Side {
     fn chunk(&mut self, pair: Option<usize>, shared: Option<&Shared>) -> io::Result<()> {
         let (started, stepped) = (Instant::now(), self.own.tally.steps.1 + self.own.tally.moves.1);
         self.own.tally.count += 1;
-        let mut own = None;
+        let (mut own, mut from) = (None, 0);
         if let Some(pair) = pair {
             let (prompts, next) = &mut self.prompts[pair];
+            from = *next;
             let streams = embed_chunk(&self.own.files, [&prompts[0], &prompts[1]], *next, CHUNK / 2 / TOKENS)?;
             let lengths = [prompts[0].len(), prompts[1].len()];
             let end = *next + if lone(lengths) { 2 * ROWS } else { ROWS };
@@ -281,6 +344,7 @@ impl Side {
         block_on(self.half.read(&common, now, false, &mut between, &mut times))?;
         if let (Some(pair), Some((reading, _))) = (pair, own) {
             self.readings[pair] = Some(reading);
+            self.stays(pair, from, None)?;
         }
         if alone {
             eprintln!("nemochonk: a chunk of chip {}, {:.1?} a launch at a time, ms: {}", self.half.seat.side, started.elapsed(), sums(times));
@@ -308,6 +372,7 @@ impl Side {
         let mut between = |half: &mut Half, _: &Common| shared.map_or(Ok(()), |shared| self.own.between(half, &self.readings, shared));
         block_on(self.half.wave(&common, &mut reading, streams, ahead, counts, false, &mut between, &mut times))?;
         self.readings[pair] = Some(reading);
+        self.stays(pair, from, Some(ahead))?;
         if alone {
             eprintln!("nemochonk: two chunks of a text, chip {}, {:.1?} a launch at a time, ms: {}", self.half.seat.side, started.elapsed(), sums(times));
         }
@@ -320,16 +385,21 @@ impl Side {
         let side = self.half.seat.side;
         match turn {
             Turn::Read(parts) => {
-                if let Some(Part { pair, begin: Some(prompts) }) = &parts[side] {
-                    self.begin(*pair, prompts.clone())?;
+                if let Some(Part { pair, begin: Some(begin) }) = &parts[side] {
+                    self.begin(*pair, begin.clone())?;
                 }
                 self.chunk(parts[side].as_ref().map(|part| part.pair), Some(shared))?;
             }
             Turn::Wave { ahead, pairs, begin } => {
-                if let Some(prompt) = begin {
-                    self.begin(pairs[side], [prompt.clone(), Vec::new()])?;
+                if let Some(begin) = begin {
+                    self.begin(pairs[side], begin.clone())?;
                 }
                 self.wave(pairs[side], *ahead, Some(shared))?;
+            }
+            Turn::Drop { chip, number } => {
+                if *chip == side {
+                    self.half.stage.pages.forget(*number);
+                }
             }
             _ => self.own.users(&mut self.half, &self.readings, turn, shared)?,
         }
@@ -344,7 +414,7 @@ impl Side {
         // More than a launch's entries of any kernel.
         const FAR: usize = 20 * BLOCK;
         for far in [0, FAR] {
-            self.begin(0, [vec![1; TOKENS], vec![1; TOKENS]])?;
+            self.begin_new(0, [vec![1; TOKENS], vec![1; TOKENS]])?;
             if let Some(reading) = &mut self.readings[0] {
                 // As if in the middle of long texts: what chooses among their tokens.
                 reading.skip(far);
@@ -361,14 +431,14 @@ impl Side {
         for side in 0..CHIPS {
             let own = side == self.half.seat.side;
             if own {
-                self.begin(0, [vec![1; 2 * TOKENS], vec![]])?;
+                self.begin_new(0, [vec![1; 2 * TOKENS], vec![]])?;
             }
             self.chunk(own.then_some(0), None)?;
             free(&mut self.half, Place::Pair { chip: side, pair: 0 });
         }
         // Both chips with one text, as if from its start and from the middle of a long one.
         for far in [0, FAR] {
-            self.begin(0, [vec![1; 2 * CHUNK], vec![]])?;
+            self.begin_new(0, [vec![1; 2 * CHUNK], vec![]])?;
             if let Some(reading) = &mut self.readings[0] {
                 reading.skip(far);
             }
@@ -521,6 +591,7 @@ impl Server {
             },
             readings: Default::default(),
             prompts: Default::default(),
+            keep: Default::default(),
             log: std::env::var_os("NEMO_LOG").is_some(),
             shown: Instant::now(),
         };

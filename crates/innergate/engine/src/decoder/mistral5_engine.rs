@@ -615,7 +615,7 @@ pub struct Stage {
     /// What a user's move takes over the host.
     moved: Option<HugeBuf>,
     /// Which pages of every attention's pool a user has.
-    pages: Pages,
+    pub(super) pages: Pages,
 }
 
 impl Stage {
@@ -857,6 +857,11 @@ impl Reading {
     /// The rows of a prompt that `groups` groups hold.
     fn rows(&self, groups: usize) -> usize {
         groups * if self.lone { WIDE } else { gdp_read::TOKENS }
+    }
+
+    /// The rows read of either prompt.
+    pub(super) fn done(&self) -> usize {
+        self.done
     }
 
     /// As if `rows` had been read before, whatever they were.

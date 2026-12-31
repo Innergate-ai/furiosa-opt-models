@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeAlias
 
 import furiosa_opt_engine as engine
+from innergate_opt_vllm import scheduling
 from innergate_opt_vllm.batch import operand
 
 if TYPE_CHECKING:
@@ -67,6 +68,9 @@ def forward(runner: Runner, entry: Entry, call: Call[str], feed: Feed) -> engine
     for request in call.requests:
         run = list(request.rows)
         blocks = runner.requests[request.sequence].block_ids
+        if (number := scheduling.NUMBERS.get(request.sequence)) is not None:
+            # NemoChonk's engine has the block numbers from the scheduler, and here only asks who it is.
+            blocks = (blocks[0], *([number] for _ in blocks[1:]))
         last = engine.decoder.Keep.LAST if request.complete else engine.decoder.Keep.NONE
         slot = feed.slots.get(request.sequence)
         # Kept rows end a run, so a run kept from its first row returns every row.

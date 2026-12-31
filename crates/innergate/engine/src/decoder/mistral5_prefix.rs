@@ -4,10 +4,51 @@
 //! order as everything else, and what it finds here is there when the chip comes to it.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 const CHIPS: usize = 2;
 /// The scheduler's number for no block.
 const NONE: u32 = 0;
+
+/// The recurrences' state after a text, for the chip that saves it and all that go on from it: it is promised before it is
+/// there.
+#[derive(Clone, Default)]
+pub(super) struct Slot(Arc<(Mutex<Option<Arc<Vec<u8>>>>, Condvar)>);
+
+impl Slot {
+    pub(super) fn fill(&self, state: Vec<u8>) {
+        *self.0.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(state));
+        self.0.1.notify_all();
+    }
+
+    /// The state, once it is there; none after `patience`.
+    pub(super) fn wait(&self, patience: Duration) -> Option<Arc<Vec<u8>>> {
+        let state = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let waits = |state: &mut Option<Arc<Vec<u8>>>| state.is_none();
+        self.0.1.wait_timeout_while(state, patience, waits).unwrap_or_else(PoisonError::into_inner).0.clone()
+    }
+}
+
+impl PartialEq for Slot {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Slot")
+    }
+}
+
+/// What stays of a prompt that is read: its whole pages `(number in the text, the scheduler's number, hash up to its end)`,
+/// and the states after some of them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Keep {
+    pub(super) pages: Vec<(usize, u32, u64)>,
+    pub(super) states: Vec<(usize, u32, u64, Slot)>,
+}
 
 /// A whole page of a text under the scheduler's number for it.
 struct Page {
@@ -23,7 +64,7 @@ struct Page {
 pub(super) struct Prefixes {
     pages: HashMap<u32, Page>,
     /// The texts after which the host has the recurrences' states, by the scheduler's numbers for these.
-    states: HashMap<u32, u64>,
+    states: HashMap<u32, (u64, Slot)>,
     /// Pages for the chips to drop.
     dropped: VecDeque<(usize, u32)>,
     clock: u64,
@@ -34,12 +75,25 @@ impl Prefixes {
     /// state after the last. At least one token is left to read. `pages` and `states`: the scheduler's numbers, page by
     /// page; `texts`: `mistral5_pages::texts` of the prompt.
     pub(super) fn start(&self, length: usize, page: usize, texts: &[u64], pages: &[u32], states: &[u32]) -> [usize; CHIPS] {
+        let there = self.here(texts, pages);
         std::array::from_fn(|chip| {
-            let here = |(text, number): &(&u64, &u32)| self.pages.get(number).is_some_and(|page| page.text == **text && page.on[chip]);
-            let there = texts.iter().zip(pages).take_while(here).count().min(length.saturating_sub(1) / page);
-            let state = |&count: &usize| states.get(count - 1).is_some_and(|number| self.states.get(number) == Some(&texts[count - 1]));
+            let there = there[chip].min(length.saturating_sub(1) / page);
+            let state = |&count: &usize| states.get(count - 1).is_some_and(|&number| self.state(number, texts[count - 1]).is_some());
             (1..=there).rev().find(state).unwrap_or(0)
         })
+    }
+
+    /// How many of a text's first pages either chip has.
+    pub(super) fn here(&self, texts: &[u64], pages: &[u32]) -> [usize; CHIPS] {
+        std::array::from_fn(|chip| {
+            let here = |(text, number): &(&u64, &u32)| self.pages.get(number).is_some_and(|page| page.text == **text && page.on[chip]);
+            texts.iter().zip(pages).take_while(here).count()
+        })
+    }
+
+    /// The state after `text` that the scheduler calls `number`.
+    pub(super) fn state(&self, number: u32, text: u64) -> Option<&Slot> {
+        self.states.get(&number).filter(|state| state.0 == text).map(|state| &state.1)
     }
 
     /// A prompt goes on from `pages`.
@@ -57,6 +111,8 @@ impl Prefixes {
         if number == NONE {
             return;
         }
+        // What a chip keeps under a number replaces what it had there: a drop that still waits would take the new page.
+        self.dropped.retain(|&(chip, other)| other != number || !on[chip]);
         self.clock += 1;
         let used = (self.clock, std::cmp::Reverse(at));
         let page = self.pages.entry(number).or_insert(Page { text, on: [false; CHIPS], used });
@@ -70,9 +126,9 @@ impl Prefixes {
     }
 
     /// The host gets the state after a text as `number`.
-    pub(super) fn saved(&mut self, number: u32, text: u64) {
+    pub(super) fn saved(&mut self, number: u32, text: u64, slot: Slot) {
         if number != NONE {
-            self.states.insert(number, text);
+            self.states.insert(number, (text, slot));
         }
     }
 
@@ -118,8 +174,8 @@ mod tests {
         }
         // Pages alone do not do.
         assert_eq!(start(&kept, 3 * PAGE + 1), [0, 0]);
-        kept.saved(5, 12);
-        kept.saved(6, 13);
+        kept.saved(5, 12, Slot::default());
+        kept.saved(6, 13, Slot::default());
         assert_eq!(start(&kept, 3 * PAGE + 1), [3, 2]);
         // A token must be left to read.
         assert_eq!(start(&kept, 3 * PAGE), [2, 2]);
@@ -130,6 +186,12 @@ mod tests {
         kept.read([true, false], 0, 2, 77);
         assert_eq!((kept.drops(), kept.drops()), (Some((1, 2)), None));
         assert_eq!(start(&kept, 3 * PAGE + 1), [0, 0]);
+        // Both chips read another text under a number, one after the other: neither drops it.
+        kept.read([false, true], 0, 2, 55);
+        kept.read([true, false], 0, 2, 55);
+        assert_eq!((kept.drops(), kept.here(&[55], &[2])), (None, [1, 1]));
+        kept.fit(1, 1);
+        assert_eq!((kept.drops(), kept.drops()), (Some((1, 1)), None));
         // Without room the page goes that was used longest ago, of one text the last.
         kept.used(&[1, 3]);
         kept.fit(0, 1);
@@ -180,7 +242,7 @@ mod tests {
             chips[chip].1.push_back(begin);
             for &(at, number, text) in &keep {
                 kept.read(std::array::from_fn(|own| own == chip), at, number, text);
-                kept.saved(number, text);
+                kept.saved(number, text, Slot::default());
             }
             chips[chip].1.push_back(Job::Read { place, pages: length + 1, keep });
             tell(&mut kept, &mut chips);
