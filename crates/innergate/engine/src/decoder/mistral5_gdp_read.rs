@@ -6,6 +6,7 @@
 //! and write them, so a prompt's state is in its place when the last block ends. The convolution's last tokens lie
 //! otherwise, and go through the host once at a prompt's end ([`decode_tail`]).
 
+use super::mistral5_engine::fetch;
 use super::mistral5_gdp_block::{self as block, Gdp, Memory, Times, alloc, le, timed, upload};
 use super::mistral5_gdp_blocks::{self as blocks, gdp_recur_blocks};
 use super::mistral5_gdp_coefs::{self as coefs, block_masks, gdp_block_coefs};
@@ -40,6 +41,9 @@ pub(super) struct Room {
     o: HbmBuffer,
     units: HbmBuffer,
     masks: HbmBuffer,
+    /// The last rows of prompts that end within a group, and the tail that they leave.
+    last: HbmBuffer,
+    ended: HbmBuffer,
 }
 
 impl Room {
@@ -58,6 +62,8 @@ impl Room {
             },
             coefs: alloc(device, 2 * HEADS * 16 * 36 * 24 * 4)?,
             o: alloc(device, values)?,
+            last: upload(device, vec![0; 2 * TOKENS * HIDDEN * 2]).await?,
+            ended: empty_tail(device).await?,
             units: upload(device, le(unit).repeat(PARTS)).await?,
             masks: upload(device, le(block_masks())).await?,
         })
@@ -104,7 +110,28 @@ impl Gdp {
         out: &HbmBuffer,
         times: &mut Times,
     ) -> io::Result<()> {
+        self.read_until(device, room, memory, pair, tail, rows, out, [TOKENS; 2], times).await.map(|_| ())
+    }
+
+    /// [`Gdp::read`] of prompts that end after `ends` of these tokens: the rows behind, whatever they hold, leave the state
+    /// as it is. The tail of a prompt that ends within the group, as [`decode_tail`] takes it: in `tail` it is lost.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn read_until(
+        &self,
+        device: &mut Device,
+        room: &Room,
+        memory: &Memory,
+        pair: usize,
+        tail: &HbmBuffer,
+        rows: &HbmBuffer,
+        out: &HbmBuffer,
+        ends: [usize; 2],
+        times: &mut Times,
+    ) -> io::Result<Option<Vec<u8>>> {
         let made = &room.made;
+        let within = |end: usize| (1..TOKENS).contains(&end);
+        // A prompt of fewer tokens here than a tail has keeps some of the tail before.
+        let before = if ends.iter().any(|end| (1..WINDOW).contains(end)) { read(device, tail).await? } else { Vec::new() };
         let (w, t, r): (front::Weights, front::PromptTaps, front::PromptRows) =
             (tensor(&self.weights)?, tensor(&self.prompt_taps)?, tensor(rows)?);
         let mut tail: front::PromptTail = tensor(tail)?;
@@ -120,6 +147,9 @@ impl Gdp {
         let mut z: prep::BlockZ = tensor(&made.z)?;
         let args = (&mut *device, &heads, &rest, &p, &scales, &decays, &units, &mut q, &mut k, &mut v, &mut g, &mut z);
         timed!(times, "prompt prep", gdp_prompt_prep, args);
+        if ends != [TOKENS; 2] {
+            stand_still(device, &made.gates, ends).await?;
+        }
 
         let (q, k): (coefs::BlockQueries, coefs::BlockKeys) = (tensor(&made.queries)?, tensor(&made.keys)?);
         let (g, masks): (coefs::BlockGates, coefs::BlockMasks) = (tensor(&made.gates)?, tensor(&room.masks)?);
@@ -136,8 +166,180 @@ impl Gdp {
         let (norm, wo): (back::Norm, back::Weights) = (tensor(&self.norm)?, tensor(&self.wo)?);
         let mut y: back::PromptOut = tensor(out)?;
         timed!(times, "prompt back", gdp_prompt_back, (&mut *device, &o, &z, &norm, &wo, &mut y));
-        Ok(())
+        if !ends.into_iter().any(within) {
+            return Ok(None);
+        }
+
+        // The front once more, with the prompts' last tokens where a tail comes from: the last of the 128.
+        const ROW: usize = HIDDEN * 2;
+        let ending = || (0..2).filter(|&p| within(ends[p]));
+        // Of prompt `p`: its rows here among its last four, and where they go.
+        let spans = |p: usize| (ends[p].saturating_sub(WINDOW), ends[p].min(WINDOW));
+        let mut moved = vec![0u8; ending().map(|p| spans(p).1 * ROW).sum()];
+        let from = ending().map(|p| (rows, (p * TOKENS + spans(p).0) * ROW..(p * TOKENS + ends[p]) * ROW)).collect();
+        fetch(device, from, &mut moved).await?;
+        let (mut left, mut parts) = (&moved[..], Vec::new());
+        for p in ending() {
+            let (own, rest) = left.split_at(spans(p).1 * ROW);
+            parts.push(((p + 1) * TOKENS * ROW - own.len(), own));
+            left = rest;
+        }
+        put(device, &room.last, &parts).await?;
+        let r: front::PromptRows = tensor(&room.last)?;
+        let mut ended: front::PromptTail = tensor(&room.ended)?;
+        let (mut a, mut p): (front::PromptActivated, front::PromptPlain) = (tensor(&room.activated)?, tensor(&room.plain)?);
+        timed!(times, "prompt end", gdp_prompt_front, (&mut *device, &w, &t, &r, &mut ended, &mut a, &mut p));
+        let mut ended = read(device, &room.ended).await?;
+        for p in ending().filter(|&p| ends[p] < WINDOW) {
+            for part in 0..PARTS {
+                let at = |token: usize| ((part * 2 + p) * WINDOW + token) * COLS * 4;
+                let kept = WINDOW - ends[p];
+                ended[at(0)..at(kept)].copy_from_slice(&before[at(ends[p])..at(WINDOW)]);
+            }
+        }
+        Ok(Some(ended))
     }
+}
+
+/// Tokens of a tail.
+const WINDOW: usize = 4;
+
+/// Writes `parts`, each from its byte on, into `buffer`.
+async fn put(device: &mut Device, buffer: &HbmBuffer, parts: &[(usize, &[u8])]) -> io::Result<()> {
+    let places = parts.iter().map(|&(at, bytes)| buffer.alias(at..at + bytes.len()).map_err(other));
+    let mut places = places.collect::<io::Result<Vec<_>>>()?;
+    let mut pairs = Vec::with_capacity(parts.len());
+    for (place, (_, bytes)) in places.iter_mut().zip(parts) {
+        pairs.push((*bytes, place.slice_mut(0, ..).map_err(other)?));
+    }
+    device.pdma.to_hbm(pairs).await.map_err(other)
+}
+
+/// Sets the gates of all tokens from `ends` on so that they leave the state as it is: decays of 1 and betas of 0.
+async fn stand_still(device: &mut Device, gates: &HbmBuffer, ends: [usize; 2]) -> io::Result<()> {
+    // `[prompt, head, block of 8 tokens, row, sub-step]`: row 0 the decays, row 1 the betas, two that nobody reads; three
+    // sub-steps a token.
+    const STEPS: usize = 24;
+    const ROW: usize = STEPS * 4;
+    const BLOCKS: usize = TOKENS / 8;
+    let block: Vec<u8> = le((0..4 * STEPS).map(|at| if at < STEPS { 1f32 } else { 0.0 }));
+    let still = block.repeat(HEADS * BLOCKS);
+    let mut parts = Vec::new();
+    for (prompt, end) in ends.into_iter().enumerate().filter(|&(_, end)| end < TOKENS) {
+        let at = |head: usize, block: usize| ((prompt * HEADS + head) * BLOCKS + block) * 4 * ROW;
+        if end == 0 {
+            parts.push((at(0, 0), &still[..]));
+            continue;
+        }
+        // The block it ends in, from its next sub-step on, and those behind.
+        let (partial, first) = (end / 8, 3 * (end % 8) * 4);
+        for head in 0..HEADS {
+            for row in [0, ROW] {
+                parts.push((at(head, partial) + row + first, &still[row + first..row + ROW]));
+            }
+            if partial + 1 < BLOCKS {
+                parts.push((at(head, partial + 1), &still[..(BLOCKS - 1 - partial) * 4 * ROW]));
+            }
+        }
+    }
+    put(device, gates, &parts).await
+}
+
+/// Prompts that end within a group (NEMO_GDP): 128 random rows and then `ends` more, behind them other random rows, against
+/// the decode step a token at a time: the states, the next token, and the states with other rows behind.
+pub async fn check_ends(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    const PAIR_AT: usize = 3;
+    let run = HIDDEN * 2;
+    let rows = random_rows(6 * TOKENS);
+    // Of prompt `p`: its tokens, 256; then two times 128 rows to stand behind either.
+    let row = |p: usize, token: usize| &rows[(p * 2 * TOKENS + token) * run..][..run];
+    let other_rows = |which: usize, at: usize| &rows[((4 + which) * TOKENS + at) * run..][..run];
+    let gdp = Gdp::load(device, &block::bytes).await?.0;
+    let (step_room, room) = (block::Room::new(device)?, Room::new(device).await?);
+    let (step_out, out) = (alloc(device, 16 * run)?, alloc(device, 2 * TOKENS * run)?);
+    let to_floats = |bytes: &[u8]| -> Vec<f32> { bytes.chunks_exact(2).map(|b| bf16::from_le_bytes(b).to_f32()).collect() };
+    let rms = |got: &[f32], want: &[f32]| -> f64 {
+        let sum = |values: &mut dyn Iterator<Item = f64>| values.map(|value| value * value).sum::<f64>();
+        let off = sum(&mut got.iter().zip(want).map(|(got, want)| f64::from(*got) - f64::from(*want)));
+        (off / sum(&mut want.iter().map(|want| f64::from(*want)))).sqrt()
+    };
+    let mut report = Vec::new();
+    for ends in [[57, 3], [1, 128], [127, 0], [8, 2], [64, 121]] {
+        // A step of the prompts whose token `at` it is.
+        let users = |at: [Option<usize>; 2]| {
+            let mut users = vec![0u8; 16 * run];
+            for (p, token) in at.into_iter().enumerate() {
+                if let Some(token) = token {
+                    users[(2 * PAIR_AT + p) * run..][..run].copy_from_slice(row(p, token));
+                }
+            }
+            users
+        };
+        // Each prompt alone, since a step moves everybody: its state after its last token, and its next token's row.
+        let mut want = Vec::new();
+        for p in 0..2 {
+            let slow = Memory::empty(device).await?;
+            let mut state = Vec::new();
+            for token in 0..=TOKENS + ends[p] {
+                if token == TOKENS + ends[p] {
+                    state = floats(&read(device, &pair_state(&slow, PAIR_AT)?).await?)[p * PAIR / 8..][..PAIR / 8].to_vec();
+                }
+                let mut at = [None; 2];
+                at[p] = Some(if token == TOKENS + ends[p] { 2 * TOKENS - 1 } else { token });
+                let users = upload(device, users(at)).await?;
+                gdp.run(device, &step_room, &slow, &users, &step_out, &mut Times::new()).await?;
+            }
+            let next = to_floats(&read(device, &step_out).await?)[(2 * PAIR_AT + p) * HIDDEN..][..HIDDEN].to_vec();
+            want.push((state, next));
+        }
+        let mut states = Vec::new();
+        for behind in 0..2 {
+            let mut fast = Memory::empty(device).await?;
+            let tail = empty_tail(device).await?;
+            let mut ended = None;
+            for (group, ends) in [[TOKENS; 2], ends].into_iter().enumerate() {
+                let mut part = Vec::new();
+                for (p, t) in (0..2).flat_map(|p| (0..TOKENS).map(move |t| (p, t))) {
+                    part.extend_from_slice(if t < ends[p] { row(p, group * TOKENS + t) } else { other_rows(behind, t) });
+                }
+                let part = upload(device, part).await?;
+                if group == 1 && ends.contains(&0) {
+                    // The caller's: a prompt that ended with the group before has its tail from then.
+                    ended = Some(read(device, &tail).await?);
+                }
+                let own = gdp.read_until(device, &room, &fast, PAIR_AT, &tail, &part, &out, ends, &mut Times::queued()).await?;
+                let left = read(device, &tail).await?;
+                if group == 1 {
+                    let mut decode = read(device, &fast.tail).await?;
+                    for (p, end) in ends.into_iter().enumerate() {
+                        let from = match end {
+                            0 => ended.as_ref(),
+                            TOKENS => Some(&left),
+                            _ => own.as_ref(),
+                        };
+                        let from = from.ok_or_else(|| io::Error::other("no tail"))?;
+                        decode_tail(Some((from, p)), &mut decode, 2 * PAIR_AT + p);
+                    }
+                    fast.tail = upload(device, decode).await?;
+                }
+            }
+            let state = read(device, &pair_state(&fast, PAIR_AT)?).await?;
+            let both = floats(&state);
+            states.push(state);
+            let next = upload(device, users([Some(2 * TOKENS - 1); 2])).await?;
+            gdp.run(device, &step_room, &fast, &next, &step_out, &mut Times::new()).await?;
+            let next = to_floats(&read(device, &step_out).await?);
+            for p in 0..2 {
+                let what = format!("ends {ends:?}, rows behind {behind}, prompt {p}");
+                report.push((format!("{what}: state, rms error over rms"), rms(&both[p * PAIR / 8..][..PAIR / 8], &want[p].0)));
+                report.push((format!("{what}: next token, rms error over rms"), rms(&next[(2 * PAIR_AT + p) * HIDDEN..][..HIDDEN], &want[p].1)));
+            }
+        }
+        let differ = states[0].iter().zip(&states[1]).filter(|(a, b)| a != b).count();
+        report.push((format!("ends {ends:?}: bytes of the states that the rows behind change"), differ as f64));
+        report.push((format!("ends {ends:?}: control, prompt 0 against prompt 1 (must be large)"), rms(&want[0].1, &want[1].1)));
+    }
+    Ok(report)
 }
 
 /// A block's 36 rows of factors (`mistral5_gdp_blocks::BlockCoefs`) from its 24 keys, its 8 queries, and its decays
