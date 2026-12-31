@@ -87,7 +87,7 @@ pub(super) struct Link {
 }
 
 /// Spins: what comes is microseconds away, and a chip waits for it.
-fn heard<T>(from: &std::sync::mpsc::Receiver<T>) -> io::Result<T> {
+pub(super) fn heard<T>(from: &std::sync::mpsc::Receiver<T>) -> io::Result<T> {
     let started = std::time::Instant::now();
     let mut spins = 0u32;
     loop {

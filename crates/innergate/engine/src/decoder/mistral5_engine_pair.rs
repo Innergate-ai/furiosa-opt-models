@@ -12,6 +12,10 @@ use super::*;
 /// The users of both chips.
 pub const ALL: usize = 2 * USERS;
 
+/// What a chip does between two blocks of a chunk, both chips the same at the same blocks: a step of the users who decode,
+/// whose memory is apart from the prompts', or nothing.
+pub(in crate::decoder) type Between<'a> = &'a mut dyn FnMut(&mut Half, &Common) -> io::Result<()>;
+
 /// One chip's part of the model, for its thread.
 pub(in crate::decoder) struct Half {
     pub(in crate::decoder) seat: Seat,
@@ -180,6 +184,7 @@ impl Half {
         common: &Common,
         chunk: Option<(&mut Reading, Vec<u8>)>,
         wanted: bool,
+        between: Between<'_>,
         times: &mut Times,
     ) -> io::Result<Vec<u8>> {
         let Self { seat, stage } = self;
@@ -188,9 +193,14 @@ impl Half {
             let size = streams.len();
             own = Some((stage.enter_chunk(&mut seat.chip, reading, streams).await?, reading, size));
         }
-        let Stage { blocks, prompt: Some(prompt), pages, .. } = stage else { unreachable!("made at the load") };
         let mut at = 0;
-        for (block, norm) in blocks.iter_mut().zip(&common.norms) {
+        for (number, norm) in common.norms.iter().enumerate() {
+            if number > 0 {
+                between(self, common)?;
+            }
+            let Self { seat, stage } = self;
+            let Stage { blocks, prompt: Some(prompt), pages, .. } = stage else { unreachable!("made at the load") };
+            let block = &mut blocks[number];
             if let Some((chunk, reading, _)) = &mut own {
                 // A recurrence takes the next of the prompts' tails.
                 let mut tails = reading.tails[at..].iter();
@@ -209,8 +219,8 @@ impl Half {
         let mut out = Vec::new();
         if let Some((chunk, reading, size)) = own {
             reading.done += reading.rows(chunk.groups);
-            if wanted {
-                out = read(&mut seat.chip, &prompt.streams.0.alias(..size).map_err(other)?).await?;
+            if let (true, Some(prompt)) = (wanted, &self.stage.prompt) {
+                out = read(&mut self.seat.chip, &prompt.streams.0.alias(..size).map_err(other)?).await?;
             }
         }
         times.finish().await?;
@@ -230,6 +240,7 @@ impl Half {
         ahead: usize,
         counts: [usize; 2],
         wanted: bool,
+        between: Between<'_>,
         times: &mut Times,
     ) -> io::Result<Vec<u8>> {
         let Self { seat, stage } = self;
@@ -243,7 +254,7 @@ impl Half {
         let mut chunk = stage.enter_chunk(&mut seat.chip, reading, streams).await?;
         // Of the other's rows too: a chip gets their entries.
         stage.pages.ensure(reading.group * USERS + 2 * reading.pair, reading.fill[0], parts[1].end)?;
-        let Stage { blocks, prompt: Some(prompt), pages, .. } = stage else { unreachable!("made at the load") };
+        let blocks = &stage.blocks;
         let count = blocks.len();
         // Every block's number among the recurrences.
         let mut recurrences = Vec::new();
@@ -252,6 +263,11 @@ impl Half {
             recurrences.push((before, matches!(block.mixer, Mixer::Gdp(..))));
         }
         for beat in 0..count + LAG {
+            if beat > 0 {
+                between(self, common)?;
+            }
+            let Self { seat, stage } = self;
+            let Stage { blocks, prompt: Some(prompt), pages, .. } = stage else { unreachable!("made at the load") };
             let at = [0, 1].map(|side| at_beat(count, ahead, side, beat));
             if let Some(at) = at[side] {
                 let (block, recurrence) = (&mut blocks[at], recurrences[at].0);
@@ -280,6 +296,8 @@ impl Half {
                 blocks[at].add_rows(&mut seat.chip, prompt, fill.len(), times).await?;
             }
         }
+        let Self { seat, stage } = self;
+        let Stage { blocks, prompt: Some(prompt), pages, .. } = stage else { unreachable!("made at the load") };
         let mut out = Vec::new();
         if wanted {
             out = read(&mut seat.chip, &prompt.streams.0.alias(..size).map_err(other)?).await?;
@@ -388,25 +406,38 @@ impl Twins {
     }
 
     /// [`Half::read`] of both, a thread each.
-    pub(super) fn read(&mut self, chunks: [Option<(&mut Reading, Vec<u8>)>; 2], times: &mut [Times; 2]) -> io::Result<[Vec<u8>; 2]> {
+    pub(super) fn read(
+        &mut self,
+        chunks: [Option<(&mut Reading, Vec<u8>)>; 2],
+        between: [&mut Stepping; 2],
+        times: &mut [Times; 2],
+    ) -> io::Result<[Vec<u8>; 2]> {
+        let [between1, between2] = between;
         let ([one, two], common, [chunk1, chunk2], [times1, times2]) = (&mut self.halves, &self.common, chunks, times);
         std::thread::scope(|scope| {
-            let second = scope.spawn(|| block_on(two.read(common, chunk2, true, times2)));
-            joined(block_on(one.read(common, chunk1, true, times1)), second.join())
+            let second = scope.spawn(|| block_on(two.read(common, chunk2, true, &mut |half, common| between2.between(half, common), times2)));
+            joined(block_on(one.read(common, chunk1, true, &mut |half, common| between1.between(half, common), times1)), second.join())
         })
     }
 
     /// [`Half::wave`] of both, a thread each: the streams of the first chunk, for the chip `ahead`, and of the second.
-    pub(super) fn wave(&mut self, readings: &mut [Reading; 2], chunks: [Vec<u8>; 2], ahead: usize, times: &mut [Times; 2]) -> io::Result<[Vec<u8>; 2]> {
+    pub(super) fn wave(
+        &mut self,
+        readings: &mut [Reading; 2],
+        chunks: [Vec<u8>; 2],
+        ahead: usize,
+        between: [&mut Stepping; 2],
+        times: &mut [Times; 2],
+    ) -> io::Result<[Vec<u8>; 2]> {
         let counts = chunks.each_ref().map(|chunk| chunk.len() / (STREAMS * HIDDEN * 2));
         let ([one, two], common, [mut chunk1, mut chunk2]) = (&mut self.halves, &self.common, chunks);
-        let ([reading1, reading2], [times1, times2]) = (readings, times);
+        let ([reading1, reading2], [times1, times2], [between1, between2]) = (readings, times, between);
         if ahead == 1 {
             std::mem::swap(&mut chunk1, &mut chunk2);
         }
         std::thread::scope(|scope| {
-            let second = scope.spawn(|| block_on(two.wave(common, reading2, chunk2, ahead, counts, true, times2)));
-            joined(block_on(one.wave(common, reading1, chunk1, ahead, counts, true, times1)), second.join())
+            let second = scope.spawn(|| block_on(two.wave(common, reading2, chunk2, ahead, counts, true, &mut |half, common| between2.between(half, common), times2)));
+            joined(block_on(one.wave(common, reading1, chunk1, ahead, counts, true, &mut |half, common| between1.between(half, common), times1)), second.join())
         })
     }
 
@@ -419,6 +450,32 @@ impl Twins {
     async fn end(&mut self, side: usize, reading: Reading) -> io::Result<()> {
         let Half { seat, stage } = &mut self.halves[side];
         stage.end(&mut seat.chip, reading).await
+    }
+}
+
+/// For a check: the steps of a chip's 16 users that run in the middle of chunks, one every so many blocks.
+#[derive(Default)]
+pub(super) struct Stepping {
+    /// The steps' streams; none, no steps.
+    streams: Vec<Vec<u8>>,
+    /// Blocks so far, and what the steps said.
+    blocks: usize,
+    said: Vec<[usize; USERS]>,
+}
+
+impl Stepping {
+    const EVERY: usize = 4;
+
+    fn step(&mut self, half: &mut Half, common: &Common) -> io::Result<()> {
+        let at = self.said.len();
+        let Some(streams) = self.streams.get(at) else { return Ok(()) };
+        self.said.push(block_on(half.step(common, 0, streams.clone(), &[at; USERS], &mut Times::queued(), None))?);
+        Ok(())
+    }
+
+    fn between(&mut self, half: &mut Half, common: &Common) -> io::Result<()> {
+        self.blocks += 1;
+        if self.blocks % Self::EVERY == 0 { self.step(half, common) } else { Ok(()) }
     }
 }
 
@@ -507,7 +564,7 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         let first_chunk = if rows[0] > 0 { Some((one, chunk(0, rows[0], speed)?)) } else { None };
         let second_chunk = if rows[1] > 0 { Some((two, chunk(1, rows[1], speed)?)) } else { None };
         let started = Instant::now();
-        let streams = twins.read([first_chunk, second_chunk], &mut times)?;
+        let streams = twins.read([first_chunk, second_chunk], [&mut Stepping::default(), &mut Stepping::default()], &mut times)?;
         let seconds = started.elapsed().as_secs_f64();
         for (side, reading) in readings.into_iter().enumerate() {
             twins.end(side, reading).await?;
@@ -615,13 +672,13 @@ pub async fn check_lone(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
             if let Some(ahead) = ahead {
                 let (_, after) = chunks.next().ok_or_else(|| io::Error::other("an odd chunk"))?;
                 count += after.len() / row;
-                let streams = twins.wave(&mut readings, [chunk, after], ahead, &mut times)?;
+                let streams = twins.wave(&mut readings, [chunk, after], ahead, [&mut Stepping::default(), &mut Stepping::default()], &mut times)?;
                 keep(&streams[ahead]);
                 keep(&streams[1 - ahead]);
             } else {
                 let mut own = [None, None];
                 own[side] = Some((&mut readings[side], chunk));
-                keep(&twins.read(own, &mut times)?[side]);
+                keep(&twins.read(own, [&mut Stepping::default(), &mut Stepping::default()], &mut times)?[side]);
             }
             let took = started.elapsed();
             report.push((format!("lone: {name}, from chunk {at}: ms"), took.as_secs_f64() * 1e3));
@@ -658,6 +715,84 @@ pub async fn check_lone(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         report.push((format!("lone: {name}: control, the token after"), error(&got[row..], &want[..want.len() - row])));
         let same = new.iter().zip(own).take_while(|(a, b)| a == b).count();
         report.push((format!("lone: {name}: equal new tokens until the first other, of {NEW}"), same as f64));
+    }
+    Ok(report)
+}
+
+/// A prompt in the waiting places, read by one chip and by both, while 32 users decode between its blocks: the prompt's
+/// streams against those without the users, and what the users say against their steps without the prompt.
+pub async fn check_between(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    const LENGTH: usize = 4 * CHUNK - 700;
+    const STEPS: usize = 40;
+    let need = |name: &str| std::env::var(name).map_err(|_| io::Error::other(format!("{name} is not set")));
+    let checkpoint = Checkpoint::open(Path::new(&need("NEMO_MODEL")?))?;
+    let all = speed_tokens()?.ok_or_else(|| io::Error::other("NEMO_SPEED is not set"))?;
+    let text: Vec<usize> = all.iter().cycle().take(LENGTH).copied().collect();
+    let mut twins = Twins::load(device, &checkpoint, CHECK_PAGES)?;
+    let stepping = |steps: usize| -> io::Result<[Stepping; 2]> {
+        let mut both = [Stepping::default(), Stepping::default()];
+        for (side, own) in both.iter_mut().enumerate() {
+            for step in 0..steps {
+                let tokens: [usize; USERS] = std::array::from_fn(|user| all[((side * USERS + user) * 97 + step) % all.len()]);
+                own.streams.push(embed(&checkpoint, &tokens)?);
+            }
+        }
+        Ok(both)
+    };
+    let mut report = Vec::new();
+    // The steps alone, twice: they must say the same.
+    let mut alone: Vec<[Stepping; 2]> = Vec::new();
+    for _ in 0..2 {
+        twins.reset().await?;
+        let mut both = stepping(STEPS)?;
+        for _ in 0..STEPS {
+            let ([one, two], common, [own1, own2]) = (&mut twins.halves, &twins.common, &mut both);
+            std::thread::scope(|scope| {
+                let second = scope.spawn(|| own2.step(two, common));
+                joined(own1.step(one, common), second.join())
+            })?;
+        }
+        alone.push(both);
+    }
+    let unlike = |a: &[Stepping; 2], b: &[Stepping; 2]| -> usize {
+        a.iter().zip(b).map(|(a, b)| a.said.as_flattened().iter().zip(b.said.as_flattened()).filter(|(a, b)| a != b).count()).sum()
+    };
+    report.push((format!("between: tokens of {STEPS} steps that differ in a second run, of {}", STEPS * ALL), unlike(&alone[0], &alone[1]) as f64));
+    for (name, wave) in [("one chip", false), ("both chips", true)] {
+        let mut made: Vec<Vec<u8>> = Vec::new();
+        for steps in [0, STEPS] {
+            twins.reset().await?;
+            let (chunks, fill) = embed_prompts(&checkpoint, [&text, &[]], CHUNK / WIDE)?;
+            let mut readings = Vec::new();
+            for Half { seat, stage } in &mut twins.halves {
+                readings.push(stage.begin_waiting(&mut seat.chip, 3, fill).await?);
+            }
+            let mut readings: [Reading; 2] = readings.try_into().map_err(|_| io::Error::other("two chips"))?;
+            let mut both = stepping(steps)?;
+            let mut rows = Vec::new();
+            let mut chunks = chunks.into_iter();
+            let started = Instant::now();
+            while let Some(chunk) = chunks.next() {
+                let between = both.each_mut();
+                if wave {
+                    let after = chunks.next().ok_or_else(|| io::Error::other("an odd chunk"))?;
+                    let streams = twins.wave(&mut readings, [chunk, after], 0, between, &mut timers(true))?;
+                    streams.iter().for_each(|streams| rows.extend_from_slice(streams));
+                } else {
+                    let streams = twins.read([Some((&mut readings[0], chunk)), None], between, &mut timers(true))?;
+                    rows.extend_from_slice(&streams[0]);
+                }
+            }
+            let what = format!("between: {name}, {} steps within", both[0].said.len());
+            report.push((format!("{what}: ms"), started.elapsed().as_secs_f64() * 1e3));
+            if steps > 0 {
+                let count = both[0].said.len() * ALL;
+                report.push((format!("{what}: tokens that differ from the steps alone, of {count}"), unlike(&both, &alone[0]) as f64));
+            }
+            made.push(rows);
+        }
+        let differ = made[0].chunks_exact(2).zip(made[1].chunks_exact(2)).filter(|(a, b)| a != b).count();
+        report.push((format!("between: {name}: values of the prompt that differ from those without steps, of {}", made[0].len() / 2), differ as f64));
     }
     Ok(report)
 }

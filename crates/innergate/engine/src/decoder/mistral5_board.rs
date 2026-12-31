@@ -135,6 +135,8 @@ pub(super) struct Board {
     wave: Option<Wave>,
     /// Whether the last chunk was the wave's.
     waved: bool,
+    /// The pairs of the chunk under way, by chip.
+    current: [Option<usize>; CHIPS],
     /// Pages of entries that a chip has, if it is not 0: both chips read a prompt only if its copy leaves some.
     pub(super) pages: usize,
     pub(super) failed: Option<String>,
@@ -230,7 +232,8 @@ impl Board {
             return !user.made.is_empty();
         }
         user.whole |= last;
-        !user.whole || matches!(user.phase, Phase::Read { .. })
+        // Its last chunk is done: a call would wait for the rest of it, and all the call's other users with it.
+        !user.whole || matches!(user.phase, Phase::Read { chip, pair, .. } if self.current[chip] != Some(pair))
     }
 
     /// The users in places that step.
@@ -253,16 +256,30 @@ impl Board {
         chips
     }
 
-    /// Whether the chips can step now.
+    /// Whether the chips can step now. For a user without a token always: a call may wait for that one, and takes nobody's
+    /// tokens meanwhile, so the others would stay as far ahead as they may be.
     fn steps(&self) -> bool {
         let wants = |user: &User| user.made.len() < AHEAD && user.next.is_some_and(|(_, at)| at < WINDOW);
         self.under_way.iter().all(Option::is_none)
             && self.placed().any(|(.., user)| wants(user))
-            && self.placed().all(|(.., user)| user.made.len() < FARTHEST)
+            && (self.placed().all(|(.., user)| user.made.len() < FARTHEST)
+                || self.placed().any(|(.., user)| user.made.is_empty() && wants(user)))
     }
 
     /// The chips' next job, noted as done: `None` to wait for a change.
     pub(super) fn turn(&mut self) -> Option<Turn> {
+        // The chunk before is done.
+        self.current = [None; CHIPS];
+        let turn = self.next_turn();
+        self.current = match &turn {
+            Some(Turn::Read(parts)) => std::array::from_fn(|chip| parts[chip].as_ref().map(|part| part.pair)),
+            Some(Turn::Wave { pairs, .. }) => pairs.map(Some),
+            _ => self.current,
+        };
+        turn
+    }
+
+    fn next_turn(&mut self) -> Option<Turn> {
         if self.users.values().any(|user| user.waits() && user.prompt.len() > LONG * ROWS) {
             self.part();
         }
@@ -285,6 +302,25 @@ impl Board {
             return None;
         }
         self.stepped = true;
+        Some(self.step())
+    }
+
+    /// What the chips do in the middle of a chunk: users leave and come as between chunks, but for the prompts being read, and
+    /// all step if it is time (`due`).
+    pub(super) fn between(&mut self, due: bool) -> Option<Turn> {
+        let current = self.current;
+        let read = |place: &Place| matches!(*place, Place::Pair { chip, pair } if current[chip] == Some(pair));
+        if let Some(at) = self.left.iter().position(|place| !read(place)) {
+            return self.left.remove(at).map(Turn::Free);
+        }
+        if let Some(turn) = self.admit() {
+            return Some(turn);
+        }
+        (due && self.steps()).then(|| self.step())
+    }
+
+    /// The step of all who are in their places, noted as under way.
+    fn step(&mut self) -> Turn {
         let (mut tokens, mut at, mut numbers) = ([[0; USERS]; CHIPS], [[0; USERS]; CHIPS], [[0; USERS]; CHIPS]);
         for (chip, row, user) in self.placed() {
             if let Some(next) = user.next.filter(|&(_, at)| at < WINDOW) {
@@ -292,14 +328,14 @@ impl Board {
             }
         }
         self.under_way = numbers.map(Some);
-        Some(Turn::Step { tokens, at })
+        Turn::Step { tokens, at }
     }
 
     /// A place for a user whose first step is due, the oldest first.
     fn admit(&mut self) -> Option<Turn> {
         let due = self.users.values().filter(|user| user.next.is_some());
         let mut due: Vec<(u64, Phase)> = due
-            .filter(|user| matches!(user.phase, Phase::Read { .. }) || user.phase == Phase::Prompt && user.prompt.is_empty())
+            .filter(|user| matches!(user.phase, Phase::Read { chip, pair, .. } if self.current[chip] != Some(pair)) || user.phase == Phase::Prompt && user.prompt.is_empty())
             .map(|user| (user.number, user.phase))
             .collect();
         due.sort_by_key(|&(number, _)| number);
@@ -597,10 +633,10 @@ mod tests {
         assert_eq!(run(&mut board, 1), ["step at 2 2 | 2 2"]);
         board.leave(4);
         assert_eq!(run(&mut board, 1), ["wave 0 0 1=4090"]);
-        // A user too far ahead holds everybody.
+        // A user too far ahead holds everybody who has a token.
         run(&mut board, 9);
         for user in board.users.values_mut() {
-            user.made.clear();
+            user.made = [0].into();
         }
         board.users.get_mut(&3).unwrap().made.extend([0; FARTHEST]);
         assert!(run(&mut board, 1).is_empty());
@@ -640,6 +676,133 @@ mod tests {
         // Either takes turns with what comes to its chip.
         (3..7).for_each(|key| comes(&mut board, key, 2 * ROWS));
         assert_eq!(run(&mut board, 4), ["read 1=2048+2048 1=2048+2048", "read 0 0", "read 1 1", "read 0 0"]);
+    }
+
+    #[test]
+    fn mistral5_board_steps_within_a_chunk() {
+        let step = |board: &mut Board| (0..CHIPS).for_each(|chip| board.stepped(chip, &[7; USERS]));
+        let mut board = Board::default();
+        assert_eq!(board.between(true), None);
+        board.take(1, &[9], 0, true).unwrap();
+        assert_eq!(run(&mut board, 2), ["admit None 0.0", "step at 0 0 | 0 0"]);
+        comes(&mut board, 2, 100 * ROWS);
+        assert!(matches!(board.turn(), Some(Turn::Wave { .. })));
+        assert_eq!(board.between(false), None);
+        assert!(matches!(board.between(true), Some(Turn::Step { at, .. }) if at[0][0] == 1));
+        // The next step waits for both chips' last; one that comes meanwhile gets its place at once.
+        assert_eq!(board.between(true), None);
+        board.take(3, &[9], 0, true).unwrap();
+        assert!(matches!(board.between(false), Some(Turn::Admit { chip: 0, from: None, row: 1 })));
+        step(&mut board);
+        assert!(matches!(board.between(true), Some(Turn::Step { at, .. }) if at[0][..2] == [2, 0]));
+        step(&mut board);
+        // Those who leave free their places, but the prompt being read only after the chunk.
+        board.leave(2);
+        board.leave(1);
+        assert_eq!(board.between(false), Some(Turn::Free(Place::Row { chip: 0, row: 0 })));
+        assert_eq!(board.between(false), None);
+        assert!(matches!(board.turn(), Some(Turn::Free(Place::Pair { .. }))));
+    }
+
+    /// A scheduler whose calls wait for all their tokens, and chips whose chunks have places to step in, in random order:
+    /// everybody gets all tokens, whatever comes when.
+    #[test]
+    fn mistral5_board_never_stands_still() {
+        for seed in 1..400u64 {
+            let mut state = seed * 0x9E37_79B9_7F4A_7C15;
+            let mut random = |below: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 16) % below
+            };
+            let mut board = Board::default();
+            // Users to come, and those who run: their key, prompt and tokens to go.
+            let mut coming: Vec<(u32, usize, usize)> = (0..40)
+                .map(|key| {
+                    let long = [300, 300, 3000, 30_000][random(4) as usize];
+                    (key, 2 + random(long) as usize, 1 + random(40) as usize)
+                })
+                .collect();
+            let mut running: Vec<(u32, usize, usize)> = Vec::new();
+            let mut wanted: VecDeque<u32> = VecDeque::new();
+            // Places to step in that the chunk under way still has, and the chips whose step is not done.
+            let (mut places, mut steps) = (0, [false; CHIPS]);
+            let mut idle = 0;
+            while !(coming.is_empty() && running.is_empty()) {
+                idle += 1;
+                assert!(idle < 2000, "seed {seed}: {running:?} stand still, a call waits for {wanted:?}");
+                if random(3) == 0 {
+                    // The scheduler: in a call that waits, or at the next.
+                    while let Some(&key) = wanted.front() {
+                        if board.token(key).is_none() {
+                            break;
+                        }
+                        wanted.pop_front();
+                        idle = 0;
+                        let user = running.iter_mut().find(|user| user.0 == key).unwrap();
+                        user.2 -= 1;
+                    }
+                    if !wanted.is_empty() {
+                        continue;
+                    }
+                    running.retain(|user| user.2 > 0);
+                    let gone: Vec<u32> = board.users.keys().copied().filter(|key| running.iter().all(|user| user.0 != *key)).collect();
+                    gone.into_iter().for_each(|key| board.leave(key));
+                    for &(key, prompt, _) in &running {
+                        let user = &board.users[&key];
+                        let (last, cached, token) = (user.next.is_none(), user.taken.1, user.taken.0);
+                        if board.ready(key, last) {
+                            let (cached, token) = if last { (prompt - 1, 5) } else { (cached, token) };
+                            board.take(key, &[token.into()], cached, true).unwrap();
+                            wanted.push_back(key);
+                        }
+                    }
+                    if running.len() < 32 && random(4) == 0 {
+                        if let Some(user) = coming.pop() {
+                            board.take(user.0, &vec![5; user.1 - 1], 0, false).unwrap();
+                            running.push(user);
+                        }
+                    }
+                } else if let Some(chip) = steps.iter().position(|&step| step).filter(|_| random(2) == 0) {
+                    steps[chip] = false;
+                    board.stepped(chip, &[7; USERS]);
+                } else {
+                    let turn = if places > 0 {
+                        places -= 1;
+                        board.between(random(3) == 0)
+                    } else {
+                        board.turn()
+                    };
+                    match turn {
+                        Some(Turn::Step { .. }) => steps = [true; CHIPS],
+                        Some(Turn::Read(_) | Turn::Wave { .. }) => (places, idle) = (45, 0),
+                        _ => (),
+                    }
+                }
+            }
+        }
+    }
+
+    /// A call waits for the first token of a user while the others are as far ahead as they may be.
+    #[test]
+    fn mistral5_board_steps_for_a_newcomer_whatever_the_others_have() {
+        let mut board = Board::default();
+        board.take(1, &[9], 0, true).unwrap();
+        run(&mut board, 2);
+        comes(&mut board, 2, 100);
+        assert!(!board.ready(2, true));
+        assert!(matches!(board.turn(), Some(Turn::Read(_))));
+        // Its prompt is being read: a call would wait.
+        assert!(!board.ready(2, true));
+        board.users.get_mut(&1).unwrap().made = [7; FARTHEST].into();
+        assert_eq!(board.between(true), None);
+        assert_eq!(board.turn(), None);
+        assert!(board.ready(2, true));
+        board.take(2, &[9], 100, true).unwrap();
+        assert!(matches!(board.turn(), Some(Turn::Admit { .. })));
+        assert!(matches!(board.turn(), Some(Turn::Free(Place::Pair { .. }))));
+        assert!(matches!(board.turn(), Some(Turn::Step { .. })));
     }
 
     #[test]

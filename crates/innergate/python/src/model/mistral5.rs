@@ -100,6 +100,7 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
                 "textpair" => mistral5_engine::pair::check(device).await,
                 "readpair" => mistral5_engine::pair::check_read(device).await,
                 "readlone" => mistral5_engine::pair::check_lone(device).await,
+                "readstep" => mistral5_engine::pair::check_between(device).await,
                 "shared" => mistral5_shared::check(device).await,
                 "join" => mistral5_join::check(device).await,
                 "layer" => mistral5_layer::check(device).await,
