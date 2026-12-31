@@ -41,20 +41,26 @@ const BLOCK: usize = 2048;
 const PAGE: usize = BLOCK * 256 * 2 * 2;
 const ATTENTION: usize = 8;
 const RECURRENCES: usize = 32;
-/// The pages of an attention's pool, for a chip's users together, 10 MiB for all attentions.
-const PAGES: usize = 2400;
-/// What the scheduler may give out. It counts all users together, and they may all be long on one chip: so no more than one
-/// chip has, four texts of the model's length. Not the filling's page, nor one for every place that steps with nobody in
+/// The pages of an attention's pool, for a chip's users together, 10 MiB for all attentions: two texts of the model's
+/// length. The weights take the rest of a chip; the server prints what is free. `NEMO_PAGES` sets another number.
+const PAGES: usize = 1100;
+/// The pages that are not the scheduler's. It counts all users together, and they may all be long on one chip: so it gets
+/// no more than one chip has. Not the filling's page, nor one for every place that steps with nobody in
 /// it. A user may take a page more than the scheduler counts, its filling being no whole pages; the blocks for its
 /// recurrences, which take none, make up for it.
-const BLOCKS: usize = PAGES - 1 - CHIPS * USERS;
+const KEPT: usize = 1 + CHIPS * USERS;
+
+fn pages() -> usize {
+    let least = KEPT + WINDOW / BLOCK + RECURRENCES / ATTENTION;
+    std::env::var("NEMO_PAGES").ok().and_then(|pages| pages.parse().ok()).unwrap_or(PAGES).max(least)
+}
 
 fn cache() -> CacheSpec {
     let group = |pool, first: usize, kind| Group { pool, layers: first..first + ATTENTION, kind, window: None };
     let mut groups = vec![group(0, 0, Kind::Paged)];
     groups.extend((1..=RECURRENCES / ATTENTION).map(|at| group(1, at * ATTENTION, Kind::State)));
     let pool = Pool { block: BLOCK, bytes: PAGE };
-    CacheSpec { pools: vec![pool; 2], groups, blocks: Some(BLOCKS) }
+    CacheSpec { pools: vec![pool; 2], groups, blocks: Some(pages() - KEPT) }
 }
 
 fn other(error: impl std::fmt::Display) -> io::Error {
@@ -405,7 +411,7 @@ impl Server {
         if count != ATTENTION + RECURRENCES {
             return Err(other(format!("the checkpoint has {count} blocks")));
         }
-        let twins = Twins::load_on(Pair::beside(device, [one, two])?, &files, PAGES)?;
+        let twins = Twins::load_on(Pair::beside(device, [one, two])?, &files, pages())?;
         let spans = std::env::var("NEMO_SPANS").ok().and_then(|spans| spans.parse().ok()).unwrap_or(0);
         let (halves, common) = twins.split();
         let (files, common) = (Arc::new(files), Arc::new(common));
@@ -421,6 +427,10 @@ impl Server {
             shown: Instant::now(),
         };
         let mut sides = halves.map(side);
+        let free = |sides: &[Side; CHIPS]| {
+            sides.each_ref().map(|side| side.half.seat.chip.memory().usage()).map(|free| (free.available >> 20, free.largest >> 20))
+        };
+        eprintln!("nemochonk: {} pages a chip; free on the chips, and in one piece, MiB: {:?}", pages(), free(&sides));
         // A process may get a kernel's first run wrong.
         let started = Instant::now();
         let warm = |side: &mut Side| (0..2).try_for_each(|_| side.warm());
@@ -429,7 +439,7 @@ impl Server {
             let second = scope.spawn(|| warm(second_side));
             warm(first_side).and(second.join().unwrap_or_else(|_| Err(other("the second chip's first runs panicked"))))
         })?;
-        eprintln!("nemochonk: chips {one} and {two} side by side, {} users, warm in {:.1?}", CHIPS * USERS, started.elapsed());
+        eprintln!("nemochonk: chips {one} and {two} side by side, {} users, warm in {:.1?}, free {:?}", CHIPS * USERS, started.elapsed(), free(&sides));
 
         let shared = Arc::new(Shared::default());
         let (jobs, to_do) = channel();
@@ -559,6 +569,6 @@ mod tests {
         let cache = cache();
         assert_eq!(cache.slots(), Some(ATTENTION));
         // A text of the model's length fits.
-        assert!(BLOCKS >= WINDOW / BLOCK + RECURRENCES / ATTENTION);
+        assert!(PAGES - KEPT >= WINDOW / BLOCK + RECURRENCES / ATTENTION);
     }
 }
