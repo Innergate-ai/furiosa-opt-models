@@ -180,7 +180,7 @@ impl ChoiceRoom {
                 (&tile.tables, (!open).then_some(&tile.places))
             })
             .collect();
-        // The choice itself never goes by the rough scores of the kernels without places.
+        // The choice itself never goes by the rough scores of the marks without places.
         let exact: Over<'_> = self.tiles[..tiles].iter().map(|tile| (&tile.tables, Some(&tile.places))).collect();
         // Marks of a user who has nothing there count for nothing.
         let from = fill.map(|fill| fill / ENTRIES * ENTRIES);
@@ -236,6 +236,9 @@ impl ChoiceRoom {
                 };
                 self.looks.insert(pool_at, [look(0), look(1)]);
                 return Ok(Choice { last, cut: upload(device, eightfold(&cut)).await?, windows });
+            }
+            if self.check {
+                eprintln!("nemochonk: choice at {first}, {:?} marked, counted again over the whole text", self.listed);
             }
         }
         for _ in 0..ROUNDS {

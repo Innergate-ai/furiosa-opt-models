@@ -344,7 +344,7 @@ pub fn index_count(
     }
 }
 
-/// [`index_count`] where every row sees every entry, by [`rough_products`].
+/// [`index_count`] where every row sees every entry. Exact: cut-offs placed by rough scores miss their rank.
 #[device(chip = 1)]
 pub fn index_count_all(
     device: &mut Device,
@@ -356,7 +356,7 @@ pub fn index_count_all(
     out: &mut Counts,
 ) {
     let keys = gathered(device, pool, tables);
-    let dots = rough_products(device, keys, queries);
+    let dots = products(device, keys, queries);
     let scores = weighted(device, &dots, weights);
     drop(dots);
     let cuts = cut_offs(device, cuts);
@@ -566,7 +566,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     }
     let off = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(a, b)| a != b).count() as f64;
     let most = results[0].0.iter().zip(&results[2].0).map(|(a, b)| f64::from((a - b).abs()) / 2.0).fold(0.0, f64::max);
-    report.push(("rough counts, the most that one is off by".into(), most));
+    report.push(("counts without hiding, the most that one is off by".into(), most));
     let marked = |marks: &[f32]| marks.iter().filter(|&&mark| mark > 0.0).count() as f64;
     let other_way = results[0].1.iter().zip(&results[2].1).filter(|(a, b)| (**a > 0.0) != (**b > 0.0)).count() as f64;
     report.push(("rough marks, entries marked".into(), marked(&results[2].1)));
