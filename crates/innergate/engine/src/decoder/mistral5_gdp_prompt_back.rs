@@ -33,6 +33,14 @@ pub type Weights = HbmTensor<bf16, Chip, m![Copy, Ring, Dozen, Hg, Hh, Vc, Vr]>;
 /// The rows, 128 tokens of a prompt, then of the other.
 pub type PromptOut = HbmTensor<bf16, Chip, m![Two, Blk, Tok, Copy, Ring, Dozen]>;
 
+/// As `Up` and `Spread` for half of the heads, a pair of prompts a cluster.
+type HalfUp<D, E> = DmTensor<D, Chip, Cl, m![Copy, Ring], E>;
+type HalfSpread = DmTensor<bf16, Chip, Cl, m![Copy, Hh % 4, Vc / 2], m![Blk, Tok, Two, Hh / 4, Vc % 2, Vr]>;
+/// A head group's inputs of `wo`.
+pub type HalfWeights = HbmTensor<bf16, Chip, m![Copy, Ring, Dozen, Hh, Vc, Vr]>;
+/// Two pairs of prompts.
+pub type HalfOut = HbmTensor<bf16, Chip, m![Hg, Two, Blk, Tok, Copy, Ring, Dozen]>;
+
 /// The gated outputs, each head at root mean square 1, times the norm's weights.
 fn gate_and_norm(device: &mut Device, o: &BlockOut, z: &BlockOut, norm: &Norm) -> R<bf16, m![Blk, Tok, Vr]> {
     let o: R<f32, m![Blk, Tok, Vr]> = o.to_dm(&mut device.tdma);
@@ -197,6 +205,88 @@ pub fn gdp_prompt_back(
     }
     // A whole row a slice, so that the store writes long runs.
     let mut whole: DmTensor<bf16, Chip, m![Two], m![Blk, Tok, 1 # 2], m![Copy, Ring, Dozen]> = DmTensor::new();
+    y.view().to_dm_view(&mut device.tdma, whole.view_mut());
+    whole.view().to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
+/// Every row over 16 slices, a copy in each of a cluster's 16 rings.
+fn spread_half(device: &mut Device, x: &R<bf16, m![Blk, Tok, Vr]>) -> HalfSpread {
+    let mut once: DmTensor<bf16, Chip, Cl, m![Blk, Hh % 4, Vc / 2], m![Tok, Two, Hh / 4, Vc % 2, Vr]> =
+        DmTensor::new();
+    x.view().to_dm_view(&mut device.tdma, once.view_mut());
+    device
+        .main
+        .begin(once.view())
+        .fetch::<m![Tok, Two, Hh / 4], m![Vc % 2, Vr]>()
+        .switch::<m![Copy, Hh % 4, Vc / 2], m![Tok, Two, Hh / 4, Blk]>(SwitchConfig::Broadcast1 {
+            slice1: 16,
+            slice0: 16,
+        })
+        .collect::<m![Tok, Two, Hh / 4, Blk], m![Vc % 2, Vr]>()
+        .commit_trim::<m![Vc % 2, Vr]>()
+        .commit()
+}
+
+/// Eight tokens' up-projection, rounded.
+fn project_half(
+    device: &mut Device,
+    weights: &HalfUp<bf16, m![Dozen, Hh, Vc, Vr]>,
+    rows: &HalfSpread,
+    y: &mut HalfUp<bf16, m![Two, Blk, Tok, Dozen]>,
+    (two, block): (usize, usize),
+) {
+    let rows = rows
+        .view()
+        .tile::<m![Blk], 1, m![1 # 16, Tok, Two, Hh / 4, Vc % 2, Vr]>(block)
+        .tile::<m![Two], 1, m![1 # 16, Tok, 1 # 2, Hh / 4, Vc % 2, Vr]>(two);
+    let lanes: TrfTensor<bf16, Chip, Cl, m![Copy, Ring], m![Tok], m![Hh, Vc, Vr]> = device
+        .sub
+        .begin(rows)
+        .fetch::<m![Tok, Hh / 4], m![Vc % 2, Vr]>()
+        .switch::<m![Copy, Ring], m![Tok, Hh / 4, Hh % 4, Vc / 2]>(SwitchConfig::Broadcast01 {
+            slice1: 16,
+            slice0: 1,
+            time0: 1,
+        })
+        .collect::<m![Tok, Hh, Vc / 2], m![Vc % 2, Vr]>()
+        .to_trf();
+    device
+        .main
+        .begin(weights.view())
+        .fetch::<m![Dozen, Hh, Vc / 2], m![Vc % 2, Vr]>()
+        .collect::<m![Dozen, Hh, Vc / 2], m![Vc % 2, Vr]>()
+        .contract_outer::<m![Dozen, Hh, Vc / 4], m![Vc % 4, Vr], _, _, _>(&lanes)
+        .contract_packet::<m![1]>()
+        .contract_time::<m![Dozen]>()
+        .contract_lane::<m![Dozen], m![Tok]>(LaneMode::Interleaved)
+        .cast::<bf16, m![Tok # 16]>()
+        .transpose::<m![Dozen / 4, Tok], m![Dozen % 4 # 16]>()
+        .commit_trim::<m![Dozen % 4]>()
+        .commit_view(y.view_mut().tile::<m![Two], 1, m![1 #{!} 2, Blk, Tok, Dozen]>(two).tile::<m![Blk], 1, m![1 #{!} 2, 1 #{!} 16, Tok, Dozen]>(block));
+}
+
+/// The back of 12 of the 24 heads for 128 tokens of FOUR prompts: a pair of prompts in the place of a head group, as
+/// `mistral5_gdp_prompt::gdp_prompt_front_half` lays them. A chip's half of the sums, rounded: the chips add them up.
+#[device(chip = 1)]
+pub fn gdp_prompt_back_half(
+    device: &mut Device,
+    o: &BlockOut,
+    z: &BlockOut,
+    norm: &Norm,
+    wo: &HalfWeights,
+    out: &mut HalfOut,
+) {
+    let x = gate_and_norm(device, o, z, norm);
+    let weights: HalfUp<bf16, m![Dozen, Hh, Vc, Vr]> = wo.to_dm(&mut device.tdma);
+    let rows = spread_half(device, &x);
+    let mut y: HalfUp<bf16, m![Two, Blk, Tok, Dozen]> = DmTensor::new();
+    #[unroll]
+    for block in 0..16 {
+        project_half(device, &weights, &rows, &mut y, (0, block));
+        project_half(device, &weights, &rows, &mut y, (1, block));
+    }
+    // A whole row a slice, so that the store writes long runs.
+    let mut whole: DmTensor<bf16, Chip, Cl, m![Blk, Tok, 1 # 2], m![Two, Copy, Ring, Dozen]> = DmTensor::new();
     y.view().to_dm_view(&mut device.tdma, whole.view_mut());
     whole.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }

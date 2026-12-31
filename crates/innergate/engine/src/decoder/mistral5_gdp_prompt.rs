@@ -10,7 +10,7 @@ use super::mistral5_gdp_block::{Times, alloc, front_tables, le, timed, upload};
 use super::mistral5_gdp_front::{self as front, gdp_front16};
 use super::mistral5_layer::{floats, read};
 use super::qwen4_arena::tensor;
-use super::mistral5_stream::{Lane, Lanes, lanes, once, rounded};
+use super::mistral5_stream::{Lane, Lanes, lanes, Once, rounded};
 use furiosa_opt_std::prelude::*;
 use std::io;
 
@@ -22,6 +22,9 @@ type Lines = Dm<f32, m![Two, Blk, Tok, Col]>;
 
 /// [`front::Weights`].
 pub type Weights = HbmTensor<bf16, Chip, m![Half, Quad, Sub, Col, In]>;
+/// A head group's weights, and the rows of two pairs of prompts.
+pub type HalfWeights = HbmTensor<bf16, Chip, m![Quad, Sub, Col, In]>;
+pub type FourPrompts = HbmTensor<bf16, Chip, m![Half, Two, Blk, Tok, In]>;
 /// The convolution's taps, tap 3 for the current token.
 pub type PromptTaps = HbmTensor<f32, Chip, m![Half, Quad, Sub, Tap, Col]>;
 /// The normed rows, 128 tokens of a prompt, then of the other.
@@ -61,6 +64,11 @@ fn eight_weights(device: &mut Device, weights: &Weights, part: usize) -> Dm<bf16
         .view()
         .tile::<m![Col / 8], 1, m![Half, Quad, Sub, 1 # 5, Col % 8, In]>(part)
         .to_dm(&mut device.tdma)
+}
+
+/// The same of a head group's weights, for both clusters.
+fn eight_of_half(device: &mut Device, weights: &HalfWeights, part: usize) -> Dm<bf16, m![Col % 8, In]> {
+    weights.view().tile::<m![Col / 8], 1, m![Quad, Sub, 1 # 5, Col % 8, In]>(part).to_dm(&mut device.tdma)
 }
 
 /// They go into the registers. The axis changes its name here and not at the load: commands go out in order, and a new
@@ -128,6 +136,88 @@ fn two_taps(
     unsafe { sum.reshape() }
 }
 
+/// What either form of the front does; `$eight` loads eight outputs' weights.
+macro_rules! front {
+    ($device:ident, $eight:ident, $weights:ident, $taps:ident, $rows:ident, $tail:ident, $activated:ident, $plain:ident) => {
+        let rows: Once = $rows.to_dm(&mut $device.tdma);
+        let mut window: Dm<f32, m![Two, Win, Col]> = DmTensor::new();
+        // Eight outputs at a time: the next weights load under this pass.
+        let first = $eight($device, $weights, 0);
+        let held = hold($device, &first);
+        let next = $eight($device, $weights, 1);
+        let x = rounded($device, &rows, &held, 1.0);
+        drop(held);
+        behind($device, &x, &mut window, 0);
+        let held = hold($device, &next);
+        let next = $eight($device, $weights, 2);
+        let x = rounded($device, &rows, &held, 1.0);
+        drop(held);
+        behind($device, &x, &mut window, 1);
+        let held = hold($device, &next);
+        let next = $eight($device, $weights, 3);
+        let x = rounded($device, &rows, &held, 1.0);
+        drop(held);
+        behind($device, &x, &mut window, 2);
+        let held = hold($device, &next);
+        let next = $eight($device, $weights, 4);
+        let x = rounded($device, &rows, &held, 1.0);
+        drop(held);
+        behind($device, &x, &mut window, 3);
+        let held = hold($device, &next);
+        $tail.view().to_dm_view(
+            &mut $device.tdma,
+            window.view_mut().tile::<m![Win], 4, m![Two, Win = 4 #{!} 132, Col]>(0),
+        );
+        let taps: Dm<f32, m![Tap, Col]> = $taps.to_dm(&mut $device.tdma);
+        let x = rounded($device, &rows, &held, 1.0);
+        drop(held);
+        behind($device, &x, &mut window, 4);
+        let older = two_taps($device, &window, &taps, 0);
+        let newer = two_taps($device, &window, &taps, 2);
+        window
+            .view()
+            .tile::<m![Win], 4, m![Two, Win = 4 # 132, Col]>(128)
+            .to_hbm_view(&mut $device.tdma, $tail.view_mut());
+        let mixed: Lines = $device
+            .main
+            .begin_interleaved::<Side, _, _, _, _, _>(older.view(), newer.view())
+            .fetch::<m![Two, Blk, Tok, Col / 8, Side], m![Col % 8]>()
+            .collect::<m![Two, Blk, Tok, Col / 8, Side], m![Col % 8]>()
+            .vector_init()
+            .vector_intra_slice_unzip::<Side, m![Two, Blk, Tok, Col / 8]>()
+            .vector_narrow_split::<m![Two, Blk, Tok, Col / 4], m![Col % 4]>()
+            .vector_fp_zip(FpBinaryOp::AddF)
+            .vector_widen_concat::<m![Two, Blk, Tok, Col / 8], m![Col % 8]>()
+            .vector_final()
+            .commit_trim::<m![Col % 8]>()
+            .commit();
+        let silu: Lines = $device
+            .main
+            .begin(mixed.view())
+            .fetch::<m![Two, Blk, Tok, Col / 8], m![Col % 8]>()
+            .collect::<m![Two, Blk, Tok, Col / 8], m![Col % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Two, Blk, Tok, Col / 4], m![Col % 4]>()
+            .vector_stash()
+            .vector_fp_unary(FpUnaryOp::Sigmoid)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), Stash)
+            .vector_widen_concat::<m![Two, Blk, Tok, Col / 8], m![Col % 8]>()
+            .vector_final()
+            .commit_trim::<m![Col % 8]>()
+            .commit();
+        let last: Dm<f32, m![Two, Blk, Tok, Col % 8]> = $device
+            .main
+            .begin(mixed.view().tile::<m![Col / 8], 1, m![Two, Blk, Tok, 1 # 5, Col % 8]>(4))
+            .fetch::<m![Two, Blk, Tok], m![Col % 8]>()
+            .collect::<m![Two, Blk, Tok], m![Col % 8]>()
+            .commit_trim::<m![Col % 8]>()
+            .commit();
+        silu.view().to_hbm_view(&mut $device.tdma, $activated.view_mut());
+        last.view().to_hbm_view(&mut $device.tdma, $plain.view_mut());
+    };
+}
+
 /// The front of the recurrence for 128 tokens of two prompts.
 #[device(chip = 1)]
 pub fn gdp_prompt_front(
@@ -139,82 +229,23 @@ pub fn gdp_prompt_front(
     activated: &mut PromptActivated,
     plain: &mut PromptPlain,
 ) {
-    let rows = once(device, rows);
-    let mut window: Dm<f32, m![Two, Win, Col]> = DmTensor::new();
-    // Eight outputs at a time: the next weights load under this pass.
-    let first = eight_weights(device, weights, 0);
-    let held = hold(device, &first);
-    let next = eight_weights(device, weights, 1);
-    let x = rounded(device, &rows, &held, 1.0);
-    drop(held);
-    behind(device, &x, &mut window, 0);
-    let held = hold(device, &next);
-    let next = eight_weights(device, weights, 2);
-    let x = rounded(device, &rows, &held, 1.0);
-    drop(held);
-    behind(device, &x, &mut window, 1);
-    let held = hold(device, &next);
-    let next = eight_weights(device, weights, 3);
-    let x = rounded(device, &rows, &held, 1.0);
-    drop(held);
-    behind(device, &x, &mut window, 2);
-    let held = hold(device, &next);
-    let next = eight_weights(device, weights, 4);
-    let x = rounded(device, &rows, &held, 1.0);
-    drop(held);
-    behind(device, &x, &mut window, 3);
-    let held = hold(device, &next);
-    tail.view().to_dm_view(
-        &mut device.tdma,
-        window.view_mut().tile::<m![Win], 4, m![Two, Win = 4 #{!} 132, Col]>(0),
-    );
-    let taps: Dm<f32, m![Tap, Col]> = taps.to_dm(&mut device.tdma);
-    let x = rounded(device, &rows, &held, 1.0);
-    drop(held);
-    behind(device, &x, &mut window, 4);
-    let older = two_taps(device, &window, &taps, 0);
-    let newer = two_taps(device, &window, &taps, 2);
-    window
-        .view()
-        .tile::<m![Win], 4, m![Two, Win = 4 # 132, Col]>(128)
-        .to_hbm_view(&mut device.tdma, tail.view_mut());
-    let mixed: Lines = device
-        .main
-        .begin_interleaved::<Side, _, _, _, _, _>(older.view(), newer.view())
-        .fetch::<m![Two, Blk, Tok, Col / 8, Side], m![Col % 8]>()
-        .collect::<m![Two, Blk, Tok, Col / 8, Side], m![Col % 8]>()
-        .vector_init()
-        .vector_intra_slice_unzip::<Side, m![Two, Blk, Tok, Col / 8]>()
-        .vector_narrow_split::<m![Two, Blk, Tok, Col / 4], m![Col % 4]>()
-        .vector_fp_zip(FpBinaryOp::AddF)
-        .vector_widen_concat::<m![Two, Blk, Tok, Col / 8], m![Col % 8]>()
-        .vector_final()
-        .commit_trim::<m![Col % 8]>()
-        .commit();
-    let silu: Lines = device
-        .main
-        .begin(mixed.view())
-        .fetch::<m![Two, Blk, Tok, Col / 8], m![Col % 8]>()
-        .collect::<m![Two, Blk, Tok, Col / 8], m![Col % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Two, Blk, Tok, Col / 4], m![Col % 4]>()
-        .vector_stash()
-        .vector_fp_unary(FpUnaryOp::Sigmoid)
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), Stash)
-        .vector_widen_concat::<m![Two, Blk, Tok, Col / 8], m![Col % 8]>()
-        .vector_final()
-        .commit_trim::<m![Col % 8]>()
-        .commit();
-    let last: Dm<f32, m![Two, Blk, Tok, Col % 8]> = device
-        .main
-        .begin(mixed.view().tile::<m![Col / 8], 1, m![Two, Blk, Tok, 1 # 5, Col % 8]>(4))
-        .fetch::<m![Two, Blk, Tok], m![Col % 8]>()
-        .collect::<m![Two, Blk, Tok], m![Col % 8]>()
-        .commit_trim::<m![Col % 8]>()
-        .commit();
-    silu.view().to_hbm_view(&mut device.tdma, activated.view_mut());
-    last.view().to_hbm_view(&mut device.tdma, plain.view_mut());
+    front!(device, eight_weights, weights, taps, rows, tail, activated, plain);
+}
+
+/// The front of 12 of the 24 heads for 128 tokens of FOUR prompts, when two chips have half of the heads each: a pair of
+/// prompts takes the place of a head group, on a cluster of its own, in all that this stores, so that the kernels after
+/// it take it as they are. The weights go to both clusters.
+#[device(chip = 1)]
+pub fn gdp_prompt_front_half(
+    device: &mut Device,
+    weights: &HalfWeights,
+    taps: &PromptTaps,
+    rows: &FourPrompts,
+    tail: &mut PromptTail,
+    activated: &mut PromptActivated,
+    plain: &mut PromptPlain,
+) {
+    front!(device, eight_of_half, weights, taps, rows, tail, activated, plain);
 }
 
 /// `count` rows of values in -1..1, BF16.

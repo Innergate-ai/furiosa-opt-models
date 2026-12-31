@@ -77,6 +77,7 @@ mod mistral5_pick;
 pub mod mistral5_prompt_blocks;
 pub mod mistral5_prompt_dense;
 pub mod mistral5_prompt_rows;
+pub mod mistral5_gdp_half;
 pub mod mistral5_gdp_prompt;
 pub mod mistral5_gdp_prompt_back;
 pub mod mistral5_gdp_prompt_prep;
