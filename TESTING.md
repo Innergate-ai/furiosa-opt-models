@@ -66,7 +66,7 @@ It listens on 127.0.0.1 without a key. Up to 32 requests run at once; more wait.
 - **Greedy only.** A request with a temperature, logprobs or penalties gets HTTP 400, and so does one that forces a tool call (`tool_choice` of `required` or a name) or a JSON answer. Tools with a free choice work.
 - **No prefix cache.** A follow-up question reads the whole conversation again.
 - **The same prompt may get another answer beside other users**, where two tokens are nearly equal: the experts' outputs are added in an order that depends on the batch.
-- **A long prompt slows the other users down while it is read**: they get one token between two chunks of it, about one a second.
+- **A long prompt slows the other users down while it is read**: each of them gets a token about every 170 ms, and the prompt takes about 20% longer. `NEMO_STEP_MS` (150) sets how often they step: more favours prompts, also many short ones at once.
 - `NEMO_LOG=1` prints every five seconds what either chip did; `NEMO_SPANS=16` where the time of every 16th chunk and step went, at a small cost.
 
 The two cards work side by side: each has 16 of the users and half of every expert. A prompt that comes alone is read by both, a chunk each.
