@@ -1177,6 +1177,18 @@ fn lists(folder: &Path, name: &str) -> io::Result<Vec<Vec<usize>>> {
     json[name].as_array().ok_or_else(bad)?.iter().map(|l| list(l).ok_or_else(bad)).collect()
 }
 
+/// The tokens of a real text of 4,096 or more, for the speeds: the file NEMO_SPEED names, a JSON object with `tokens`.
+/// Short texts over and over choose the same experts more often than real ones.
+fn speed_tokens() -> io::Result<Option<Vec<usize>>> {
+    let Ok(file) = std::env::var("NEMO_SPEED") else { return Ok(None) };
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(file)?).map_err(io::Error::other)?;
+    let tokens: Vec<usize> = json["tokens"].as_array().into_iter().flatten().filter_map(|t| t.as_u64()).map(|t| t as usize).collect();
+    if tokens.len() < 2 * CHUNK {
+        return Err(io::Error::other(format!("NEMO_SPEED has {} tokens, not {}", tokens.len(), 2 * CHUNK)));
+    }
+    Ok(Some(tokens))
+}
+
 /// The whole model on this device and chip NEMO_SECOND_CHIP, with the checkpoint in NEMO_MODEL and the case that
 /// `furiosa/nemochonk/tools/text_case.py` of our kernels repository made in NEMO_TEXT: the streams after every block at
 /// one step, the reference's next tokens with its own tokens fed back, and then the model's own text, written to
@@ -1954,6 +1966,24 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let others = pairs[1..].iter().filter(|streams| **streams != pairs[0]).count();
     report.push((format!("read pipeline: pairs whose streams differ from the first's, of {}", pairs.len() - 1), others as f64));
     report.push((format!("read tokens/s, {USERS} x {} tokens, both chips at work", CHUNK / 2), (USERS * CHUNK / 2) as f64 / took));
+    if let Some(tokens) = speed_tokens()? {
+        // Four prompts of a real text's quarters, twice over: 128 tokens of the one, 128 of the other.
+        let prompts: Vec<Vec<usize>> = (0..USERS / 2)
+            .map(|pair| {
+                let two = &tokens[pair % 2 * CHUNK..][..CHUNK];
+                let (one, two) = two.split_at(CHUNK / 2);
+                one.chunks(gdp_read::TOKENS).zip(two.chunks(gdp_read::TOKENS)).flat_map(|(one, two)| [one, two].concat()).collect()
+            })
+            .collect();
+        for _ in 0..2 {
+            first.reset(device).await?;
+            second.reset(device2).await?;
+            let started = Instant::now();
+            read_pipeline(device, first, device2, second, checkpoint, 0, &prompts)?;
+            let took = started.elapsed().as_secs_f64();
+            report.push((format!("read tokens/s, real text, {USERS} x {} tokens, both chips at work", CHUNK / 2), (USERS * CHUNK / 2) as f64 / took));
+        }
+    }
     let lengths = [("awaited", CHUNK / 2), ("queued", CHUNK / 2), ("queued", LENGTH)];
     for ((what, length), seconds) in lengths.into_iter().zip(seconds) {
         let name = format!("read tokens/s, 2 x {length} tokens in one chunk, one chip after the other, {what}");

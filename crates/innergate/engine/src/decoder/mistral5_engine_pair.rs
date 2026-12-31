@@ -248,11 +248,14 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
 
     // `rows` rows of a chip's two prompts, their texts over and over; for the speed all the case's tokens, from another
     // place a prompt.
+    let real = speed_tokens()?;
     let chunk = |side: usize, rows: usize, speed: bool| -> io::Result<Vec<u8>> {
         let tokens: Vec<usize> = (0..rows)
             .map(|at| {
                 let (prompt, at) = (at / gdp_read::TOKENS % 2, at / WIDE * gdp_read::TOKENS + at % gdp_read::TOKENS);
-                if speed {
+                if let (true, Some(real)) = (speed, &real) {
+                    real[(side * 2 + prompt) * (CHUNK / 2) + at]
+                } else if speed {
                     all[((side * 2 + prompt) * all.len() / 4 + at) % all.len()]
                 } else {
                     texts[(prompt + side) % 2][at % LENGTH]
@@ -419,6 +422,22 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         let file: Vec<Vec<usize>> = serde_json::from_slice(&file).map_err(io::Error::other)?;
         let pairs = own.iter().enumerate().flat_map(|(at, own)| own.iter().zip(&file[who(at / USERS, at % USERS)]));
         report.push(("pair tokens that differ from the pipeline's".into(), pairs.filter(|(a, b)| a != b).count() as f64));
+        // Where a text parts from the pipeline's, and how far the pipeline's token led there.
+        let leads: Vec<Vec<f64>> = match std::fs::read(case.join("leads.json")) {
+            Ok(leads) => serde_json::from_slice(&leads).map_err(io::Error::other)?,
+            Err(_) => Vec::new(),
+        };
+        for (at, own) in own.iter().enumerate() {
+            let user = who(at / USERS, at % USERS);
+            if let Some(place) = own.iter().zip(&file[user]).position(|(a, b)| a != b) {
+                let right = wanted[user][place];
+                let name = format!("pair, chip {}, text {user} parts from the pipeline's at new token {place}", at / USERS);
+                let lead = leads.get(user).and_then(|leads| leads.get(place)).copied().unwrap_or(f64::NAN);
+                report.push((format!("{name}: the pipeline's lead"), lead));
+                report.push((format!("{name}: the pipeline says the reference's (1) or not (0)"), f64::from(file[user][place] == right)));
+                report.push((format!("{name}: the pair says the reference's"), f64::from(own[place] == right)));
+            }
+        }
     }
     // The speed with 32 texts of their own: every user goes through all the case's tokens from another
     // place, so that no two are at the same words. Nobody reads what they say.
