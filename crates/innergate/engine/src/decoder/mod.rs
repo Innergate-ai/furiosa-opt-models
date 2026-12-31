@@ -58,6 +58,7 @@ pub mod mistral5_engine;
 pub mod mistral5_server;
 pub mod mistral5_experts;
 pub mod mistral5_experts_half;
+pub mod mistral5_experts_half_prompt;
 pub mod mistral5_experts_sum;
 pub mod mistral5_experts_prompt;
 pub mod mistral5_front;
