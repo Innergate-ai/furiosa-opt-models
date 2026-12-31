@@ -63,9 +63,9 @@ curl -s localhost:8000/v1/chat/completions -H 'content-type: application/json' -
 
 It listens on 127.0.0.1 without a key. Up to 32 requests run at once; more wait.
 
-- **Greedy only.** A request with a temperature, logprobs or penalties gets HTTP 400, and so does one that forces a tool call (`tool_choice` of `required` or a name) or a JSON answer. Tools with a free choice work.
-- **No prefix cache.** A follow-up question reads the whole conversation again.
-- **The same prompt may get another answer beside other users**, where two tokens are nearly equal: the experts' outputs are added in an order that depends on the batch.
+- **What a request may ask for:** `temperature`, `top_p`, `top_k`, `min_p` and `seed`; without a temperature it is 0. Logprobs, penalties, a forced tool call (`tool_choice` of `required` or a name) and JSON answers get HTTP 400. Tools with a free choice work.
+- **Prefix caching is on.** A follow-up reads only what is new, from the last whole block of 2,048 tokens on. A text that shares only its start with an earlier one goes on from the last 16,384 tokens they share (`NEMO_STATE_EVERY`). `--no-enable-prefix-caching` turns it off.
+- **The same prompt may get another answer, even at temperature 0**, where two tokens are nearly equal: the experts' outputs are added in an order that depends on what else is in the step. We have seen it for a prompt sent alone, too.
 - **A long prompt slows the other users down while it is read**: each of them gets a token about every 170 ms, and the prompt takes about 20% longer. `NEMO_STEP_MS` (150) sets how often they step: more favours prompts, also many short ones at once.
 - `NEMO_LOG=1` prints every five seconds what either chip did; `NEMO_SPANS=16` where the time of every 16th chunk and step went, at a small cost.
 
@@ -75,9 +75,10 @@ Measured through the server on two cards, pieces of ordinary text, 2026-12-31:
 
 | Load | Result |
 | --- | --- |
-| 32 prompts of 1,000 tokens at once | 3,500 to 4,060 tokens/s read |
+| 32 prompts of 1,000 tokens at once | 3,590 to 4,270 tokens/s read |
 | 32 prompts of 2,000 tokens at once | 4,240 tokens/s read |
-| 32 users, 300 new tokens each | 685 tokens/s written, the start included |
+| 32 users, 300 new tokens each | 647 to 657 tokens/s written, the start included |
+| A follow-up of 1,100 tokens in a chat of 25,000 to 31,000 | first token after 1.4 to 1.7 s; 10 to 12 s without prefix caching |
 | 32 users, 1,000 tokens read and 300 written | 490 tokens/s written, 2,120 of both |
 | one prompt of 120,000 tokens | first token after 53 s, then 48 ms a token |
 | two prompts of 120,000 tokens at once | first tokens after 87 and 90 s |
