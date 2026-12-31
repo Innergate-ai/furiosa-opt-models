@@ -87,15 +87,17 @@ pub(super) struct Times {
     /// `None`: every launch is awaited and timed. Otherwise the launches follow each other on the chip, the runtime
     /// keeping those that share memory in order, and [`Times::finish`] awaits them.
     queue: Option<Vec<Pending>>,
+    /// Launches, and the microseconds their submissions took the host.
+    pub(super) submitted: (usize, f64),
 }
 
 impl Times {
     pub(super) fn new() -> Self {
-        Self { spans: Vec::new(), queue: None }
+        Self { spans: Vec::new(), queue: None, submitted: (0, 0.0) }
     }
 
     pub(super) fn queued() -> Self {
-        Self { spans: Vec::new(), queue: Some(Vec::new()) }
+        Self { spans: Vec::new(), queue: Some(Vec::new()), submitted: (0, 0.0) }
     }
 
     pub(super) fn queues(&self) -> bool {
@@ -184,6 +186,8 @@ macro_rules! timed {
     ($times:expr, $name:expr, $kernel:expr, $args:expr) => {{
         let started = std::time::Instant::now();
         let work = super::qwen4_arena::pending(furiosa_opt_std::runtime::launch($kernel, $args).submit());
+        $times.submitted.0 += 1;
+        $times.submitted.1 += started.elapsed().as_secs_f64() * 1e6;
         if let Some(work) = $times.enqueue(work) {
             work.await?;
             $times.push(($name, started.elapsed().as_secs_f64() * 1e6));

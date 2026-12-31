@@ -3,21 +3,111 @@
 //! (`mistral5_layer_pair`). Between the experts neither needs the other. `FURIOSA_PAIR` names the chips.
 
 use super::super::mistral5_layer_pair::{self as shared, PairPromptRoom, PairRoom};
-use super::super::mistral5_pair::{Both, Pair};
+use super::super::mistral5_pair::{Both, Pair, Seat};
 use super::*;
 
 /// The users of both chips.
 pub const ALL: usize = 2 * USERS;
 
-/// The model on both chips.
-pub struct Twins {
-    pair: Pair,
-    stages: [Stage; 2],
+/// One chip's part of the model, for its thread.
+pub(super) struct Half {
+    pub(super) seat: Seat,
+    pub(super) stage: Stage,
+}
+
+/// What the chips' launches share.
+pub(super) struct Common {
     between: PairRoom,
-    /// Made by the first prompt.
-    reading: Option<PairPromptRoom>,
+    prompts: PairPromptRoom,
     /// Every block's norm of the experts' sums, if it has experts.
     norms: Vec<Option<Both>>,
+}
+
+/// The model on both chips.
+pub struct Twins {
+    halves: [Half; 2],
+    common: Common,
+}
+
+/// What both threads bring back, or why one did not; the other's error only says that its partner ended.
+fn joined<T>(first: io::Result<T>, second: std::thread::Result<io::Result<T>>) -> io::Result<[T; 2]> {
+    match (first, second.unwrap_or_else(|_| Err(io::Error::other("the second chip's thread panicked")))) {
+        (Ok(first), Ok(second)) => Ok([first, second]),
+        (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(error),
+        (Err(first), Err(second)) => Err(io::Error::other(format!("{first}; {second}"))),
+    }
+}
+
+impl Half {
+    /// One token of each user of this chip's `group`, as [`Stage::run`], and the best token after it. The other half must
+    /// step too.
+    pub(super) async fn step(
+        &mut self,
+        common: &Common,
+        group: usize,
+        streams: Vec<u8>,
+        at: &[usize; USERS],
+        times: &mut Times,
+        mut seen: Option<&mut Vec<Vec<u8>>>,
+    ) -> io::Result<[usize; USERS]> {
+        let Self { seat, stage } = self;
+        let positions = stage.enter(&mut seat.chip, group, streams, at, times).await?;
+        let Stage { blocks, room, .. } = &mut *stage;
+        for block in blocks {
+            block.mix(&mut seat.chip, room, group, &positions, times).await?;
+            if let Forward::Moe(moe, ..) = &block.forward {
+                shared::gather(seat, &common.between, times).await?;
+                shared::run(seat, moe, &room.moe, &common.between, &room.rows, &room.result, times).await?;
+                block.add(&mut seat.chip, room, times).await?;
+            }
+            if let Some(seen) = seen.as_deref_mut() {
+                times.finish().await?;
+                seen.push(read(&mut seat.chip, &room.streams.0).await?);
+            }
+        }
+        stage.best(&mut seat.chip, times).await
+    }
+
+    /// A chunk of this chip's two prompts, as [`Stage::read`], through all blocks; without one it only lends its half of
+    /// the experts. The other half must read too, perhaps a chunk of another length.
+    pub(super) async fn read(
+        &mut self,
+        common: &Common,
+        chunk: Option<(&mut Reading, Vec<u8>)>,
+        times: &mut Times,
+    ) -> io::Result<Vec<u8>> {
+        let Self { seat, stage } = self;
+        let mut own = None;
+        if let Some((reading, streams)) = chunk {
+            let size = streams.len();
+            own = Some((stage.enter_chunk(&mut seat.chip, reading, streams).await?, reading, size));
+        }
+        let Stage { blocks, prompt: Some(prompt), pages, .. } = stage else { unreachable!("made at the load") };
+        let mut at = 0;
+        for (block, norm) in blocks.iter_mut().zip(&common.norms) {
+            if let Some((chunk, reading, _)) = &mut own {
+                // A recurrence takes the next of the prompts' tails.
+                let mut tails = reading.tails[at..].iter();
+                block.mix_rows(&mut seat.chip, prompt, reading, &mut tails, chunk, pages, times).await?;
+                at = reading.tails.len() - tails.len();
+            }
+            if let (Some(norm), Forward::Moe(moe, ..)) = (norm, &block.forward) {
+                let fill = own.as_ref().map_or(&[][..], |own| &own.0.fill[..]);
+                let rows = (&prompt.rows, &prompt.result);
+                shared::read_rows(seat, moe, &prompt.moe, &common.prompts, norm, rows, fill, times).await?;
+                if !fill.is_empty() {
+                    block.add_rows(&mut seat.chip, prompt, fill.len(), times).await?;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Some((chunk, reading, size)) = own {
+            reading.done += chunk.groups * gdp_read::TOKENS;
+            out = read(&mut seat.chip, &prompt.streams.0.alias(..size).map_err(other)?).await?;
+        }
+        times.finish().await?;
+        Ok(out)
+    }
 }
 
 impl Twins {
@@ -27,16 +117,22 @@ impl Twins {
         let blocks = shapes(&checkpoint.pattern)?.len();
         let half = |chip: &mut Device, side: usize| {
             let parts = side * PARTS / 2..(side + 1) * PARTS / 2;
-            block_on(Stage::load_parts(chip, checkpoint, 0..blocks, pages, parts))
+            block_on(async {
+                let mut stage = Stage::load_parts(chip, checkpoint, 0..blocks, pages, parts).await?;
+                stage.prompt = Some(PromptRoom::new(chip).await?);
+                Ok(stage)
+            })
         };
         let [one, two] = &mut pair.chips;
         let (first, second) = std::thread::scope(|scope| {
             let second = scope.spawn(|| half(two, 1));
-            (half(one, 0), second.join().unwrap_or_else(|_| Err(io::Error::other("the second chip's load panicked"))))
+            (half(one, 0), second.join())
         });
-        let mut stages = [first?, second?];
+        let mut stages = joined(first, second)?;
         let [one, two] = &mut stages;
         let between = block_on(PairRoom::new(&mut pair, [&mut one.room.moe, &mut two.room.moe]))?;
+        let [Some(one), Some(two)] = stages.each_mut().map(|stage| stage.prompt.as_mut()) else { unreachable!() };
+        let prompts = PairPromptRoom::new(&mut pair, [&mut one.moe, &mut two.moe])?;
         let mut norms = Vec::new();
         for block in &stages[0].blocks {
             norms.push(match &block.forward {
@@ -44,127 +140,74 @@ impl Twins {
                 _ => None,
             });
         }
-        Ok(Self { pair, stages, between, reading: None, norms })
+        let ([seat1, seat2], [stage1, stage2]) = (pair.seats(), stages);
+        let halves = [Half { seat: seat1, stage: stage1 }, Half { seat: seat2, stage: stage2 }];
+        Ok(Self { halves, common: Common { between, prompts, norms } })
     }
 
     /// Forgets every user.
     pub async fn reset(&mut self) -> io::Result<()> {
-        for (stage, chip) in self.stages.iter_mut().zip(&mut self.pair.chips) {
-            stage.reset(chip).await?;
+        for Half { seat, stage } in &mut self.halves {
+            stage.reset(&mut seat.chip).await?;
         }
         Ok(())
     }
 
-    /// One token of each user of either chip's `group`, as [`Stage::run`], and the best token after it.
-    pub(super) async fn step(
+    /// [`Half::step`] of both, a thread each.
+    pub(super) fn step(
         &mut self,
         group: usize,
         streams: [Vec<u8>; 2],
         at: [&[usize; USERS]; 2],
-        times: &mut Times,
-        mut seen: Option<&mut [Vec<Vec<u8>>; 2]>,
+        times: &mut [Times; 2],
+        seen: Option<&mut [Vec<Vec<u8>>; 2]>,
     ) -> io::Result<[[usize; USERS]; 2]> {
-        let Self { pair, stages, between, .. } = self;
-        let mut positions = Vec::new();
-        for (side, streams) in streams.into_iter().enumerate() {
-            positions.push(stages[side].enter(&mut pair.chips[side], group, streams, at[side], times).await?);
-        }
-        for i in 0..stages[0].blocks.len() {
-            for (side, Stage { blocks, room, .. }) in stages.iter_mut().enumerate() {
-                blocks[i].mix(&mut pair.chips[side], room, group, &positions[side], times).await?;
-            }
-            let [one, two] = &mut *stages;
-            if let (Forward::Moe(first, ..), Forward::Moe(second, ..)) = (&one.blocks[i].forward, &two.blocks[i].forward) {
-                shared::gather(pair, between, times).await?;
-                let rooms = [&one.room.moe, &two.room.moe];
-                let (f, out) = ([&one.room.rows, &two.room.rows], [&one.room.result, &two.room.result]);
-                shared::run(pair, [first, second], rooms, between, f, out, times).await?;
-                one.blocks[i].add(&mut pair.chips[0], &mut one.room, times).await?;
-                two.blocks[i].add(&mut pair.chips[1], &mut two.room, times).await?;
-            }
-            if let Some(seen) = seen.as_deref_mut() {
-                times.finish().await?;
-                for side in 0..2 {
-                    seen[side].push(read(&mut pair.chips[side], &stages[side].room.streams.0).await?);
-                }
-            }
-        }
-        let [one, two] = stages;
-        let [chip1, chip2] = &mut pair.chips;
-        let mut times2 = if times.queues() { Times::queued() } else { Times::new() };
-        let best = tokio::try_join!(one.best(chip1, times), two.best(chip2, &mut times2))?;
-        times.finish().await?;
-        times.spans.append(&mut times2.spans);
-        Ok([best.0, best.1])
+        let ([one, two], common, [streams1, streams2], [times1, times2]) = (&mut self.halves, &self.common, streams, times);
+        let [seen1, seen2] = seen.map_or([None, None], |seen| seen.each_mut().map(Some));
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| block_on(two.step(common, group, streams2, at[1], times2, seen2)));
+            joined(block_on(one.step(common, group, streams1, at[0], times1, seen1)), second.join())
+        })
     }
-}
 
-impl Twins {
+    /// [`Half::read`] of both, a thread each.
+    pub(super) fn read(&mut self, chunks: [Option<(&mut Reading, Vec<u8>)>; 2], times: &mut [Times; 2]) -> io::Result<[Vec<u8>; 2]> {
+        let ([one, two], common, [chunk1, chunk2], [times1, times2]) = (&mut self.halves, &self.common, chunks, times);
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| block_on(two.read(common, chunk2, times2)));
+            joined(block_on(one.read(common, chunk1, times1)), second.join())
+        })
+    }
+
     /// Begins the prompts of users `2 pair` and `2 pair + 1` of the chip `side`'s `group`, as [`Stage::begin`].
     async fn begin(&mut self, side: usize, group: usize, pair: usize, fill: [usize; 2]) -> io::Result<Reading> {
-        self.stages[side].begin(&mut self.pair.chips[side], group, pair, fill).await
+        let Half { seat, stage } = &mut self.halves[side];
+        stage.begin(&mut seat.chip, group, pair, fill).await
     }
 
     async fn end(&mut self, side: usize, reading: Reading) -> io::Result<()> {
-        self.stages[side].end(&mut self.pair.chips[side], reading).await
+        let Half { seat, stage } = &mut self.halves[side];
+        stage.end(&mut seat.chip, reading).await
     }
+}
 
-    /// A chunk of either chip's two prompts, as [`Stage::read`], through all blocks; a chip without one only lends its half
-    /// of the experts. The chunks may have different lengths.
-    pub(super) async fn read(&mut self, chunks: [Option<(&mut Reading, Vec<u8>)>; 2], times: &mut Times) -> io::Result<[Vec<u8>; 2]> {
-        let Self { pair, stages, reading: between, norms, .. } = self;
-        if between.is_none() {
-            for (stage, chip) in stages.iter_mut().zip(&mut pair.chips) {
-                if stage.prompt.is_none() {
-                    stage.prompt = Some(PromptRoom::new(chip).await?);
-                }
-            }
-            let [Some(one), Some(two)] = stages.each_mut().map(|stage| stage.prompt.as_mut()) else { unreachable!() };
-            *between = Some(PairPromptRoom::new(pair, [&mut one.moe, &mut two.moe])?);
-        }
-        let Some(between) = between else { unreachable!() };
-        let mut own: [Option<(&mut Reading, Chunk, usize)>; 2] = [None, None];
-        for (side, chunk) in chunks.into_iter().enumerate() {
-            if let Some((reading, streams)) = chunk {
-                let size = streams.len();
-                let entered = stages[side].enter_chunk(&mut pair.chips[side], reading, streams).await?;
-                own[side] = Some((reading, entered, size));
+fn timers(queue: bool) -> [Times; 2] {
+    std::array::from_fn(|_| if queue { Times::queued() } else { Times::new() })
+}
+
+/// What the two threads' spans add up to, by kind.
+fn kinds(report: &mut Vec<(String, f64)>, what: &str, times: [Times; 2]) {
+    for (side, times) in times.into_iter().enumerate() {
+        let (count, us) = times.submitted;
+        report.push((format!("{what} us, chip {side}: {count} launches' submissions"), us));
+        let mut kinds: Vec<(&str, f64, usize)> = Vec::new();
+        for (name, time) in times.spans {
+            match kinds.iter_mut().find(|kind| kind.0 == name) {
+                Some(kind) => (kind.1, kind.2) = (kind.1 + time, kind.2 + 1),
+                None => kinds.push((name, time, 1)),
             }
         }
-        let mut at = [0, 0];
-        for (i, norm) in norms.iter().enumerate() {
-            for (side, own) in own.iter_mut().enumerate() {
-                let Some((reading, chunk, _)) = own else { continue };
-                let Stage { blocks, prompt: Some(prompt), pages, .. } = &mut stages[side] else { unreachable!() };
-                // A recurrence takes the next of the prompts' tails.
-                let mut tails = reading.tails[at[side]..].iter();
-                blocks[i].mix_rows(&mut pair.chips[side], prompt, reading, &mut tails, chunk, pages, times).await?;
-                at[side] = reading.tails.len() - tails.len();
-            }
-            let [one, two] = &mut *stages;
-            let (Some(norm), Forward::Moe(first, ..), Forward::Moe(second, ..)) = (norm, &one.blocks[i].forward, &two.blocks[i].forward)
-            else {
-                continue;
-            };
-            let [Some(room1), Some(room2)] = [&mut one.prompt, &mut two.prompt] else { unreachable!() };
-            let fill = own.each_ref().map(|own| own.as_ref().map_or(&[][..], |own| &own.1.fill[..]));
-            let rows = ([&room1.rows, &room2.rows], [&room1.result, &room2.result]);
-            shared::read_rows(pair, [first, second], [&room1.moe, &room2.moe], between, norm, rows, fill, times).await?;
-            for (side, (stage, room)) in [(&one.blocks[i], room1), (&two.blocks[i], room2)].into_iter().enumerate() {
-                if !fill[side].is_empty() {
-                    stage.add_rows(&mut pair.chips[side], room, fill[side].len(), times).await?;
-                }
-            }
-        }
-        let mut out = [Vec::new(), Vec::new()];
-        for (side, own) in own.iter_mut().enumerate() {
-            let Some((reading, chunk, size)) = own else { continue };
-            reading.done += chunk.groups * gdp_read::TOKENS;
-            let Some(prompt) = &stages[side].prompt else { unreachable!() };
-            out[side] = read(&mut pair.chips[side], &prompt.streams.0.alias(..*size).map_err(other)?).await?;
-        }
-        times.finish().await?;
-        Ok(out)
+        report.extend(kinds.into_iter().map(|(name, time, count)| (format!("{what} us, chip {side}: {count} x {name}"), time)));
     }
 }
 
@@ -193,9 +236,9 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
             let tokens: [usize; USERS] = std::array::from_fn(|u| texts[(u + side) % 2].get(step).copied().unwrap_or(next[side][u]));
             *streams = embed(&checkpoint, &tokens)?;
         }
-        next = twins.step(0, streams, [&[step; USERS]; 2], &mut Times::queued(), None).await?;
+        next = twins.step(0, streams, [&[step; USERS]; 2], &mut timers(true), None)?;
         if step < LENGTH {
-            let streams = read(&mut twins.pair.chips[0], &twins.stages[0].room.streams.0).await?;
+            let streams = read(&mut twins.halves[0].seat.chip, &twins.halves[0].stage.room.streams.0).await?;
             slow.iter_mut().zip(streams.chunks_exact(row)).for_each(|(slow, row)| slow.extend_from_slice(row));
         }
         if step + 1 >= LENGTH {
@@ -203,10 +246,18 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         }
     }
 
-    // `rows` rows of a chip's two prompts, their texts over and over.
-    let chunk = |side: usize, rows: usize| -> io::Result<Vec<u8>> {
+    // `rows` rows of a chip's two prompts, their texts over and over; for the speed all the case's tokens, from another
+    // place a prompt.
+    let chunk = |side: usize, rows: usize, speed: bool| -> io::Result<Vec<u8>> {
         let tokens: Vec<usize> = (0..rows)
-            .map(|at| texts[(at / gdp_read::TOKENS + side) % 2][(at / WIDE * gdp_read::TOKENS + at % gdp_read::TOKENS) % LENGTH])
+            .map(|at| {
+                let (prompt, at) = (at / gdp_read::TOKENS % 2, at / WIDE * gdp_read::TOKENS + at % gdp_read::TOKENS);
+                if speed {
+                    all[((side * 2 + prompt) * all.len() / 4 + at) % all.len()]
+                } else {
+                    texts[(prompt + side) % 2][at % LENGTH]
+                }
+            })
             .collect();
         embed(&checkpoint, &tokens)
     };
@@ -216,12 +267,13 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     for (round, (rows, queue)) in rounds.into_iter().enumerate() {
         twins.reset().await?;
         let mut readings = [twins.begin(0, 0, 0, [0; 2]).await?, twins.begin(1, 0, 0, [0; 2]).await?];
-        let mut times = if queue { Times::queued() } else { Times::new() };
-        let started = Instant::now();
+        let mut times = timers(queue);
+        let speed = rows == [CHUNK; 2];
         let [one, two] = &mut readings;
-        let first_chunk = if rows[0] > 0 { Some((one, chunk(0, rows[0])?)) } else { None };
-        let second_chunk = if rows[1] > 0 { Some((two, chunk(1, rows[1])?)) } else { None };
-        let streams = twins.read([first_chunk, second_chunk], &mut times).await?;
+        let first_chunk = if rows[0] > 0 { Some((one, chunk(0, rows[0], speed)?)) } else { None };
+        let second_chunk = if rows[1] > 0 { Some((two, chunk(1, rows[1], speed)?)) } else { None };
+        let started = Instant::now();
+        let streams = twins.read([first_chunk, second_chunk], &mut times)?;
         let seconds = started.elapsed().as_secs_f64();
         for (side, reading) in readings.into_iter().enumerate() {
             twins.end(side, reading).await?;
@@ -229,16 +281,7 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         if rows == [CHUNK; 2] {
             report.push((format!("readpair {} rows, queued {queue}: ms", 2 * CHUNK), seconds * 1e3));
             report.push((format!("readpair {} rows, queued {queue}: tokens/s", 2 * CHUNK), (2 * CHUNK) as f64 / seconds));
-            if !queue {
-                let mut kinds: Vec<(&str, f64, usize)> = Vec::new();
-                for (name, time) in times.spans {
-                    match kinds.iter_mut().find(|kind| kind.0 == name) {
-                        Some(kind) => (kind.1, kind.2) = (kind.1 + time, kind.2 + 1),
-                        None => kinds.push((name, time, 1)),
-                    }
-                }
-                report.extend(kinds.into_iter().map(|(name, time, count)| (format!("readpair us, {count} x {name}"), time)));
-            }
+            kinds(&mut report, &format!("readpair queued {queue},"), times);
             continue;
         }
         // [group, prompt, token, row]: a text's rows.
@@ -266,15 +309,16 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
                 for (user, last) in last.chunks_exact_mut(row).enumerate() {
                     last.copy_from_slice(&first[side * 2 + (user + side) % 2][(LENGTH - 1) * row..]);
                 }
-                twins.stages[side].room.streams.0 = upload(&mut twins.pair.chips[side], last).await?;
-                next[side] = twins.stages[side].best(&mut twins.pair.chips[side], &mut Times::new()).await?;
+                let Half { seat, stage } = &mut twins.halves[side];
+                stage.room.streams.0 = upload(&mut seat.chip, last).await?;
+                next[side] = stage.best(&mut seat.chip, &mut Times::new()).await?;
             }
             let mut new = vec![next];
             for step in LENGTH..LENGTH + NEW - 1 {
                 // The other users know nothing and follow the first two, which nobody reads.
                 let streams = [0, 1].map(|side: usize| embed(&checkpoint, &std::array::from_fn::<_, USERS, _>(|u| next[side][u % 2])));
                 let [one, two] = streams;
-                next = twins.step(0, [one?, two?], [&[step; USERS]; 2], &mut Times::queued(), None).await?;
+                next = twins.step(0, [one?, two?], [&[step; USERS]; 2], &mut timers(true), None)?;
                 new.push(next);
             }
             for side in 0..2 {
@@ -324,7 +368,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
             let at: [[usize; USERS]; 2] =
                 std::array::from_fn(|side| std::array::from_fn(|u| step.min(prompts[who(side, u)].len() + new - 2)));
             let started = Instant::now();
-            let mut times = if queue { Times::queued() } else { Times::new() };
+            let mut times = timers(queue);
             let mut seen = (!free && step == shown).then(|| [Vec::new(), Vec::new()]);
             let mut streams = [Vec::new(), Vec::new()];
             for (side, streams) in streams.iter_mut().enumerate() {
@@ -335,8 +379,8 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
                 });
                 *streams = embed(&checkpoint, &tokens)?;
             }
-            let said = twins.step(0, streams, [&at[0], &at[1]], &mut times, seen.as_mut()).await?;
-            passed.push((started.elapsed().as_secs_f64() * 1e6, times.spans));
+            let said = twins.step(0, streams, [&at[0], &at[1]], &mut times, seen.as_mut())?;
+            passed.push((started.elapsed().as_secs_f64() * 1e6, times));
             for (at, &token) in said.iter().flatten().enumerate() {
                 let user = who(at / USERS, at % USERS);
                 if let Some(place) = (step + 1).checked_sub(prompts[user].len()).filter(|&place| place < new) {
@@ -376,16 +420,29 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         let pairs = own.iter().enumerate().flat_map(|(at, own)| own.iter().zip(&file[who(at / USERS, at % USERS)]));
         report.push(("pair tokens that differ from the pipeline's".into(), pairs.filter(|(a, b)| a != b).count() as f64));
     }
-    for (queue, spans) in spans {
-        let mut kinds: Vec<(&str, f64, usize)> = Vec::new();
-        for (name, time) in spans {
-            match kinds.iter_mut().find(|kind| kind.0 == name) {
-                Some(kind) => (kind.1, kind.2) = (kind.1 + time, kind.2 + 1),
-                None => kinds.push((name, time, 1)),
-            }
+    // The speed with 32 texts of their own: every user goes through all the case's tokens from another
+    // place, so that no two are at the same words. Nobody reads what they say.
+    twins.reset().await?;
+    let all: Vec<usize> = prompts.iter().zip(&wanted).flat_map(|(prompt, next)| prompt.iter().chain(next)).copied().collect();
+    let mut passed = Vec::new();
+    for step in 0..80 {
+        let mut streams = [Vec::new(), Vec::new()];
+        for (side, streams) in streams.iter_mut().enumerate() {
+            *streams = embed(&checkpoint, &std::array::from_fn::<_, USERS, _>(|u| {
+                all[((side * USERS + u) * all.len() / ALL + step) % all.len()]
+            }))?;
         }
-        let how = if queue { "queued" } else { "awaited" };
-        report.extend(kinds.into_iter().map(|(name, time, count)| (format!("pair us, {how}: {count} x {name}"), time)));
+        let (started, mut times) = (Instant::now(), timers(true));
+        twins.step(0, streams, [&[step; USERS]; 2], &mut times, None)?;
+        passed.push((started.elapsed().as_secs_f64() * 1e6, times));
+    }
+    passed.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let median = passed.swap_remove(passed.len() / 2);
+    report.push(("pair us, the median step, 32 texts of their own".into(), median.0));
+    report.push(("pair tokens/s, 32 texts of their own".into(), ALL as f64 / median.0 * 1e6));
+    kinds(&mut report, "pair, own texts,", median.1);
+    for (queue, times) in spans {
+        kinds(&mut report, if queue { "pair, queued," } else { "pair, awaited," }, times);
     }
     Ok(report)
 }

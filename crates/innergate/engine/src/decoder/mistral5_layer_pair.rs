@@ -13,7 +13,7 @@ use super::mistral5_layer::{
 use super::mistral5_meet_prompt::{self as prompts, meet512, theirs512, theirs2048};
 use super::mistral5_prompt_blocks::{self as sorted, HALVES, MAX_SHARED, ROW_BYTES, TOKENS};
 use super::mistral5_meet::{self as exchange, gather32, meet32};
-use super::mistral5_pair::{self as pairs, Both, Pair};
+use super::mistral5_pair::{self as pairs, Both, Pair, Seat};
 use super::mistral5_shared::{self as shared, shared16};
 use super::qwen4_arena::tensor;
 use furiosa_opt_std::prelude::*;
@@ -110,111 +110,112 @@ impl PairRoom {
 }
 
 /// The experts' rows of either chip's [`Moe::route`] to both chips.
-pub(super) async fn gather(pair: &mut Pair, between: &PairRoom, times: &mut Times) -> io::Result<()> {
-    let own: exchange::OwnRows = pairs::tensor(&between.latent.joint)?;
-    let mut all: exchange::AllRows = pairs::tensor(&between.all.joint)?;
-    timed!(times, "latents to both", gather32, (&mut pair.joint, &own, &mut all));
-    Ok(())
+pub(super) async fn gather(seat: &mut Seat, between: &PairRoom, times: &mut Times) -> io::Result<()> {
+    let launch = async |joint: &mut Device| {
+        let own: exchange::OwnRows = pairs::tensor(&between.latent.joint)?;
+        let mut all: exchange::AllRows = pairs::tensor(&between.all.joint)?;
+        timed!(times, "latents to both", gather32, (&mut *joint, &own, &mut all));
+        Ok(())
+    };
+    seat.together(launch).await
 }
 
-/// Both chips' rows `f` to the block's results, after [`gather`]; how many blocks the experts took.
+/// This chip's rows `f` to the block's results, after [`gather`]; how many blocks the experts took for both chips.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
-    pair: &mut Pair,
-    moes: [&Moe; 2],
-    rooms: [&Room; 2],
+    seat: &mut Seat,
+    moe: &Moe,
+    room: &Room,
     between: &PairRoom,
-    f: [&HbmBuffer; 2],
-    out: [&HbmBuffer; 2],
+    f: &HbmBuffer,
+    out: &HbmBuffer,
     times: &mut Times,
 ) -> io::Result<usize> {
     let started = Instant::now();
-    let [one, two] = &mut pair.chips;
-    let (first, second) = tokio::try_join!(read(one, &rooms[0].choice), read(two, &rooms[1].choice))?;
+    let side = seat.side;
+    let fetched = read(&mut seat.chip, &room.choice).await?;
     // One value in 8 a pick.
+    let picks: Vec<i32> = ints(&fetched[..CHOICE]).into_iter().step_by(8).collect();
+    let weights: Vec<f32> = floats(&fetched[CHOICE..]).into_iter().step_by(8).collect();
+    let (picks2, weights2, _) = seat.trade(picks.clone(), weights.clone(), Vec::new())?;
+    // The first chip's users first, on both chips: a row's place must be the same.
+    let (picks, shares) = match side {
+        0 => ([picks, picks2].concat(), [weights, weights2].concat()),
+        _ => ([picks2, picks].concat(), [weights2, weights].concat()),
+    };
     let mut chosen = [[0i32; PICKS]; ALL];
-    let mut shares = Vec::with_capacity(ALL * PICKS);
-    for (chosen, fetched) in chosen.chunks_exact_mut(ROWS).zip([first, second]) {
-        let picks = ints(&fetched[..CHOICE]);
-        for (row, picks) in chosen.iter_mut().zip(picks.chunks_exact(PICKS * 8)) {
-            row.iter_mut().zip(picks.iter().step_by(8)).for_each(|(pick, &e)| *pick = e);
-        }
-        shares.extend(floats(&fetched[CHOICE..]).into_iter().step_by(8));
-    }
-    if let Some(e) = chosen.iter().flatten().find(|&&e| !(0..EXPERTS as i32).contains(&e)) {
+    chosen.as_flattened_mut().copy_from_slice(&picks);
+    if let Some(e) = picks.iter().find(|&&e| !(0..EXPERTS as i32).contains(&e)) {
         return Err(io::Error::other(format!("the router chose expert {e}")));
     }
     let mut blocks = AllBlocks::empty();
     mistral5_blocks::sort(&chosen, ALL, &mut blocks);
-    let own = [tables(&blocks, &shares, 0), tables(&blocks, &shares, 1)];
-    let [first, second] = own;
-    let uploaded = tokio::try_join!(upload(one, first), upload(two, second))?;
-    let uploaded = [uploaded.0, uploaded.1];
+    let uploaded = upload(&mut seat.chip, tables(&blocks, &shares, side)).await?;
     times.push(("host's choice of blocks", started.elapsed().as_secs_f64() * 1e6));
 
-    for side in 0..2 {
-        let (moe, device, uploaded) = (moes[side], &mut pair.chips[side], &uploaded[side]);
-        let (w1, w2): (half::W1Codes, half::W2Codes) = (tensor(&moe.codes[0])?, tensor(&moe.codes[1])?);
-        let (s1, s2): (half::W1Scales, half::W2Scales) = (tensor(&moe.scales[0])?, tensor(&moe.scales[1])?);
-        let gains: half::Gains = tensor(&moe.gains)?;
-        let at_places: half::GainOffsets = tensor(&between.at_places[side])?;
-        let latent: half::Latent = tensor(&between.all.sides[side])?;
-        for l in 0..blocks.launches {
-            let part_of = |at: usize, size: usize| uploaded.alias(l * LAUNCH_TABLES + at..l * LAUNCH_TABLES + at + size).map_err(other);
-            let mut passes = Vec::new();
-            for at in (0..PASSES).map(|p| p * PASS_TABLES) {
-                let codes: half::Offsets = tensor(&part_of(at, PASS_BLOCKS * 4)?)?;
-                let scales: half::Offsets = tensor(&part_of(at + SCALES, PASS_BLOCKS * 4)?)?;
-                let of_gains: half::GainOffsets = tensor(&part_of(at + GAINS, PASS_BLOCKS * PARTS * 4)?)?;
-                let rows: half::RowOffsets = tensor(&part_of(at + TAKEN, PASS_BLOCKS * BLOCK_ROWS * 4)?)?;
-                passes.push((codes, scales, of_gains, rows));
+    let device = &mut seat.chip;
+    let (w1, w2): (half::W1Codes, half::W2Codes) = (tensor(&moe.codes[0])?, tensor(&moe.codes[1])?);
+    let (s1, s2): (half::W1Scales, half::W2Scales) = (tensor(&moe.scales[0])?, tensor(&moe.scales[1])?);
+    let gains: half::Gains = tensor(&moe.gains)?;
+    let at_places: half::GainOffsets = tensor(&between.at_places[side])?;
+    let latent: half::Latent = tensor(&between.all.sides[side])?;
+    for l in 0..blocks.launches {
+        let part_of = |at: usize, size: usize| uploaded.alias(l * LAUNCH_TABLES + at..l * LAUNCH_TABLES + at + size).map_err(other);
+        let mut passes = Vec::new();
+        for at in (0..PASSES).map(|p| p * PASS_TABLES) {
+            let codes: half::Offsets = tensor(&part_of(at, PASS_BLOCKS * 4)?)?;
+            let scales: half::Offsets = tensor(&part_of(at + SCALES, PASS_BLOCKS * 4)?)?;
+            let of_gains: half::GainOffsets = tensor(&part_of(at + GAINS, PASS_BLOCKS * PARTS * 4)?)?;
+            let rows: half::RowOffsets = tensor(&part_of(at + TAKEN, PASS_BLOCKS * BLOCK_ROWS * 4)?)?;
+            passes.push((codes, scales, of_gains, rows));
+        }
+        let taken: half::PlaceWeights = tensor(&part_of(PASSES * PASS_TABLES, PASS_BLOCKS * ALL * PLACES * 2)?)?;
+        let pass = |p: usize| {
+            let (codes, scales, gains, rows) = &passes[p];
+            (codes, scales, codes, scales, gains, rows)
+        };
+        let mut sums: half::Partial = tensor(&between.parts[l].sides[side])?;
+        let device = &mut *device;
+        // The last launch may hold few blocks.
+        match blocks.live - l * LAUNCH_BLOCKS {
+            0..=32 => {
+                let args = (device, &w1, &s1, &w2, &s2, &gains, &latent, pass(0), &taken, &at_places, &mut sums);
+                timed!(times, "experts, 1 pass", halves32x1, args);
             }
-            let taken: half::PlaceWeights = tensor(&part_of(PASSES * PASS_TABLES, PASS_BLOCKS * ALL * PLACES * 2)?)?;
-            let pass = |p: usize| {
-                let (codes, scales, gains, rows) = &passes[p];
-                (codes, scales, codes, scales, gains, rows)
-            };
-            let mut sums: half::Partial = tensor(&between.parts[l].sides[side])?;
-            let device = &mut *device;
-            // The last launch may hold few blocks.
-            match blocks.live - l * LAUNCH_BLOCKS {
-                0..=32 => {
-                    let args = (device, &w1, &s1, &w2, &s2, &gains, &latent, pass(0), &taken, &at_places, &mut sums);
-                    timed!(times, "experts, 1 pass", halves32x1, args);
-                }
-                33..=64 => {
-                    let args = (device, &w1, &s1, &w2, &s2, &gains, &latent, pass(0), pass(1), &taken, &at_places, &mut sums);
-                    timed!(times, "experts, 2 passes", halves32x2, args);
-                }
-                _ => {
-                    let args = (
-                        device, &w1, &s1, &w2, &s2, &gains, &latent, pass(0), pass(1), pass(2), pass(3), &taken, &at_places,
-                        &mut sums,
-                    );
-                    timed!(times, "experts, 4 passes", halves32x4, args);
-                }
+            33..=64 => {
+                let args = (device, &w1, &s1, &w2, &s2, &gains, &latent, pass(0), pass(1), &taken, &at_places, &mut sums);
+                timed!(times, "experts, 2 passes", halves32x2, args);
+            }
+            _ => {
+                let args = (
+                    device, &w1, &s1, &w2, &s2, &gains, &latent, pass(0), pass(1), pass(2), pass(3), &taken, &at_places,
+                    &mut sums,
+                );
+                timed!(times, "experts, 4 passes", halves32x4, args);
             }
         }
-        let (w1, w2): (shared::W1, shared::W2) = (tensor(&moe.shared[0])?, tensor(&moe.shared[1])?);
-        let f: shared::RowsIn = tensor(f[side])?;
-        let (mut scratch, mut sums): (shared::Scratch, shared::RowsOut) =
-            (tensor(&rooms[side].scratch)?, tensor(&rooms[side].shared_out)?);
-        timed!(times, "shared expert", shared16, (&mut *device, &w1, &w2, &f, &mut scratch, &mut sums));
     }
+    let (w1, w2): (shared::W1, shared::W2) = (tensor(&moe.shared[0])?, tensor(&moe.shared[1])?);
+    let f: shared::RowsIn = tensor(f)?;
+    let (mut scratch, mut sums): (shared::Scratch, shared::RowsOut) =
+        (tensor(&room.scratch)?, tensor(&room.shared_out)?);
+    timed!(times, "shared expert", shared16, (&mut *device, &w1, &w2, &f, &mut scratch, &mut sums));
 
     let sums = |l: usize| -> io::Result<exchange::Partials> {
         pairs::tensor(if l < blocks.launches { &between.parts[l].joint } else { &between.zeros.joint })
     };
-    let (first, second, third) = (sums(0)?, sums(1)?, sums(2)?);
-    let mut total: exchange::Totals = pairs::tensor(&between.total.joint)?;
-    timed!(times, "sums of both", meet32, (&mut pair.joint, &first, &second, &third, &mut total));
-    for side in 0..2 {
-        let (moe, device) = (moes[side], &mut pair.chips[side]);
-        let z: join::Total = tensor(&between.total.sides[side])?;
-        let shared: join::Shared = tensor(&rooms[side].shared_out)?;
-        let (norm, up): (join::Norm, join::UpWeights) = (tensor(&moe.norm)?, tensor(&moe.up)?);
-        let mut u: join::Out = tensor(out[side])?;
-        timed!(times, "end of the experts", join_total16, (&mut *device, &z, &norm, &up, &shared, &mut u));
-    }
+    let launch = async |joint: &mut Device| {
+        let (first, second, third) = (sums(0)?, sums(1)?, sums(2)?);
+        let mut total: exchange::Totals = pairs::tensor(&between.total.joint)?;
+        timed!(times, "sums of both", meet32, (&mut *joint, &first, &second, &third, &mut total));
+        Ok(())
+    };
+    seat.together(launch).await?;
+    let z: join::Total = tensor(&between.total.sides[side])?;
+    let shared: join::Shared = tensor(&room.shared_out)?;
+    let (norm, up): (join::Norm, join::UpWeights) = (tensor(&moe.norm)?, tensor(&moe.up)?);
+    let mut u: join::Out = tensor(out)?;
+    timed!(times, "end of the experts", join_total16, (&mut seat.chip, &z, &norm, &up, &shared, &mut u));
     Ok(blocks.live)
 }
 
@@ -265,103 +266,97 @@ pub(super) async fn shared_norm(pair: &mut Pair, moe: &Moe) -> io::Result<Both> 
     Ok(both)
 }
 
-/// Both chips' rows `f` to the block's results, after each chip's [`Moe::route_rows`]: `fill` marks either chip's rows of
-/// filling, and its lengths are the chips' rows, perhaps none on one. `norm` is the experts' norm in memory of both.
+/// This chip's rows `f` to the block's results, after [`Moe::route_rows`]: `fill` marks the rows of filling, and its length
+/// is the chip's rows, perhaps none. `norm` is the experts' norm in memory of both.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn read_rows(
-    pair: &mut Pair,
-    moes: [&Moe; 2],
-    rooms: [&PromptRoom; 2],
+    seat: &mut Seat,
+    moe: &Moe,
+    room: &PromptRoom,
     between: &PairPromptRoom,
     norm: &Both,
-    (f, out): ([&HbmBuffer; 2], [&HbmBuffer; 2]),
-    fill: [&[bool]; 2],
+    (f, out): (&HbmBuffer, &HbmBuffer),
+    fill: &[bool],
     times: &mut Times,
 ) -> io::Result<()> {
-    let rows = [fill[0].len(), fill[1].len()];
-    let most = rows[0].max(rows[1]);
-    let of = |half: usize, size: usize| part(&between.latents.joint, half * (TOKENS * ROW_BYTES / size), size);
-    if most <= 512 {
-        let own: prompts::Rows<prompts::R512> = pairs::tensor(&of(0, 512 * ROW_BYTES)?)?;
-        let mut theirs: prompts::Rows<prompts::R512> = pairs::tensor(&of(1, 512 * ROW_BYTES)?)?;
-        timed!(times, "latents to both", theirs512, (&mut pair.joint, &own, &mut theirs));
-    } else {
-        let own: prompts::Rows<prompts::R2048> = pairs::tensor(&of(0, TOKENS * ROW_BYTES)?)?;
-        let mut theirs: prompts::Rows<prompts::R2048> = pairs::tensor(&of(1, TOKENS * ROW_BYTES)?)?;
-        timed!(times, "latents to both", theirs2048, (&mut pair.joint, &own, &mut theirs));
-    }
+    let (side, rows) = (seat.side, fill.len());
+    // The other chip's rows may be more than this one's.
+    let launch = async |joint: &mut Device| {
+        let half = |at: usize| part(&between.latents.joint, at, TOKENS * ROW_BYTES);
+        let own: prompts::Rows<prompts::R2048> = pairs::tensor(&half(0)?)?;
+        let mut theirs: prompts::Rows<prompts::R2048> = pairs::tensor(&half(1)?)?;
+        timed!(times, "latents to both", theirs2048, (&mut *joint, &own, &mut theirs));
+        Ok(())
+    };
+    seat.together(launch).await?;
 
     let started = Instant::now();
-    let [one, two] = &mut pair.chips;
-    let picks = async |device: &mut Device, side: usize| -> io::Result<Vec<i32>> {
-        if rows[side] == 0 {
-            return Ok(Vec::new());
-        }
-        let fetched = read(device, &rooms[side].picks.alias(..rows[side] / ROWS * CHOICE).map_err(other)?).await?;
+    let mut picks = Vec::new();
+    if rows > 0 {
+        let fetched = read(&mut seat.chip, &room.picks.alias(..rows / ROWS * CHOICE).map_err(other)?).await?;
         // One value in 8 a pick.
-        Ok(ints(&fetched).into_iter().step_by(8).collect())
-    };
-    let picks = tokio::try_join!(picks(one, 0), picks(two, 1))?;
+        picks = ints(&fetched).into_iter().step_by(8).collect();
+    }
     let waited = started.elapsed().as_secs_f64() * 1e6;
-    let (mut first, mut second) = (Vec::new(), Vec::new());
-    let launches = sorted::shared_tables([&picks.0, &picks.1], fill, [&mut first, &mut second]).map_err(io::Error::other)?;
-    let blocks = launches * PASSES * HALVES.pass_tables();
-    let picked = [first.split_off(blocks), second.split_off(blocks)];
-    // Every launch of both that read the last layer's offsets came before the picks just read.
-    let put = async |device: &mut Device, tables: Vec<u8>, side: usize| -> io::Result<HbmBuffer> {
-        let mut to = between.picked.sides[side].alias(..).map_err(other)?;
-        device.pdma.to_hbm(vec![(&picked[side][..], to.slice_mut(0, ..).map_err(other)?)]).await.map_err(other)?;
-        upload(device, tables).await
+    let (picks2, _, fill2) = seat.trade(picks.clone(), Vec::new(), fill.to_vec())?;
+    let most = rows.max(fill2.len());
+    let (all, fills): ([&[i32]; 2], [&[bool]; 2]) = match side {
+        0 => ([&picks, &picks2], [fill, &fill2]),
+        _ => ([&picks2, &picks], [&fill2, fill]),
     };
-    let uploaded = tokio::try_join!(put(one, first, 0), put(two, second, 1))?;
-    let uploaded = [uploaded.0, uploaded.1];
+    let mut bytes = Vec::new();
+    let launches = sorted::shared_tables(all, fills, side, &mut bytes).map_err(io::Error::other)?;
+    let picked = bytes.split_off(launches * PASSES * HALVES.pass_tables());
+    // Every launch that read the last layer's offsets on this chip came before the picks just read; a chip without rows
+    // read them before it could send what the other chip's picks waited for.
+    let mut to = between.picked.sides[side].alias(..).map_err(other)?;
+    seat.chip.pdma.to_hbm(vec![(&picked[..], to.slice_mut(0, ..).map_err(other)?)]).await.map_err(other)?;
+    let uploaded = upload(&mut seat.chip, bytes).await?;
     times.push(("reading the picks", waited));
     times.push(("host's choice of blocks", started.elapsed().as_secs_f64() * 1e6 - waited));
 
-    for side in 0..2 {
-        let (moe, device, uploaded) = (moes[side], &mut pair.chips[side], &uploaded[side]);
-        let (w1, w2): (half::W1Codes, half::W2Codes) = (tensor(&moe.codes[0])?, tensor(&moe.codes[1])?);
-        let (s1, s2): (half::W1Scales, half::W2Scales) = (tensor(&moe.scales[0])?, tensor(&moe.scales[1])?);
-        let gains: half::Gains = tensor(&moe.gains)?;
-        let latents: many::PromptLatent = tensor(&between.latents.sides[side])?;
-        for l in 0..launches {
-            let mut passes = Vec::new();
-            for p in 0..PASSES {
-                let base = (l * PASSES + p) * HALVES.pass_tables();
-                let of = |at: usize, size: usize| uploaded.alias(base + at..base + at + size).map_err(other);
-                let codes: half::Offsets = tensor(&of(0, PASS_BLOCKS * 4)?)?;
-                let scales: half::Offsets = tensor(&of(SCALES, PASS_BLOCKS * 4)?)?;
-                let of_gains: half::GainOffsets = tensor(&of(GAINS, PASS_BLOCKS * PARTS * 4)?)?;
-                let rows: many::PromptRowOffsets = tensor(&of(TAKEN, PASS_BLOCKS * sorted::BLOCK_ROWS * 4)?)?;
-                passes.push((codes, scales, of_gains, rows));
-            }
-            let pass = |p: usize| {
-                let (codes, scales, gains, rows) = &passes[p];
-                (codes, scales, codes, scales, gains, rows)
-            };
-            let mut made: many::RowsOut = tensor(&part(&between.pool.sides[side], l, MADE)?)?;
-            let args =
-                (&mut *device, &w1, &s1, &w2, &s2, &gains, &latents, pass(0), pass(1), pass(2), pass(3), &mut made);
-            timed!(times, "experts", halves_prompt32x4, args);
+    let (w1, w2): (half::W1Codes, half::W2Codes) = (tensor(&moe.codes[0])?, tensor(&moe.codes[1])?);
+    let (s1, s2): (half::W1Scales, half::W2Scales) = (tensor(&moe.scales[0])?, tensor(&moe.scales[1])?);
+    let gains: half::Gains = tensor(&moe.gains)?;
+    let latents: many::PromptLatent = tensor(&between.latents.sides[side])?;
+    for l in 0..launches {
+        let mut passes = Vec::new();
+        for p in 0..PASSES {
+            let base = (l * PASSES + p) * HALVES.pass_tables();
+            let of = |at: usize, size: usize| uploaded.alias(base + at..base + at + size).map_err(other);
+            let codes: half::Offsets = tensor(&of(0, PASS_BLOCKS * 4)?)?;
+            let scales: half::Offsets = tensor(&of(SCALES, PASS_BLOCKS * 4)?)?;
+            let of_gains: half::GainOffsets = tensor(&of(GAINS, PASS_BLOCKS * PARTS * 4)?)?;
+            let rows: many::PromptRowOffsets = tensor(&of(TAKEN, PASS_BLOCKS * sorted::BLOCK_ROWS * 4)?)?;
+            passes.push((codes, scales, of_gains, rows));
         }
+        let pass = |p: usize| {
+            let (codes, scales, gains, rows) = &passes[p];
+            (codes, scales, codes, scales, gains, rows)
+        };
+        let mut made: many::RowsOut = tensor(&part(&between.pool.sides[side], l, MADE)?)?;
+        let args =
+            (&mut seat.chip, &w1, &s1, &w2, &s2, &gains, &latents, pass(0), pass(1), pass(2), pass(3), &mut made);
+        timed!(times, "experts", halves_prompt32x4, args);
     }
 
-    let pool: prompts::Pool = pairs::tensor(&between.pool.joint)?;
-    let norm: prompts::Norm = pairs::tensor(&norm.joint)?;
-    let offsets = |whose: usize, at: usize| -> io::Result<prompts::At> {
-        let whose = part(&between.picked.joint, whose, PICKED)?;
-        pairs::tensor(&part(&whose, at, SUMMED * PICKS * 4)?)
+    let launch = async |joint: &mut Device| {
+        let pool: prompts::Pool = pairs::tensor(&between.pool.joint)?;
+        let norm: prompts::Norm = pairs::tensor(&norm.joint)?;
+        let offsets = |whose: usize, at: usize| -> io::Result<prompts::At> {
+            let whose = part(&between.picked.joint, whose, PICKED)?;
+            pairs::tensor(&part(&whose, at, SUMMED * PICKS * 4)?)
+        };
+        for at in 0..most.div_ceil(SUMMED) {
+            let (own, theirs) = (offsets(0, at)?, offsets(1, at)?);
+            let weights: prompts::Weights = pairs::tensor(&part(&between.weights.joint, at, SUMMED / ROWS * CHOICE)?)?;
+            let mut normed: prompts::Normed = pairs::tensor(&part(&between.normed.joint, at, SUMMED * ROW_BYTES)?)?;
+            timed!(times, "sums of both", meet512, (&mut *joint, &pool, &own, &theirs, &weights, &norm, &mut normed));
+        }
+        Ok(())
     };
-    for at in 0..most.div_ceil(SUMMED) {
-        let (own, theirs) = (offsets(0, at)?, offsets(1, at)?);
-        let weights: prompts::Weights = pairs::tensor(&part(&between.weights.joint, at, SUMMED / ROWS * CHOICE)?)?;
-        let mut normed: prompts::Normed = pairs::tensor(&part(&between.normed.joint, at, SUMMED * ROW_BYTES)?)?;
-        timed!(times, "sums of both", meet512, (&mut pair.joint, &pool, &own, &theirs, &weights, &norm, &mut normed));
-    }
-    for side in 0..2 {
-        moes[side].end_rows(&mut pair.chips[side], rooms[side], (f[side], out[side]), rows[side], times).await?;
-    }
-    Ok(())
+    seat.together(launch).await?;
+    moe.end_rows(&mut seat.chip, room, (f, out), rows, times).await
 }
 
 /// The case of `mistral5_layer` with its 16 users on the one chip and the same in another order on the other: the block's
@@ -384,38 +379,46 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         rows.push((rows_in, alloc(chip, ROWS * HIDDEN * 2)?));
     }
     let [one, two] = &mut rooms[..] else { unreachable!() };
-    let between = PairRoom::new(&mut pair, [one, two]).await?;
-    let (moes, rooms) = ([&moes[0], &moes[1]], [&rooms[0], &rooms[1]]);
-    let (r, f, out) = ([&rows[0].0[0], &rows[1].0[0]], [&rows[0].0[1], &rows[1].0[1]], [&rows[0].1, &rows[1].1]);
-
+    let between = &PairRoom::new(&mut pair, [one, two]).await?;
     let mut report = Vec::new();
     let want = floats(&bytes("want_u")?);
     let turned_want = [want[TURN * HIDDEN..].to_vec(), want[..TURN * HIDDEN].to_vec()].concat();
-    let mut whole = Vec::new();
-    for run_at in 0..13 {
-        let mut times = if run_at < 3 { Times::new() } else { Times::queued() };
-        let started = Instant::now();
-        for side in 0..2 {
-            moes[side].route(&mut pair.chips[side], rooms[side], r[side], &mut times).await?;
-        }
-        gather(&mut pair, &between, &mut times).await?;
-        let blocks = run(&mut pair, moes, rooms, &between, f, out, &mut times).await?;
-        times.finish().await?;
-        whole.push(started.elapsed().as_secs_f64() * 1e6);
-        if run_at == 2 || run_at == 12 {
-            for side in 0..2 {
-                let got: Vec<f32> = halves(&read(&mut pair.chips[side], out[side]).await?).into_iter().map(|v| v.to_f32()).collect();
-                let name = format!("pair, run {run_at}, chip {side}, result");
-                compare(&mut report, &name, &got, if side == 0 { &want } else { &turned_want }, HIDDEN);
-            }
-        }
-        if run_at == 2 {
-            report.push(("pair, expert blocks".into(), blocks as f64));
-            report.extend(times.spans.into_iter().map(|(what, us)| (format!("pair us, {what}"), us)));
-        }
+    let made: Vec<io::Result<Vec<(String, f64)>>> = std::thread::scope(|scope| {
+        let own = pair.seats().into_iter().zip(moes).zip(rooms).zip(rows);
+        let chips: Vec<_> = own
+            .map(|(((mut seat, moe), room), ([r, f], out))| {
+                let want = if seat.side == 0 { &want } else { &turned_want };
+                let mut work = async move || -> io::Result<Vec<(String, f64)>> {
+                    let (mut report, mut whole, side) = (Vec::new(), Vec::new(), seat.side);
+                    for run_at in 0..13 {
+                        let mut times = if run_at < 3 { Times::new() } else { Times::queued() };
+                        let started = Instant::now();
+                        moe.route(&mut seat.chip, &room, &r, &mut times).await?;
+                        gather(&mut seat, between, &mut times).await?;
+                        let blocks = run(&mut seat, &moe, &room, between, &f, &out, &mut times).await?;
+                        times.finish().await?;
+                        whole.push(started.elapsed().as_secs_f64() * 1e6);
+                        if run_at == 2 || run_at == 12 {
+                            let got: Vec<f32> = halves(&read(&mut seat.chip, &out).await?).into_iter().map(|v| v.to_f32()).collect();
+                            compare(&mut report, &format!("pair, run {run_at}, chip {side}, result"), &got, want, HIDDEN);
+                        }
+                        if run_at == 2 {
+                            report.push((format!("pair, chip {side}, expert blocks"), blocks as f64));
+                            report.extend(times.spans.into_iter().map(|(what, us)| (format!("pair us, chip {side}, {what}"), us)));
+                        }
+                    }
+                    let mut queued = whole.split_off(3);
+                    queued.sort_by(f64::total_cmp);
+                    report.push((format!("pair us, chip {side}, the block queued, median of 10"), queued[5]));
+                    Ok(report)
+                };
+                scope.spawn(move || super::mistral5_engine::block_on(work()))
+            })
+            .collect();
+        chips.into_iter().map(|chip| chip.join().unwrap_or_else(|_| Err(io::Error::other("a chip's thread panicked")))).collect()
+    });
+    for made in made {
+        report.extend(made?);
     }
-    let mut queued = whole.split_off(3);
-    queued.sort_by(f64::total_cmp);
-    report.push(("pair us, the block queued, median of 10".into(), queued[5]));
     Ok(report)
 }

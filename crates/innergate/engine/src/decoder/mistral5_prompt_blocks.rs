@@ -127,16 +127,12 @@ fn write(sorted: &Sorted, cut: Cut, own: impl Fn(usize) -> usize, places: &[&[us
 }
 
 /// For `mistral5_experts_half_prompt` and `mistral5_meet_prompt`: the tables of two chips that read a chunk each, of any
-/// lengths, one of them perhaps none. Each chip finds its own rows first, the other's from row `TOKENS` on; behind the
+/// lengths, one of them perhaps none, as `chip` needs them. It finds its own rows first, the other's from row `TOKENS` on; behind the
 /// launches' tables lie the byte offsets of its own picks' rows, then of the other's, always for `TOKENS` rows each.
-pub fn shared_tables(picks: [&[i32]; 2], fill: [&[bool]; 2], out: [&mut Vec<u8>; 2]) -> Result<usize, String> {
+pub fn shared_tables(picks: [&[i32]; 2], fill: [&[bool]; 2], chip: usize, out: &mut Vec<u8>) -> Result<usize, String> {
     let sorted = sort(&[(picks[0], fill[0]), (picks[1], fill[1])])?;
-    let mut launches = 0;
-    for (chip, out) in out.into_iter().enumerate() {
-        let places: [&[usize]; 2] = [&sorted.places[chip], &sorted.places[1 - chip]];
-        launches = write(&sorted, HALVES, |row| row ^ (chip * TOKENS), &places, out);
-    }
-    Ok(launches)
+    let places: [&[usize]; 2] = [&sorted.places[chip], &sorted.places[1 - chip]];
+    Ok(write(&sorted, HALVES, |row| row ^ (chip * TOKENS), &places, out))
 }
 
 /// `picks` holds `PICKS` experts a row. Writes the tables of every launch, then the byte offsets of the picks' rows among
@@ -250,7 +246,8 @@ mod tests {
                 both[1].copy_within(0..PICKS, row * PICKS);
             }
             let (mut a, mut b) = (vec![3; 5], Vec::new());
-            let launches = shared_tables([&both[0], &both[1]], [&fill[0], &fill[1]], [&mut a, &mut b]).unwrap();
+            let launches = shared_tables([&both[0], &both[1]], [&fill[0], &fill[1]], 0, &mut a).unwrap();
+            assert_eq!(launches, shared_tables([&both[0], &both[1]], [&fill[0], &fill[1]], 1, &mut b).unwrap());
             assert!(launches <= MAX_SHARED);
             let launch_tables = PASSES * HALVES.pass_tables();
             assert_eq!(HALVES.pass_tables(), 512 + 2048 + 4096);
@@ -279,8 +276,7 @@ mod tests {
             // A row's place is the same on both chips: the halves of its sum meet.
             assert_eq!(found[0], found[1]);
         }
-        let mut out = (Vec::new(), Vec::new());
-        assert!(shared_tables([&[], &[]], [&[], &[]], [&mut out.0, &mut out.1]).is_err());
+        assert!(shared_tables([&[], &[]], [&[], &[]], 0, &mut Vec::new()).is_err());
     }
 
     #[test]
