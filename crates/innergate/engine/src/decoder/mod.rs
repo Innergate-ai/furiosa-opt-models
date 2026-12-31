@@ -47,6 +47,7 @@ pub mod mistral5_attn_prompt;
 pub mod mistral5_attn_prompt_wide;
 pub mod mistral5_exchange;
 pub mod mistral5_meet;
+pub mod mistral5_meet_prompt;
 pub mod mistral5_pair;
 pub mod mistral5_layer_pair;
 pub mod mistral5_index_scan;

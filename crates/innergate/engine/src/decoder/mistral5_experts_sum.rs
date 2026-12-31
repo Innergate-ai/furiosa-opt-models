@@ -12,8 +12,9 @@ axes![Token = 512, Top = 10, Place = 36864, Latent = 768];
 
 type Chip = m![1];
 type One = m![1 # 8];
-type Dm<D, E> = DmTensor<D, Chip, m![Token / 256], m![Token % 256], E>;
-type Vrf<E> = VrfTensor<f32, Chip, m![Token / 256], m![Token % 256], E>;
+pub(super) type ChipDm<D, C, E> = DmTensor<D, C, m![Token / 256], m![Token % 256], E>;
+type ChipVrf<C, E> = VrfTensor<f32, C, m![Token / 256], m![Token % 256], E>;
+type Dm<D, E> = ChipDm<D, Chip, E>;
 
 /// Up to 18 launches' rows of `mistral5_experts_prompt::RowsOut`, whose order of a row's values this is.
 pub type Pool = HbmTensor<bf16, Chip, m![Place, Latent % 256 / 8, Latent / 256, Latent % 8]>;
@@ -24,19 +25,16 @@ pub type Weights = HbmTensor<f32, Chip, m![Token, Top, 1 # 8]>;
 pub type Norm = HbmTensor<bf16, Chip, m![Latent]>;
 pub type Normed = HbmTensor<bf16, Chip, m![Token, Latent]>;
 
-/// 512 tokens' weighed sums, normed.
-#[device(chip = 1)]
-pub fn experts_sum512(device: &mut Device, pool: &Pool, at: &At, weights: &Weights, norm: &Norm, out: &mut Normed) {
-    let y: Dm<bf16, m![Top, Latent % 256 / 8, Latent / 256, Latent % 8]> = pool
-        .gather::<m![Place], m![Latent % 256 / 8, Latent / 256, Latent % 8]>()
-        .by_byte_offsets(at)
-        .to_dm(&mut device.tdma);
-    let weights: Dm<f32, m![Top, 1 # 8]> = weights.to_dm(&mut device.tdma);
-    let norm: Dm<bf16, m![Latent]> = norm.to_dm(&mut device.tdma);
-    let weights: Vrf<m![Top, 1 # 8]> =
+/// Every token's outputs `y` by the router's weights, added up; `E` is a row's order.
+pub(super) fn weigh<C: M, E: M>(
+    device: &mut Device,
+    y: &ChipDm<bf16, C, m![Top, { E }]>,
+    weights: &ChipDm<f32, C, m![Top, 1 # 8]>,
+) -> ChipDm<f32, C, m![Latent]> {
+    let weights: ChipVrf<C, m![Top, 1 # 8]> =
         device.sub.begin(weights.view()).fetch::<m![Top], One>().collect::<m![Top], One>().to_vrf();
     // The fetch puts the values into their own order.
-    let z: Dm<f32, m![Latent]> = device
+    device
         .main
         .begin(y.view())
         .fetch::<m![Latent / 8, Top], m![Latent % 8]>()
@@ -50,9 +48,16 @@ pub fn experts_sum512(device: &mut Device, pool: &Pool, at: &At, weights: &Weigh
         .vector_widen_concat::<m![Latent / 8], m![Latent % 8]>()
         .vector_final()
         .commit_trim::<m![Latent % 8]>()
-        .commit();
-    drop(weights);
-    let mean: Dm<f32, One> = device
+        .commit()
+}
+
+/// The sums `z`, normed.
+pub(super) fn normalise<C: M>(
+    device: &mut Device,
+    z: &ChipDm<f32, C, m![Latent]>,
+    norm: &ChipDm<bf16, C, m![Latent]>,
+) -> ChipDm<bf16, C, m![Latent]> {
+    let mean: ChipDm<f32, C, One> = device
         .main
         .begin(z.view())
         .fetch::<m![Latent / 8], m![Latent % 8]>()
@@ -68,7 +73,7 @@ pub fn experts_sum512(device: &mut Device, pool: &Pool, at: &At, weights: &Weigh
         .vector_final()
         .commit_trim::<One>()
         .commit();
-    let inverse: Vrf<One> = device
+    let inverse: ChipVrf<C, One> = device
         .sub
         .begin(mean.view())
         .fetch::<m![1], One>()
@@ -82,14 +87,14 @@ pub fn experts_sum512(device: &mut Device, pool: &Pool, at: &At, weights: &Weigh
         .vector_widen_pad::<One>()
         .vector_final()
         .to_vrf();
-    let norm: Vrf<m![Latent]> = device
+    let norm: ChipVrf<C, m![Latent]> = device
         .sub
         .begin(norm.view())
         .fetch::<m![Latent / 8], m![Latent % 8]>()
         .fetch_cast::<f32>()
         .collect::<m![Latent / 8], m![Latent % 8]>()
         .to_vrf();
-    let x: Dm<bf16, m![Latent]> = device
+    device
         .main
         .begin(z.view())
         .fetch::<m![Latent / 8], m![Latent % 8]>()
@@ -103,7 +108,20 @@ pub fn experts_sum512(device: &mut Device, pool: &Pool, at: &At, weights: &Weigh
         .vector_final()
         .cast::<bf16, m![Latent % 8 # 16]>()
         .commit_trim::<m![Latent % 8]>()
-        .commit();
+        .commit()
+}
+
+/// 512 tokens' weighed sums, normed.
+#[device(chip = 1)]
+pub fn experts_sum512(device: &mut Device, pool: &Pool, at: &At, weights: &Weights, norm: &Norm, out: &mut Normed) {
+    let y: Dm<bf16, m![Top, Latent % 256 / 8, Latent / 256, Latent % 8]> = pool
+        .gather::<m![Place], m![Latent % 256 / 8, Latent / 256, Latent % 8]>()
+        .by_byte_offsets(at)
+        .to_dm(&mut device.tdma);
+    let weights: Dm<f32, m![Top, 1 # 8]> = weights.to_dm(&mut device.tdma);
+    let norm: Dm<bf16, m![Latent]> = norm.to_dm(&mut device.tdma);
+    let z = weigh(device, &y, &weights);
+    let x = normalise(device, &z, &norm);
     x.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
 
