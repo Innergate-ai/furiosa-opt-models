@@ -57,8 +57,12 @@ impl Sampling {
         }
         let sum = |logits: &[(u32, f32)]| logits.iter().map(|&(_, weight)| f64::from(weight)).sum::<f64>();
         if self.top_p < 1.0 {
+            let all = sum(logits);
+            // Tokens lighter than this have less than the part to be left out even all together: only the others need sorting.
+            let light = 0.999 * (1.0 - f64::from(self.top_p)) * all / logits.len() as f64;
+            logits.retain(|&(_, weight)| f64::from(weight) >= light);
             logits.sort_unstable_by(order);
-            let (enough, mut had) = (f64::from(self.top_p) * sum(logits), 0.0);
+            let (enough, mut had) = (f64::from(self.top_p) * all, 0.0);
             let count = logits.iter().take_while(|&&(_, weight)| {
                 let before = had;
                 had += f64::from(weight);
