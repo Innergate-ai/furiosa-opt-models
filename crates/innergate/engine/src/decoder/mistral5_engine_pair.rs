@@ -721,7 +721,8 @@ pub async fn check_lone(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
 
 /// A text read from its start, its state saved and its pages kept after every page, against the same text from each of
 /// these on, by a user in another place: the bits of every row, and what the decode step says. Also from what a prompt
-/// of two leaves, and the time that saving and going on take.
+/// of two leaves, and the time that saving and going on take. And the text with another behind its end, where its filling
+/// is otherwise: nothing may see it, neither the text nor the steps after it.
 pub async fn check_resume(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     const LENGTH: usize = 4 * CHUNK - 700;
     const NEW: usize = 32;
@@ -745,7 +746,12 @@ pub async fn check_resume(device: &mut Device) -> io::Result<Vec<(String, f64)>>
         ("after 1 page", 0, 1, Some((0, 1))),
         ("after 3 pages", 0, 2, Some((0, 3))),
         ("after 2 pages of the second of two", 0, 1, Some((1, 2))),
+        ("whole, a text behind it", 0, 0, None),
+        ("second of two, a text behind it", 1, 0, None),
     ];
+    // The text, and the other one, with tokens behind that are not theirs.
+    let longer = |text: &[usize]| -> Vec<usize> { text.iter().chain(&all[1000..1000 + 2 * WIDE]).copied().collect() };
+    let (text_on, backwards_on) = (longer(text), longer(&backwards));
     for (name, which, pair, from) in cases {
         twins.reset().await?;
         let prompts = if which == 0 { [text, &[][..]] } else { [&backwards[..], text] };
@@ -762,7 +768,10 @@ pub async fn check_resume(device: &mut Device) -> io::Result<Vec<(String, f64)>>
         }
         let mut rows = Vec::new();
         while reading.done < fill.rows {
-            let streams = embed_chunk(&checkpoint, prompts, reading.done, CHUNK / WIDE)?;
+            let behind = if which == 0 { [&text_on[..], &[][..]] } else { [&backwards_on[..], &text_on[..]] };
+            let shown = if name.ends_with("behind it") { behind } else { prompts };
+            let mut streams = embed_chunk(&checkpoint, shown, reading.done, CHUNK / WIDE)?;
+            streams.truncate((fill.rows - reading.done) * if fill.lone { 1 } else { 2 } * row);
             let own = [Some((&mut reading, streams)), None];
             let out = &twins.read(own, [&mut Stepping::default(), &mut Stepping::default()], &mut timers(true))?[0];
             let step = if fill.lone { 1 } else { 2 };
@@ -789,7 +798,7 @@ pub async fn check_resume(device: &mut Device) -> io::Result<Vec<(String, f64)>>
         made.push((rows, said));
     }
     for (at, (name, _, _, from)) in cases.iter().enumerate().skip(2) {
-        let (of, (got, new)) = (from.map_or(0, |(of, _)| of), &made[at]);
+        let (of, (got, new)) = (from.map_or(cases[at].1, |(of, _)| of), &made[at]);
         let (want, own) = (&made[of].0[made[of].0.len() - got.len()..], &made[of].1);
         let differ = got.chunks_exact(2).zip(want.chunks_exact(2)).filter(|(a, b)| a != b).count();
         report.push((format!("resume: {name}: values other than without, of {}", got.len() / 2), differ as f64));
