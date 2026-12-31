@@ -28,7 +28,7 @@ const ROWS: usize = 128;
 const SLICES: usize = 256;
 /// Windows of 2,048 entries in a launch of the scan.
 const WINDOWS: usize = ENTRIES / PAGE;
-/// The number of an entry that nobody may see: later than any.
+/// The number of a place without an entry, which nobody may see: later than any.
 const NOBODY: f32 = 1e8;
 /// The entries of a user in a launch of the attention.
 pub(super) const WIDE: usize = 8192;
@@ -42,8 +42,6 @@ const ROUNDS: usize = 5;
 /// A launch's entries of both users.
 struct Tile {
     pages: Vec<u32>,
-    /// The first entries of each user that are filling.
-    fill: [usize; 2],
     tables: scan::Tables,
     places: HbmBuffer,
 }
@@ -117,14 +115,13 @@ impl ChoiceRoom {
     }
 
     /// Has the tables of the first `count` launches over the users' entries.
-    async fn ready(&mut self, device: &mut Device, held: [&[u32]; 2], fill: [usize; 2], count: usize) -> io::Result<()> {
+    async fn ready(&mut self, device: &mut Device, held: [&[u32]; 2], count: usize) -> io::Result<()> {
         for at in 0..count {
             let first = at * ENTRIES;
-            let fill = fill.map(|fill| fill.clamp(first, first + ENTRIES) - first);
             // Page 0 where a user has no more: no row sees so far.
             let page = |user: usize, window: usize| held[user].get(at * WINDOWS + window).copied().unwrap_or(0);
             let of: Vec<u32> = (0..2).flat_map(|user| (0..WINDOWS).map(move |window| page(user, window))).collect();
-            if self.tiles.get(at).is_some_and(|tile| tile.pages == of && tile.fill == fill) {
+            if self.tiles.get(at).is_some_and(|tile| tile.pages == of) {
                 continue;
             }
             let mut tables = Vec::with_capacity(2 * SLICES * WINDOWS);
@@ -134,13 +131,12 @@ impl ChoiceRoom {
                     for window in 0..WINDOWS {
                         tables.push((of[user * WINDOWS + window] as usize * PAGE + slice * 8) * KEY);
                         let entry = window * PAGE + slice * 8;
-                        let place = |entry: usize| if entry < fill[user] { NOBODY } else { (first + entry) as f32 };
-                        places.extend((entry..entry + 8).map(place));
+                        places.extend((entry..entry + 8).map(|entry| (first + entry) as f32));
                     }
                 }
             }
             let tables = tensor(&upload(device, offsets(tables)).await?)?;
-            let tile = Tile { pages: of, fill, tables, places: upload(device, le(places)).await? };
+            let tile = Tile { pages: of, tables, places: upload(device, le(places)).await? };
             if at < self.tiles.len() {
                 self.tiles[at] = tile;
             } else {
@@ -150,8 +146,8 @@ impl ChoiceRoom {
         Ok(())
     }
 
-    /// The choice of the 128 rows from entry `firsts[user]` on of the users who hold the pages `held`, whose first `fill`
-    /// entries are filling. `asked`: the rows' queries and heads' weights for the indexer, whose keys are in `pool`.
+    /// The choice of the 128 rows from entry `firsts[user]` on of the users who hold the pages `held`; the rows from
+    /// entry `stops[user]` on are filling and choose nothing. `asked`: the rows' queries and heads' weights for the indexer, whose keys are in `pool`.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn choose(
         &mut self,
@@ -159,32 +155,29 @@ impl ChoiceRoom {
         pool: &HbmBuffer,
         held: [&[u32]; 2],
         firsts: [usize; 2],
-        fill: [usize; 2],
+        stops: [usize; 2],
         asked: (&HbmBuffer, &HbmBuffer),
         times: &mut Times,
     ) -> io::Result<Choice> {
         let ends = firsts.map(|first| first + ROWS);
         let tiles = ends[0].max(ends[1]).div_ceil(ENTRIES);
         let started = Instant::now();
-        self.ready(device, held, fill, tiles).await?;
-        let last: Vec<f32> = (0..2 * ROWS).map(|row| (firsts[row / ROWS] + row % ROWS) as f32 + 0.5).collect();
+        self.ready(device, held, tiles).await?;
+        // What a row may see: its user's entries up to its own.
+        let sees = |row: usize| Some(firsts[row / ROWS] + row % ROWS + 1).filter(|&sees| sees <= stops[row / ROWS]).unwrap_or(0);
+        let last: Vec<f32> = (0..2 * ROWS).map(|row| sees(row) as f32 - 0.5).collect();
         let last = upload(device, eightfold(&last)).await?;
         times.push(("tables to the chip", started.elapsed().as_secs_f64() * 1e6));
         let asked = (asked.0, asked.1, &last);
         let whole: Over<'_> = (self.tiles[..tiles].iter().enumerate())
             .map(|(at, tile)| {
-                let open = (at + 1) * ENTRIES <= firsts[0].min(firsts[1]) && tile.fill.iter().all(|&fill| fill == 0 || fill == ENTRIES);
+                let open = (at + 1) * ENTRIES <= firsts[0].min(firsts[1]);
                 (&tile.tables, (!open).then_some(&tile.places))
             })
             .collect();
-        // Marks of a user who has nothing there count for nothing.
-        let from = fill.map(|fill| fill / ENTRIES * ENTRIES);
-
-        // What a row may see: its user's entries up to its own.
-        let sees = (0..2 * ROWS).map(|row| (firsts[row / ROWS] + row % ROWS + 1).saturating_sub(fill[row / ROWS]));
-        let mut search = Search::new(sees);
+        let mut search = Search::new((0..2 * ROWS).map(sees));
         self.rounds.1 += 1;
-        let past = [0, 1].map(|user: usize| firsts[user].saturating_sub(fill[user]));
+        let past = firsts;
         if past.iter().any(|&past| past > ENTRIES) {
             let size = launches(tiles);
             let sample = sample(device, held, firsts, past, size).await?;
@@ -202,7 +195,7 @@ impl ChoiceRoom {
             let cuts = search.whole();
             let low: Vec<f32> = cuts.iter().copied().step_by(CUTS).collect();
             let low = upload(device, eightfold(&low)).await?;
-            let lists = self.results.marked(device, pool, asked, &low, (&whole, from), times).await?;
+            let lists = self.results.marked(device, pool, asked, &low, &whole, times).await?;
             self.listed = [lists[0].len(), lists[1].len()];
             let windows = gathered(device, pool, &self.keys, held, &lists, times).await?;
             let listed = listed(device, &lists, windows.len()).await?;
@@ -232,9 +225,9 @@ impl ChoiceRoom {
         }
         let cut = upload(device, eightfold(&search.cuts())).await?;
         let lists = if ends.iter().all(|&end| end <= WIDE) {
-            [0, 1].map(|user: usize| (fill[user].min(ends[user]) as u32..ends[user] as u32).collect())
+            [0, 1].map(|user: usize| (0..ends[user] as u32).collect())
         } else {
-            self.results.marked(device, pool, asked, &cut, (&whole, from), times).await?
+            self.results.marked(device, pool, asked, &cut, &whole, times).await?
         };
         self.listed = [lists[0].len(), lists[1].len()];
         let windows = gathered(device, pool, &self.keys, held, &lists, times).await?;
@@ -292,7 +285,7 @@ impl Results {
         pool: &HbmBuffer,
         asked: Asked<'_>,
         cut: &HbmBuffer,
-        (over, from): (&Over<'_>, [usize; 2]),
+        over: &Over<'_>,
         times: &mut Times,
     ) -> io::Result<[Vec<u32>; 2]> {
         let (q, w, last): (scan::Queries, scan::Weights, scan::Last) = (tensor(asked.0)?, tensor(asked.1)?, tensor(asked.2)?);
@@ -320,9 +313,6 @@ impl Results {
                 let (tile, user) = (at / 2, at % 2);
                 let marks = &found[(tile * 2 + user) * ENTRIES * 4..][..ENTRIES * 4];
                 let mut list = Vec::new();
-                if (first + tile) * ENTRIES < from[user] {
-                    return list;
-                }
                 for window in 0..WINDOWS {
                     for slice in 0..SLICES {
                         for (i, mark) in marks[(slice * WINDOWS + window) * 32..][..32].chunks_exact(4).enumerate() {

@@ -253,7 +253,7 @@ impl Half {
         reading.done = own.start;
         let mut chunk = stage.enter_chunk(&mut seat.chip, reading, streams).await?;
         // Of the other's rows too: a chip gets their entries.
-        stage.pages.ensure(reading.group * USERS + 2 * reading.pair, reading.fill[0], parts[1].end)?;
+        stage.pages.ensure(reading.group * USERS + 2 * reading.pair, reading.ends[0], parts[1].end)?;
         let blocks = &stage.blocks;
         let count = blocks.len();
         // Every block's number among the recurrences.
@@ -690,7 +690,7 @@ pub async fn check_lone(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         for (side, reading) in readings.into_iter().enumerate() {
             twins.end(side, reading).await?;
         }
-        rows.drain(..fill.rows[0] * row);
+        rows.truncate(LENGTH * row);
         let (mut said, mut token) = (Vec::new(), last);
         for step in 0..NEW {
             let own = |of: usize, user: usize, value: usize| if (of, user) == (side, 0) { value } else { 0 };
@@ -789,6 +789,8 @@ pub async fn check_between(device: &mut Device) -> io::Result<Vec<(String, f64)>
                 let count = both[0].said.len() * ALL;
                 report.push((format!("{what}: tokens that differ from the steps alone, of {count}"), unlike(&both, &alone[0]) as f64));
             }
+            // What stands behind the prompt is nobody's.
+            rows.truncate(LENGTH * STREAMS * HIDDEN * 2);
             made.push(rows);
         }
         let differ = made[0].chunks_exact(2).zip(made[1].chunks_exact(2)).filter(|(a, b)| a != b).count();

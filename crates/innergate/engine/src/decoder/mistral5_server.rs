@@ -267,10 +267,9 @@ impl Side {
             let (prompts, next) = &mut self.prompts[pair];
             let streams = embed_chunk(&self.own.files, [&prompts[0], &prompts[1]], *next, CHUNK / 2 / TOKENS)?;
             let lengths = [prompts[0].len(), prompts[1].len()];
-            let (fill, end) = (filling(lengths), *next + if lone(lengths) { 2 * ROWS } else { ROWS });
+            let end = *next + if lone(lengths) { 2 * ROWS } else { ROWS };
             // The prompts' own tokens, neither filling nor places without a prompt.
-            let read = |length: usize, fill: usize, end: usize| end.saturating_sub(fill).min(length);
-            self.own.tally.tokens += (0..2).map(|p| read(lengths[p], fill.rows[p], end) - read(lengths[p], fill.rows[p], *next)).sum::<usize>();
+            self.own.tally.tokens += lengths.map(|length| end.min(length) - length.min(*next)).iter().sum::<usize>();
             *next = end;
             own = Some((self.readings[pair].take().ok_or_else(|| other("a chunk of no prompt"))?, streams));
         }
@@ -295,14 +294,13 @@ impl Side {
         let (started, stepped) = (Instant::now(), self.own.tally.steps.1 + self.own.tally.moves.1);
         self.own.tally.count += 1;
         let (prompts, next) = &mut self.prompts[pair];
-        let fill = filling([prompts[0].len(), 0]);
-        let (from, end) = (*next, prompts[0].len() + fill.rows[0]);
+        let (from, end) = (*next, filling([prompts[0].len(), 0]).rows);
         let counts = [CHUNK.min(end - from), CHUNK.min(end.saturating_sub(from + CHUNK))];
         let first = from + if self.half.seat.side == ahead { 0 } else { CHUNK };
         let streams = embed_chunk(&self.own.files, [&prompts[0], &[]], first, CHUNK / 2 / TOKENS)?;
         *next += counts[0] + counts[1];
         let own = CHUNK.min(end.saturating_sub(first));
-        self.own.tally.tokens += own - fill.rows[0].saturating_sub(first).min(own);
+        self.own.tally.tokens += own.min(prompts[0].len().saturating_sub(first));
         let alone = self.own.spans != 0 && self.own.tally.count % self.own.spans == 0;
         let mut times = if alone { Times::new() } else { Times::queued() };
         let mut reading = self.readings[pair].take().ok_or_else(|| other("a chunk of no prompt"))?;

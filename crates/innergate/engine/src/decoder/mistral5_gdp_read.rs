@@ -205,7 +205,7 @@ impl Gdp {
 const WINDOW: usize = 4;
 
 /// Writes `parts`, each from its byte on, into `buffer`.
-async fn put(device: &mut Device, buffer: &HbmBuffer, parts: &[(usize, &[u8])]) -> io::Result<()> {
+pub(super) async fn put(device: &mut Device, buffer: &HbmBuffer, parts: &[(usize, &[u8])]) -> io::Result<()> {
     let places = parts.iter().map(|&(at, bytes)| buffer.alias(at..at + bytes.len()).map_err(other));
     let mut places = places.collect::<io::Result<Vec<_>>>()?;
     let mut pairs = Vec::with_capacity(parts.len());

@@ -4,7 +4,7 @@
 
 use std::io;
 
-/// What a user has in place of a page of nothing but filling: every such page is the same, and never given out.
+/// Where rows behind a prompt's end go, whose entries nobody sees: the same page for everybody, and never given out.
 const FILLING: u32 = 0;
 
 /// Entries of a page: as many as a token attends to, so a short text's attention reads one page.
@@ -22,10 +22,10 @@ impl Pages {
         Self { free: (FILLING + 1..pages as u32).rev().collect(), held: vec![Vec::new(); places] }
     }
 
-    /// Gives `place` what it lacks for `entries` entries, the first `fill` of them filling.
-    pub(super) fn ensure(&mut self, place: usize, fill: usize, entries: usize) -> io::Result<()> {
+    /// Gives `place` what it lacks for `entries` entries, of which those from `end` on are filling.
+    pub(super) fn ensure(&mut self, place: usize, end: usize, entries: usize) -> io::Result<()> {
         while self.held[place].len() * PAGE < entries {
-            let filling = (self.held[place].len() + 1) * PAGE <= fill;
+            let filling = self.held[place].len() * PAGE >= end;
             let page = if filling { Some(FILLING) } else { self.free.pop() };
             self.held[place].push(page.ok_or_else(|| io::Error::other("the attentions' memory has no free page"))?);
         }
@@ -37,9 +37,17 @@ impl Pages {
         self.free.extend(held.into_iter().rev().filter(|&page| page != FILLING));
     }
 
-    /// `to` gives up what it holds and gets what `from` holds.
+    /// The prompt of `place` has ended: its steps' entries come where its filling was.
+    pub(super) fn end(&mut self, place: usize) {
+        while self.held[place].last() == Some(&FILLING) {
+            self.held[place].pop();
+        }
+    }
+
+    /// `to` gives up what it holds and gets what `from` holds, whose prompt has ended.
     pub(super) fn hand(&mut self, from: usize, to: usize) {
         self.release(to);
+        self.end(from);
         self.held.swap(from, to);
     }
 
@@ -60,23 +68,26 @@ mod tests {
     #[test]
     fn mistral5_pages_come_back() {
         let mut pages = Pages::new(5, 3);
-        pages.ensure(0, 0, 1).unwrap();
-        pages.ensure(1, 0, PAGE + 1).unwrap();
-        pages.ensure(0, 0, PAGE + 1).unwrap();
+        const ALL: usize = usize::MAX;
+        pages.ensure(0, ALL, 1).unwrap();
+        pages.ensure(1, ALL, PAGE + 1).unwrap();
+        pages.ensure(0, ALL, PAGE + 1).unwrap();
         assert_eq!((pages.of(0), pages.of(1)), (&[1, 4][..], &[2, 3][..]));
         assert_eq!(entry(pages.of(0), PAGE + 5), 4 * PAGE + 5);
-        assert!(pages.ensure(2, 0, 1).is_err());
+        assert!(pages.ensure(2, ALL, 1).is_err());
         pages.hand(1, 0);
         assert_eq!((pages.of(0), pages.of(1)), (&[2, 3][..], &[][..]));
-        pages.ensure(2, 0, 2 * PAGE).unwrap();
+        pages.ensure(2, ALL, 2 * PAGE).unwrap();
         assert_eq!(pages.of(2), &[1, 4]);
         pages.release(0);
-        // The filling takes no page.
-        pages.ensure(1, 3 * PAGE + 1, 5 * PAGE).unwrap();
-        assert_eq!(pages.of(1), &[0, 0, 0, 2, 3]);
-        pages.release(1);
-        pages.ensure(1, 0, 2 * PAGE).unwrap();
-        assert_eq!(pages.of(1), &[2, 3]);
-        assert!(pages.ensure(1, 0, 3 * PAGE).is_err());
+        // The filling takes no page, and makes room when the prompt has ended.
+        pages.ensure(1, PAGE + 1, 5 * PAGE).unwrap();
+        assert_eq!(pages.of(1), &[2, 3, 0, 0, 0]);
+        pages.hand(1, 0);
+        assert_eq!(pages.of(0), &[2, 3]);
+        assert!(pages.ensure(0, ALL, 2 * PAGE + 1).is_err());
+        pages.release(0);
+        pages.ensure(1, PAGE, 2 * PAGE).unwrap();
+        assert_eq!(pages.of(1), &[2, 0]);
     }
 }
