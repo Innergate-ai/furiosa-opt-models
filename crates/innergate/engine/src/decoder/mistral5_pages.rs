@@ -88,7 +88,8 @@ impl Pages {
         self.kept.insert(block, Kept { text, page, used: self.clock });
     }
 
-    fn forget(&mut self, block: u32) {
+    /// Lets go of the page kept as `block`, if there is one.
+    pub(super) fn forget(&mut self, block: u32) {
         if let Some(kept) = self.kept.remove(&block) {
             self.drop(kept.page);
         }
