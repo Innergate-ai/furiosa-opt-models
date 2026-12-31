@@ -10,13 +10,13 @@ use super::*;
 pub const ALL: usize = 2 * USERS;
 
 /// One chip's part of the model, for its thread.
-pub(super) struct Half {
-    pub(super) seat: Seat,
-    pub(super) stage: Stage,
+pub(in crate::decoder) struct Half {
+    pub(in crate::decoder) seat: Seat,
+    pub(in crate::decoder) stage: Stage,
 }
 
 /// What the chips' launches share.
-pub(super) struct Common {
+pub(in crate::decoder) struct Common {
     between: PairRoom,
     prompts: PairPromptRoom,
     /// Every block's norm of the experts' sums, if it has experts.
@@ -41,7 +41,7 @@ fn joined<T>(first: io::Result<T>, second: std::thread::Result<io::Result<T>>) -
 impl Half {
     /// One token of each user of this chip's `group`, as [`Stage::run`], and the best token after it. The other half must
     /// step too.
-    pub(super) async fn step(
+    pub(in crate::decoder) async fn step(
         &mut self,
         common: &Common,
         group: usize,
@@ -83,11 +83,12 @@ impl Half {
     }
 
     /// A chunk of this chip's two prompts, as [`Stage::read`], through all blocks; without one it only lends its half of
-    /// the experts. The other half must read too, perhaps a chunk of another length.
-    pub(super) async fn read(
+    /// the experts. The other half must read too, perhaps a chunk of another length. The streams after the blocks, if `wanted`.
+    pub(in crate::decoder) async fn read(
         &mut self,
         common: &Common,
         chunk: Option<(&mut Reading, Vec<u8>)>,
+        wanted: bool,
         times: &mut Times,
     ) -> io::Result<Vec<u8>> {
         let Self { seat, stage } = self;
@@ -117,7 +118,9 @@ impl Half {
         let mut out = Vec::new();
         if let Some((chunk, reading, size)) = own {
             reading.done += chunk.groups * gdp_read::TOKENS;
-            out = read(&mut seat.chip, &prompt.streams.0.alias(..size).map_err(other)?).await?;
+            if wanted {
+                out = read(&mut seat.chip, &prompt.streams.0.alias(..size).map_err(other)?).await?;
+            }
         }
         times.finish().await?;
         Ok(out)
@@ -127,7 +130,11 @@ impl Half {
 impl Twins {
     /// The model on the two chips of `device`, with room for `pages` pages of keys and values a chip.
     pub fn load(device: &Device, checkpoint: &Checkpoint, pages: usize) -> io::Result<Self> {
-        let mut pair = Pair::open(device)?;
+        Self::load_on(Pair::open(device)?, checkpoint, pages)
+    }
+
+    /// [`Twins::load`] on chips that are open.
+    pub(in crate::decoder) fn load_on(mut pair: Pair, checkpoint: &Checkpoint, pages: usize) -> io::Result<Self> {
         let blocks = shapes(&checkpoint.pattern)?.len();
         let half = |chip: &mut Device, side: usize| {
             let parts = side * PARTS / 2..(side + 1) * PARTS / 2;
@@ -159,6 +166,11 @@ impl Twins {
         Ok(Self { halves, common: Common { between, prompts, norms } })
     }
 
+    /// Each chip's part, for its own thread.
+    pub(in crate::decoder) fn split(self) -> ([Half; 2], Common) {
+        (self.halves, self.common)
+    }
+
     /// Forgets every user.
     pub async fn reset(&mut self) -> io::Result<()> {
         for Half { seat, stage } in &mut self.halves {
@@ -188,8 +200,8 @@ impl Twins {
     pub(super) fn read(&mut self, chunks: [Option<(&mut Reading, Vec<u8>)>; 2], times: &mut [Times; 2]) -> io::Result<[Vec<u8>; 2]> {
         let ([one, two], common, [chunk1, chunk2], [times1, times2]) = (&mut self.halves, &self.common, chunks, times);
         std::thread::scope(|scope| {
-            let second = scope.spawn(|| block_on(two.read(common, chunk2, times2)));
-            joined(block_on(one.read(common, chunk1, times1)), second.join())
+            let second = scope.spawn(|| block_on(two.read(common, chunk2, true, times2)));
+            joined(block_on(one.read(common, chunk1, true, times1)), second.join())
         })
     }
 

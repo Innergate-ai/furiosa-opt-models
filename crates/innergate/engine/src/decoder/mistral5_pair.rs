@@ -30,6 +30,15 @@ impl Pair {
     }
 }
 
+impl Pair {
+    /// The two `chips` of `FURIOSA_PAIR`, the first of which is open already.
+    pub(super) fn beside(first: &Device, chips: [u8; 2]) -> io::Result<Self> {
+        let open = |chips: Vec<u8>| Device::new(Placement { chips, pes: 0..8 }).map_err(other);
+        let own = furiosa_opt_rt::twin(|| Device::new(first.placement().clone())).map_err(other)?;
+        Ok(Self { chips: [own, open(vec![chips[1]])?], joint: open(chips.to_vec())? })
+    }
+}
+
 /// Memory that both kinds of launches reach: `len` bytes at one address of either chip.
 pub(super) struct Both {
     /// Of the joint device; it owns the memory.
