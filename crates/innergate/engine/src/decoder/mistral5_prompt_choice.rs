@@ -60,6 +60,8 @@ pub(super) struct ChoiceRoom {
     pub(super) listed: [usize; 2],
     /// Rounds of counting over whole texts, and how often a text was read.
     pub(super) rounds: (usize, usize),
+    /// `NEMO_CHOICE`: count now and then what the rough marks missed.
+    check: bool,
 }
 
 /// Launches of the scan: their entries, and these' numbers unless a user's rows see all of them or none, which the host
@@ -113,6 +115,7 @@ impl ChoiceRoom {
             keys: alloc(device, WINDOW * 2 * KEY)?,
             listed: [0; 2],
             rounds: (0, 0),
+            check: std::env::var_os("NEMO_CHOICE").is_some(),
         })
     }
 
@@ -177,6 +180,8 @@ impl ChoiceRoom {
                 (&tile.tables, (!open).then_some(&tile.places))
             })
             .collect();
+        // The choice itself never goes by the rough scores of the kernels without places.
+        let exact: Over<'_> = self.tiles[..tiles].iter().map(|tile| (&tile.tables, Some(&tile.places))).collect();
         // Marks of a user who has nothing there count for nothing.
         let from = fill.map(|fill| fill / ENTRIES * ENTRIES);
 
@@ -210,6 +215,18 @@ impl ChoiceRoom {
             let above = self.results.count(device, &self.keys, asked, &over, &cuts, times).await?;
             search.counted(&cuts, &above);
             if let Some(cut) = search.between(&cuts, &above) {
+                if self.check && self.rounds.1 % 61 == 1 {
+                    let cuts: Vec<f32> = cut.iter().flat_map(|&cut| [cut; CUTS]).collect();
+                    let kept = self.results.count(device, &self.keys, asked, &over, &cuts, times).await?;
+                    let all = self.results.count(device, pool, asked, &exact, &cuts, times).await?;
+                    let missed = all.iter().zip(&kept).step_by(CUTS).map(|(all, kept)| all - kept);
+                    let (most, sum) = missed.fold((0f64, 0f64), |(most, sum), missed| (most.max(missed), sum + missed));
+                    let chosen: f64 = all.iter().step_by(CUTS).sum();
+                    eprintln!(
+                        "nemochonk: choice at {first}, {:?} marked, the rough marks missed {sum} of {chosen} chosen, {most} at most a row",
+                        self.listed
+                    );
+                }
                 let look = |user: usize| {
                     let of = cut[user * ROWS..(user + 1) * ROWS].iter().filter(|&&cut| cut > LOOK.0);
                     let (low, high) = of.fold((f32::MAX, f32::MIN), |(low, high), &cut| (low.min(cut), high.max(cut)));
@@ -226,7 +243,7 @@ impl ChoiceRoom {
                 break;
             }
             let cuts = search.next();
-            let above = self.results.count(device, pool, asked, &whole, &cuts, times).await?;
+            let above = self.results.count(device, pool, asked, &exact, &cuts, times).await?;
             search.counted(&cuts, &above);
             self.rounds.0 += 1;
         }
@@ -234,7 +251,7 @@ impl ChoiceRoom {
         let lists = if end <= WIDE {
             fill.map(|fill| (fill.min(end) as u32..end as u32).collect())
         } else {
-            self.results.marked(device, pool, asked, &cut, (&whole, from), times).await?
+            self.results.marked(device, pool, asked, &cut, (&exact, from), times).await?
         };
         self.listed = [lists[0].len(), lists[1].len()];
         let windows = gathered(device, pool, &self.keys, held, &lists, times).await?;

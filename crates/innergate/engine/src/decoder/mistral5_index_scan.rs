@@ -9,6 +9,7 @@
 //! of 2,048, which lie wherever the tables say.
 
 use super::mistral5_index_prompt_mask::{Dim, Eight, Heads, Rows, SEEN, Slc, User};
+use super::qwen4_kvcommit::convert;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
 use std::io;
@@ -40,19 +41,17 @@ pub type Cut = HbmTensor<f32, Chip, m![User, Rows, Eight]>;
 /// Above 0 where a row chooses the entry.
 pub type Marks = HbmTensor<f32, Chip, m![User, Slc, Ent]>;
 
-/// The products of 128 rows' queries with every entry, those below 0 as 0, times the heads' weights, summed.
-fn all_scores(
-    device: &mut Device,
-    pool: &HbmBuffer,
-    tables: &Tables,
-    queries: &Queries,
-    weights: &Weights,
-) -> Dm<f32, m![Rows, Ent]> {
+/// The keys of a launch's entries, wherever they lie.
+fn gathered(device: &mut Device, pool: &HbmBuffer, tables: &Tables) -> Dm<f8e4m3, m![Ent, Dim]> {
     let keys: Dm<f8e4m3, m![Win, Eight, Dim]> = HbmTensorView::<f8e4m3, Chip, m![Eight, Dim]>::gather_buffer(pool)
         .by_byte_offsets(tables)
         .to_dm(&mut device.tdma);
     // SAFETY: 16 x 8 entries are 128 in order.
-    let keys: Dm<f8e4m3, m![Ent, Dim]> = unsafe { keys.reshape() };
+    unsafe { keys.reshape() }
+}
+
+/// The products of 128 rows' queries with every key, those below 0 as 0.
+fn products(device: &mut Device, keys: Dm<f8e4m3, m![Ent, Dim]>, queries: &Queries) -> Dm<f32, m![Rows, Heads, Ent]> {
     let keys: Dm<bf16, m![Ent, Dim]> = device
         .main
         .begin(keys.view())
@@ -80,7 +79,7 @@ fn all_scores(
         .collect::<m![Heads, Dim % 64 / 16, Rows, Dim / 64], m![Dim % 16]>()
         .commit_trim::<m![Dim % 16]>()
         .commit();
-    let dots: Dm<f32, m![Rows, Heads, Ent]> = device
+    device
         .main
         .begin(queries.view())
         .fetch::<m![Rows, Heads, Ent / 8, Dim / 16], m![Dim % 16]>()
@@ -94,8 +93,51 @@ fn all_scores(
         .vector_clip(ClipBinaryOpF32::Max, 0.0f32)
         .vector_final()
         .commit_trim::<m![Ent % 8]>()
+        .commit()
+}
+
+/// [`products`] with the queries in FP8 as the keys are, of which the engine takes twice as many a cycle: good enough to
+/// say where to look, not for the choice itself.
+fn rough_products(device: &mut Device, keys: Dm<f8e4m3, m![Ent, Dim]>, queries: &Queries) -> Dm<f32, m![Rows, Heads, Ent]> {
+    let lanes: TrfTensor<f8e4m3, Chip, m![User], m![Slc], m![Ent % 8], m![Ent / 8, Dim]> = device
+        .sub
+        .begin(keys.view())
+        .fetch::<m![Ent % 8, Ent / 8, Dim / 32], m![Dim % 32]>()
+        .collect::<m![Ent % 8, Ent / 8, Dim / 32], m![Dim % 32]>()
+        .to_trf();
+    let pieces: DmTensor<bf16, Chip, m![User], m![Rows, Dim / 64], m![Heads, Dim % 64]> = queries.to_dm(&mut device.tdma);
+    let pieces = convert(device, pieces);
+    let queries: Dm<f8e4m3, m![Rows, Heads, Dim]> = device
+        .main
+        .begin(pieces.view())
+        .fetch::<m![Heads, Dim % 64 / 32], m![Dim % 32]>()
+        .switch::<m![Slc], m![Heads, Dim % 64 / 32, Rows, Dim / 64]>(SwitchConfig::Broadcast01 {
+            slice1: 256,
+            slice0: 1,
+            time0: 1,
+        })
+        .collect::<m![Heads, Dim % 64 / 32, Rows, Dim / 64], m![Dim % 32]>()
+        .commit_trim::<m![Dim % 32]>()
         .commit();
-    drop(lanes);
+    device
+        .main
+        .begin(queries.view())
+        .fetch::<m![Rows, Heads, Ent / 8, Dim / 32], m![Dim % 32]>()
+        .collect::<m![Rows, Heads, Ent / 8, Dim / 32], m![Dim % 32]>()
+        .contract_outer::<m![Rows, Heads, Ent / 8, Dim / 64], m![Dim % 64], _, _, _>(&lanes)
+        .contract_packet::<m![1]>()
+        .contract_time::<m![Rows, Heads, Ent / 8]>()
+        .contract_lane::<m![Rows, Heads, Ent / 8], m![Ent % 8]>(LaneMode::Interleaved)
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_clip(ClipBinaryOpF32::Max, 0.0f32)
+        .vector_final()
+        .commit_trim::<m![Ent % 8]>()
+        .commit()
+}
+
+/// The heads' `dots` times the heads' weights, summed.
+fn weighted(device: &mut Device, dots: &Dm<f32, m![Rows, Heads, Ent]>, weights: &Weights) -> Dm<f32, m![Rows, Ent]> {
     let pieces: DmTensor<f32, Chip, m![User], m![Rows, Heads / 2], m![Heads % 2, Eight]> = weights.to_dm(&mut device.tdma);
     let weights: Dm<f32, m![Rows, Heads, Eight]> = device
         .main
@@ -107,14 +149,14 @@ fn all_scores(
         .commit();
     let mut scores: Dm<f32, m![Rows, Ent]> = DmTensor::new();
     // Loops unroll in a kernel's own body only.
-    weigh(device, &dots, &weights, &mut scores, 0);
-    weigh(device, &dots, &weights, &mut scores, 1);
-    weigh(device, &dots, &weights, &mut scores, 2);
-    weigh(device, &dots, &weights, &mut scores, 3);
+    weigh(device, dots, &weights, &mut scores, 0);
+    weigh(device, dots, &weights, &mut scores, 1);
+    weigh(device, dots, &weights, &mut scores, 2);
+    weigh(device, dots, &weights, &mut scores, 3);
     scores
 }
 
-/// [`all_scores`], far below 0 where the entry comes after the row.
+/// The heads' products times their weights, summed; far below 0 where the entry comes after the row.
 fn scores(
     device: &mut Device,
     pool: &HbmBuffer,
@@ -124,7 +166,10 @@ fn scores(
     last: &Last,
     places: &Places,
 ) -> Dm<f32, m![Rows, Ent]> {
-    let scores = all_scores(device, pool, tables, queries, weights);
+    let keys = gathered(device, pool, tables);
+    let dots = products(device, keys, queries);
+    let scores = weighted(device, &dots, weights);
+    drop(dots);
     let places: Dm<f32, m![Win, Eight]> = places.to_dm(&mut device.tdma);
     // SAFETY: as the keys.
     let places: Dm<f32, m![Ent]> = unsafe { places.reshape() };
@@ -299,7 +344,7 @@ pub fn index_count(
     }
 }
 
-/// [`index_count`] where every row sees every entry.
+/// [`index_count`] where every row sees every entry, by [`rough_products`].
 #[device(chip = 1)]
 pub fn index_count_all(
     device: &mut Device,
@@ -310,7 +355,10 @@ pub fn index_count_all(
     cuts: &CutOffs,
     out: &mut Counts,
 ) {
-    let scores = all_scores(device, pool, tables, queries, weights);
+    let keys = gathered(device, pool, tables);
+    let dots = rough_products(device, keys, queries);
+    let scores = weighted(device, &dots, weights);
+    drop(dots);
     let cuts = cut_offs(device, cuts);
     #[unroll]
     for part in 0..4 {
@@ -336,7 +384,7 @@ pub fn index_mark(
     mark(device, &scores, cut, out);
 }
 
-/// [`index_mark`] where every row sees every entry.
+/// [`index_mark`] where every row sees every entry, by [`rough_products`].
 #[device(chip = 1)]
 pub fn index_mark_all(
     device: &mut Device,
@@ -347,7 +395,10 @@ pub fn index_mark_all(
     cut: &Cut,
     out: &mut Marks,
 ) {
-    let scores = all_scores(device, pool, tables, queries, weights);
+    let keys = gathered(device, pool, tables);
+    let dots = rough_products(device, keys, queries);
+    let scores = weighted(device, &dots, weights);
+    drop(dots);
     mark(device, &scores, cut, out);
 }
 
@@ -514,8 +565,13 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         results.push((counts.into_iter().step_by(step).collect::<Vec<f32>>(), marks));
     }
     let off = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(a, b)| a != b).count() as f64;
-    report.push(("counts that differ without hiding".into(), off(&results[0].0, &results[2].0)));
-    report.push(("marks that differ without hiding".into(), off(&results[0].1, &results[2].1)));
+    let most = results[0].0.iter().zip(&results[2].0).map(|(a, b)| f64::from((a - b).abs()) / 2.0).fold(0.0, f64::max);
+    report.push(("rough counts, the most that one is off by".into(), most));
+    let marked = |marks: &[f32]| marks.iter().filter(|&&mark| mark > 0.0).count() as f64;
+    let other_way = results[0].1.iter().zip(&results[2].1).filter(|(a, b)| (**a > 0.0) != (**b > 0.0)).count() as f64;
+    report.push(("rough marks, entries marked".into(), marked(&results[2].1)));
+    report.push(("exact marks, entries marked".into(), marked(&results[0].1)));
+    report.push(("rough marks, entries that differ".into(), other_way));
     report.push(("control, counts that differ with hiding (must be many)".into(), {
         let hidden: Vec<f32> = counts.iter().copied().step_by(counts.len() / (rows * Cuts::SIZE)).collect();
         off(&hidden, &results[2].0)
