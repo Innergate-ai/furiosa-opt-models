@@ -75,6 +75,21 @@ pub(super) async fn empty_tail(device: &mut Device) -> io::Result<HbmBuffer> {
     upload(device, vec![0; TAIL]).await
 }
 
+/// The bytes of one prompt's tail among two's.
+pub(super) const ONE: usize = TAIL / 2;
+
+/// The tail of prompt `which` of two, end to end.
+pub(super) fn one_tail(tails: &[u8], which: usize) -> Vec<u8> {
+    let part = ONE / PARTS;
+    tails.chunks_exact(2 * part).flat_map(|both| &both[which * part..][..part]).copied().collect()
+}
+
+/// [`one_tail`]'s bytes as the first of two, zeros the second.
+pub(super) fn first_tail(one: &[u8]) -> Vec<u8> {
+    let part = ONE / PARTS;
+    one.chunks_exact(part).flat_map(|one| one.iter().copied().chain(std::iter::repeat_n(0, part))).collect()
+}
+
 /// The states of users `2 pair` and `2 pair + 1`.
 fn pair_state(memory: &Memory, pair: usize) -> io::Result<HbmBuffer> {
     memory.state.alias(pair * PAIR..(pair + 1) * PAIR).map_err(other)

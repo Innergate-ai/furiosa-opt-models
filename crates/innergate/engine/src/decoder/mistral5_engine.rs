@@ -859,6 +859,12 @@ impl Reading {
         groups * if self.lone { WIDE } else { gdp_read::TOKENS }
     }
 
+    /// As if `rows` had been read before, whatever they were.
+    pub(super) fn skip(&mut self, rows: usize) {
+        self.done += rows;
+        self.ends = self.ends.map(|end| end + rows);
+    }
+
     /// The first row of each place of a chunk's group `at`.
     fn firsts(&self, at: usize) -> [usize; 2] {
         let first = self.done + self.rows(at);
@@ -1005,6 +1011,57 @@ impl Stage {
         }
         device.pdma.to_hbm(pairs).await.map_err(other)?;
         self.begin(device, WAITING, pair, fill).await
+    }
+
+    /// The state of every recurrence after the rows read so far, none of which is behind the end of prompt `which`: 36 MB.
+    /// With the prompt's pages it is all that [`Stage::resume`] needs.
+    pub async fn save(&self, device: &mut Device, reading: &Reading, which: usize) -> io::Result<Vec<u8>> {
+        if reading.done > reading.ends[which] {
+            return Err(io::Error::other(format!("a state after {} rows of a prompt of {}", reading.done, reading.ends[which])));
+        }
+        let first = (2 * reading.pair + which) * gdp_read::STATE;
+        let (mut states, mut tails) = (Vec::new(), Vec::new());
+        for block in &self.blocks {
+            if let Mixer::Gdp(_, memories) = &block.mixer {
+                states.push((&memories[reading.group].state, first..first + gdp_read::STATE));
+            }
+        }
+        let count = states.len();
+        tails.extend(reading.tails.iter().map(|tail| (tail, 0..gdp_read::TAIL)));
+        states.append(&mut tails);
+        let mut bytes = vec![0; count * (gdp_read::STATE + gdp_read::TAIL)];
+        fetch(device, states, &mut bytes).await?;
+        let (states, tails) = bytes.split_at(count * gdp_read::STATE);
+        let mut saved = states.to_vec();
+        tails.chunks_exact(gdp_read::TAIL).for_each(|tails| saved.extend(gdp_read::one_tail(tails, which)));
+        Ok(saved)
+    }
+
+    /// Goes on with a lone prompt that has just begun as if its first `rows` had been read: `saved` by [`Stage::save`] after
+    /// them, on any chip, and `blocks` the kept pages of these rows, all of them found on this one.
+    pub async fn resume(&mut self, device: &mut Device, reading: &mut Reading, rows: usize, saved: &[u8], blocks: &[u32]) -> io::Result<()> {
+        let count = reading.tails.len();
+        let whole = rows > 0 && rows == blocks.len() * super::mistral5_pages::PAGE && rows < reading.ends[0];
+        if !reading.lone || reading.done != 0 || !whole || saved.len() != count * (gdp_read::STATE + gdp_read::ONE) {
+            return Err(io::Error::other(format!("a prompt does not go on after {rows} rows of {} pages", blocks.len())));
+        }
+        let (states, tails) = saved.split_at(count * gdp_read::STATE);
+        let tails: Vec<Vec<u8>> = tails.chunks_exact(gdp_read::ONE).map(gdp_read::first_tail).collect();
+        let first = 2 * reading.pair * gdp_read::STATE;
+        let (mut pairs, mut states) = (Vec::new(), states.chunks_exact(gdp_read::STATE));
+        for block in &mut self.blocks {
+            if let Mixer::Gdp(_, memories) = &mut block.mixer {
+                let state = states.next().ok_or_else(|| io::Error::other("a recurrence without a state"))?;
+                pairs.push((state, memories[reading.group].state.slice_mut(0, first..first + gdp_read::STATE).map_err(other)?));
+            }
+        }
+        for (buffer, tail) in reading.tails.iter_mut().zip(&tails) {
+            pairs.push((&tail[..], buffer.slice_mut(0, ..).map_err(other)?));
+        }
+        device.pdma.to_hbm(pairs).await.map_err(other)?;
+        self.pages.share(reading.group * USERS + 2 * reading.pair, blocks);
+        reading.done = rows;
+        Ok(())
     }
 
     /// Gives place `user` of `group` to the prompt `which` of `reading`, once, or to a user of no token yet. The entries stay

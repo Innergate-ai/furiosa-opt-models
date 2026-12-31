@@ -347,7 +347,7 @@ impl Side {
             self.begin(0, [vec![1; TOKENS], vec![1; TOKENS]])?;
             if let Some(reading) = &mut self.readings[0] {
                 // As if in the middle of long texts: what chooses among their tokens.
-                reading.done = far;
+                reading.skip(far);
             }
             self.chunk(Some(0), None)?;
             admit(&mut self.half, &self.readings, Some((0, 0)), 0)?;
@@ -370,7 +370,7 @@ impl Side {
         for far in [0, FAR] {
             self.begin(0, [vec![1; 2 * CHUNK], vec![]])?;
             if let Some(reading) = &mut self.readings[0] {
-                reading.done = far;
+                reading.skip(far);
             }
             self.wave(0, 0, None)?;
             free(&mut self.half, Place::Pair { chip: 0, pair: 0 });
