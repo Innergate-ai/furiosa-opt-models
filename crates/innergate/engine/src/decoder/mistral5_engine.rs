@@ -1291,6 +1291,19 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     report.push((format!("text tokens of {} users that differ from the 16 users'", GROUPS * USERS), unlike as f64));
     report.push((format!("text tokens/s, {} users, both chips at work", GROUPS * USERS), (GROUPS * USERS) as f64 * rounds / seconds));
 
+    if let Some(tokens) = speed_tokens()? {
+        // Every user of a group is fed its own part of a real text; a group shares its experts with nobody.
+        const FED: usize = 80;
+        let texts: Vec<Vec<usize>> = (0..USERS).map(|u| tokens[u * (tokens.len() / USERS)..][..FED].to_vec()).collect();
+        for _ in 0..2 {
+            first.reset(device).await?;
+            second.reset(&mut device2).await?;
+            let (_, seconds, rounds) = pipeline(device, &mut first, &mut device2, &mut second, checkpoint, &texts, 1)?;
+            let name = format!("text tokens/s, real text, {} users, both chips at work", GROUPS * USERS);
+            report.push((name, (GROUPS * USERS) as f64 * rounds / seconds));
+        }
+    }
+
     let (whole, times) = &steps;
     report.push(("text us, the median step".into(), *whole));
     let mut kinds: Vec<(&str, f64, usize)> = Vec::new();
@@ -1967,10 +1980,10 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     report.push((format!("read pipeline: pairs whose streams differ from the first's, of {}", pairs.len() - 1), others as f64));
     report.push((format!("read tokens/s, {USERS} x {} tokens, both chips at work", CHUNK / 2), (USERS * CHUNK / 2) as f64 / took));
     if let Some(tokens) = speed_tokens()? {
-        // Four prompts of a real text's quarters, twice over: 128 tokens of the one, 128 of the other.
+        // Each prompt its own part of the text while it lasts: 128 tokens of the one, 128 of the other.
         let prompts: Vec<Vec<usize>> = (0..USERS / 2)
             .map(|pair| {
-                let two = &tokens[pair % 2 * CHUNK..][..CHUNK];
+                let two = &tokens[pair % (tokens.len() / CHUNK) * CHUNK..][..CHUNK];
                 let (one, two) = two.split_at(CHUNK / 2);
                 one.chunks(gdp_read::TOKENS).zip(two.chunks(gdp_read::TOKENS)).flat_map(|(one, two)| [one, two].concat()).collect()
             })

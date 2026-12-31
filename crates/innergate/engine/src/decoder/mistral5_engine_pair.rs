@@ -439,10 +439,13 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
             }
         }
     }
-    // The speed with 32 texts of their own: every user goes through all the case's tokens from another
+    // The speed with 32 texts of their own: every user goes through the real text's or all the case's tokens from another
     // place, so that no two are at the same words. Nobody reads what they say.
     twins.reset().await?;
-    let all: Vec<usize> = prompts.iter().zip(&wanted).flat_map(|(prompt, next)| prompt.iter().chain(next)).copied().collect();
+    let all: Vec<usize> = match speed_tokens()? {
+        Some(tokens) => tokens,
+        None => prompts.iter().zip(&wanted).flat_map(|(prompt, next)| prompt.iter().chain(next)).copied().collect(),
+    };
     let mut passed = Vec::new();
     for step in 0..80 {
         let mut streams = [Vec::new(), Vec::new()];
@@ -455,6 +458,8 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         twins.step(0, streams, [&[step; USERS]; 2], &mut times, None)?;
         passed.push((started.elapsed().as_secs_f64() * 1e6, times));
     }
+    let whole: f64 = passed[2..].iter().map(|pass| pass.0).sum();
+    report.push(("pair tokens/s, 32 texts of their own, all steps after the first two".into(), ((passed.len() - 2) * ALL) as f64 / whole * 1e6));
     passed.sort_by(|a, b| a.0.total_cmp(&b.0));
     let median = passed.swap_remove(passed.len() / 2);
     report.push(("pair us, the median step, 32 texts of their own".into(), median.0));
