@@ -20,8 +20,8 @@ use furiosa_opt_std::prelude::*;
 axes![Quarter = 4, Block = 5, Third = 4, Duo = 2, Eight = 8, Few = 5];
 
 /// A round of a user pair a slice.
-type Sl = m![Two, Hh # 16, Round];
-type P<E> = DmTensor<f32, Chip, Cl, Sl, E>;
+pub(super) type Sl = m![Two, Hh # 16, Round];
+pub(super) type P<E> = DmTensor<f32, Chip, Cl, Sl, E>;
 type PVrf<E> = VrfTensor<f32, Chip, Cl, Sl, E>;
 type One = m![1 # 8];
 
@@ -41,7 +41,7 @@ fn one<E: M>(device: &mut Device, x: DmTensorView<'_, f32, Chip, Cl, Sl, E>) -> 
 }
 
 /// q, k0, k1, k2 at length 1, q also times 128^-0.5.
-fn normalise(device: &mut Device, x: &P<m![Four, Kd]>, scales: &P<m![Four, Eight]>) -> P<m![Four, Kd]> {
+pub(super) fn normalise(device: &mut Device, x: &P<m![Four, Kd]>, scales: &P<m![Four, Eight]>) -> P<m![Four, Kd]> {
     let squares: P<m![Four, 1 # 8]> = device
         .main
         .begin(x.view())
@@ -105,7 +105,7 @@ fn normalise(device: &mut Device, x: &P<m![Four, Kd]>, scales: &P<m![Four, Eight
 }
 
 /// The scalars of a head in the order of `Many` from 3 on, eight times each: gate, beta0, beta1, beta2, kq.
-fn scalars(
+pub(super) fn scalars(
     device: &mut Device,
     plain: &P<m![Four, Eight]>,
     decays: &P<m![Duo, Eight]>,
@@ -262,6 +262,19 @@ pub fn gdp_prep16(
         .tile::<m![Duo], 1, m![Hg, 1 # 4, Hh / 4 # 4, 1 # 2, Vc, Round, Two, Hh % 4 # 5, Vr]>(1)
         .to_dm(&mut device.tdma);
 
+    let normed = to_heads(device, &normed, &few, &mut all);
+    normed.view().to_hbm_view(&mut device.tdma, keys.view_mut());
+    all.view().to_hbm_view(&mut device.tdma, channels.view_mut());
+    z.view().to_hbm_view(&mut device.tdma, gate.view_mut());
+}
+
+/// The keys in the recurrence's slices, and the scalars into their places of `all`.
+pub(super) fn to_heads(
+    device: &mut Device,
+    normed: &P<m![Four, Kd]>,
+    few: &P<m![Few, Vr]>,
+    all: &mut Dm<m![Many, Round, Vr]>,
+) -> Dm<m![Four, Round, Kd]> {
     let normed: Dm<m![Four, Round, Kd]> = device
         .main
         .begin(normed.view())
@@ -288,7 +301,5 @@ pub fn gdp_prep16(
         .collect::<m![Many = 5, Round], m![Vr]>()
         .commit_trim::<m![Vr]>()
         .commit_view(all.view_mut().tile::<m![Many], 5, m![Many = 5 #{!} 8, Round, Vr]>(3));
-    normed.view().to_hbm_view(&mut device.tdma, keys.view_mut());
-    all.view().to_hbm_view(&mut device.tdma, channels.view_mut());
-    z.view().to_hbm_view(&mut device.tdma, gate.view_mut());
+    normed
 }

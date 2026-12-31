@@ -13,7 +13,7 @@ use furiosa_opt_std::prelude::*;
 axes![Half = 2, Part = 256, Col = 40, In = 3072, Grp = 2, Row = 8, Tap = 4, Eight = 8];
 
 type Chip = m![1];
-type Dm<D, E> = DmTensor<D, Chip, m![Half], m![Part], E>;
+pub(super) type Dm<D, E> = DmTensor<D, Chip, m![Half], m![Part], E>;
 
 /// A slice's 40 outputs, one run of 240 KB.
 pub type Weights = HbmTensor<bf16, Chip, m![Half, Part, Col, In]>;
@@ -84,8 +84,24 @@ pub fn gdp_front16(
     activated: &mut Activated,
     plain: &mut Plain,
 ) {
+    let (silu, last) = front(device, weights, taps, rows, tail, |_| ());
+    silu.view().to_hbm_view(&mut device.tdma, activated.view_mut());
+    last.view().to_hbm_view(&mut device.tdma, plain.view_mut());
+}
+
+/// [`gdp_front16`] up to its results on the slices; `ahead` runs once the weights are asked for, so that what it loads
+/// comes in under the projections.
+pub(super) fn front(
+    device: &mut Device,
+    weights: &Weights,
+    taps: &Taps,
+    rows: &RowsIn,
+    tail: &mut Tail,
+    ahead: impl FnOnce(&mut Device),
+) -> (Dm<f32, m![Grp, Row, Col]>, Dm<f32, m![Grp, Row, Col % 8]>) {
     let rows = load_rows(device, rows);
     let weights: Dm<bf16, m![Col, In]> = weights.to_dm(&mut device.tdma);
+    ahead(device);
     let mut x: Dm<bf16, m![Grp, Col, Row]> = DmTensor::new();
     project(device, &weights, &rows, &mut x, 0);
     let mut window: Dm<bf16, m![Tap, Grp, Col, Row]> = DmTensor::new();
@@ -139,7 +155,6 @@ pub fn gdp_front16(
         .vector_final()
         .commit_trim::<m![Col % 8]>()
         .commit();
-    silu.view().to_hbm_view(&mut device.tdma, activated.view_mut());
     // One run a slice: stored from between the other blocks, 32 bytes at a time, it counted 73,391 cycles.
     let last: Dm<f32, m![Grp, Row, Col % 8]> = device
         .main
@@ -148,5 +163,5 @@ pub fn gdp_front16(
         .collect::<m![Grp, Row], m![Col % 8]>()
         .commit_trim::<m![Col % 8]>()
         .commit();
-    last.view().to_hbm_view(&mut device.tdma, plain.view_mut());
+    (silu, last)
 }
