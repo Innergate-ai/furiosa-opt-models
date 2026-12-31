@@ -13,7 +13,7 @@
 use super::mistral5_board::{Board, CHIPS, PAIRS, Part, Place, ROWS, Turn, USERS, WINDOW, lone};
 use super::mistral5_engine::pair::{Common, Half, Twins};
 use super::mistral5_engine::{self as engine, CHUNK, Checkpoint as Files, Reading, block_on, embed, embed_chunk, filling};
-use super::mistral5_pair::Pair;
+use super::mistral5_pair::{Pair, heard};
 use super::mistral5_gdp_block::Times;
 use super::qwen4_engine::{Given, TOKEN_BYTES};
 use super::{Batch, CacheSpec, Decoder, Group, Kind, Limits, Output, Pool, Rows};
@@ -132,19 +132,74 @@ pub fn ready(keys: &[u32], last: &[bool], patience: Duration) -> Vec<bool> {
 /// The place of a chip's group of users that steps; the prompts' is [`engine::WAITING`].
 const STEPS: usize = 0;
 
-/// A chip's part of the model, for its thread, and its pairs of prompts.
-struct Side {
-    half: Half,
+/// The users who decode get a step at least so often while prompts are read: between two blocks of a chunk, which takes
+/// seconds. `NEMO_STEP_MS` sets other milliseconds.
+const STEP_EVERY: Duration = Duration::from_millis(150);
+
+/// The first chip's thread says at every block whether both step there.
+enum Aside {
+    Tells(Sender<Option<Arc<Turn>>>),
+    Hears(Receiver<Option<Arc<Turn>>>),
+}
+
+/// What a step needs besides the chip's part of the model, which a chunk that it interrupts has.
+struct Stepper {
     files: Arc<Files>,
     common: Arc<Common>,
-    readings: [Option<Reading>; PAIRS],
-    /// The prompts of the pairs that are being read, and their next rows.
-    prompts: [([Vec<usize>; 2], usize); PAIRS],
     /// Every so many chunks one runs a launch at a time and prints where its time went; every so manieth step prints the
     /// host's work and its waits (`NEMO_SPANS`); 0: none. Both chips must count alike.
     spans: usize,
-    log: bool,
     tally: Tally,
+    aside: Aside,
+    /// When the last step began, and how long a chunk may go on after it.
+    last: Instant,
+    every: Duration,
+}
+
+impl Stepper {
+    fn step(&mut self, half: &mut Half, tokens: &[usize; USERS], at: &[usize; USERS]) -> io::Result<[usize; USERS]> {
+        self.tally.count += 1;
+        // The launches stay queued: only the host's work and its waits have times.
+        let (started, mut times) = (Instant::now(), Times::queued());
+        self.last = started;
+        let streams = embed(&self.files, tokens)?;
+        let next = block_on(half.step(&self.common, STEPS, streams, at, &mut times, None))?;
+        if self.spans != 0 && self.tally.count % self.spans == 0 {
+            eprintln!("nemochonk: a step of chip {}, {:.1?}, on the host, ms: {}", half.seat.side, started.elapsed(), sums(times));
+        }
+        self.tally.steps = (self.tally.steps.0 + 1, self.tally.steps.1 + started.elapsed());
+        Ok(next)
+    }
+
+    /// Between two blocks of a chunk: a step, if it is time and somebody wants one.
+    fn between(&mut self, half: &mut Half, shared: &Shared) -> io::Result<()> {
+        let turn = match &self.aside {
+            Aside::Tells(to) => {
+                let due = self.last.elapsed() >= self.every;
+                let turn = if due { shared.lock().between().map(Arc::new) } else { None };
+                to.send(turn.clone()).map_err(|_| other("the second chip's thread has ended"))?;
+                turn
+            }
+            Aside::Hears(from) => heard(from)?,
+        };
+        let Some(Turn::Step { tokens, at }) = turn.as_deref() else { return Ok(()) };
+        let side = half.seat.side;
+        let next = self.step(half, &tokens[side], &at[side])?;
+        shared.lock().stepped(side, &next);
+        shared.changed.notify_all();
+        self.tally.between += 1;
+        Ok(())
+    }
+}
+
+/// A chip's part of the model, for its thread, and its pairs of prompts.
+struct Side {
+    half: Half,
+    own: Stepper,
+    readings: [Option<Reading>; PAIRS],
+    /// The prompts of the pairs that are being read, and their next rows.
+    prompts: [([Vec<usize>; 2], usize); PAIRS],
+    log: bool,
     shown: Instant,
 }
 
@@ -187,66 +242,58 @@ impl Side {
     }
 
     /// The next rows of `pair`, or only this chip's half of the experts for the other's.
-    fn chunk(&mut self, pair: Option<usize>) -> io::Result<()> {
-        let started = Instant::now();
-        self.tally.count += 1;
+    /// Users decode in between if `shared` has them.
+    fn chunk(&mut self, pair: Option<usize>, shared: Option<&Shared>) -> io::Result<()> {
+        let (started, stepped) = (Instant::now(), self.own.tally.steps.1);
+        self.own.tally.count += 1;
         let mut own = None;
         if let Some(pair) = pair {
             let (prompts, next) = &mut self.prompts[pair];
-            let streams = embed_chunk(&self.files, [&prompts[0], &prompts[1]], *next, CHUNK / 2 / TOKENS)?;
+            let streams = embed_chunk(&self.own.files, [&prompts[0], &prompts[1]], *next, CHUNK / 2 / TOKENS)?;
             let lengths = [prompts[0].len(), prompts[1].len()];
             let (fill, end) = (filling(lengths), *next + if lone(lengths) { 2 * ROWS } else { ROWS });
             // The prompts' own tokens, neither filling nor places without a prompt.
             let read = |length: usize, fill: usize, end: usize| end.saturating_sub(fill).min(length);
-            self.tally.tokens += (0..2).map(|p| read(lengths[p], fill.rows[p], end) - read(lengths[p], fill.rows[p], *next)).sum::<usize>();
+            self.own.tally.tokens += (0..2).map(|p| read(lengths[p], fill.rows[p], end) - read(lengths[p], fill.rows[p], *next)).sum::<usize>();
             *next = end;
             own = Some((self.readings[pair].as_mut().ok_or_else(|| other("a chunk of no prompt"))?, streams));
         }
-        let alone = self.spans != 0 && self.tally.count % self.spans == 0;
+        let alone = self.own.spans != 0 && self.own.tally.count % self.own.spans == 0;
         let mut times = if alone { Times::new() } else { Times::queued() };
-        block_on(self.half.read(&self.common, own, false, &mut times))?;
+        let common = self.own.common.clone();
+        let mut between = |half: &mut Half, _: &Common| shared.map_or(Ok(()), |shared| self.own.between(half, shared));
+        block_on(self.half.read(&common, own, false, &mut between, &mut times))?;
         if alone {
             eprintln!("nemochonk: a chunk of chip {}, {:.1?} a launch at a time, ms: {}", self.half.seat.side, started.elapsed(), sums(times));
         }
-        self.tally.chunks = (self.tally.chunks.0 + 1, self.tally.chunks.1 + started.elapsed());
+        self.own.tally.chunks = (self.own.tally.chunks.0 + 1, self.own.tally.chunks.1 + (started.elapsed() - (self.own.tally.steps.1 - stepped)));
         Ok(())
     }
 
     /// This chip's of two chunks of the lone prompt in `pair`: the next, or the one after it unless this chip is ahead.
-    fn wave(&mut self, pair: usize, ahead: usize) -> io::Result<()> {
-        let started = Instant::now();
-        self.tally.count += 1;
+    fn wave(&mut self, pair: usize, ahead: usize, shared: Option<&Shared>) -> io::Result<()> {
+        let (started, stepped) = (Instant::now(), self.own.tally.steps.1);
+        self.own.tally.count += 1;
         let (prompts, next) = &mut self.prompts[pair];
         let fill = filling([prompts[0].len(), 0]);
         let (from, end) = (*next, prompts[0].len() + fill.rows[0]);
         let counts = [CHUNK.min(end - from), CHUNK.min(end.saturating_sub(from + CHUNK))];
         let first = from + if self.half.seat.side == ahead { 0 } else { CHUNK };
-        let streams = embed_chunk(&self.files, [&prompts[0], &[]], first, CHUNK / 2 / TOKENS)?;
+        let streams = embed_chunk(&self.own.files, [&prompts[0], &[]], first, CHUNK / 2 / TOKENS)?;
         *next += counts[0] + counts[1];
         let own = CHUNK.min(end.saturating_sub(first));
-        self.tally.tokens += own - fill.rows[0].saturating_sub(first).min(own);
-        let alone = self.spans != 0 && self.tally.count % self.spans == 0;
+        self.own.tally.tokens += own - fill.rows[0].saturating_sub(first).min(own);
+        let alone = self.own.spans != 0 && self.own.tally.count % self.own.spans == 0;
         let mut times = if alone { Times::new() } else { Times::queued() };
         let reading = self.readings[pair].as_mut().ok_or_else(|| other("a chunk of no prompt"))?;
-        block_on(self.half.wave(&self.common, reading, streams, ahead, counts, false, &mut times))?;
+        let common = self.own.common.clone();
+        let mut between = |half: &mut Half, _: &Common| shared.map_or(Ok(()), |shared| self.own.between(half, shared));
+        block_on(self.half.wave(&common, reading, streams, ahead, counts, false, &mut between, &mut times))?;
         if alone {
             eprintln!("nemochonk: two chunks of a text, chip {}, {:.1?} a launch at a time, ms: {}", self.half.seat.side, started.elapsed(), sums(times));
         }
-        self.tally.chunks = (self.tally.chunks.0 + 1, self.tally.chunks.1 + started.elapsed());
+        self.own.tally.chunks = (self.own.tally.chunks.0 + 1, self.own.tally.chunks.1 + (started.elapsed() - (self.own.tally.steps.1 - stepped)));
         Ok(())
-    }
-
-    fn step(&mut self, tokens: &[usize; USERS], at: &[usize; USERS]) -> io::Result<[usize; USERS]> {
-        self.tally.count += 1;
-        // The launches stay queued: only the host's work and its waits have times.
-        let (started, mut times) = (Instant::now(), Times::queued());
-        let streams = embed(&self.files, tokens)?;
-        let next = block_on(self.half.step(&self.common, STEPS, streams, at, &mut times, None))?;
-        if self.spans != 0 && self.tally.count % self.spans == 0 {
-            eprintln!("nemochonk: a step of chip {}, {:.1?}, on the host, ms: {}", self.half.seat.side, started.elapsed(), sums(times));
-        }
-        self.tally.steps = (self.tally.steps.0 + 1, self.tally.steps.1 + started.elapsed());
-        Ok(next)
     }
 
     /// Does this chip's part of `turn`.
@@ -256,7 +303,7 @@ impl Side {
             Turn::Admit { chip, from, row } if *chip == side => {
                 let started = Instant::now();
                 self.admit(*from, *row)?;
-                self.tally.moves = (self.tally.moves.0 + 1, self.tally.moves.1 + started.elapsed());
+                self.own.tally.moves = (self.own.tally.moves.0 + 1, self.own.tally.moves.1 + started.elapsed());
             }
             Turn::Free(place @ (Place::Row { chip, .. } | Place::Pair { chip, .. })) if *chip == side => self.free(*place),
             Turn::Admit { .. } | Turn::Free(_) => (),
@@ -264,22 +311,22 @@ impl Side {
                 if let Some(Part { pair, begin: Some(prompts) }) = &parts[side] {
                     self.begin(*pair, prompts.clone())?;
                 }
-                self.chunk(parts[side].as_ref().map(|part| part.pair))?;
+                self.chunk(parts[side].as_ref().map(|part| part.pair), Some(shared))?;
             }
             Turn::Wave { ahead, pairs, begin } => {
                 if let Some(prompt) = begin {
                     self.begin(pairs[side], [prompt.clone(), Vec::new()])?;
                 }
-                self.wave(pairs[side], *ahead)?;
+                self.wave(pairs[side], *ahead, Some(shared))?;
             }
             Turn::Step { tokens, at } => {
-                let next = self.step(&tokens[side], &at[side])?;
+                let next = self.own.step(&mut self.half, &tokens[side], &at[side])?;
                 shared.lock().stepped(side, &next);
                 shared.changed.notify_all();
             }
         }
         if self.log {
-            self.tally.show(side, &mut self.shown);
+            self.own.tally.show(side, &mut self.shown);
         }
         Ok(())
     }
@@ -294,11 +341,11 @@ impl Side {
                 // As if in the middle of long texts: what chooses among their tokens.
                 reading.done = far;
             }
-            self.chunk(Some(0))?;
+            self.chunk(Some(0), None)?;
             self.admit(Some((0, 0)), 0)?;
             let mut at = [0; USERS];
             at[0] = if far == 0 { 0 } else { far + TOKENS };
-            self.step(&[1; USERS], &at)?;
+            self.own.step(&mut self.half, &[1; USERS], &at)?;
             (0..USERS).for_each(|row| self.free(Place::Row { chip: 0, row }));
             self.free(Place::Pair { chip: 0, pair: 0 });
         }
@@ -308,7 +355,7 @@ impl Side {
             if own {
                 self.begin(0, [vec![1; 2 * TOKENS], vec![]])?;
             }
-            self.chunk(own.then_some(0))?;
+            self.chunk(own.then_some(0), None)?;
             self.free(Place::Pair { chip: side, pair: 0 });
         }
         // Both chips with one text, as if from its start and from the middle of a long one.
@@ -317,7 +364,7 @@ impl Side {
             if let Some(reading) = &mut self.readings[0] {
                 reading.done = far;
             }
-            self.wave(0, 0)?;
+            self.wave(0, 0, None)?;
             self.free(Place::Pair { chip: 0, pair: 0 });
         }
         Ok(())
@@ -340,6 +387,8 @@ struct Tally {
     chunks: (u32, Duration),
     /// Of the prompts in the chunks.
     tokens: usize,
+    /// Of the steps, those in the middle of a chunk.
+    between: u32,
     moves: (u32, Duration),
     waits: Duration,
     /// Steps and chunks since the start.
@@ -352,8 +401,8 @@ impl Tally {
         if shown.elapsed() > Duration::from_secs(5) {
             let t = std::mem::replace(self, Self { count: self.count, ..Self::default() });
             eprintln!(
-                "nemochonk: chip {side} in {:.1?}: {} steps in {:.1?}, {} chunks of {} tokens in {:.1?}, {} moves in {:.1?}, waited {:.1?}",
-                shown.elapsed(), t.steps.0, t.steps.1, t.chunks.0, t.tokens, t.chunks.1, t.moves.0, t.moves.1, t.waits
+                "nemochonk: chip {side} in {:.1?}: {} steps in {:.1?} ({} within chunks), {} chunks of {} tokens in {:.1?}, {} moves in {:.1?}, waited {:.1?}",
+                shown.elapsed(), t.steps.0, t.steps.1, t.between, t.chunks.0, t.tokens, t.chunks.1, t.moves.0, t.moves.1, t.waits
             );
             *shown = Instant::now();
         }
@@ -376,7 +425,7 @@ fn first(mut side: Side, shared: &Arc<Shared>, jobs: &Sender<Arc<Turn>>) -> io::
                 board = shared.changed.wait(board).unwrap_or_else(PoisonError::into_inner);
             }
         };
-        side.tally.waits += started.elapsed();
+        side.own.tally.waits += started.elapsed();
         let turn = Arc::new(turn);
         jobs.send(turn.clone()).map_err(|_| other("the second chip's thread has ended"))?;
         side.act(&turn, shared)?;
@@ -392,7 +441,7 @@ fn second(mut side: Side, shared: &Shared, jobs: &Receiver<Arc<Turn>>) -> io::Re
     loop {
         let started = Instant::now();
         let Ok(turn) = jobs.recv() else { return Ok(()) };
-        side.tally.waits += started.elapsed();
+        side.own.tally.waits += started.elapsed();
         side.act(&turn, shared)?;
     }
 }
@@ -448,15 +497,23 @@ impl Server {
         let spans = std::env::var("NEMO_SPANS").ok().and_then(|spans| spans.parse().ok()).unwrap_or(0);
         let (halves, common) = twins.split();
         let (files, common) = (Arc::new(files), Arc::new(common));
+        let every = std::env::var("NEMO_STEP_MS").ok().and_then(|ms| ms.parse().ok()).map_or(STEP_EVERY, Duration::from_millis);
+        let (tells, hears) = channel();
+        let mut asides = [Aside::Tells(tells), Aside::Hears(hears)].into_iter();
         let side = |half| Side {
             half,
-            files: files.clone(),
-            common: common.clone(),
+            own: Stepper {
+                files: files.clone(),
+                common: common.clone(),
+                spans,
+                tally: Tally::default(),
+                aside: asides.next().expect("one a chip"),
+                last: Instant::now(),
+                every,
+            },
             readings: Default::default(),
             prompts: Default::default(),
-            spans,
             log: std::env::var_os("NEMO_LOG").is_some(),
-            tally: Tally::default(),
             shown: Instant::now(),
         };
         let mut sides = halves.map(side);

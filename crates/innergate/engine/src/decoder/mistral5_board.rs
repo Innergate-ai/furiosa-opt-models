@@ -285,6 +285,16 @@ impl Board {
             return None;
         }
         self.stepped = true;
+        Some(self.step())
+    }
+
+    /// A step in the middle of a chunk, if the chips can step: nobody moves then, and those who left keep their places.
+    pub(super) fn between(&mut self) -> Option<Turn> {
+        self.steps().then(|| self.step())
+    }
+
+    /// The step of all who are in their places, noted as under way.
+    fn step(&mut self) -> Turn {
         let (mut tokens, mut at, mut numbers) = ([[0; USERS]; CHIPS], [[0; USERS]; CHIPS], [[0; USERS]; CHIPS]);
         for (chip, row, user) in self.placed() {
             if let Some(next) = user.next.filter(|&(_, at)| at < WINDOW) {
@@ -292,7 +302,7 @@ impl Board {
             }
         }
         self.under_way = numbers.map(Some);
-        Some(Turn::Step { tokens, at })
+        Turn::Step { tokens, at }
     }
 
     /// A place for a user whose first step is due, the oldest first.
@@ -640,6 +650,26 @@ mod tests {
         // Either takes turns with what comes to its chip.
         (3..7).for_each(|key| comes(&mut board, key, 2 * ROWS));
         assert_eq!(run(&mut board, 4), ["read 1=2048+2048 1=2048+2048", "read 0 0", "read 1 1", "read 0 0"]);
+    }
+
+    #[test]
+    fn mistral5_board_steps_within_a_chunk() {
+        let mut board = Board::default();
+        assert_eq!(board.between(), None);
+        board.take(1, &[9], 0, true).unwrap();
+        assert_eq!(run(&mut board, 2), ["admit None 0.0", "step at 0 0 | 0 0"]);
+        comes(&mut board, 2, 100 * ROWS);
+        assert!(matches!(board.turn(), Some(Turn::Wave { .. })));
+        // One that comes meanwhile moves only after the chunk; the next step waits for both chips' last.
+        board.take(3, &[9], 0, true).unwrap();
+        assert!(matches!(board.between(), Some(Turn::Step { at, .. }) if at[0][0] == 1 && at[1][0] == 0));
+        assert_eq!(board.between(), None);
+        (0..CHIPS).for_each(|chip| board.stepped(chip, &[7; USERS]));
+        assert!(matches!(board.between(), Some(Turn::Step { at, .. }) if at[0][0] == 2));
+        (0..CHIPS).for_each(|chip| board.stepped(chip, &[7; USERS]));
+        // Three tokens that no call took are enough. The newcomer goes to the first chip: the long prompt counts as a user of the second.
+        assert_eq!(board.between(), None);
+        assert_eq!(run(&mut board, 1), ["admit None 0.1"]);
     }
 
     #[test]
