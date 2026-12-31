@@ -150,7 +150,7 @@ impl ChoiceRoom {
         Ok(())
     }
 
-    /// The choice of the 128 rows from entry `first` on of the users who hold the pages `held`, whose first `fill`
+    /// The choice of the 128 rows from entry `firsts[user]` on of the users who hold the pages `held`, whose first `fill`
     /// entries are filling. `asked`: the rows' queries and heads' weights for the indexer, whose keys are in `pool`.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn choose(
@@ -158,22 +158,22 @@ impl ChoiceRoom {
         device: &mut Device,
         pool: &HbmBuffer,
         held: [&[u32]; 2],
-        first: usize,
+        firsts: [usize; 2],
         fill: [usize; 2],
         asked: (&HbmBuffer, &HbmBuffer),
         times: &mut Times,
     ) -> io::Result<Choice> {
-        let end = first + ROWS;
-        let tiles = end.div_ceil(ENTRIES);
+        let ends = firsts.map(|first| first + ROWS);
+        let tiles = ends[0].max(ends[1]).div_ceil(ENTRIES);
         let started = Instant::now();
         self.ready(device, held, fill, tiles).await?;
-        let last: Vec<f32> = (0..2 * ROWS).map(|row| (first + row % ROWS) as f32 + 0.5).collect();
+        let last: Vec<f32> = (0..2 * ROWS).map(|row| (firsts[row / ROWS] + row % ROWS) as f32 + 0.5).collect();
         let last = upload(device, eightfold(&last)).await?;
         times.push(("tables to the chip", started.elapsed().as_secs_f64() * 1e6));
         let asked = (asked.0, asked.1, &last);
         let whole: Over<'_> = (self.tiles[..tiles].iter().enumerate())
             .map(|(at, tile)| {
-                let open = (at + 1) * ENTRIES <= first && tile.fill.iter().all(|&fill| fill == 0 || fill == ENTRIES);
+                let open = (at + 1) * ENTRIES <= firsts[0].min(firsts[1]) && tile.fill.iter().all(|&fill| fill == 0 || fill == ENTRIES);
                 (&tile.tables, (!open).then_some(&tile.places))
             })
             .collect();
@@ -181,13 +181,13 @@ impl ChoiceRoom {
         let from = fill.map(|fill| fill / ENTRIES * ENTRIES);
 
         // What a row may see: its user's entries up to its own.
-        let sees = (0..2 * ROWS).map(|row| (first + row % ROWS + 1).saturating_sub(fill[row / ROWS]));
+        let sees = (0..2 * ROWS).map(|row| (firsts[row / ROWS] + row % ROWS + 1).saturating_sub(fill[row / ROWS]));
         let mut search = Search::new(sees);
         self.rounds.1 += 1;
-        let past = fill.map(|fill| first.saturating_sub(fill));
+        let past = [0, 1].map(|user: usize| firsts[user].saturating_sub(fill[user]));
         if past.iter().any(|&past| past > ENTRIES) {
             let size = launches(tiles);
-            let sample = sample(device, held, first, past, size).await?;
+            let sample = sample(device, held, firsts, past, size).await?;
             let over = sample.iter().map(|tables| (tables, None)).collect();
             let pool_at = std::ptr::from_ref(pool) as usize;
             search.sample(size * ENTRIES, self.looks.get(&pool_at).copied().unwrap_or([LOOK; 2]));
@@ -231,8 +231,8 @@ impl ChoiceRoom {
             self.rounds.0 += 1;
         }
         let cut = upload(device, eightfold(&search.cuts())).await?;
-        let lists = if end <= WIDE {
-            fill.map(|fill| (fill.min(end) as u32..end as u32).collect())
+        let lists = if ends.iter().all(|&end| end <= WIDE) {
+            [0, 1].map(|user: usize| (fill[user].min(ends[user]) as u32..ends[user] as u32).collect())
         } else {
             self.results.marked(device, pool, asked, &cut, (&whole, from), times).await?
         };
@@ -345,7 +345,7 @@ impl Results {
 async fn sample(
     device: &mut Device,
     held: [&[u32]; 2],
-    first: usize,
+    firsts: [usize; 2],
     past: [usize; 2],
     size: usize,
 ) -> io::Result<Vec<scan::Tables>> {
@@ -356,7 +356,7 @@ async fn sample(
             let runs = (past[user] / 8).max(1);
             for run in 0..SLICES * WINDOWS {
                 let at = (run * size + launch) * runs / (SLICES * WINDOWS * size);
-                let entry = if past[user] < 8 { 0 } else { first - past[user] / 8 * 8 + at * 8 };
+                let entry = if past[user] < 8 { 0 } else { firsts[user] - past[user] / 8 * 8 + at * 8 };
                 tables.push(pages::entry(held[user], entry) * KEY);
             }
         }

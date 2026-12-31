@@ -474,16 +474,16 @@ impl PromptRoom {
         Ok(Self { queries: alloc(device, size)?, gathered: alloc(device, size)?, masks, index, long })
     }
 
-    /// Both users' masks for their entries from `first` on, a multiple of 128, the first `fill[user]` being filling; none
-    /// past [`SEEN`], where the rows choose what they see.
-    pub(super) async fn masks(&self, device: &mut Device, first: usize, fill: [usize; 2]) -> io::Result<Option<[HbmBuffer; 2]>> {
-        if first % TOKENS == 0 && first >= SEEN {
+    /// Both users' masks for their entries from `firsts[user]` on, a multiple of 128, the first `fill[user]` being filling;
+    /// none past [`SEEN`], where the rows choose what they see.
+    pub(super) async fn masks(&self, device: &mut Device, firsts: [usize; 2], fill: [usize; 2]) -> io::Result<Option<[HbmBuffer; 2]>> {
+        if firsts.iter().all(|&first| first % TOKENS == 0 && first >= SEEN) {
             return Ok(None);
         }
-        let held = (first % TOKENS == 0).then(|| self.masks.get(first / TOKENS)).flatten();
-        let held = held.ok_or_else(|| io::Error::other(format!("128 tokens from {first} on do not fit the attention")))?;
         let mut both = Vec::new();
-        for fill in fill {
+        for (first, fill) in firsts.into_iter().zip(fill) {
+            let held = (first % TOKENS == 0).then(|| self.masks.get(first / TOKENS)).flatten();
+            let held = held.ok_or_else(|| io::Error::other(format!("128 tokens from {first} on do not fit the attention")))?;
             both.push(if fill == 0 { held.alias(..).map_err(other)? } else { upload(device, mask(first, fill)).await? });
         }
         both.try_into().map(Some).map_err(|_| io::Error::other("two masks"))
@@ -500,9 +500,10 @@ fn mask(first: usize, fill: usize) -> Vec<u8> {
 }
 
 impl Attention {
-    /// 128 tokens of the users who hold the pages `held`, from their `first`th on, a multiple of 128: `rows`
+    /// 128 tokens of the users who hold the pages `held`, from their `firsts[user]`th on, multiples of 128: `rows`
     /// `[user, token, value]` to `out`, their keys and values cached; `masks` are the room's for these
-    /// tokens, the first `fill[user]` of a user's entries being filling.
+    /// tokens, the first `fill[user]` of a user's entries being filling. Both may be the same user, the second place
+    /// having its tokens after the first's: the entries of all are cached before any looks.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn read(
         &self,
@@ -510,14 +511,14 @@ impl Attention {
         room: &mut PromptRoom,
         cache: &Cache,
         held: [&[u32]; 2],
-        first: usize,
+        firsts: [usize; 2],
         (masks, fill): (&Option<[HbmBuffer; 2]>, [usize; 2]),
         rows: &HbmBuffer,
         out: &HbmBuffer,
         times: &mut Times,
     ) -> io::Result<()> {
         let added = |pool: &HbmBuffer, at: usize| -> io::Result<Added> {
-            let from = pages::entry(held[at], first) * ENTRY;
+            let from = pages::entry(held[at], firsts[at]) * ENTRY;
             tensor(&pool.alias(from..from + TOKENS * ENTRY).map_err(other)?)
         };
         let (wq, wkv, a): (QueryW, CacheW, PromptRows) = (tensor(&self.query)?, tensor(&self.cache)?, tensor(rows)?);
@@ -535,7 +536,7 @@ impl Attention {
             let (c0, c1): (index::Coef, index::Coef) = (tensor(c0)?, tensor(c1)?);
             let (kw, kb): (index::KeyCoef, index::KeyCoef) = (tensor(kw)?, tensor(kb)?);
             let added = |at: usize| {
-                let from = pages::entry(held[at], first) * KEY;
+                let from = pages::entry(held[at], firsts[at]) * KEY;
                 cache.index.alias(from..from + TOKENS * KEY).map_err(other)
             };
             let (mut q, mut w) = (tensor(queries)?, tensor(weights)?);
@@ -548,7 +549,7 @@ impl Attention {
             let Some(_) = &self.indexer else {
                 return Err(io::Error::other("a long text without an indexer"));
             };
-            let gathered = self.read_chosen(device, room, cache, held, first, fill, times).await?;
+            let gathered = self.read_chosen(device, room, cache, held, firsts, fill, times).await?;
             let (o, wo): (BothGathered, BackW) = (tensor(&room.long.carried[gathered][2])?, tensor(&self.back)?);
             let mut y: RowsOut = tensor(out)?;
             timed!(times, "attention back", attn_prompt_back, (&mut *device, &o, &wo, &mut y));
@@ -587,13 +588,13 @@ impl Attention {
         room: &mut PromptRoom,
         cache: &Cache,
         held: [&[u32]; 2],
-        first: usize,
+        firsts: [usize; 2],
         fill: [usize; 2],
         times: &mut Times,
     ) -> io::Result<usize> {
         let PromptRoom { queries, index, long, .. } = room;
         let LongRoom { choice, entries: [keys, values], masks, carried, none } = long;
-        let chosen_by = choice.choose(device, &cache.index, held, first, fill, (&index.0, &index.1), times).await?;
+        let chosen_by = choice.choose(device, &cache.index, held, firsts, fill, (&index.0, &index.1), times).await?;
         let (index_keys, choice) = (&choice.keys, chosen_by);
         let (iq, iw): (chosen::Queries, chosen::Weights) = (tensor(&index.0)?, tensor(&index.1)?);
         let (last, cut): (chosen::Last, chosen::Cut) = (tensor(&choice.last)?, tensor(&choice.cut)?);
@@ -660,10 +661,10 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
             attention.run(device, &mut step_room, &mut slow, &positions, &rows, &out, &mut Times::new()).await?;
         }
         want.extend(halves(&read(device, &out).await?));
-        let masks = room.masks(device, round * TOKENS, [0; 2]).await?;
+        let masks = room.masks(device, [round * TOKENS; 2], [0; 2]).await?;
         for time in 0..5 {
             let mut times = Times::new();
-            attention.read(device, &mut room, &fast, [&held[2 * PAIR], &held[2 * PAIR + 1]], round * TOKENS, (&masks, [0; 2]), &rows, &out, &mut times).await?;
+            attention.read(device, &mut room, &fast, [&held[2 * PAIR], &held[2 * PAIR + 1]], [round * TOKENS; 2], (&masks, [0; 2]), &rows, &out, &mut times).await?;
             if time > 0 {
                 spans.iter_mut().zip(&times.spans).for_each(|(all, (_, us))| all.push(*us));
                 spans[3].push(times.spans.iter().map(|(_, us)| us).sum());

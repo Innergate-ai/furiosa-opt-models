@@ -4,7 +4,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::time::{Duration, Instant};
 
 /// Users of a chip, and a prompt's tokens a chunk, as the engine has them.
 pub(super) const USERS: usize = 16;
@@ -20,9 +19,6 @@ const FARTHEST: usize = 6;
 pub(super) const PAIRS: usize = USERS / 2;
 /// A pair with more chunks to come than this lets others in between: a text of a million tokens takes minutes.
 const LONG: usize = 8;
-/// A prompt of more chunks waits for another, 1% of its own time, for a chunk takes as long with one text as with two.
-const LONGER: usize = 32;
-const PATIENCE: Duration = Duration::from_millis(10);
 /// Tokens a prompt's rows come in groups of.
 const TOKENS: usize = 128;
 
@@ -56,8 +52,6 @@ pub(super) struct User {
     prompt: Vec<usize>,
     /// Whether `prompt` has all of it.
     whole: bool,
-    /// When a chip first could have begun it.
-    since: Option<Instant>,
     /// The next step's input and where it goes, once the prompt's last token is here.
     next: Option<(usize, usize)>,
     /// Tokens no call has taken yet.
@@ -122,17 +116,18 @@ pub(super) struct Board {
     under_way: [Option<[u64; USERS]>; CHIPS],
     /// Whether the chips stepped since the last chunk.
     stepped: bool,
-    /// Whether a long prompt waits a little for another to be read with.
-    pub(super) patient: bool,
-    /// The end of such a wait.
-    pub(super) waits: Option<Instant>,
     pub(super) failed: Option<String>,
     pub(super) closing: bool,
 }
 
+/// Whether the first of two prompts has the places of both in a chunk: there is no second, and one place takes two launches.
+pub(super) fn lone(lengths: [usize; 2]) -> bool {
+    lengths[1] == 0 && lengths[0] > TOKENS
+}
+
 /// The chunks that prompts of these lengths take together.
 fn chunks(lengths: [usize; 2]) -> usize {
-    lengths[0].max(lengths[1]).div_ceil(ROWS)
+    lengths[0].max(lengths[1]).div_ceil(if lone(lengths) { 2 * ROWS } else { ROWS })
 }
 
 impl Board {
@@ -146,7 +141,6 @@ impl Board {
                 phase: Phase::Prompt,
                 prompt: Vec::new(),
                 whole: false,
-                since: None,
                 next: None,
                 made: VecDeque::new(),
                 taken: (0, 0),
@@ -301,7 +295,6 @@ impl Board {
 
     /// The next job for the prompts.
     fn read(&mut self) -> Option<Turn> {
-        self.waits = None;
         let mut parts = [None, None];
         for chip in self.emptiest() {
             parts[chip] = self.read_on(chip);
@@ -338,37 +331,28 @@ impl Board {
     fn partner(&self, oldest: &User) -> Option<u64> {
         let groups = |user: &User| user.prompt.len().div_ceil(TOKENS);
         let near = |user: &&User| {
-            let (a, b) = (chunks([user.prompt.len(), 0]), chunks([oldest.prompt.len(), 0]));
+            let (a, b) = (user.prompt.len().div_ceil(ROWS), oldest.prompt.len().div_ceil(ROWS));
             a.abs_diff(b) <= LONG.max(a.min(b) / 4)
         };
         let others = self.users.values().filter(|user| user.waits() && user.number != oldest.number);
         others.filter(near).min_by_key(|user| (groups(user).abs_diff(groups(oldest)), user.number)).map(|user| user.number)
     }
 
-    /// Begins to read the prompt that waits longest, if `chip` has a place for its user.
+    /// Whether `chip` could begin a prompt at once and has none to read.
+    fn idle(&self, chip: usize) -> bool {
+        let free = |pair: &Pair| pair.users == [None; 2];
+        self.reads[chip].is_empty() && self.count_on(chip) < USERS && self.pairs[chip].iter().any(free)
+    }
+
+    /// Begins to read the prompt that waits longest, if `chip` has a place for its user. A long one goes alone while the
+    /// other chip has nothing to do: that one takes the next.
     fn begin(&mut self, chip: usize) -> Option<Part> {
         let pair = self.pairs[chip].iter().position(|pair| pair.users == [None; 2])?;
         let places = USERS.checked_sub(self.count_on(chip)).filter(|&places| places > 0)?;
-        let waits = |user: &&User| user.waits();
-        let now = Instant::now();
-        self.users.values_mut().filter(|user| waits(&&**user)).for_each(|user| _ = user.since.get_or_insert(now));
-        let mut until: Option<Instant> = None;
-        let mut turn: Vec<&User> = self.users.values().filter(waits).collect();
-        turn.sort_by_key(|user| user.number);
-        let found = turn.into_iter().find_map(|oldest| {
-            let second = self.partner(oldest).filter(|_| places > 1);
-            let long = chunks([oldest.prompt.len(), 0]);
-            if self.patient && places > 1 && second.is_none() && long > LONGER {
-                let end = oldest.since? + PATIENCE * long as u32;
-                if end > now {
-                    until = Some(until.map_or(end, |other| other.min(end)));
-                    return None;
-                }
-            }
-            Some((oldest.number, second))
-        });
-        self.waits = [self.waits, until].into_iter().flatten().min();
-        let (oldest, second) = found?;
+        let oldest = self.users.values().filter(|user| user.waits()).min_by_key(|user| user.number)?;
+        let alone = places == 1 || (oldest.prompt.len().div_ceil(ROWS) > LONG && self.idle(1 - chip));
+        let second = self.partner(oldest).filter(|_| !alone);
+        let oldest = oldest.number;
         let users = [Some(oldest), second];
         let prompts = users.map(|number| {
             let mut prompt = Vec::new();
@@ -507,12 +491,12 @@ mod tests {
         let told = run(&mut board, 31);
         assert_eq!((told[0].as_str(), told[1].as_str(), told[30].as_str()), ("admit None 0.0", "admit None 1.0", "admit None 0.15"));
         // One place is left, on the second chip: one of two prompts gets it, and the other waits for a user to leave.
-        comes(&mut board, 40, 2040);
-        comes(&mut board, 41, 2040);
-        assert_eq!(run(&mut board, 4), ["step at 0 0 | 0 0", "read - 0=2040+0", "step at 1 1 | 1 1", "read - 0"]);
+        comes(&mut board, 40, 4090);
+        comes(&mut board, 41, 4090);
+        assert_eq!(run(&mut board, 4), ["step at 0 0 | 0 0", "read - 0=4090+0", "step at 1 1 | 1 1", "read - 0"]);
         assert_eq!(run(&mut board, 1), ["step at 2 2 | 2 2"]);
         board.leave(4);
-        assert_eq!(run(&mut board, 1), ["read 0=2040+0 -"]);
+        assert_eq!(run(&mut board, 1), ["read 0=4090+0 -"]);
         // A user too far ahead holds everybody.
         run(&mut board, 9);
         for user in board.users.values_mut() {
@@ -551,8 +535,8 @@ mod tests {
         let mut board = Board::default();
         comes(&mut board, 1, 40 * ROWS);
         assert_eq!(run(&mut board, 2), [format!("read 0={}+0 -", 40 * ROWS), "read 0 -".into()]);
-        comes(&mut board, 2, 2 * ROWS);
-        assert_eq!(run(&mut board, 3), ["read 0 0=2048+0", "read 0 0", "read 0 -"]);
+        comes(&mut board, 2, 4 * ROWS);
+        assert_eq!(run(&mut board, 3), ["read 0 0=4096+0", "read 0 0", "read 0 -"]);
         // On its own chip they take turns.
         (3..7).for_each(|key| comes(&mut board, key, 2 * ROWS));
         assert_eq!(run(&mut board, 4), ["read 1=2048+2048 1=2048+2048", "read 0 1", "read 1 -", "read 0 -"]);
@@ -578,15 +562,16 @@ mod tests {
     }
 
     #[test]
-    fn mistral5_board_lets_a_long_prompt_wait_for_another() {
-        let mut board = Board { patient: true, ..Board::default() };
+    fn mistral5_board_reads_a_long_prompt_alone_while_a_chip_is_idle() {
+        let mut board = Board::default();
         comes(&mut board, 1, 200_000);
-        assert_eq!(board.turn(), None);
-        assert!(board.waits.is_some());
-        comes(&mut board, 2, 500);
-        assert_eq!(run(&mut board, 1), ["read 0=500+0 -"]);
-        comes(&mut board, 3, 190_000);
-        assert_eq!(run(&mut board, 1), ["read - 0=200000+190000"]);
-        assert!(board.waits.is_none());
+        comes(&mut board, 2, 190_000);
+        assert_eq!(run(&mut board, 2), ["read 0=200000+0 0=190000+0", "read 0 0"]);
+        // With both at work two go together.
+        comes(&mut board, 3, 200_000);
+        comes(&mut board, 4, 190_000);
+        assert_eq!(run(&mut board, 1), ["read 1=200000+190000 0"]);
+        // A lone prompt has all 2,048 rows of a chunk; with a second each has half.
+        assert_eq!((chunks([4096, 0]), chunks([4097, 0]), chunks([4096, 1]), chunks([100, 0])), (2, 3, 4, 1));
     }
 }

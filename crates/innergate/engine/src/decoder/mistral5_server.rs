@@ -10,7 +10,7 @@
 //!
 //! [`super::mistral5_board`] knows who is where and decides.
 
-use super::mistral5_board::{Board, CHIPS, PAIRS, Part, Place, ROWS, Turn, USERS, WINDOW};
+use super::mistral5_board::{Board, CHIPS, PAIRS, Part, Place, ROWS, Turn, USERS, WINDOW, lone};
 use super::mistral5_engine::pair::{Common, Half, Twins};
 use super::mistral5_engine::{self as engine, CHUNK, Checkpoint as Files, Reading, block_on, embed, embed_chunk, filling};
 use super::mistral5_pair::Pair;
@@ -194,8 +194,12 @@ impl Side {
         if let Some(pair) = pair {
             let (prompts, next) = &mut self.prompts[pair];
             let streams = embed_chunk(&self.files, [&prompts[0], &prompts[1]], *next, CHUNK / 2 / TOKENS)?;
-            *next += ROWS;
-            self.tally.rows += streams.len() / ROW;
+            let lengths = [prompts[0].len(), prompts[1].len()];
+            let (fill, end) = (filling(lengths), *next + if lone(lengths) { 2 * ROWS } else { ROWS });
+            // The prompts' own tokens, neither filling nor places without a prompt.
+            let read = |length: usize, fill: usize, end: usize| end.saturating_sub(fill).min(length);
+            self.tally.tokens += (0..2).map(|p| read(lengths[p], fill.rows[p], end) - read(lengths[p], fill.rows[p], *next)).sum::<usize>();
+            *next = end;
             own = Some((self.readings[pair].as_mut().ok_or_else(|| other("a chunk of no prompt"))?, streams));
         }
         let alone = self.spans != 0 && self.tally.count % self.spans == 0;
@@ -295,8 +299,8 @@ impl Drop for Ending {
 struct Tally {
     steps: (u32, Duration),
     chunks: (u32, Duration),
-    /// Of the chunks.
-    rows: usize,
+    /// Of the prompts in the chunks.
+    tokens: usize,
     moves: (u32, Duration),
     waits: Duration,
     /// Steps and chunks since the start.
@@ -309,8 +313,8 @@ impl Tally {
         if shown.elapsed() > Duration::from_secs(5) {
             let t = std::mem::replace(self, Self { count: self.count, ..Self::default() });
             eprintln!(
-                "nemochonk: chip {side} in {:.1?}: {} steps in {:.1?}, {} chunks of {} rows in {:.1?}, {} moves in {:.1?}, waited {:.1?}",
-                shown.elapsed(), t.steps.0, t.steps.1, t.chunks.0, t.rows, t.chunks.1, t.moves.0, t.moves.1, t.waits
+                "nemochonk: chip {side} in {:.1?}: {} steps in {:.1?}, {} chunks of {} tokens in {:.1?}, {} moves in {:.1?}, waited {:.1?}",
+                shown.elapsed(), t.steps.0, t.steps.1, t.chunks.0, t.tokens, t.chunks.1, t.moves.0, t.moves.1, t.waits
             );
             *shown = Instant::now();
         }
@@ -319,7 +323,6 @@ impl Tally {
 
 /// The first chip's thread.
 fn first(mut side: Side, shared: &Arc<Shared>, jobs: &Sender<Arc<Turn>>) -> io::Result<()> {
-    shared.lock().patient = true;
     loop {
         let started = Instant::now();
         let turn = {
@@ -331,13 +334,7 @@ fn first(mut side: Side, shared: &Arc<Shared>, jobs: &Sender<Arc<Turn>>) -> io::
                 if let Some(turn) = board.turn() {
                     break turn;
                 }
-                board = match board.waits {
-                    Some(end) => {
-                        let left = end.saturating_duration_since(Instant::now());
-                        shared.changed.wait_timeout(board, left).unwrap_or_else(PoisonError::into_inner).0
-                    }
-                    None => shared.changed.wait(board).unwrap_or_else(PoisonError::into_inner),
-                };
+                board = shared.changed.wait(board).unwrap_or_else(PoisonError::into_inner);
             }
         };
         side.tally.waits += started.elapsed();
@@ -360,9 +357,6 @@ fn second(mut side: Side, shared: &Shared, jobs: &Receiver<Arc<Turn>>) -> io::Re
         side.act(&turn, shared)?;
     }
 }
-
-/// The bytes of a token's three streams.
-const ROW: usize = 3 * 3072 * 2;
 
 pub struct Server {
     shared: Arc<Shared>,

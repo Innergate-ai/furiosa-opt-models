@@ -117,7 +117,7 @@ impl Half {
         }
         let mut out = Vec::new();
         if let Some((chunk, reading, size)) = own {
-            reading.done += chunk.groups * gdp_read::TOKENS;
+            reading.done += reading.rows(chunk.groups);
             if wanted {
                 out = read(&mut seat.chip, &prompt.streams.0.alias(..size).map_err(other)?).await?;
             }
@@ -206,7 +206,7 @@ impl Twins {
     }
 
     /// Begins the prompts of users `2 pair` and `2 pair + 1` of the chip `side`'s `group`, as [`Stage::begin`].
-    async fn begin(&mut self, side: usize, group: usize, pair: usize, fill: [usize; 2]) -> io::Result<Reading> {
+    async fn begin(&mut self, side: usize, group: usize, pair: usize, fill: Filling) -> io::Result<Reading> {
         let Half { seat, stage } = &mut self.halves[side];
         stage.begin(&mut seat.chip, group, pair, fill).await
     }
@@ -295,7 +295,7 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let rounds = [([CHUNK, CHUNK], false), ([CHUNK, CHUNK], true), ([CHUNK, CHUNK], true), ([512, 512], true), ([512, 0], true), ([0, 512], true), ([512, 1280], true)];
     for (round, (rows, queue)) in rounds.into_iter().enumerate() {
         twins.reset().await?;
-        let mut readings = [twins.begin(0, 0, 0, [0; 2]).await?, twins.begin(1, 0, 0, [0; 2]).await?];
+        let mut readings = [twins.begin(0, 0, 0, Filling::default()).await?, twins.begin(1, 0, 0, Filling::default()).await?];
         let mut times = timers(queue);
         let speed = rows == [CHUNK; 2];
         let [one, two] = &mut readings;
@@ -365,6 +365,67 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
                 report.push((format!("readpair round {round}, rows {rows:?}, chip {side}, text {which}: values other than with both, of {}", LENGTH * row / 2), differ as f64));
             }
         }
+    }
+    Ok(report)
+}
+
+/// A real text of more than 2,048 tokens as a lone prompt, which has both places of its chunks, against the same text in
+/// both places as two prompts: every token's streams, what the decode step says after either, and what a chunk takes.
+pub async fn check_lone(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    /// Not a whole number of groups.
+    const LENGTH: usize = 2 * CHUNK - 100;
+    const NEW: usize = 32;
+    let need = |name: &str| std::env::var(name).map_err(|_| io::Error::other(format!("{name} is not set")));
+    let checkpoint = Checkpoint::open(Path::new(&need("NEMO_MODEL")?))?;
+    let all = speed_tokens()?.ok_or_else(|| io::Error::other("NEMO_SPEED is not set"))?;
+    let (text, last) = (&all[..LENGTH], all[LENGTH]);
+    let mut twins = Twins::load(device, &checkpoint, CHECK_PAGES)?;
+    let row = STREAMS * HIDDEN * 2;
+    let mut report = Vec::new();
+    // The rows, and the new tokens, of: two on chip 0, a lone one there, and one on chip 1.
+    let mut made: Vec<(Vec<u8>, Vec<usize>)> = Vec::new();
+    for (name, side, second) in [("two on chip 0", 0, text), ("lone on chip 0", 0, &[][..]), ("lone on chip 1", 1, &[][..])] {
+        twins.reset().await?;
+        let (chunks, fill) = embed_prompts(&checkpoint, [text, second], CHUNK / WIDE)?;
+        let mut reading = twins.begin(side, 0, 0, fill).await?;
+        let mut rows = Vec::new();
+        for (at, chunk) in chunks.into_iter().enumerate() {
+            let count = chunk.len() / row / if fill.lone { 1 } else { 2 };
+            let mut own = [None, None];
+            own[side] = Some((&mut reading, chunk));
+            let started = Instant::now();
+            let streams = twins.read(own, &mut timers(true))?;
+            report.push((format!("lone: {name}, chunk {at}: tokens/s of the text"), count as f64 / started.elapsed().as_secs_f64()));
+            // Of two, the first: 128 of every 256 rows.
+            let step = if fill.lone { 1 } else { 2 };
+            streams[side].chunks_exact(gdp_read::TOKENS * row).step_by(step).for_each(|part| rows.extend_from_slice(part));
+        }
+        twins.end(side, reading).await?;
+        rows.drain(..fill.rows[0] * row);
+        let (mut said, mut token) = (Vec::new(), last);
+        for step in 0..NEW {
+            let own = |of: usize, user: usize, value: usize| if (of, user) == (side, 0) { value } else { 0 };
+            let streams = [0, 1].map(|of| embed(&checkpoint, &std::array::from_fn::<_, USERS, _>(|user| own(of, user, token))));
+            let at: [[usize; USERS]; 2] = std::array::from_fn(|of| std::array::from_fn(|user| own(of, user, LENGTH + step)));
+            let [one, two] = streams;
+            token = twins.step(0, [one?, two?], [&at[0], &at[1]], &mut timers(true), None)?[side][0];
+            said.push(token);
+        }
+        made.push((rows, said));
+    }
+    for (name, one, two) in [("lone against two", 1, 0), ("chip 1 against chip 0", 2, 1)] {
+        let ((got, new), (want, own)) = (&made[one], &made[two]);
+        let mut errors: Vec<f64> = got.chunks_exact(row).zip(want.chunks_exact(row)).map(|(g, w)| error(g, w)).collect();
+        let first = errors.iter().position(|&error| error > 0.0).unwrap_or(LENGTH);
+        report.push((format!("lone: {name}: tokens with the same bits before the first other, of {LENGTH}"), first as f64));
+        let tail = errors[LENGTH - 16..].iter().copied().fold(0f64, f64::max);
+        errors.sort_by(f64::total_cmp);
+        report.push((format!("lone: {name}: the median token's rms error over rms"), errors[LENGTH / 2]));
+        report.push((format!("lone: {name}: the 99th of 100"), errors[LENGTH * 99 / 100]));
+        report.push((format!("lone: {name}: the worst of the last 16"), tail));
+        report.push((format!("lone: {name}: control, the token after"), error(&got[row..], &want[..want.len() - row])));
+        let same = new.iter().zip(own).take_while(|(a, b)| a == b).count();
+        report.push((format!("lone: {name}: equal new tokens until the first other, of {NEW}"), same as f64));
     }
     Ok(report)
 }
