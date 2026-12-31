@@ -324,10 +324,9 @@ impl Twins {
         let [Some(one), Some(two)] = stages.each_mut().map(|stage| stage.prompt.as_mut()) else { unreachable!() };
         let prompts = PairPromptRoom::new(&mut pair, [&mut one.moe, &mut two.moe])?;
         let mut norms = Vec::new();
-        for block in &stages[0].blocks {
-            norms.push(match &block.forward {
-                // The checkpoint's is the same on both chips.
-                Forward::Moe(moe, ..) => Some(block_on(shared::shared_norm(&mut pair, [moe, moe]))?),
+        for (one, two) in stages[0].blocks.iter().zip(&stages[1].blocks) {
+            norms.push(match (&one.forward, &two.forward) {
+                (Forward::Moe(one, ..), Forward::Moe(two, ..)) => Some(block_on(shared::shared_norm(&mut pair, [one, two]))?),
                 _ => None,
             });
         }
