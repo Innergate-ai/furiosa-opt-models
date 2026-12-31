@@ -81,40 +81,51 @@ enum Word {
 pub(super) struct Link {
     to: std::sync::mpsc::Sender<Word>,
     from: std::sync::mpsc::Receiver<Word>,
+    /// Blocks whose state lies ready for the other chip, beside the words' order.
+    posted: std::sync::mpsc::Sender<usize>,
+    arrived: std::sync::mpsc::Receiver<usize>,
+}
+
+/// Spins: what comes is microseconds away, and a chip waits for it.
+fn heard<T>(from: &std::sync::mpsc::Receiver<T>) -> io::Result<T> {
+    let started = std::time::Instant::now();
+    let mut spins = 0u32;
+    loop {
+        match from.try_recv() {
+            Ok(word) => return Ok(word),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err(io::Error::other("the other chip's thread has ended"));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => (),
+        }
+        spins = spins.wrapping_add(1);
+        if spins < 10_000 {
+            std::hint::spin_loop();
+            continue;
+        }
+        std::thread::yield_now();
+        if spins % 1000 == 0 && started.elapsed().as_secs() > 60 {
+            return Err(io::Error::other("the other chip's thread said nothing for a minute"));
+        }
+    }
 }
 
 impl Link {
     fn pair() -> [Self; 2] {
         let ((to_two, from_one), (to_one, from_two)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
-        [Self { to: to_two, from: from_two }, Self { to: to_one, from: from_one }]
+        let ((post_two, have_one), (post_one, have_two)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        [
+            Self { to: to_two, from: from_two, posted: post_two, arrived: have_two },
+            Self { to: to_one, from: from_one, posted: post_one, arrived: have_one },
+        ]
     }
 
     fn say(&self, word: Word) -> io::Result<()> {
         self.to.send(word).map_err(|_| io::Error::other("the other chip's thread has ended"))
     }
 
-    /// Spins: a word is microseconds away, and a chip waits for it.
     fn hear(&self) -> io::Result<Word> {
-        let started = std::time::Instant::now();
-        let mut spins = 0u32;
-        loop {
-            match self.from.try_recv() {
-                Ok(word) => return Ok(word),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    return Err(io::Error::other("the other chip's thread has ended"));
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => (),
-            }
-            spins = spins.wrapping_add(1);
-            if spins < 10_000 {
-                std::hint::spin_loop();
-                continue;
-            }
-            std::thread::yield_now();
-            if spins % 1000 == 0 && started.elapsed().as_secs() > 60 {
-                return Err(io::Error::other("the other chip's thread said nothing for a minute"));
-            }
-        }
+        heard(&self.from)
     }
 }
 
@@ -151,6 +162,19 @@ impl Seat {
                 let Word::Launched = self.link.hear()? else { return Err(wrong()) };
                 Ok(())
             }
+        }
+    }
+
+    /// Says that the state of `block` lies ready for the other chip.
+    pub(super) fn post(&self, block: usize) -> io::Result<()> {
+        self.link.posted.send(block).map_err(|_| io::Error::other("the other chip's thread has ended"))
+    }
+
+    /// Waits until the other chip's state of `block`, the next it posts, lies ready.
+    pub(super) fn arrives(&self, block: usize) -> io::Result<()> {
+        match heard(&self.link.arrived)? {
+            other if other == block => Ok(()),
+            other => Err(io::Error::other(format!("the other chip's state of block {other}, not of {block}"))),
         }
     }
 

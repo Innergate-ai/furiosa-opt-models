@@ -4,6 +4,9 @@
 
 use super::super::mistral5_layer_pair::{self as shared, PairPromptRoom, PairRoom};
 use super::super::mistral5_pair::{Both, Pair, Seat};
+use super::super::mistral5_attn_block::{ENTRY, KEY};
+use super::super::mistral5_pages::{self as pages, PAGE};
+use std::sync::Mutex;
 use super::*;
 
 /// The users of both chips.
@@ -21,6 +24,94 @@ pub(in crate::decoder) struct Common {
     prompts: PairPromptRoom,
     /// Every block's norm of the experts' sums, if it has experts.
     norms: Vec<Option<Both>>,
+    /// The same for [`Half::wave`]: by the chip ahead, then by the beat, either chip's own block's.
+    waves: [Vec<Option<Both>>; 2],
+    /// What a block's state goes through from chip to chip, `[block][from]`.
+    mail: Vec<[Mutex<HugeBuf>; 2]>,
+}
+
+/// How many blocks the second chip is behind the first when both read one text. Most of the model's attentions are five
+/// blocks apart, and the chips wait for each other at the experts: so the longest mixers run at once.
+const LAG: usize = 5;
+
+/// The most that a block's state takes: a recurrence's and its tail, or a chunk's entries.
+const LETTER: usize = {
+    let (recurrence, entries) = (gdp_read::STATE + gdp_read::TAIL, CHUNK * (2 * ENTRY + KEY));
+    if recurrence > entries { recurrence } else { entries }
+};
+
+/// The block that chip `side` is at in `beat`, if `ahead` leads.
+fn at_beat(blocks: usize, ahead: usize, side: usize, beat: usize) -> Option<usize> {
+    beat.checked_sub(if side == ahead { 0 } else { LAG }).filter(|&block| block < blocks)
+}
+
+/// Where the state of a lone prompt lies in a block after its `rows`, or, of an attention, these rows' entries: a
+/// multiple of a page, so that they lie in one piece.
+fn letter(block: &Block, reading: &Reading, pages: &Pages, rows: &std::ops::Range<usize>) -> io::Result<Vec<std::ops::Range<usize>>> {
+    match &block.mixer {
+        Mixer::Gdp(..) => {
+            let first = 2 * reading.pair * gdp_read::STATE;
+            Ok(vec![first..first + gdp_read::STATE, 0..gdp_read::TAIL])
+        }
+        Mixer::Attention(..) => {
+            if rows.start % PAGE != 0 || rows.len() > PAGE {
+                return Err(io::Error::other(format!("rows {rows:?} do not lie in one page")));
+            }
+            let first = pages::entry(pages.of(reading.group * USERS + 2 * reading.pair), rows.start);
+            let of = |size: usize| first * size..(first + rows.len()) * size;
+            Ok(vec![of(ENTRY), of(ENTRY), of(KEY)])
+        }
+    }
+}
+
+/// The bytes of `parts`.
+fn size(parts: &[std::ops::Range<usize>]) -> usize {
+    parts.iter().map(std::ops::Range::len).sum()
+}
+
+/// The state of `block`, the `recurrence`th of its kind if it is one, after `rows` to `mail`.
+async fn send(
+    device: &mut Device,
+    block: &Block,
+    recurrence: usize,
+    reading: &Reading,
+    pages: &Pages,
+    rows: &std::ops::Range<usize>,
+    mail: &Mutex<HugeBuf>,
+) -> io::Result<()> {
+    let parts = letter(block, reading, pages, rows)?;
+    let buffers = match &block.mixer {
+        Mixer::Gdp(_, memories) => vec![&memories[reading.group].state, &reading.tails[recurrence]],
+        Mixer::Attention(_, cache) => vec![&cache.keys, &cache.values, &cache.index],
+    };
+    let mut mail = mail.lock().map_err(|_| io::Error::other("the other chip's thread panicked"))?;
+    let size = size(&parts);
+    fetch(device, buffers.into_iter().zip(parts).collect(), &mut mail[..size]).await
+}
+
+/// What [`send`] of the other chip left in `mail`, to this chip's `block`.
+async fn receive(
+    device: &mut Device,
+    block: &mut Block,
+    recurrence: usize,
+    reading: &mut Reading,
+    pages: &Pages,
+    rows: &std::ops::Range<usize>,
+    mail: &Mutex<HugeBuf>,
+) -> io::Result<()> {
+    let parts = letter(block, reading, pages, rows)?;
+    let buffers = match &mut block.mixer {
+        Mixer::Gdp(_, memories) => vec![&mut memories[reading.group].state, &mut reading.tails[recurrence]],
+        Mixer::Attention(_, cache) => vec![&mut cache.keys, &mut cache.values, &mut cache.index],
+    };
+    let mail = mail.lock().map_err(|_| io::Error::other("the other chip's thread panicked"))?;
+    let (mut bytes, mut pairs) = (&mail[..size(&parts)], Vec::new());
+    for (buffer, part) in buffers.into_iter().zip(parts) {
+        let (own, rest) = bytes.split_at(part.len());
+        pairs.push((own, buffer.slice_mut(0, part).map_err(other)?));
+        bytes = rest;
+    }
+    device.pdma.to_hbm(pairs).await.map_err(other)
 }
 
 /// The model on both chips.
@@ -109,7 +200,7 @@ impl Half {
             if let (Some(norm), Forward::Moe(moe, ..)) = (norm, &block.forward) {
                 let fill = own.as_ref().map_or(&[][..], |own| &own.0.fill[..]);
                 let rows = (&prompt.rows, &prompt.result);
-                shared::read_rows(seat, moe, &prompt.moe, &common.prompts, norm, rows, fill, times).await?;
+                shared::read_rows(seat, [moe, moe], &prompt.moe, &common.prompts, norm, rows, fill, times).await?;
                 if !fill.is_empty() {
                     block.add_rows(&mut seat.chip, prompt, fill.len(), times).await?;
                 }
@@ -117,12 +208,90 @@ impl Half {
         }
         let mut out = Vec::new();
         if let Some((chunk, reading, size)) = own {
-            reading.done += chunk.groups * gdp_read::TOKENS;
+            reading.done += reading.rows(chunk.groups);
             if wanted {
                 out = read(&mut seat.chip, &prompt.streams.0.alias(..size).map_err(other)?).await?;
             }
         }
         times.finish().await?;
+        Ok(out)
+    }
+}
+
+impl Half {
+    /// Two chunks of one lone prompt, one a chip: `ahead` reads the next, the other the one after it, [`LAG`] blocks behind,
+    /// from the state that the first leaves in every block. `streams` are this chip's; `counts`: the rows of either chunk,
+    /// the first a whole one. Afterwards both chips have all of the prompt's state so far, each in its own `reading`.
+    pub(in crate::decoder) async fn wave(
+        &mut self,
+        common: &Common,
+        reading: &mut Reading,
+        streams: Vec<u8>,
+        ahead: usize,
+        counts: [usize; 2],
+        wanted: bool,
+        times: &mut Times,
+    ) -> io::Result<Vec<u8>> {
+        let Self { seat, stage } = self;
+        let (side, size, done) = (seat.side, streams.len(), reading.done);
+        if !reading.lone || counts[0] != CHUNK || size != counts[usize::from(side != ahead)] * STREAMS * HIDDEN * 2 {
+            return Err(io::Error::other(format!("{size} bytes of streams for chunks of {counts:?} rows")));
+        }
+        let parts = [done..done + counts[0], done + counts[0]..done + counts[0] + counts[1]];
+        let (own, theirs) = if side == ahead { (&parts[0], &parts[1]) } else { (&parts[1], &parts[0]) };
+        reading.done = own.start;
+        let mut chunk = stage.enter_chunk(&mut seat.chip, reading, streams).await?;
+        // Of the other's rows too: a chip gets their entries.
+        stage.pages.ensure(reading.group * USERS + 2 * reading.pair, reading.fill[0], parts[1].end)?;
+        let Stage { blocks, prompt: Some(prompt), pages, .. } = stage else { unreachable!("made at the load") };
+        let count = blocks.len();
+        // Every block's number among the recurrences.
+        let mut recurrences = Vec::new();
+        for block in blocks.iter() {
+            let before = recurrences.last().map_or(0, |&(at, is)| at + usize::from(is));
+            recurrences.push((before, matches!(block.mixer, Mixer::Gdp(..))));
+        }
+        for beat in 0..count + LAG {
+            let at = [0, 1].map(|side| at_beat(count, ahead, side, beat));
+            if let Some(at) = at[side] {
+                let (block, recurrence) = (&mut blocks[at], recurrences[at].0);
+                if side != ahead {
+                    seat.arrives(at)?;
+                    receive(&mut seat.chip, block, recurrence, reading, pages, theirs, &common.mail[at][ahead]).await?;
+                }
+                let mut tails = reading.tails[recurrence..].iter();
+                block.mix_rows(&mut seat.chip, prompt, reading, &mut tails, &mut chunk, pages, times).await?;
+                times.finish().await?;
+                let started = Instant::now();
+                send(&mut seat.chip, block, recurrence, reading, pages, own, &common.mail[at][side]).await?;
+                seat.post(at)?;
+                times.push(("state to the other chip", started.elapsed().as_secs_f64() * 1e6));
+            }
+            let moe = |at: Option<usize>| match at.map(|at| &blocks[at].forward) {
+                Some(Forward::Moe(moe, ..)) => Some(&**moe),
+                _ => None,
+            };
+            let both = [moe(at[0]), moe(at[1])];
+            let (Some(norm), Some(any)) = (&common.waves[ahead][beat], both[0].or(both[1])) else { continue };
+            let fill = if both[side].is_some() { &chunk.fill[..] } else { &[] };
+            let (moes, rows) = (both.map(|moe| moe.unwrap_or(any)), (&prompt.rows, &prompt.result));
+            shared::read_rows(seat, moes, &prompt.moe, &common.prompts, norm, rows, fill, times).await?;
+            if let Some(at) = at[side].filter(|_| !fill.is_empty()) {
+                blocks[at].add_rows(&mut seat.chip, prompt, fill.len(), times).await?;
+            }
+        }
+        let mut out = Vec::new();
+        if wanted {
+            out = read(&mut seat.chip, &prompt.streams.0.alias(..size).map_err(other)?).await?;
+        }
+        times.finish().await?;
+        if side == ahead {
+            for (at, block) in blocks.iter_mut().enumerate() {
+                seat.arrives(at)?;
+                receive(&mut seat.chip, block, recurrences[at].0, reading, pages, theirs, &common.mail[at][1 - ahead]).await?;
+            }
+        }
+        reading.done = parts[1].end;
         Ok(out)
     }
 }
@@ -155,15 +324,37 @@ impl Twins {
         let [Some(one), Some(two)] = stages.each_mut().map(|stage| stage.prompt.as_mut()) else { unreachable!() };
         let prompts = PairPromptRoom::new(&mut pair, [&mut one.moe, &mut two.moe])?;
         let mut norms = Vec::new();
-        for block in &stages[0].blocks {
-            norms.push(match &block.forward {
-                Forward::Moe(moe, ..) => Some(block_on(shared::shared_norm(&mut pair, moe))?),
+        for (one, two) in stages[0].blocks.iter().zip(&stages[1].blocks) {
+            norms.push(match (&one.forward, &two.forward) {
+                (Forward::Moe(one, ..), Forward::Moe(two, ..)) => Some(block_on(shared::shared_norm(&mut pair, [one, two]))?),
                 _ => None,
             });
         }
+        let mut waves = [Vec::new(), Vec::new()];
+        for (ahead, waves) in waves.iter_mut().enumerate() {
+            for beat in 0..blocks + LAG {
+                let moe = |side: usize| match at_beat(blocks, ahead, side, beat).map(|at| &stages[side].blocks[at].forward) {
+                    Some(Forward::Moe(moe, ..)) => Some(&**moe),
+                    _ => None,
+                };
+                // A chip without rows there norms nothing that anybody reads: any block's.
+                let spare = |side: usize| stages[side].blocks.iter().find_map(|block| match &block.forward {
+                    Forward::Moe(moe, ..) => Some(&**moe),
+                    _ => None,
+                });
+                waves.push(match [moe(0), moe(1)] {
+                    [None, None] => None,
+                    moes => {
+                        let of = |side: usize| moes[side].or(spare(side)).ok_or_else(|| io::Error::other("no experts"));
+                        Some(block_on(shared::shared_norm(&mut pair, [of(0)?, of(1)?]))?)
+                    }
+                });
+            }
+        }
+        let mail = (0..blocks).map(|_| std::array::from_fn(|_| Mutex::new(HugeBuf::new(LETTER)))).collect();
         let ([seat1, seat2], [stage1, stage2]) = (pair.seats(), stages);
         let halves = [Half { seat: seat1, stage: stage1 }, Half { seat: seat2, stage: stage2 }];
-        Ok(Self { halves, common: Common { between, prompts, norms } })
+        Ok(Self { halves, common: Common { between, prompts, norms, waves, mail } })
     }
 
     /// Each chip's part, for its own thread.
@@ -205,8 +396,22 @@ impl Twins {
         })
     }
 
+    /// [`Half::wave`] of both, a thread each: the streams of the first chunk, for the chip `ahead`, and of the second.
+    pub(super) fn wave(&mut self, readings: &mut [Reading; 2], chunks: [Vec<u8>; 2], ahead: usize, times: &mut [Times; 2]) -> io::Result<[Vec<u8>; 2]> {
+        let counts = chunks.each_ref().map(|chunk| chunk.len() / (STREAMS * HIDDEN * 2));
+        let ([one, two], common, [mut chunk1, mut chunk2]) = (&mut self.halves, &self.common, chunks);
+        let ([reading1, reading2], [times1, times2]) = (readings, times);
+        if ahead == 1 {
+            std::mem::swap(&mut chunk1, &mut chunk2);
+        }
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| block_on(two.wave(common, reading2, chunk2, ahead, counts, true, times2)));
+            joined(block_on(one.wave(common, reading1, chunk1, ahead, counts, true, times1)), second.join())
+        })
+    }
+
     /// Begins the prompts of users `2 pair` and `2 pair + 1` of the chip `side`'s `group`, as [`Stage::begin`].
-    async fn begin(&mut self, side: usize, group: usize, pair: usize, fill: [usize; 2]) -> io::Result<Reading> {
+    async fn begin(&mut self, side: usize, group: usize, pair: usize, fill: Filling) -> io::Result<Reading> {
         let Half { seat, stage } = &mut self.halves[side];
         stage.begin(&mut seat.chip, group, pair, fill).await
     }
@@ -295,7 +500,7 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let rounds = [([CHUNK, CHUNK], false), ([CHUNK, CHUNK], true), ([CHUNK, CHUNK], true), ([512, 512], true), ([512, 0], true), ([0, 512], true), ([512, 1280], true)];
     for (round, (rows, queue)) in rounds.into_iter().enumerate() {
         twins.reset().await?;
-        let mut readings = [twins.begin(0, 0, 0, [0; 2]).await?, twins.begin(1, 0, 0, [0; 2]).await?];
+        let mut readings = [twins.begin(0, 0, 0, Filling::default()).await?, twins.begin(1, 0, 0, Filling::default()).await?];
         let mut times = timers(queue);
         let speed = rows == [CHUNK; 2];
         let [one, two] = &mut readings;
@@ -365,6 +570,94 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
                 report.push((format!("readpair round {round}, rows {rows:?}, chip {side}, text {which}: values other than with both, of {}", LENGTH * row / 2), differ as f64));
             }
         }
+    }
+    Ok(report)
+}
+
+/// A real text of more than 2,048 tokens as a lone prompt, which has both places of its chunks, against the same text in
+/// both places as two prompts, and read by both chips in turns: every token's streams, what the decode step says after
+/// either, and what a chunk takes.
+pub async fn check_lone(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    /// Not a whole number of groups.
+    const LENGTH: usize = 4 * CHUNK - 700;
+    const NEW: usize = 32;
+    let need = |name: &str| std::env::var(name).map_err(|_| io::Error::other(format!("{name} is not set")));
+    let checkpoint = Checkpoint::open(Path::new(&need("NEMO_MODEL")?))?;
+    let all = speed_tokens()?.ok_or_else(|| io::Error::other("NEMO_SPEED is not set"))?;
+    let all: Vec<usize> = all.iter().cycle().take(LENGTH + 1).copied().collect();
+    let (text, last) = (&all[..LENGTH], all[LENGTH]);
+    let mut twins = Twins::load(device, &checkpoint, CHECK_PAGES)?;
+    let row = STREAMS * HIDDEN * 2;
+    let mut report = Vec::new();
+    // The rows, and the new tokens, of each: who leads if both chips read, on which chip it goes on, the second prompt.
+    let mut made: Vec<(Vec<u8>, Vec<usize>)> = Vec::new();
+    let cases = [
+        ("two on chip 0", None, 0, text),
+        ("lone on chip 0", None, 0, &[][..]),
+        ("lone on chip 1", None, 1, &[][..]),
+        ("both, chip 0 ahead", Some(0), 0, &[][..]),
+        ("both, chip 1 ahead", Some(1), 0, &[][..]),
+        ("both, chip 0 ahead, then chip 1", Some(0), 1, &[][..]),
+    ];
+    for (name, ahead, side, second) in cases {
+        twins.reset().await?;
+        let (chunks, fill) = embed_prompts(&checkpoint, [text, second], CHUNK / WIDE)?;
+        let mut readings = [twins.begin(0, 0, 0, fill).await?, twins.begin(1, 0, 0, fill).await?];
+        let mut rows = Vec::new();
+        // Of two, the first: 128 of every 256 rows.
+        let step = if fill.lone { 1 } else { 2 };
+        let mut keep = |streams: &[u8]| streams.chunks_exact(gdp_read::TOKENS * row).step_by(step).for_each(|part| rows.extend_from_slice(part));
+        let mut chunks = chunks.into_iter().enumerate();
+        while let Some((at, chunk)) = chunks.next() {
+            let mut count = chunk.len() / row / step;
+            let mut times = timers(true);
+            let started = Instant::now();
+            if let Some(ahead) = ahead {
+                let (_, after) = chunks.next().ok_or_else(|| io::Error::other("an odd chunk"))?;
+                count += after.len() / row;
+                let streams = twins.wave(&mut readings, [chunk, after], ahead, &mut times)?;
+                keep(&streams[ahead]);
+                keep(&streams[1 - ahead]);
+            } else {
+                let mut own = [None, None];
+                own[side] = Some((&mut readings[side], chunk));
+                keep(&twins.read(own, &mut times)?[side]);
+            }
+            let took = started.elapsed();
+            report.push((format!("lone: {name}, from chunk {at}: ms"), took.as_secs_f64() * 1e3));
+            report.push((format!("lone: {name}, from chunk {at}: tokens/s of the text"), count as f64 / took.as_secs_f64()));
+            if at == 2 {
+                kinds(&mut report, &format!("lone: {name}, from chunk 2,"), times);
+            }
+        }
+        for (side, reading) in readings.into_iter().enumerate() {
+            twins.end(side, reading).await?;
+        }
+        rows.drain(..fill.rows[0] * row);
+        let (mut said, mut token) = (Vec::new(), last);
+        for step in 0..NEW {
+            let own = |of: usize, user: usize, value: usize| if (of, user) == (side, 0) { value } else { 0 };
+            let streams = [0, 1].map(|of| embed(&checkpoint, &std::array::from_fn::<_, USERS, _>(|user| own(of, user, token))));
+            let at: [[usize; USERS]; 2] = std::array::from_fn(|of| std::array::from_fn(|user| own(of, user, LENGTH + step)));
+            let [one, two] = streams;
+            token = twins.step(0, [one?, two?], [&at[0], &at[1]], &mut timers(true), None)?[side][0];
+            said.push(token);
+        }
+        made.push((rows, said));
+    }
+    for (name, one, two) in [("lone against two", 1, 0), ("chip 1 against chip 0", 2, 1), ("both against one", 3, 1), ("chip 1 ahead against chip 0", 4, 3), ("going on on chip 1", 5, 3)] {
+        let ((got, new), (want, own)) = (&made[one], &made[two]);
+        let mut errors: Vec<f64> = got.chunks_exact(row).zip(want.chunks_exact(row)).map(|(g, w)| error(g, w)).collect();
+        let first = errors.iter().position(|&error| error > 0.0).unwrap_or(LENGTH);
+        report.push((format!("lone: {name}: tokens with the same bits before the first other, of {LENGTH}"), first as f64));
+        let tail = errors[LENGTH - 16..].iter().copied().fold(0f64, f64::max);
+        errors.sort_by(f64::total_cmp);
+        report.push((format!("lone: {name}: the median token's rms error over rms"), errors[LENGTH / 2]));
+        report.push((format!("lone: {name}: the 99th of 100"), errors[LENGTH * 99 / 100]));
+        report.push((format!("lone: {name}: the worst of the last 16"), tail));
+        report.push((format!("lone: {name}: control, the token after"), error(&got[row..], &want[..want.len() - row])));
+        let same = new.iter().zip(own).take_while(|(a, b)| a == b).count();
+        report.push((format!("lone: {name}: equal new tokens until the first other, of {NEW}"), same as f64));
     }
     Ok(report)
 }

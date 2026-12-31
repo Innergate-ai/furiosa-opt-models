@@ -10,7 +10,7 @@
 //!
 //! [`super::mistral5_board`] knows who is where and decides.
 
-use super::mistral5_board::{Board, CHIPS, PAIRS, Part, Place, ROWS, Turn, USERS, WINDOW};
+use super::mistral5_board::{Board, CHIPS, PAIRS, Part, Place, ROWS, Turn, USERS, WINDOW, lone};
 use super::mistral5_engine::pair::{Common, Half, Twins};
 use super::mistral5_engine::{self as engine, CHUNK, Checkpoint as Files, Reading, block_on, embed, embed_chunk, filling};
 use super::mistral5_pair::Pair;
@@ -194,8 +194,12 @@ impl Side {
         if let Some(pair) = pair {
             let (prompts, next) = &mut self.prompts[pair];
             let streams = embed_chunk(&self.files, [&prompts[0], &prompts[1]], *next, CHUNK / 2 / TOKENS)?;
-            *next += ROWS;
-            self.tally.rows += streams.len() / ROW;
+            let lengths = [prompts[0].len(), prompts[1].len()];
+            let (fill, end) = (filling(lengths), *next + if lone(lengths) { 2 * ROWS } else { ROWS });
+            // The prompts' own tokens, neither filling nor places without a prompt.
+            let read = |length: usize, fill: usize, end: usize| end.saturating_sub(fill).min(length);
+            self.tally.tokens += (0..2).map(|p| read(lengths[p], fill.rows[p], end) - read(lengths[p], fill.rows[p], *next)).sum::<usize>();
+            *next = end;
             own = Some((self.readings[pair].as_mut().ok_or_else(|| other("a chunk of no prompt"))?, streams));
         }
         let alone = self.spans != 0 && self.tally.count % self.spans == 0;
@@ -203,6 +207,30 @@ impl Side {
         block_on(self.half.read(&self.common, own, false, &mut times))?;
         if alone {
             eprintln!("nemochonk: a chunk of chip {}, {:.1?} a launch at a time, ms: {}", self.half.seat.side, started.elapsed(), sums(times));
+        }
+        self.tally.chunks = (self.tally.chunks.0 + 1, self.tally.chunks.1 + started.elapsed());
+        Ok(())
+    }
+
+    /// This chip's of two chunks of the lone prompt in `pair`: the next, or the one after it unless this chip is ahead.
+    fn wave(&mut self, pair: usize, ahead: usize) -> io::Result<()> {
+        let started = Instant::now();
+        self.tally.count += 1;
+        let (prompts, next) = &mut self.prompts[pair];
+        let fill = filling([prompts[0].len(), 0]);
+        let (from, end) = (*next, prompts[0].len() + fill.rows[0]);
+        let counts = [CHUNK.min(end - from), CHUNK.min(end.saturating_sub(from + CHUNK))];
+        let first = from + if self.half.seat.side == ahead { 0 } else { CHUNK };
+        let streams = embed_chunk(&self.files, [&prompts[0], &[]], first, CHUNK / 2 / TOKENS)?;
+        *next += counts[0] + counts[1];
+        let own = CHUNK.min(end.saturating_sub(first));
+        self.tally.tokens += own - fill.rows[0].saturating_sub(first).min(own);
+        let alone = self.spans != 0 && self.tally.count % self.spans == 0;
+        let mut times = if alone { Times::new() } else { Times::queued() };
+        let reading = self.readings[pair].as_mut().ok_or_else(|| other("a chunk of no prompt"))?;
+        block_on(self.half.wave(&self.common, reading, streams, ahead, counts, false, &mut times))?;
+        if alone {
+            eprintln!("nemochonk: two chunks of a text, chip {}, {:.1?} a launch at a time, ms: {}", self.half.seat.side, started.elapsed(), sums(times));
         }
         self.tally.chunks = (self.tally.chunks.0 + 1, self.tally.chunks.1 + started.elapsed());
         Ok(())
@@ -237,6 +265,12 @@ impl Side {
                     self.begin(*pair, prompts.clone())?;
                 }
                 self.chunk(parts[side].as_ref().map(|part| part.pair))?;
+            }
+            Turn::Wave { ahead, pairs, begin } => {
+                if let Some(prompt) = begin {
+                    self.begin(pairs[side], [prompt.clone(), Vec::new()])?;
+                }
+                self.wave(pairs[side], *ahead)?;
             }
             Turn::Step { tokens, at } => {
                 let next = self.step(&tokens[side], &at[side])?;
@@ -277,6 +311,15 @@ impl Side {
             self.chunk(own.then_some(0))?;
             self.free(Place::Pair { chip: side, pair: 0 });
         }
+        // Both chips with one text, as if from its start and from the middle of a long one.
+        for far in [0, FAR] {
+            self.begin(0, [vec![1; 2 * CHUNK], vec![]])?;
+            if let Some(reading) = &mut self.readings[0] {
+                reading.done = far;
+            }
+            self.wave(0, 0)?;
+            self.free(Place::Pair { chip: 0, pair: 0 });
+        }
         Ok(())
     }
 }
@@ -295,8 +338,8 @@ impl Drop for Ending {
 struct Tally {
     steps: (u32, Duration),
     chunks: (u32, Duration),
-    /// Of the chunks.
-    rows: usize,
+    /// Of the prompts in the chunks.
+    tokens: usize,
     moves: (u32, Duration),
     waits: Duration,
     /// Steps and chunks since the start.
@@ -309,8 +352,8 @@ impl Tally {
         if shown.elapsed() > Duration::from_secs(5) {
             let t = std::mem::replace(self, Self { count: self.count, ..Self::default() });
             eprintln!(
-                "nemochonk: chip {side} in {:.1?}: {} steps in {:.1?}, {} chunks of {} rows in {:.1?}, {} moves in {:.1?}, waited {:.1?}",
-                shown.elapsed(), t.steps.0, t.steps.1, t.chunks.0, t.rows, t.chunks.1, t.moves.0, t.moves.1, t.waits
+                "nemochonk: chip {side} in {:.1?}: {} steps in {:.1?}, {} chunks of {} tokens in {:.1?}, {} moves in {:.1?}, waited {:.1?}",
+                shown.elapsed(), t.steps.0, t.steps.1, t.chunks.0, t.tokens, t.chunks.1, t.moves.0, t.moves.1, t.waits
             );
             *shown = Instant::now();
         }
@@ -319,7 +362,6 @@ impl Tally {
 
 /// The first chip's thread.
 fn first(mut side: Side, shared: &Arc<Shared>, jobs: &Sender<Arc<Turn>>) -> io::Result<()> {
-    shared.lock().patient = true;
     loop {
         let started = Instant::now();
         let turn = {
@@ -331,20 +373,14 @@ fn first(mut side: Side, shared: &Arc<Shared>, jobs: &Sender<Arc<Turn>>) -> io::
                 if let Some(turn) = board.turn() {
                     break turn;
                 }
-                board = match board.waits {
-                    Some(end) => {
-                        let left = end.saturating_duration_since(Instant::now());
-                        shared.changed.wait_timeout(board, left).unwrap_or_else(PoisonError::into_inner).0
-                    }
-                    None => shared.changed.wait(board).unwrap_or_else(PoisonError::into_inner),
-                };
+                board = shared.changed.wait(board).unwrap_or_else(PoisonError::into_inner);
             }
         };
         side.tally.waits += started.elapsed();
         let turn = Arc::new(turn);
         jobs.send(turn.clone()).map_err(|_| other("the second chip's thread has ended"))?;
         side.act(&turn, shared)?;
-        if matches!(*turn, Turn::Read(_)) {
+        if matches!(*turn, Turn::Read(_) | Turn::Wave { .. }) {
             // Prompts may be whole.
             shared.changed.notify_all();
         }
@@ -360,9 +396,6 @@ fn second(mut side: Side, shared: &Shared, jobs: &Receiver<Arc<Turn>>) -> io::Re
         side.act(&turn, shared)?;
     }
 }
-
-/// The bytes of a token's three streams.
-const ROW: usize = 3 * 3072 * 2;
 
 pub struct Server {
     shared: Arc<Shared>,
@@ -442,6 +475,7 @@ impl Server {
         eprintln!("nemochonk: chips {one} and {two} side by side, {} users, warm in {:.1?}, free {:?}", CHIPS * USERS, started.elapsed(), free(&sides));
 
         let shared = Arc::new(Shared::default());
+        shared.lock().pages = pages();
         let (jobs, to_do) = channel();
         let (one, two) = (shared.clone(), shared.clone());
         let [first_side, second_side] = sides;
