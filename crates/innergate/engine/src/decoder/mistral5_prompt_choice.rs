@@ -205,7 +205,8 @@ impl ChoiceRoom {
                 search.sampled(&cuts, &above);
             }
             let cuts = search.whole();
-            let low: Vec<f32> = cuts.iter().copied().step_by(CUTS).collect();
+            // Lower, for the marks go by rough scores: without it a row lost up to 198 of its 2,048.
+            let low: Vec<f32> = cuts.chunks_exact(CUTS).map(|cuts| cuts[0] - (cuts[CUTS - 1] - cuts[0]) / 4.0).collect();
             let low = upload(device, eightfold(&low)).await?;
             let lists = self.results.marked(device, pool, asked, &low, (&whole, from), times).await?;
             self.listed = [lists[0].len(), lists[1].len()];
