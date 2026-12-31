@@ -78,6 +78,7 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
                 "gdp" => mistral5_gdp::check(device).await,
                 "gdpflat" => mistral5_gdp_flat::check(device).await,
                 "gdpblock" => mistral5_gdp_block::check(device).await,
+                "gdpone" => mistral5_gdp_block::check_block(device).await,
                 "gdpblocks" => mistral5_gdp_blocks::check(device).await,
                 "gdp16" => mistral5_gdp16::check(device).await,
                 "head" => mistral5_head::check(device).await,

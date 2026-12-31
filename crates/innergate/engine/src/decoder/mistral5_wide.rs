@@ -53,7 +53,7 @@ type WCl = m![Rows / 8];
 /// on the chip (compiler g7c347e1a, 2026-12-29; the CPU emulation is right): 3 lines take
 /// the room of 4.
 type WSl = m![(Rows % 8, Streams # 4) # 256];
-type Line<D = bf16> = DmTensor<D, Chip, WCl, WSl, m![Hidden]>;
+pub(super) type Line<D = bf16> = DmTensor<D, Chip, WCl, WSl, m![Hidden]>;
 
 /// One row a slice for the stream sum: cluster `c` takes rows `8c..8c + 8`, slice `r` the row, so
 /// a row's three streams share one slice and their sum never leaves it.
@@ -95,11 +95,13 @@ fn half_vrf_f32<C: M, S: M>(
 }
 
 /// The 48 lines of a `[Rows, Wide]` tensor into the line layout.
-fn lines_of(device: &mut Device, rows: &RowsWide) -> Line {
+pub(super) fn lines_of(device: &mut Device, rows: &RowsWide) -> Line {
+    lines_view(rows).to_dm(&mut device.tdma)
+}
+
+pub(super) fn lines_view(rows: &RowsWide) -> HbmTensorView<'_, bf16, Chip, m![Rows, Streams, Hidden]> {
     // SAFETY: [16, 9216] is 48 lines of 3072 in (row, stream, hidden) order.
-    let lines: HbmTensorView<'_, bf16, Chip, m![Rows, Streams, Hidden]> =
-        unsafe { rows.view().reshape() };
-    lines.to_dm(&mut device.tdma)
+    unsafe { rows.view().reshape() }
 }
 
 /// Uploads a host-filled tensor to HBM, as the checks and the host program do.
@@ -125,12 +127,27 @@ pub fn wide_read_rows16(
     streams: &RowsWide,
     result: &mut RowsHidden,
 ) {
-    // --- the weighted lines: coef x streams per line, the products in FP32 ---
     let coef = lines_of(device, coef);
     let streams = lines_of(device, streams);
+    let out = read_lines(device, &coef, &streams, w, |_, _| ());
+    out.view().to_hbm_view(&mut device.tdma, result.view_mut());
+}
+
+/// [`wide_read_rows16`] between its loads and its store. `meanwhile` runs twice, before the products (0) and
+/// after the sums' trip through HBM (1): what it loads comes in under the passes. Passes are written out: a loop
+/// (compiler g3b48f06f) lets no load run under it.
+pub(super) fn read_lines(
+    device: &mut Device,
+    coef: &Line,
+    streams: &Line,
+    w: &RowsHidden,
+    mut meanwhile: impl FnMut(&mut Device, usize),
+) -> DmTensor<bf16, Chip, RCl, RSl, m![Hidden]> {
+    meanwhile(device, 0);
+    // --- the weighted lines: coef x streams per line, the products in FP32 ---
     let mut product: Line<f32> = DmTensor::new();
-    for h in 0..3 {
-        let c = half_vrf(device, &coef, h);
+    let mut pass = |device: &mut Device, h: usize| {
+        let c = half_vrf(device, coef, h);
         device
             .main
             .begin(
@@ -154,12 +171,17 @@ pub fn wide_read_rows16(
                     .tile::<m![Hidden / 1024], 1, m![Hidden % 1024 #{!} Hidden]>(h),
             );
         drop(c);
-    }
+    };
+    pass(device, 0);
+    pass(device, 1);
+    pass(device, 2);
     // --- the stream sum in one slice: the products back through HBM with a row's three streams
     // a slice (as `qwen4_front16::mix_tail_rows`), the three summed by the intra-slice reduce.
     let product: HbmTensor<f32, Chip, m![Rows, Streams, Hidden]> =
         product.to_hbm(&mut device.tdma);
     let product: RowStreams<f32> = product.to_dm(&mut device.tdma);
+    let w: DmTensor<bf16, Chip, RCl, RSl, m![Hidden]> = w.to_dm(&mut device.tdma);
+    meanwhile(device, 1);
     let x: DmTensor<f32, Chip, RCl, RSl, m![Hidden]> = device
         .main
         .begin(product.view())
@@ -209,9 +231,8 @@ pub fn wide_read_rows16(
         .to_vrf();
     // --- a = bf16(x * inverse * w): the one rounding of the kernel. `w` arrives as 16 identical
     // rows; each row's slice reads its own. ---
-    let w: DmTensor<bf16, Chip, RCl, RSl, m![Hidden]> = w.to_dm(&mut device.tdma);
     let mut out: DmTensor<bf16, Chip, RCl, RSl, m![Hidden]> = DmTensor::new();
-    for h in 0..3 {
+    let mut pass = |device: &mut Device, h: usize| {
         let wv = half_vrf(device, &w, h);
         device
             .main
@@ -235,9 +256,12 @@ pub fn wide_read_rows16(
                     .tile::<m![Hidden / 1024], 1, m![Hidden % 1024 #{!} Hidden]>(h),
             );
         drop(wv);
-    }
+    };
+    pass(device, 0);
+    pass(device, 1);
+    pass(device, 2);
     drop(inverse);
-    out.view().to_hbm_view(&mut device.tdma, result.view_mut());
+    out
 }
 
 /// `S'[r, i] = bf16(keep[r, i] * S[r, i] + put[r, i] * u[r])` for the 16 rows' 48 lines in one
@@ -258,10 +282,16 @@ pub fn wide_write_rows16(
     // that row's three lines (the slice mapping's `Streams` factor broadcasts), as `qwen4_ple`
     // does with its per-stream norm weights.
     let u: Line = u.to_dm(&mut device.tdma);
+    let out = write_lines(device, &keep, &put, &streams, &u);
+    out.view().to_hbm_view(&mut device.tdma, result.view_mut());
+}
+
+/// [`wide_write_rows16`] between its loads and its store.
+pub(super) fn write_lines(device: &mut Device, keep: &Line, put: &Line, streams: &Line, u: &Line) -> Line {
     // --- t = put * u, held in FP32 DM so no rounding precedes the last ---
     let mut t: Line<f32> = DmTensor::new();
-    for h in 0..3 {
-        let uv = half_vrf(device, &u, h);
+    let mut pass = |device: &mut Device, h: usize| {
+        let uv = half_vrf(device, u, h);
         device
             .main
             .begin(
@@ -283,11 +313,14 @@ pub fn wide_write_rows16(
                     .tile::<m![Hidden / 1024], 1, m![Hidden % 1024 #{!} Hidden]>(h),
             );
         drop(uv);
-    }
+    };
+    pass(device, 0);
+    pass(device, 1);
+    pass(device, 2);
     // --- S' = bf16(keep * S + t): the two 4 KB VRF operands fit the 8 KB a slice has ---
     let mut out: Line = DmTensor::new();
-    for h in 0..3 {
-        let sv = half_vrf(device, &streams, h);
+    let mut pass = |device: &mut Device, h: usize| {
+        let sv = half_vrf(device, streams, h);
         let tv = half_vrf_f32(device, &t, h);
         device
             .main
@@ -313,8 +346,11 @@ pub fn wide_write_rows16(
             );
         drop(sv);
         drop(tv);
-    }
-    out.view().to_hbm_view(&mut device.tdma, result.view_mut());
+    };
+    pass(device, 0);
+    pass(device, 1);
+    pass(device, 2);
+    out
 }
 
 /// [`wide_read_rows16`] and [`wide_write_rows16`] against the host's FP64 of the same formulas

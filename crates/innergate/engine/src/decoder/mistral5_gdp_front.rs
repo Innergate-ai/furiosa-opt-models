@@ -28,9 +28,16 @@ pub type Activated = HbmTensor<f32, Chip, m![Half, Part, Grp, Row, Col]>;
 /// The last block without SiLU: d and b.
 pub type Plain = HbmTensor<f32, Chip, m![Half, Part, Grp, Row, Col % 8]>;
 
+/// The rows in pieces, once in each cluster.
+pub(super) type Pieces = DmTensor<bf16, Chip, m![Half], m![Grp, Row, In / 16 % 16], m![In / 256, In % 16]>;
+
 fn load_rows(device: &mut Device, rows: &RowsIn) -> Dm<bf16, m![Grp, Row, In]> {
-    let pieces: DmTensor<bf16, Chip, m![Half], m![Grp, Row, In / 16 % 16], m![In / 256, In % 16]> =
-        rows.to_dm(&mut device.tdma);
+    let pieces: Pieces = rows.to_dm(&mut device.tdma);
+    to_all(device, &pieces)
+}
+
+/// Every row in every slice.
+pub(super) fn to_all(device: &mut Device, pieces: &Pieces) -> Dm<bf16, m![Grp, Row, In]> {
     device
         .main
         .begin(pieces.view())
@@ -43,6 +50,44 @@ fn load_rows(device: &mut Device, rows: &RowsIn) -> Dm<bf16, m![Grp, Row, In]> {
         .collect::<m![In / 256, Grp, Row, In / 16 % 16], m![In % 16]>()
         .commit_trim::<m![In % 16]>()
         .commit()
+}
+
+/// Eight users' rows into the registers.
+pub(super) fn lanes(device: &mut Device, rows: &Dm<bf16, m![Grp, Row, In]>, group: usize) -> Lanes {
+    device
+        .sub
+        .begin(rows.view().tile::<m![Grp], 1, m![1 # 2, Row, In]>(group))
+        .fetch::<m![Row, In / 16], m![In % 16]>()
+        .collect::<m![Row, In / 16], m![In % 16]>()
+        .to_trf()
+}
+
+pub(super) type Lanes = TrfTensor<bf16, Chip, m![Half], m![Part], m![Row], m![In]>;
+
+/// [`project`] of eight of a slice's outputs.
+pub(super) fn project8(
+    device: &mut Device,
+    weights: &Dm<bf16, m![Col % 8, In]>,
+    lanes: &Lanes,
+    x: &mut Dm<bf16, m![Grp, Col, Row]>,
+    (group, block): (usize, usize),
+) {
+    device
+        .main
+        .begin(weights.view())
+        .fetch::<m![Col % 8, In / 16], m![In % 16]>()
+        .collect::<m![Col % 8, In / 16], m![In % 16]>()
+        .contract_outer::<m![Col % 8, In / 32], m![In % 32], _, _, _>(lanes)
+        .contract_packet::<m![1]>()
+        .contract_time::<m![Col % 8]>()
+        .contract_lane::<m![Col % 8], m![Row]>(LaneMode::Interleaved)
+        .cast::<bf16, m![Row # 16]>()
+        .commit_trim::<m![Row]>()
+        .commit_view(
+            x.view_mut()
+                .tile::<m![Grp], 1, m![1 #{!} 2, Col, Row]>(group)
+                .tile::<m![Col / 8], 1, m![1 #{!} 2, 1 #{!} 5, Col % 8, Row]>(block),
+        );
 }
 
 /// Eight users' projections, rounded, into the convolution's last tap.
@@ -111,6 +156,29 @@ pub(super) fn front(
     );
     let taps: Dm<f32, m![Tap, Col, Eight]> = taps.to_dm(&mut device.tdma);
     project(device, &weights, &rows, &mut x, 1);
+    let (silu, last, _) = convolve(device, &x, window, &taps, |device, window| keep_tail(device, window, tail));
+    (silu, last)
+}
+
+/// The last three tokens' projections, for the next token.
+pub(super) fn keep_tail(device: &mut Device, window: &Window, tail: &mut Tail) {
+    window
+        .view()
+        .tile::<m![Tap], 3, m![Tap = 3 # 4, Grp, Col, Row]>(1)
+        .to_hbm_view(&mut device.tdma, tail.view_mut());
+}
+
+pub(super) type Window = Dm<bf16, m![Tap, Grp, Col, Row]>;
+
+/// The convolution and SiLU of the projections `x`; `window` holds the last tokens' and takes `x`; `store` can put it
+/// away under the passes after.
+pub(super) fn convolve(
+    device: &mut Device,
+    x: &Dm<bf16, m![Grp, Col, Row]>,
+    mut window: Window,
+    taps: &Dm<f32, m![Tap, Col, Eight]>,
+    mut store: impl FnMut(&mut Device, &Window),
+) -> (Dm<f32, m![Grp, Row, Col]>, Dm<f32, m![Grp, Row, Col % 8]>, Window) {
     x.view().to_dm_view(&mut device.tdma, window.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Grp, Col, Row]>(3));
     // SAFETY: eight equal values, read as one that every lane takes.
     let taps = unsafe { taps.view().reshape::<Chip, m![Half], m![Part], m![Tap, Col, 1 # 8]>() };
@@ -136,10 +204,7 @@ pub(super) fn front(
         .transpose::<m![Grp, Col / 2, Row], m![Col % 2 # 8]>()
         .commit_trim::<m![Col % 2]>()
         .commit();
-    window
-        .view()
-        .tile::<m![Tap], 3, m![Tap = 3 # 4, Grp, Col, Row]>(1)
-        .to_hbm_view(&mut device.tdma, tail.view_mut());
+    store(device, &window);
     let silu: Dm<f32, m![Grp, Row, Col]> = device
         .main
         .begin(mixed.view())
@@ -163,5 +228,5 @@ pub(super) fn front(
         .collect::<m![Grp, Row], m![Col % 8]>()
         .commit_trim::<m![Col % 8]>()
         .commit();
-    (silu, last)
+    (silu, last, window)
 }

@@ -207,17 +207,19 @@ pub fn gdp_flat16(
     let inputs: Dm<m![Many, Round, Vr]> = inputs.to_dm(&mut device.tdma);
     let keys: Dm<m![Four, Round, Kd]> = keys.to_dm(&mut device.tdma);
     let s: Dm<m![Round, Kd, Vr]> = state.to_dm(&mut device.tdma);
-    let (s, o) = flat(device, s, &keys, &inputs);
+    let (s, o) = flat(device, s, &keys, &inputs, |_, _| ());
     o.view().to_hbm_view(&mut device.tdma, output.view_mut());
     s.view().to_hbm_view(&mut device.tdma, state.view_mut());
 }
 
-/// [`gdp_flat16`] between its loads and stores: the state after the token, and the output.
+/// [`gdp_flat16`] between its loads and stores: the state after the token, and the output. `meanwhile` runs
+/// after the second update (0), before the third (1) and before the last sum (2), for loads under the passes.
 pub(super) fn flat(
     device: &mut Device,
     mut s: Dm<m![Round, Kd, Vr]>,
     keys: &Dm<m![Four, Round, Kd]>,
     inputs: &Dm<m![Many, Round, Vr]>,
+    mut meanwhile: impl FnMut(&mut Device, usize),
 ) -> (Dm<m![Round, Kd, Vr]>, Dm<m![Round, Vr]>) {
     let v0 = channel(device, inputs, 0);
     let v1 = channel(device, inputs, 1);
@@ -245,10 +247,12 @@ pub(super) fn flat(
         let rank_one = outer(device, &delta, &k);
         s = sum(device, &s, &rank_one);
     }
+    meanwhile(device, 0);
     // o = S^T q + kq delta2, delta2 = beta2 (v2 - S^T k2); S = S + k2 (x) delta2.
     let k = key(device, keys, 3);
     let sk = state_dot(device, &s, &k);
     let delta = delta(device, &sk, &v2, &b2);
+    meanwhile(device, 1);
     let rank_one = outer(device, &delta, &k);
     drop(k);
     let sq = {
@@ -258,6 +262,7 @@ pub(super) fn flat(
     let dkq = channels(device, &delta, FpBinaryOp::MulF(FpMulAlu::Mul0), &kq);
     let dkq = vrf_channels(device, &dkq);
     let o = channels(device, &sq, FpBinaryOp::AddF, &dkq);
+    meanwhile(device, 2);
     s = sum(device, &s, &rank_one);
     (s, o)
 }

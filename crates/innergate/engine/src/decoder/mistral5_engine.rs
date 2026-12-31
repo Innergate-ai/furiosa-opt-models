@@ -428,30 +428,46 @@ impl Block {
         positions: &attn::Positions,
         times: &mut Times,
     ) -> io::Result<()> {
-        let Room { streams: held, rows, routed, result, scratch, gdp, attention, moe } = room;
-        self.reader.run(device, &held.0, rows, times).await?;
+        let Room { streams: held, rows, routed, result, scratch, attention, moe } = room;
         if let Forward::Moe(weights, shortcut, ..) = &self.forward {
             shortcut.run(device, &held.0, routed, times).await?;
             weights.route(device, moe, routed, times).await?;
         }
+        let next = match &self.forward {
+            Forward::None => None,
+            Forward::Dense(_, reader, _) | Forward::Moe(_, _, reader, _) => Some(reader),
+        };
         match &mut self.mixer {
-            Mixer::Gdp(weights, memories) => weights.run(device, gdp, &memories[group], rows, result, times).await?,
+            Mixer::Gdp(weights, memories) => {
+                let ends = gdp::Ends {
+                    coef: &self.reader.coef,
+                    norm: &self.reader.norm,
+                    keep: &self.writer.keep,
+                    put: &self.writer.put,
+                    next: next.map(|reader| (&reader.coef, &reader.norm)),
+                };
+                weights.block(device, &ends, &memories[group], &held.0, &held.1, rows, times).await?;
+                std::mem::swap(&mut held.0, &mut held.1);
+            }
             Mixer::Attention(weights, cache) => {
-                weights.run(device, attention, cache, positions, rows, result, times).await?
+                self.reader.run(device, &held.0, rows, times).await?;
+                weights.run(device, attention, cache, positions, rows, result, times).await?;
+                self.writer.run(device, held, result, times).await?;
+                if let Some(reader) = next {
+                    reader.run(device, &held.0, rows, times).await?;
+                }
             }
         }
-        self.writer.run(device, held, result, times).await?;
         match &self.forward {
             Forward::None => (),
-            Forward::Dense([w1, w2], reader, writer) => {
-                reader.run(device, &held.0, rows, times).await?;
+            Forward::Dense([w1, w2], _, writer) => {
                 let (w1, w2): (dense::W1, dense::W2) = (tensor(w1)?, tensor(w2)?);
                 let (f, mut half, mut u): (dense::RowsIn, dense::Scratch, dense::RowsOut) =
                     (tensor(rows)?, tensor(scratch)?, tensor(result)?);
                 timed!(times, "dense", dense16, (&mut *device, &w1, &w2, &f, &mut half, &mut u));
                 writer.run(device, held, result, times).await?;
             }
-            Forward::Moe(_, _, reader, _) => reader.run(device, &held.0, rows, times).await?,
+            Forward::Moe(..) => (),
         }
         Ok(())
     }
@@ -547,7 +563,6 @@ struct Room {
     routed: HbmBuffer,
     result: HbmBuffer,
     scratch: HbmBuffer,
-    gdp: gdp::Room,
     attention: attn::Room,
     moe: layer::Room,
 }
@@ -605,7 +620,6 @@ impl Stage {
             routed: alloc(device, USERS * HIDDEN * 2)?,
             result: alloc(device, USERS * HIDDEN * 2)?,
             scratch: alloc(device, 2 * USERS * HIDDEN * 4)?,
-            gdp: gdp::Room::new(device)?,
             attention: attn::Room::new(device, pages).await?,
             moe: layer::Room::new(device).await?,
         };

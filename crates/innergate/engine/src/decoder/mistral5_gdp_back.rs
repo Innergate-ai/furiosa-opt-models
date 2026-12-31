@@ -97,9 +97,14 @@ fn gate_and_norm(
 }
 
 /// Every user's row in all slices of a cluster.
-fn spread(device: &mut Device, x: &DmTensor<bf16, Chip, Cl, Sl, m![Round, Vr]>) -> Up<bf16, m![UGrp, User, In]> {
+fn spread(
+    device: &mut Device,
+    x: &DmTensor<bf16, Chip, Cl, Sl, m![Round, Vr]>,
+    meanwhile: impl FnOnce(&mut Device),
+) -> Up<bf16, m![UGrp, User, In]> {
     let mut pieces: DmTensor<bf16, Chip, m![1 # 2], m![Round, Two, Hg, Vc], m![Hh, Vr]> = DmTensor::new();
     x.view().to_dm_view(&mut device.tdma, pieces.view_mut());
+    meanwhile(device);
     let rows: Up<bf16, m![Round, Two, Hg, Hh, Vc, Vr]> = device
         .main
         .begin(pieces.view())
@@ -151,20 +156,21 @@ pub fn gdp_back16(device: &mut Device, o: &OutputAll, z: &OutputAll, norm: &Norm
     let weights: Up<bf16, m![Out % 12, In]> = wo.to_dm(&mut device.tdma);
     let o: Dm<m![Round, Vr]> = o.to_dm(&mut device.tdma);
     let z: Dm<m![Round, Vr]> = z.to_dm(&mut device.tdma);
-    let y = back(device, &weights, &o, &z, norm);
+    let y = back(device, &weights, &o, &z, norm, |_| ());
     y.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
 
-/// [`gdp_back16`] between its loads and its store.
+/// [`gdp_back16`] between its loads and its store; what `meanwhile` stores goes out under the projection.
 pub(super) fn back(
     device: &mut Device,
     weights: &Up<bf16, m![Out % 12, In]>,
     o: &Dm<m![Round, Vr]>,
     z: &Dm<m![Round, Vr]>,
     norm: &Norm,
+    meanwhile: impl FnOnce(&mut Device),
 ) -> DmTensor<bf16, Chip, m![UGrp], m![User # 256], m![Out]> {
     let x = gate_and_norm(device, o, z, norm);
-    let x = spread(device, &x);
+    let x = spread(device, &x, meanwhile);
     let mut pieces: Up<bf16, m![UGrp, User, Out % 12]> = DmTensor::new();
     project(device, weights, &x, &mut pieces, 0);
     project(device, weights, &x, &mut pieces, 1);
