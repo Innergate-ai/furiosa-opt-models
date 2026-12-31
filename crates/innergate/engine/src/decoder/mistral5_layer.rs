@@ -4,7 +4,7 @@
 //! The case comes from `furiosa/nemochonk/tools/layer_case.py` of our kernels repository, in the folder NEMO_LAYER.
 
 use super::mistral5_blocks::{self, BLOCK_ROWS, Blocks, EXPERTS, LAUNCH_BLOCKS, MAX_BLOCKS, PICKS, ROWS};
-use super::mistral5_experts::{self as experts, experts16x1, experts16x2, experts16x4, lay, offsets, put};
+use super::mistral5_experts::{self as experts, experts16x1, experts16x2, experts16x4, offsets, put};
 use super::mistral5_front::{self as front, front16};
 use super::mistral5_gdp_block::{Read, Times, alloc, timed, upload};
 use super::mistral5_join::{self as join, join16};
@@ -22,9 +22,9 @@ use rayon::prelude::*;
 use std::io;
 use std::time::Instant;
 
-const HIDDEN: usize = 3072;
-const LATENT: usize = 768;
-const MID: usize = 4096;
+pub(super) const HIDDEN: usize = 3072;
+pub(super) const LATENT: usize = 768;
+pub(super) const MID: usize = 4096;
 /// An expert's slices, and its middle values a slice.
 const PARTS: usize = 32;
 const PIECE: usize = MID / PARTS * LATENT;
@@ -34,7 +34,7 @@ const PASSES: usize = LAUNCH_BLOCKS / PASS_BLOCKS;
 const PLACES: usize = PASSES * BLOCK_ROWS;
 
 /// The bytes of 16 rows' picks, one value in 8.
-const CHOICE: usize = ROWS * PICKS * 32;
+pub(super) const CHOICE: usize = ROWS * PICKS * 32;
 /// A pass's tables: the offsets of its codes, scales, gains (a slice each) and rows, 256-byte steps; then a launch's:
 /// four passes and the weights of the places.
 const PASS_TABLES: usize = 256 + 256 + PASS_BLOCKS * PARTS * 4 + PASS_BLOCKS * BLOCK_ROWS * 4;
@@ -74,7 +74,7 @@ pub(super) fn other(e: furiosa_opt_std::Error) -> io::Error {
     io::Error::other(e.to_string())
 }
 
-fn bytes(name: &str) -> io::Result<Vec<u8>> {
+pub(super) fn bytes(name: &str) -> io::Result<Vec<u8>> {
     let folder = std::env::var("NEMO_LAYER").map_err(|_| io::Error::other("NEMO_LAYER names no folder"))?;
     let path = std::path::Path::new(&folder).join(name);
     std::fs::read(&path).map_err(|e| io::Error::other(format!("{}: {e}", path.display())))
@@ -105,7 +105,16 @@ impl Bank {
     pub(super) fn new(
         fill: impl Fn(usize, usize) -> io::Result<Option<(Vec<u8>, Vec<u8>, f32)>> + Sync,
     ) -> io::Result<Self> {
-        let size = PARTS * PIECE;
+        Self::share(0..PARTS, fill)
+    }
+
+    /// As [`Bank::new`], but only the experts' `parts`: a chip's half for `mistral5_experts_half`.
+    pub(super) fn share(
+        parts: std::ops::Range<usize>,
+        fill: impl Fn(usize, usize) -> io::Result<Option<(Vec<u8>, Vec<u8>, f32)>> + Sync,
+    ) -> io::Result<Self> {
+        let size = parts.len() * PIECE;
+        let first = parts.start * PIECE;
         let mut bank = Self {
             codes: std::array::from_fn(|_| vec![0; EXPERTS * size / 2]),
             scales: std::array::from_fn(|_| vec![0; EXPERTS * size / 32]),
@@ -117,8 +126,12 @@ impl Bank {
                 .enumerate()
                 .map(|(e, (codes, scales))| {
                     let Some((c, s, gain)) = fill(e, m)? else { return Ok(0.0) };
-                    codes.copy_from_slice(&lay(&c, PIECE / 2, CODE_RUNS[m]));
-                    scales.copy_from_slice(&s);
+                    // [part, piece] as [run, part, run's codes].
+                    let c = &c[first / 2..][..size / 2];
+                    let runs = (0..PIECE / 2).step_by(CODE_RUNS[m]);
+                    let runs = runs.flat_map(|at| c.chunks_exact(PIECE / 2).map(move |part| &part[at..at + CODE_RUNS[m]]));
+                    codes.chunks_exact_mut(CODE_RUNS[m]).zip(runs).for_each(|(to, run)| to.copy_from_slice(run));
+                    scales.copy_from_slice(&s[first / 32..][..size / 32]);
                     Ok(gain)
                 })
                 .collect::<io::Result<_>>()?;
@@ -129,12 +142,12 @@ impl Bank {
 }
 
 /// The case's bank: the picked experts at their places, the others 0.
-fn case_bank() -> io::Result<Bank> {
+pub(super) fn case_bank(parts: std::ops::Range<usize>) -> io::Result<Bank> {
     let picked = ints(&bytes("experts.i32")?);
     let files = [(bytes("c1.f4")?, bytes("s1.f8")?), (bytes("c2.f4")?, bytes("s2.f8")?)];
     let gains = floats(&bytes("gains.f32")?);
     let size = PARTS * PIECE;
-    Bank::new(|e, m| {
+    Bank::share(parts, |e, m| {
         Ok(picked.iter().position(|&p| p as usize == e).map(|at| {
             let part = |file: &[u8], size: usize| file[at * size..][..size].to_vec();
             // The file has every scale twice, for 16 codes each.
@@ -170,32 +183,32 @@ pub(super) fn compare(report: &mut Vec<(String, f64)>, name: &str, got: &[f32], 
 
 /// A block's weights on the chip.
 pub(super) struct Moe {
-    gate: HbmBuffer,
-    down: HbmBuffer,
-    bias: HbmBuffer,
-    codes: [HbmBuffer; 2],
-    scales: [HbmBuffer; 2],
-    gains: HbmBuffer,
-    shared: [HbmBuffer; 2],
-    norm: HbmBuffer,
-    up: HbmBuffer,
+    pub(super) gate: HbmBuffer,
+    pub(super) down: HbmBuffer,
+    pub(super) bias: HbmBuffer,
+    pub(super) codes: [HbmBuffer; 2],
+    pub(super) scales: [HbmBuffer; 2],
+    pub(super) gains: HbmBuffer,
+    pub(super) shared: [HbmBuffer; 2],
+    pub(super) norm: HbmBuffer,
+    pub(super) up: HbmBuffer,
     /// The router's three as [`router256`] takes them.
-    prompt: [HbmBuffer; 3],
+    pub(super) prompt: [HbmBuffer; 3],
 }
 
 /// What goes from kernel to kernel, and the constants; every block of a chip uses the same.
 pub(super) struct Room {
-    ranks: HbmBuffer,
-    logits: HbmBuffer,
-    latent: HbmBuffer,
+    pub(super) ranks: HbmBuffer,
+    pub(super) logits: HbmBuffer,
+    pub(super) latent: HbmBuffer,
     /// The picks and their weights behind each other: one read.
-    choice: HbmBuffer,
-    shared_out: HbmBuffer,
-    scratch: HbmBuffer,
+    pub(super) choice: HbmBuffer,
+    pub(super) shared_out: HbmBuffer,
+    pub(super) scratch: HbmBuffer,
     /// Every launch's sums; a launch that is not needed counts as `zeros`.
-    parts: Vec<HbmBuffer>,
-    zeros: join::Partial,
-    at_places: experts::GainOffsets,
+    pub(super) parts: Vec<HbmBuffer>,
+    pub(super) zeros: join::Partial,
+    pub(super) at_places: experts::GainOffsets,
 }
 
 impl Room {
@@ -423,13 +436,7 @@ impl Moe {
             return Err(io::Error::other(format!("the router chose expert {e}")));
         }
         let shares = floats(&fetched[CHOICE..]).into_iter().step_by(8).collect::<Vec<f32>>();
-        let mut blocks = Blocks {
-            launches: 0,
-            live: 0,
-            expert: [0; MAX_BLOCKS],
-            row: [[0; BLOCK_ROWS]; MAX_BLOCKS],
-            place: [[0; PICKS]; ROWS],
-        };
+        let mut blocks = Blocks::empty();
         mistral5_blocks::sort(&chosen, ROWS, &mut blocks);
         let mut bytes = Vec::new();
         tables(&blocks, &shares, &mut bytes);
@@ -501,7 +508,7 @@ impl Moe {
 
 /// The layer twice; the second time's values and microseconds.
 pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
-    let moe = Moe::load(device, &bytes, case_bank()?).await?;
+    let moe = Moe::load(device, &bytes, case_bank(0..PARTS)?).await?;
     let (r, f) = (upload(device, bytes("r.bf16")?).await?, upload(device, bytes("f.bf16")?).await?);
     let room = Room::new(device).await?;
     let out = alloc(device, ROWS * HIDDEN * 2)?;

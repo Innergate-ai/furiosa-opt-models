@@ -23,6 +23,8 @@ type Up<D, E> = DmTensor<D, Chip, m![1 # 2], m![Hidden / 12], E>;
 /// One expert launch's partial sums, `mistral5_experts::Partial`. 16 users pick up to 160 blocks, 64 a launch: three
 /// launches at most; the host passes a tensor of zeros for a launch it does not need.
 pub type Partial = HbmTensor<f32, Chip, m![Blk % 16, Latent % 256 / 8, UGrp, User, Latent / 256, Latent % 8]>;
+/// The users' sums over all launches.
+pub type Total = HbmTensor<f32, Chip, m![UGrp, User, Latent]>;
 /// The norm's weights, once a user.
 pub type Norm = HbmTensor<bf16, Chip, m![UGrp, User, Latent]>;
 pub type UpWeights = HbmTensor<bf16, Chip, m![Hidden, Latent]>;
@@ -209,6 +211,29 @@ pub fn join16(
 ) {
     let weights: Up<bf16, m![Hidden % 12, Latent]> = up.to_dm(&mut device.tdma);
     let z = total(device, [first, second, third]);
+    let x = normalise(device, &z, norm);
+    let x = spread(device, &x);
+    let shared: Up<f32, m![UGrp, Hidden % 12, User]> = shared.to_dm(&mut device.tdma);
+    let mut pieces: Up<bf16, m![UGrp, User, Hidden % 12]> = DmTensor::new();
+    project(device, &weights, &x, &shared, &mut pieces, 0);
+    project(device, &weights, &x, &shared, &mut pieces, 1);
+    let mut u: Rows<bf16, m![Hidden]> = DmTensor::new();
+    pieces.view().to_dm_view(&mut device.tdma, u.view_mut());
+    u.view().to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
+/// [`join16`] from the users' whole sums, which two chips made together (`mistral5_meet`).
+#[device(chip = 1)]
+pub fn join_total16(
+    device: &mut Device,
+    z: &Total,
+    norm: &Norm,
+    up: &UpWeights,
+    shared: &Shared,
+    out: &mut Out,
+) {
+    let weights: Up<bf16, m![Hidden % 12, Latent]> = up.to_dm(&mut device.tdma);
+    let z: Rows<f32, m![Latent]> = z.to_dm(&mut device.tdma);
     let x = normalise(device, &z, norm);
     let x = spread(device, &x);
     let shared: Up<f32, m![UGrp, Hidden % 12, User]> = shared.to_dm(&mut device.tdma);

@@ -377,6 +377,63 @@ pub fn halves32x4(
     finish(device, &rounded, places, at_places, out);
 }
 
+/// `halves32x4` for a launch's first 32 blocks alone. The other passes' places take this pass's values, which are
+/// finite; the host's weights there are 0.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn halves32x1(
+    device: &mut Device,
+    w1: &W1Codes,
+    s1: &W1Scales,
+    w2: &W2Codes,
+    s2: &W2Scales,
+    gains: &Gains,
+    latent: &Latent,
+    p0: PassIn<'_>,
+    places: &PlaceWeights,
+    at_places: &GainOffsets,
+    out: &mut Partial,
+) {
+    let bank = (w1, s1, w2, s2, gains);
+    let at0 = (p0.0, p0.1, p0.2, p0.3, p0.4);
+    let g0 = gain(device, gains, p0.4);
+    let mut rounded: Rounded = DmTensor::new();
+    let us0 = up_scales(device, &bank, &at0);
+    let uc0 = up_codes(device, &bank, &at0, 0);
+    pass!(device, bank, at0, latent, p0.5, g0, us0, uc0, rounded, 0 1 2 3, {}, {});
+    finish(device, &rounded, places, at_places, out);
+}
+
+/// As `halves32x1` for 64 blocks.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+pub fn halves32x2(
+    device: &mut Device,
+    w1: &W1Codes,
+    s1: &W1Scales,
+    w2: &W2Codes,
+    s2: &W2Scales,
+    gains: &Gains,
+    latent: &Latent,
+    p0: PassIn<'_>,
+    p1: PassIn<'_>,
+    places: &PlaceWeights,
+    at_places: &GainOffsets,
+    out: &mut Partial,
+) {
+    let bank = (w1, s1, w2, s2, gains);
+    let at0 = (p0.0, p0.1, p0.2, p0.3, p0.4);
+    let g0 = gain(device, gains, p0.4);
+    let at1 = (p1.0, p1.1, p1.2, p1.3, p1.4);
+    let g1 = gain(device, gains, p1.4);
+    let mut rounded: Rounded = DmTensor::new();
+    let us0 = up_scales(device, &bank, &at0);
+    let uc0 = up_codes(device, &bank, &at0, 0);
+    pass!(device, bank, at0, latent, p0.5, g0, us0, uc0, rounded, 0 2, {let us1 = up_scales(device, &bank, &at1);}, {let uc1 = up_codes(device, &bank, &at1, 0);});
+    pass!(device, bank, at1, latent, p1.5, g1, us1, uc1, rounded, 1 3, {}, {});
+    finish(device, &rounded, places, at_places, out);
+}
+
 /// Random experts and rows: either half's sums against the host's f64 sums with the kernel's roundings, and the median
 /// microseconds of launches 2 to 10.
 pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
@@ -453,6 +510,47 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
             launch(halves32x4, args).await.map_err(other)?;
             us.push(started.elapsed().as_secs_f64() * 1e6);
         }
+        // Fewer passes against four whose other places weigh nothing.
+        for passes in [1, 2] {
+            let few = taken.iter().enumerate().map(|(at, &w)| if at % PLACES < passes * Row::SIZE { w } else { bf16::from_f32(0.0) });
+            let places: PlaceWeights = put(device, few.collect()).await?;
+            let mut made = Vec::new();
+            for whole in [true, false] {
+                let mut out: Partial = tensor(&buffer)?;
+                let started = std::time::Instant::now();
+                let d = &mut *device;
+                match (whole, passes) {
+                    (true, _) => {
+                        let args = (d, &w1, &s1, &w2, &s2, &g, &rows, pass(0), pass(1), pass(2), pass(3), &places, &at_places, &mut out);
+                        launch(halves32x4, args).await.map_err(other)?;
+                    }
+                    (_, 1) => {
+                        for _ in 0..3 {
+                            let args = (&mut *d, &w1, &s1, &w2, &s2, &g, &rows, pass(0), &places, &at_places, &mut out);
+                            launch(halves32x1, args).await.map_err(other)?;
+                        }
+                    }
+                    _ => {
+                        for _ in 0..3 {
+                            let args = (&mut *d, &w1, &s1, &w2, &s2, &g, &rows, pass(0), pass(1), &places, &at_places, &mut out);
+                            launch(halves32x2, args).await.map_err(other)?;
+                        }
+                    }
+                }
+                if !whole {
+                    report.push((format!("half {half}: us, mean of 3, {passes} passes"), started.elapsed().as_secs_f64() * 1e6 / 3.0));
+                }
+                let mut bytes = vec![0u8; size];
+                buffer.slice(0, ..).map_err(other)?.to_host(&mut device.pdma).output(&mut bytes).await.map_err(other)?;
+                made.push(bytes);
+            }
+            let value = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            let differ = made[0].chunks_exact(4).zip(made[1].chunks_exact(4)).filter(|(a, b)| !(value(a) == value(b))).count();
+            report.push((format!("half {half}: {passes} passes, sums that differ from four's"), differ as f64));
+        }
+        let mut out: Partial = tensor(&buffer)?;
+        let args = (&mut *device, &w1, &s1, &w2, &s2, &g, &rows, pass(0), pass(1), pass(2), pass(3), &places, &at_places, &mut out);
+        launch(halves32x4, args).await.map_err(other)?;
         us.remove(0);
         us.sort_by(f64::total_cmp);
         let mut bytes = vec![0u8; size];
