@@ -1,0 +1,498 @@
+//! NemoChonk (Mistral 5) Nano on two chips side by side (innergate, 2026-12-31): each chip has every block and 16 users of
+//! its own, their recurrent states and their keys and values, and of every expert the chips have half each
+//! (`mistral5_layer_pair`). Between the experts neither needs the other. `FURIOSA_PAIR` names the chips.
+
+use super::super::mistral5_layer_pair::{self as shared, PairPromptRoom, PairRoom};
+use super::super::mistral5_pair::{Both, Pair, Seat};
+use super::*;
+
+/// The users of both chips.
+pub const ALL: usize = 2 * USERS;
+
+/// One chip's part of the model, for its thread.
+pub(in crate::decoder) struct Half {
+    pub(in crate::decoder) seat: Seat,
+    pub(in crate::decoder) stage: Stage,
+}
+
+/// What the chips' launches share.
+pub(in crate::decoder) struct Common {
+    between: PairRoom,
+    prompts: PairPromptRoom,
+    /// Every block's norm of the experts' sums, if it has experts.
+    norms: Vec<Option<Both>>,
+}
+
+/// The model on both chips.
+pub struct Twins {
+    halves: [Half; 2],
+    common: Common,
+}
+
+/// What both threads bring back, or why one did not; the other's error only says that its partner ended.
+fn joined<T>(first: io::Result<T>, second: std::thread::Result<io::Result<T>>) -> io::Result<[T; 2]> {
+    match (first, second.unwrap_or_else(|_| Err(io::Error::other("the second chip's thread panicked")))) {
+        (Ok(first), Ok(second)) => Ok([first, second]),
+        (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(error),
+        (Err(first), Err(second)) => Err(io::Error::other(format!("{first}; {second}"))),
+    }
+}
+
+impl Half {
+    /// One token of each user of this chip's `group`, as [`Stage::run`], and the best token after it. The other half must
+    /// step too.
+    pub(in crate::decoder) async fn step(
+        &mut self,
+        common: &Common,
+        group: usize,
+        streams: Vec<u8>,
+        at: &[usize; USERS],
+        times: &mut Times,
+        mut seen: Option<&mut Vec<Vec<u8>>>,
+    ) -> io::Result<[usize; USERS]> {
+        let Self { seat, stage } = self;
+        let positions = stage.enter(&mut seat.chip, group, streams, at, times).await?;
+        let Stage { blocks, room, .. } = &mut *stage;
+        let mut chosen = false;
+        for at in 0..blocks.len() {
+            let (block, after) = (&mut blocks[at..]).split_first_mut().expect("a block");
+            block.mix(&mut seat.chip, room, group, &positions, chosen, times).await?;
+            chosen = false;
+            if let Forward::Moe(moe, _, _, writer) = &block.forward {
+                shared::gather(seat, &common.between, times).await?;
+                shared::run(seat, moe, &room.moe, &common.between, &room.rows, times).await?;
+                // The next layer's choice goes with this one's end: the host sorts it while the next mixer runs.
+                if let Some(Forward::Moe(next, shortcut, ..)) = after.first().map(|block| &block.forward) {
+                    let turn =
+                        shared::Turn { keep: &writer.keep, put: &writer.put, next, coef: &shortcut.coef, norm: &shortcut.norm };
+                    let (from, to) = (&room.streams.0, &room.streams.1);
+                    shared::turn(seat, moe, &room.moe, &common.between, &turn, from, to, times).await?;
+                    std::mem::swap(&mut room.streams.0, &mut room.streams.1);
+                    chosen = true;
+                } else {
+                    shared::end(seat, moe, &room.moe, &common.between, &room.result, times).await?;
+                    block.add(&mut seat.chip, room, times).await?;
+                }
+            }
+            if let Some(seen) = seen.as_deref_mut() {
+                times.finish().await?;
+                seen.push(read(&mut seat.chip, &room.streams.0).await?);
+            }
+        }
+        stage.best(&mut seat.chip, times).await
+    }
+
+    /// A chunk of this chip's two prompts, as [`Stage::read`], through all blocks; without one it only lends its half of
+    /// the experts. The other half must read too, perhaps a chunk of another length. The streams after the blocks, if `wanted`.
+    pub(in crate::decoder) async fn read(
+        &mut self,
+        common: &Common,
+        chunk: Option<(&mut Reading, Vec<u8>)>,
+        wanted: bool,
+        times: &mut Times,
+    ) -> io::Result<Vec<u8>> {
+        let Self { seat, stage } = self;
+        let mut own = None;
+        if let Some((reading, streams)) = chunk {
+            let size = streams.len();
+            own = Some((stage.enter_chunk(&mut seat.chip, reading, streams).await?, reading, size));
+        }
+        let Stage { blocks, prompt: Some(prompt), pages, .. } = stage else { unreachable!("made at the load") };
+        let mut at = 0;
+        for (block, norm) in blocks.iter_mut().zip(&common.norms) {
+            if let Some((chunk, reading, _)) = &mut own {
+                // A recurrence takes the next of the prompts' tails.
+                let mut tails = reading.tails[at..].iter();
+                block.mix_rows(&mut seat.chip, prompt, reading, &mut tails, chunk, pages, times).await?;
+                at = reading.tails.len() - tails.len();
+            }
+            if let (Some(norm), Forward::Moe(moe, ..)) = (norm, &block.forward) {
+                let fill = own.as_ref().map_or(&[][..], |own| &own.0.fill[..]);
+                let rows = (&prompt.rows, &prompt.result);
+                shared::read_rows(seat, moe, &prompt.moe, &common.prompts, norm, rows, fill, times).await?;
+                if !fill.is_empty() {
+                    block.add_rows(&mut seat.chip, prompt, fill.len(), times).await?;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Some((chunk, reading, size)) = own {
+            reading.done += chunk.groups * gdp_read::TOKENS;
+            if wanted {
+                out = read(&mut seat.chip, &prompt.streams.0.alias(..size).map_err(other)?).await?;
+            }
+        }
+        times.finish().await?;
+        Ok(out)
+    }
+}
+
+impl Twins {
+    /// The model on the two chips of `device`, with room for `pages` pages of keys and values a chip.
+    pub fn load(device: &Device, checkpoint: &Checkpoint, pages: usize) -> io::Result<Self> {
+        Self::load_on(Pair::open(device)?, checkpoint, pages)
+    }
+
+    /// [`Twins::load`] on chips that are open.
+    pub(in crate::decoder) fn load_on(mut pair: Pair, checkpoint: &Checkpoint, pages: usize) -> io::Result<Self> {
+        let blocks = shapes(&checkpoint.pattern)?.len();
+        let half = |chip: &mut Device, side: usize| {
+            let parts = side * PARTS / 2..(side + 1) * PARTS / 2;
+            block_on(async {
+                let mut stage = Stage::load_parts(chip, checkpoint, 0..blocks, pages, parts).await?;
+                stage.prompt = Some(PromptRoom::new(chip).await?);
+                Ok(stage)
+            })
+        };
+        let [one, two] = &mut pair.chips;
+        let (first, second) = std::thread::scope(|scope| {
+            let second = scope.spawn(|| half(two, 1));
+            (half(one, 0), second.join())
+        });
+        let mut stages = joined(first, second)?;
+        let [one, two] = &mut stages;
+        let between = block_on(PairRoom::new(&mut pair, [&mut one.room.moe, &mut two.room.moe]))?;
+        let [Some(one), Some(two)] = stages.each_mut().map(|stage| stage.prompt.as_mut()) else { unreachable!() };
+        let prompts = PairPromptRoom::new(&mut pair, [&mut one.moe, &mut two.moe])?;
+        let mut norms = Vec::new();
+        for block in &stages[0].blocks {
+            norms.push(match &block.forward {
+                Forward::Moe(moe, ..) => Some(block_on(shared::shared_norm(&mut pair, moe))?),
+                _ => None,
+            });
+        }
+        let ([seat1, seat2], [stage1, stage2]) = (pair.seats(), stages);
+        let halves = [Half { seat: seat1, stage: stage1 }, Half { seat: seat2, stage: stage2 }];
+        Ok(Self { halves, common: Common { between, prompts, norms } })
+    }
+
+    /// Each chip's part, for its own thread.
+    pub(in crate::decoder) fn split(self) -> ([Half; 2], Common) {
+        (self.halves, self.common)
+    }
+
+    /// Forgets every user.
+    pub async fn reset(&mut self) -> io::Result<()> {
+        for Half { seat, stage } in &mut self.halves {
+            stage.reset(&mut seat.chip).await?;
+        }
+        Ok(())
+    }
+
+    /// [`Half::step`] of both, a thread each.
+    pub(super) fn step(
+        &mut self,
+        group: usize,
+        streams: [Vec<u8>; 2],
+        at: [&[usize; USERS]; 2],
+        times: &mut [Times; 2],
+        seen: Option<&mut [Vec<Vec<u8>>; 2]>,
+    ) -> io::Result<[[usize; USERS]; 2]> {
+        let ([one, two], common, [streams1, streams2], [times1, times2]) = (&mut self.halves, &self.common, streams, times);
+        let [seen1, seen2] = seen.map_or([None, None], |seen| seen.each_mut().map(Some));
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| block_on(two.step(common, group, streams2, at[1], times2, seen2)));
+            joined(block_on(one.step(common, group, streams1, at[0], times1, seen1)), second.join())
+        })
+    }
+
+    /// [`Half::read`] of both, a thread each.
+    pub(super) fn read(&mut self, chunks: [Option<(&mut Reading, Vec<u8>)>; 2], times: &mut [Times; 2]) -> io::Result<[Vec<u8>; 2]> {
+        let ([one, two], common, [chunk1, chunk2], [times1, times2]) = (&mut self.halves, &self.common, chunks, times);
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| block_on(two.read(common, chunk2, true, times2)));
+            joined(block_on(one.read(common, chunk1, true, times1)), second.join())
+        })
+    }
+
+    /// Begins the prompts of users `2 pair` and `2 pair + 1` of the chip `side`'s `group`, as [`Stage::begin`].
+    async fn begin(&mut self, side: usize, group: usize, pair: usize, fill: [usize; 2]) -> io::Result<Reading> {
+        let Half { seat, stage } = &mut self.halves[side];
+        stage.begin(&mut seat.chip, group, pair, fill).await
+    }
+
+    async fn end(&mut self, side: usize, reading: Reading) -> io::Result<()> {
+        let Half { seat, stage } = &mut self.halves[side];
+        stage.end(&mut seat.chip, reading).await
+    }
+}
+
+fn timers(queue: bool) -> [Times; 2] {
+    std::array::from_fn(|_| if queue { Times::queued() } else { Times::new() })
+}
+
+/// What the two threads' spans add up to, by kind.
+fn kinds(report: &mut Vec<(String, f64)>, what: &str, times: [Times; 2]) {
+    for (side, times) in times.into_iter().enumerate() {
+        let (count, us) = times.submitted;
+        report.push((format!("{what} us, chip {side}: {count} launches' submissions"), us));
+        let mut kinds: Vec<(&str, f64, usize)> = Vec::new();
+        for (name, time) in times.spans {
+            match kinds.iter_mut().find(|kind| kind.0 == name) {
+                Some(kind) => (kind.1, kind.2) = (kind.1 + time, kind.2 + 1),
+                None => kinds.push((name, time, 1)),
+            }
+        }
+        report.extend(kinds.into_iter().map(|(name, time, count)| (format!("{what} us, chip {side}: {count} x {name}"), time)));
+    }
+}
+
+/// Two prompts a chip of 256 tokens, the case's texts end to end, the second chip's the other way round: read in one chunk
+/// against the decode step a token at a time, then by one chip alone, which must say the same bits, then in chunks of
+/// different lengths; and what 2 x 2,048 rows take.
+pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    const LENGTH: usize = 2 * gdp_read::TOKENS;
+    const NEW: usize = 24;
+    let need = |name: &str| std::env::var(name).map_err(|_| io::Error::other(format!("{name} is not set")));
+    let (checkpoint, case) = (Checkpoint::open(Path::new(&need("NEMO_MODEL")?))?, PathBuf::from(need("NEMO_TEXT")?));
+    let mut twins = Twins::load(device, &checkpoint, CHECK_PAGES)?;
+    let (prompts, wanted) = (lists(&case, "prompts")?, lists(&case, "next")?);
+    let all: Vec<usize> = prompts.iter().zip(&wanted).flat_map(|(prompt, next)| prompt.iter().chain(next)).copied().collect();
+    let texts = [&all[..LENGTH], &all[LENGTH..2 * LENGTH]];
+    let row = STREAMS * HIDDEN * 2;
+    let mut report = Vec::new();
+
+    // The step's: user `u` of chip `side` has text `(u + side) % 2`; the first two count.
+    let mut slow = [Vec::new(), Vec::new()];
+    let mut said = [Vec::new(), Vec::new()];
+    let mut next = [[0; USERS]; 2];
+    for step in 0..LENGTH + NEW - 1 {
+        let mut streams = [Vec::new(), Vec::new()];
+        for (side, streams) in streams.iter_mut().enumerate() {
+            let tokens: [usize; USERS] = std::array::from_fn(|u| texts[(u + side) % 2].get(step).copied().unwrap_or(next[side][u]));
+            *streams = embed(&checkpoint, &tokens)?;
+        }
+        next = twins.step(0, streams, [&[step; USERS]; 2], &mut timers(true), None)?;
+        if step < LENGTH {
+            let streams = read(&mut twins.halves[0].seat.chip, &twins.halves[0].stage.room.streams.0).await?;
+            slow.iter_mut().zip(streams.chunks_exact(row)).for_each(|(slow, row)| slow.extend_from_slice(row));
+        }
+        if step + 1 >= LENGTH {
+            (0..2).for_each(|text| said[text].push(next[0][text]));
+        }
+    }
+
+    // `rows` rows of a chip's two prompts, their texts over and over; for the speed all the case's tokens, from another
+    // place a prompt.
+    let real = speed_tokens()?;
+    let chunk = |side: usize, rows: usize, speed: bool| -> io::Result<Vec<u8>> {
+        let tokens: Vec<usize> = (0..rows)
+            .map(|at| {
+                let (prompt, at) = (at / gdp_read::TOKENS % 2, at / WIDE * gdp_read::TOKENS + at % gdp_read::TOKENS);
+                if let (true, Some(real)) = (speed, &real) {
+                    real[(side * 2 + prompt) * (CHUNK / 2) + at]
+                } else if speed {
+                    all[((side * 2 + prompt) * all.len() / 4 + at) % all.len()]
+                } else {
+                    texts[(prompt + side) % 2][at % LENGTH]
+                }
+            })
+            .collect();
+        embed(&checkpoint, &tokens)
+    };
+    let mut first = Vec::new();
+    // Which chips read, how many rows, and whether the launches are queued.
+    let rounds = [([CHUNK, CHUNK], false), ([CHUNK, CHUNK], true), ([CHUNK, CHUNK], true), ([512, 512], true), ([512, 0], true), ([0, 512], true), ([512, 1280], true)];
+    for (round, (rows, queue)) in rounds.into_iter().enumerate() {
+        twins.reset().await?;
+        let mut readings = [twins.begin(0, 0, 0, [0; 2]).await?, twins.begin(1, 0, 0, [0; 2]).await?];
+        let mut times = timers(queue);
+        let speed = rows == [CHUNK; 2];
+        let [one, two] = &mut readings;
+        let first_chunk = if rows[0] > 0 { Some((one, chunk(0, rows[0], speed)?)) } else { None };
+        let second_chunk = if rows[1] > 0 { Some((two, chunk(1, rows[1], speed)?)) } else { None };
+        let started = Instant::now();
+        let streams = twins.read([first_chunk, second_chunk], &mut times)?;
+        let seconds = started.elapsed().as_secs_f64();
+        for (side, reading) in readings.into_iter().enumerate() {
+            twins.end(side, reading).await?;
+        }
+        if rows == [CHUNK; 2] {
+            report.push((format!("readpair {} rows, queued {queue}: ms", 2 * CHUNK), seconds * 1e3));
+            report.push((format!("readpair {} rows, queued {queue}: tokens/s", 2 * CHUNK), (2 * CHUNK) as f64 / seconds));
+            kinds(&mut report, &format!("readpair queued {queue},"), times);
+            continue;
+        }
+        // [group, prompt, token, row]: a text's rows.
+        let text = |side: usize, text: usize| -> Vec<u8> {
+            let groups = streams[side].chunks_exact(gdp_read::TOKENS * row).enumerate();
+            groups.filter(|(at, _)| (at + side) % 2 == text).flat_map(|(_, rows)| rows).copied().take(LENGTH * row).collect()
+        };
+        if first.is_empty() {
+            for side in 0..2 {
+                for which in 0..2 {
+                    let fast = text(side, which);
+                    let mut errors: Vec<f64> = fast.chunks_exact(row).zip(slow[which].chunks_exact(row)).map(|(g, w)| error(g, w)).collect();
+                    let tail = errors[LENGTH - 16..].iter().copied().fold(0f64, f64::max);
+                    errors.sort_by(f64::total_cmp);
+                    report.push((format!("readpair chip {side}, text {which}: the median token's rms error over rms"), errors[LENGTH / 2]));
+                    report.push((format!("readpair chip {side}, text {which}: the worst of the last 16"), tail));
+                    report.push((format!("readpair chip {side}, text {which}: control, the other text"), error(&fast, &slow[1 - which])));
+                }
+            }
+            first = vec![text(0, 0), text(0, 1), text(1, 0), text(1, 1)];
+            // Decoding goes on from the prompts: the last token's rows to the heads.
+            let mut next = [[0; USERS]; 2];
+            for side in 0..2 {
+                let mut last = vec![0u8; USERS * row];
+                for (user, last) in last.chunks_exact_mut(row).enumerate() {
+                    last.copy_from_slice(&first[side * 2 + (user + side) % 2][(LENGTH - 1) * row..]);
+                }
+                let Half { seat, stage } = &mut twins.halves[side];
+                stage.room.streams.0 = upload(&mut seat.chip, last).await?;
+                next[side] = stage.best(&mut seat.chip, &mut Times::new()).await?;
+            }
+            let mut new = vec![next];
+            for step in LENGTH..LENGTH + NEW - 1 {
+                // The other users know nothing and follow the first two, which nobody reads.
+                let streams = [0, 1].map(|side: usize| embed(&checkpoint, &std::array::from_fn::<_, USERS, _>(|u| next[side][u % 2])));
+                let [one, two] = streams;
+                next = twins.step(0, [one?, two?], [&[step; USERS]; 2], &mut timers(true), None)?;
+                new.push(next);
+            }
+            for side in 0..2 {
+                for user in 0..2 {
+                    let which = (user + side) % 2;
+                    let same = new.iter().zip(&said[which]).take_while(|(new, said)| new[side][user] == **said).count();
+                    report.push((format!("readpair chip {side}, text {which}: equal new tokens until the first other, of {NEW}"), same as f64));
+                }
+            }
+            continue;
+        }
+        for side in (0..2).filter(|&side| rows[side] > 0) {
+            for which in 0..2 {
+                let differ = text(side, which).chunks_exact(2).zip(first[side * 2 + which].chunks_exact(2)).filter(|(a, b)| a != b).count();
+                report.push((format!("readpair round {round}, rows {rows:?}, chip {side}, text {which}: values other than with both, of {}", LENGTH * row / 2), differ as f64));
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// [`super::check`] with 32 users: the case's 16 on the one chip, and on the other the same in another order. The streams
+/// after every block at one step, the reference's next tokens with its own tokens fed back, then the model's own text,
+/// queued, against NEMO_TEXT/own.json of the pipeline, and the tokens a second.
+pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    let need = |name: &str| std::env::var(name).map_err(|_| io::Error::other(format!("{name} is not set")));
+    let (checkpoint, case) = (Checkpoint::open(Path::new(&need("NEMO_MODEL")?))?, PathBuf::from(need("NEMO_TEXT")?));
+    let started = Instant::now();
+    let mut twins = Twins::load(device, &checkpoint, CHECK_PAGES)?;
+    let mut report = vec![("pair s, load".to_string(), started.elapsed().as_secs_f64())];
+    let (prompts, wanted) = (lists(&case, "prompts")?, lists(&case, "next")?);
+    let new = wanted[0].len();
+    let longest = prompts.iter().map(Vec::len).max().unwrap_or(0);
+    let shown = prompts.iter().map(Vec::len).min().unwrap_or(1) - 1;
+    let steps = longest + new - 1;
+    // The case's user at place `user` of a chip.
+    let who = |side: usize, user: usize| place(side, user);
+
+    let mut own = vec![Vec::new(); ALL];
+    let mut spans = Vec::new();
+    for (free, queue) in [(false, false), (true, true)] {
+        twins.reset().await?;
+        own.iter_mut().for_each(Vec::clear);
+        let (mut same, mut compared, mut passed) = (0, 0, Vec::new());
+        for step in 0..steps {
+            // A user done with its tokens repeats the last at its place, which nobody reads.
+            let at: [[usize; USERS]; 2] =
+                std::array::from_fn(|side| std::array::from_fn(|u| step.min(prompts[who(side, u)].len() + new - 2)));
+            let started = Instant::now();
+            let mut times = timers(queue);
+            let mut seen = (!free && step == shown).then(|| [Vec::new(), Vec::new()]);
+            let mut streams = [Vec::new(), Vec::new()];
+            for (side, streams) in streams.iter_mut().enumerate() {
+                let tokens: [usize; USERS] = std::array::from_fn(|u| {
+                    let (prompt, at) = (&prompts[who(side, u)], at[side][u]);
+                    let said = if free { &own[side * USERS + u] } else { &wanted[who(side, u)] };
+                    prompt.get(at).copied().unwrap_or_else(|| said[at - prompt.len()])
+                });
+                *streams = embed(&checkpoint, &tokens)?;
+            }
+            let said = twins.step(0, streams, [&at[0], &at[1]], &mut times, seen.as_mut())?;
+            passed.push((started.elapsed().as_secs_f64() * 1e6, times));
+            for (at, &token) in said.iter().flatten().enumerate() {
+                let user = who(at / USERS, at % USERS);
+                if let Some(place) = (step + 1).checked_sub(prompts[user].len()).filter(|&place| place < new) {
+                    own[at].push(token);
+                    compared += 1;
+                    same += usize::from(token == wanted[user][place]);
+                }
+            }
+            for (side, seen) in seen.iter().flatten().enumerate() {
+                let want = floats(&std::fs::read(case.join("streams.f32"))?);
+                let row = STREAMS * HIDDEN;
+                for (block, (got, want)) in seen.iter().zip(want.chunks_exact(USERS * row)).enumerate() {
+                    let got: Vec<f32> = halves(got).into_iter().map(bf16::to_f32).collect();
+                    let worst = got.chunks_exact(row).enumerate().fold(0f64, |worst, (u, got)| {
+                        let want = &want[who(side, u) * row..][..row];
+                        let error: f64 = got.iter().zip(want).map(|(g, w)| f64::from(g - w).powi(2)).sum();
+                        let error = (error / want.iter().map(|w| f64::from(*w).powi(2)).sum::<f64>()).sqrt();
+                        if error.is_nan() { f64::INFINITY } else { worst.max(error) }
+                    });
+                    report.push((format!("pair streams of chip {side} after block {block}: worst user's rms error over rms"), worst));
+                }
+            }
+        }
+        let what = if free { "its own tokens" } else { "the reference's tokens" };
+        report.push((format!("pair next tokens as the reference's, of {compared}, after {what}"), same as f64));
+        // The first steps of a process are not what counts.
+        let whole: f64 = passed[2..].iter().map(|pass| pass.0).sum();
+        let count = passed.len() - 2;
+        passed.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let median = passed.swap_remove(passed.len() / 2);
+        report.push((format!("pair us, the median step, queued: {queue}"), median.0));
+        report.push((format!("pair tokens/s, {ALL} users, queued: {queue}"), (count * ALL) as f64 / whole * 1e6));
+        spans.push((queue, median.1));
+    }
+    if let Ok(file) = std::fs::read(case.join("own.json")) {
+        let file: Vec<Vec<usize>> = serde_json::from_slice(&file).map_err(io::Error::other)?;
+        let pairs = own.iter().enumerate().flat_map(|(at, own)| own.iter().zip(&file[who(at / USERS, at % USERS)]));
+        report.push(("pair tokens that differ from the pipeline's".into(), pairs.filter(|(a, b)| a != b).count() as f64));
+        // Where a text parts from the pipeline's, and how far the pipeline's token led there.
+        let leads: Vec<Vec<f64>> = match std::fs::read(case.join("leads.json")) {
+            Ok(leads) => serde_json::from_slice(&leads).map_err(io::Error::other)?,
+            Err(_) => Vec::new(),
+        };
+        for (at, own) in own.iter().enumerate() {
+            let user = who(at / USERS, at % USERS);
+            if let Some(place) = own.iter().zip(&file[user]).position(|(a, b)| a != b) {
+                let right = wanted[user][place];
+                let name = format!("pair, chip {}, text {user} parts from the pipeline's at new token {place}", at / USERS);
+                let lead = leads.get(user).and_then(|leads| leads.get(place)).copied().unwrap_or(f64::NAN);
+                report.push((format!("{name}: the pipeline's lead"), lead));
+                report.push((format!("{name}: the pipeline says the reference's (1) or not (0)"), f64::from(file[user][place] == right)));
+                report.push((format!("{name}: the pair says the reference's"), f64::from(own[place] == right)));
+            }
+        }
+    }
+    // The speed with 32 texts of their own: every user goes through the real text's or all the case's tokens from another
+    // place, so that no two are at the same words. Nobody reads what they say.
+    twins.reset().await?;
+    let all: Vec<usize> = match speed_tokens()? {
+        Some(tokens) => tokens,
+        None => prompts.iter().zip(&wanted).flat_map(|(prompt, next)| prompt.iter().chain(next)).copied().collect(),
+    };
+    let mut passed = Vec::new();
+    for step in 0..80 {
+        let mut streams = [Vec::new(), Vec::new()];
+        for (side, streams) in streams.iter_mut().enumerate() {
+            *streams = embed(&checkpoint, &std::array::from_fn::<_, USERS, _>(|u| {
+                all[((side * USERS + u) * all.len() / ALL + step) % all.len()]
+            }))?;
+        }
+        let (started, mut times) = (Instant::now(), timers(true));
+        twins.step(0, streams, [&[step; USERS]; 2], &mut times, None)?;
+        passed.push((started.elapsed().as_secs_f64() * 1e6, times));
+    }
+    let whole: f64 = passed[2..].iter().map(|pass| pass.0).sum();
+    report.push(("pair tokens/s, 32 texts of their own, all steps after the first two".into(), ((passed.len() - 2) * ALL) as f64 / whole * 1e6));
+    passed.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let median = passed.swap_remove(passed.len() / 2);
+    report.push(("pair us, the median step, 32 texts of their own".into(), median.0));
+    report.push(("pair tokens/s, 32 texts of their own".into(), ALL as f64 / median.0 * 1e6));
+    kinds(&mut report, "pair, own texts,", median.1);
+    for (queue, times) in spans {
+        kinds(&mut report, if queue { "pair, queued," } else { "pair, awaited," }, times);
+    }
+    Ok(report)
+}

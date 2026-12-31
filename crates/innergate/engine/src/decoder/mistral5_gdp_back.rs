@@ -13,7 +13,7 @@ axes![Out = 3072, In = 1536, UGrp = 2, User = 8];
 
 type One = m![1 # 8];
 /// 12 neighbouring outputs a slice, one cluster.
-type Up<D, E> = DmTensor<D, Chip, m![1 # 2], m![Out / 12], E>;
+pub(super) type Up<D, E> = DmTensor<D, Chip, m![1 # 2], m![Out / 12], E>;
 
 /// The norm's weights, once for each user of a pair.
 pub type Norm = HbmTensor<bf16, Chip, m![Hg, Two, Hh # 16, Vc, Vr]>;
@@ -22,9 +22,12 @@ pub type Weights = HbmTensor<bf16, Chip, m![Out, In]>;
 pub type RowsOut = HbmTensor<bf16, Chip, m![UGrp, User, Out]>;
 
 /// `x`: the gated outputs, each head at root mean square 1, times the norm's weights.
-fn gate_and_norm(device: &mut Device, o: &OutputAll, z: &OutputAll, norm: &Norm) -> DmTensor<bf16, Chip, Cl, Sl, m![Round, Vr]> {
-    let o: Dm<m![Round, Vr]> = o.to_dm(&mut device.tdma);
-    let z: Dm<m![Round, Vr]> = z.to_dm(&mut device.tdma);
+fn gate_and_norm(
+    device: &mut Device,
+    o: &Dm<m![Round, Vr]>,
+    z: &Dm<m![Round, Vr]>,
+    norm: &Norm,
+) -> DmTensor<bf16, Chip, Cl, Sl, m![Round, Vr]> {
     let norm: DmTensor<bf16, Chip, Cl, Sl, m![Vr]> = norm.to_dm(&mut device.tdma);
     let z = vrf_channels(device, &z);
     let g = channels(device, &o, FpBinaryOp::MulF(FpMulAlu::Mul0), &z);
@@ -94,9 +97,14 @@ fn gate_and_norm(device: &mut Device, o: &OutputAll, z: &OutputAll, norm: &Norm)
 }
 
 /// Every user's row in all slices of a cluster.
-fn spread(device: &mut Device, x: &DmTensor<bf16, Chip, Cl, Sl, m![Round, Vr]>) -> Up<bf16, m![UGrp, User, In]> {
+fn spread(
+    device: &mut Device,
+    x: &DmTensor<bf16, Chip, Cl, Sl, m![Round, Vr]>,
+    meanwhile: impl FnOnce(&mut Device),
+) -> Up<bf16, m![UGrp, User, In]> {
     let mut pieces: DmTensor<bf16, Chip, m![1 # 2], m![Round, Two, Hg, Vc], m![Hh, Vr]> = DmTensor::new();
     x.view().to_dm_view(&mut device.tdma, pieces.view_mut());
+    meanwhile(device);
     let rows: Up<bf16, m![Round, Two, Hg, Hh, Vc, Vr]> = device
         .main
         .begin(pieces.view())
@@ -146,12 +154,27 @@ fn project(
 #[device(chip = 1)]
 pub fn gdp_back16(device: &mut Device, o: &OutputAll, z: &OutputAll, norm: &Norm, wo: &Weights, out: &mut RowsOut) {
     let weights: Up<bf16, m![Out % 12, In]> = wo.to_dm(&mut device.tdma);
+    let o: Dm<m![Round, Vr]> = o.to_dm(&mut device.tdma);
+    let z: Dm<m![Round, Vr]> = z.to_dm(&mut device.tdma);
+    let y = back(device, &weights, &o, &z, norm, |_| ());
+    y.view().to_hbm_view(&mut device.tdma, out.view_mut());
+}
+
+/// [`gdp_back16`] between its loads and its store; what `meanwhile` stores goes out under the projection.
+pub(super) fn back(
+    device: &mut Device,
+    weights: &Up<bf16, m![Out % 12, In]>,
+    o: &Dm<m![Round, Vr]>,
+    z: &Dm<m![Round, Vr]>,
+    norm: &Norm,
+    meanwhile: impl FnOnce(&mut Device),
+) -> DmTensor<bf16, Chip, m![UGrp], m![User # 256], m![Out]> {
     let x = gate_and_norm(device, o, z, norm);
-    let x = spread(device, &x);
+    let x = spread(device, &x, meanwhile);
     let mut pieces: Up<bf16, m![UGrp, User, Out % 12]> = DmTensor::new();
-    project(device, &weights, &x, &mut pieces, 0);
-    project(device, &weights, &x, &mut pieces, 1);
+    project(device, weights, &x, &mut pieces, 0);
+    project(device, weights, &x, &mut pieces, 1);
     let mut y: DmTensor<bf16, Chip, m![UGrp], m![User # 256], m![Out]> = DmTensor::new();
     pieces.view().to_dm_view(&mut device.tdma, y.view_mut());
-    y.view().to_hbm_view(&mut device.tdma, out.view_mut());
+    y
 }

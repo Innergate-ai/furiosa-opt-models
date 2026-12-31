@@ -7,9 +7,11 @@ use super::mistral5_gdp::{Hg, Hh, Kd, Vc, Vr};
 use super::mistral5_gdp_back::{self as back, gdp_back16};
 use super::mistral5_gdp_flat::{ChannelsAll, KeysAll, Many, OutputAll, gdp_flat16};
 use super::mistral5_gdp_front::{self as front, gdp_front16};
+use super::mistral5_gdp_one::{gdp_block_next16, gdp_block16};
 use super::mistral5_gdp_prep::{self as prep, gdp_prep16};
 use super::mistral5_gdp16::{Round, State, Two};
 use super::mistral5_layer::{compare, floats, halves, other, read};
+use super::mistral5_wide::{RowsHidden, RowsWide, Written, wide_read_rows16, wide_write_rows16};
 use super::qwen4_arena::{Pending, tensor};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, HostBuffer};
@@ -87,15 +89,21 @@ pub(super) struct Times {
     /// `None`: every launch is awaited and timed. Otherwise the launches follow each other on the chip, the runtime
     /// keeping those that share memory in order, and [`Times::finish`] awaits them.
     queue: Option<Vec<Pending>>,
+    /// Launches, and the microseconds their submissions took the host.
+    pub(super) submitted: (usize, f64),
 }
 
 impl Times {
     pub(super) fn new() -> Self {
-        Self { spans: Vec::new(), queue: None }
+        Self { spans: Vec::new(), queue: None, submitted: (0, 0.0) }
     }
 
     pub(super) fn queued() -> Self {
-        Self { spans: Vec::new(), queue: Some(Vec::new()) }
+        Self { spans: Vec::new(), queue: Some(Vec::new()), submitted: (0, 0.0) }
+    }
+
+    pub(super) fn queues(&self) -> bool {
+        self.queue.is_some()
     }
 
     pub(super) fn push(&mut self, span: (&'static str, f64)) {
@@ -180,6 +188,8 @@ macro_rules! timed {
     ($times:expr, $name:expr, $kernel:expr, $args:expr) => {{
         let started = std::time::Instant::now();
         let work = super::qwen4_arena::pending(furiosa_opt_std::runtime::launch($kernel, $args).submit());
+        $times.submitted.0 += 1;
+        $times.submitted.1 += started.elapsed().as_secs_f64() * 1e6;
         if let Some(work) = $times.enqueue(work) {
             work.await?;
             $times.push(($name, started.elapsed().as_secs_f64() * 1e6));
@@ -297,6 +307,135 @@ impl Gdp {
         timed!(times, "gdp back", gdp_back16, (&mut *device, &o, &z, &norm, &wo, &mut y));
         Ok(())
     }
+}
+
+/// What a block reads its three streams with and writes them with, and what the read after that write takes.
+pub(super) struct Ends<'a> {
+    pub(super) coef: &'a HbmBuffer,
+    pub(super) norm: &'a HbmBuffer,
+    pub(super) keep: &'a HbmBuffer,
+    pub(super) put: &'a HbmBuffer,
+    pub(super) next: Option<(&'a HbmBuffer, &'a HbmBuffer)>,
+}
+
+impl Gdp {
+    /// [`Gdp::run`] with the block's read of the streams `from` and its write into `to`, in one launch; with `next`
+    /// also the read that follows, into `rows`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn block(
+        &self,
+        device: &mut Device,
+        ends: &Ends<'_>,
+        memory: &Memory,
+        from: &HbmBuffer,
+        to: &HbmBuffer,
+        rows: &HbmBuffer,
+        times: &mut Times,
+    ) -> io::Result<()> {
+        let (coef, norm): (RowsWide, RowsHidden) = (tensor(ends.coef)?, tensor(ends.norm)?);
+        let (keep, put): (RowsWide, RowsWide) = (tensor(ends.keep)?, tensor(ends.put)?);
+        let (weights, taps): (front::Weights, front::Taps) = (tensor(&self.weights)?, tensor(&self.taps)?);
+        let (scales, decays): (prep::Scales, prep::Decays) = (tensor(&self.scales)?, tensor(&self.decays)?);
+        let (by, wo): (back::Norm, back::Weights) = (tensor(&self.norm)?, tensor(&self.wo)?);
+        let (from, mut to): (RowsWide, Written) = (tensor(from)?, tensor(to)?);
+        let (mut tail, mut state): (front::Tail, State) = (tensor(&memory.tail)?, tensor(&memory.state)?);
+        let Some((next, after)) = ends.next else {
+            let args = (
+                &mut *device, &coef, &norm, &keep, &put, &weights, &taps, &scales, &decays, &by, &wo, &from, &mut tail,
+                &mut state, &mut to,
+            );
+            timed!(times, "recurrence", gdp_block16, args);
+            return Ok(());
+        };
+        let (next, after, mut rows): (RowsWide, RowsHidden, RowsHidden) = (tensor(next)?, tensor(after)?, tensor(rows)?);
+        let args = (
+            &mut *device, &coef, &norm, &keep, &put, &weights, &taps, &scales, &decays, &by, &wo, &next, &after, &from,
+            &mut tail, &mut state, &mut to, &mut rows,
+        );
+        timed!(times, "recurrence", gdp_block_next16, args);
+        Ok(())
+    }
+}
+
+/// [`Gdp::block`] with and without the read after it, against the launches it took the place of: from the real state
+/// and streams made of real rows, how many bytes differ of all it leaves behind, and the median microseconds of both.
+pub async fn check_block(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    let (gdp, window) = Gdp::load(device, &bytes).await?;
+    let rows = halves(&bytes("a.bf16")?);
+    let start = bytes("state.f32")?;
+    let made = |f: &dyn Fn(usize, usize, usize) -> f32| -> Vec<u8> {
+        let mut out = Vec::with_capacity(ROWS * 3 * HIDDEN * 2);
+        for (user, stream) in (0..ROWS).flat_map(|user| (0..3).map(move |stream| (user, stream))) {
+            out.extend((0..HIDDEN).flat_map(|at| bf16::from_f32(f(user, stream, at)).to_bits().to_le_bytes()));
+        }
+        out
+    };
+    // Other rows and factors a stream, so that a stream or user in another's place shows.
+    let held = made(&|user, stream, at| {
+        rows[(user + 5 * stream) % ROWS * HIDDEN + (at + 7 * stream) % HIDDEN].to_f32() * (1.0 + stream as f32)
+    });
+    let factors = |by: f32| made(&move |_, stream, _| by * (0.4 + 0.3 * stream as f32));
+    let norm = |by: f32| -> Vec<u8> {
+        let row: Vec<u8> =
+            (0..HIDDEN).flat_map(|at| bf16::from_f32(by + (at % 97) as f32 / 97.0).to_bits().to_le_bytes()).collect();
+        row.repeat(ROWS)
+    };
+    let mut tables = Vec::new();
+    for bytes in [factors(0.7), norm(0.5), factors(1.1), factors(0.3), factors(0.9), norm(0.8)] {
+        tables.push(upload(device, bytes).await?);
+    }
+    let from = upload(device, held).await?;
+    let room = Room::new(device)?;
+    let (size, wide) = (ROWS * HIDDEN * 2, ROWS * 3 * HIDDEN * 2);
+    let (read_rows, u) = (alloc(device, size)?, alloc(device, size)?);
+    let mut left: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut report = Vec::new();
+    for way in 0..3 {
+        let mut us = Vec::new();
+        let (to, after) = (upload(device, vec![0; wide]).await?, upload(device, vec![0; size]).await?);
+        let mut memory = Memory::empty(device).await?;
+        for _ in 0..10 {
+            memory = Memory { state: upload(device, start.clone()).await?, tail: upload(device, window.clone()).await? };
+            let mut times = Times::new();
+            // Three tokens in a row, so that the second reads the state and tail that the first left.
+            for _ in 0..3 {
+                if way > 0 {
+                    let next = (way == 2).then_some((&tables[4], &tables[5]));
+                    let ends = Ends { coef: &tables[0], norm: &tables[1], keep: &tables[2], put: &tables[3], next };
+                    gdp.block(device, &ends, &memory, &from, &to, &after, &mut times).await?;
+                    continue;
+                }
+                let (coef, by): (RowsWide, RowsHidden) = (tensor(&tables[0])?, tensor(&tables[1])?);
+                let (streams, mut out): (RowsWide, RowsHidden) = (tensor(&from)?, tensor(&read_rows)?);
+                timed!(times, "read", wide_read_rows16, (&mut *device, &coef, &by, &streams, &mut out));
+                gdp.run(device, &room, &memory, &read_rows, &u, &mut times).await?;
+                let (keep, put): (RowsWide, RowsWide) = (tensor(&tables[2])?, tensor(&tables[3])?);
+                let (streams, u, mut out): (RowsWide, RowsHidden, Written) = (tensor(&from)?, tensor(&u)?, tensor(&to)?);
+                timed!(times, "write", wide_write_rows16, (&mut *device, &keep, &put, &streams, &u, &mut out));
+                let (coef, by): (RowsWide, RowsHidden) = (tensor(&tables[4])?, tensor(&tables[5])?);
+                let (streams, mut out): (RowsWide, RowsHidden) = (tensor(&to)?, tensor(&after)?);
+                timed!(times, "read", wide_read_rows16, (&mut *device, &coef, &by, &streams, &mut out));
+            }
+            us.push(times.spans.iter().map(|(_, us)| us).sum::<f64>() / 3.0);
+        }
+        us.sort_by(f64::total_cmp);
+        let name = ["seven launches", "one launch", "one launch with the next read"][way];
+        report.push((format!("us, {name}"), us[us.len() / 2]));
+        let mut all = Vec::new();
+        for buffer in [&to, &memory.state, &memory.tail, &after] {
+            all.push(read(device, buffer).await?);
+        }
+        left.push(all);
+    }
+    for (way, name) in [(1, "one launch"), (2, "with the next read")] {
+        // Without it the next read's rows stay zero.
+        for (what, at) in [("streams", 0), ("state", 1), ("tail", 2), ("next rows", 3)].into_iter().take(way + 2) {
+            let (a, b) = (&left[0][at], &left[way][at]);
+            report.push((format!("{name}, {what}: bytes that differ"), a.iter().zip(b).filter(|(a, b)| a != b).count() as f64));
+            report.push((format!("{name}, {what}: bytes that are not 0"), b.iter().filter(|&&b| b != 0).count() as f64));
+        }
+    }
+    Ok(report)
 }
 
 /// The recurrence ten times from the same state: the last time's values, the first time's result, and the median

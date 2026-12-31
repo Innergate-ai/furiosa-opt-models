@@ -24,11 +24,11 @@ use std::io;
 axes![Front = 1280, In = 3072, Grp = 2, Row = 8, Gate = 512, Latent = 768];
 
 type Chip = m![1];
-type Cl = m![1 # 2];
+pub(super) type Cl = m![1 # 2];
 /// The gate's 256 slices: 32 output groups (`Gate / 16`) outer, 8 input pieces (`In / 384`) inner.
-type SlG = m![Gate / 16, In / 384];
+pub(super) type SlG = m![Gate / 16, In / 384];
 /// The down-projection's 256 slices: 32 output groups (`Latent / 24`) outer, 8 input pieces inner.
-type SlD = m![Latent / 24, In / 384];
+pub(super) type SlD = m![Latent / 24, In / 384];
 /// The regrouped sums, one whole row a slice, the cluster's other 240 slices padding.
 type RunSl = m![Grp, Row, 1 # 16];
 
@@ -45,23 +45,23 @@ pub type Logits = HbmTensor<f32, Chip, m![Grp, Row, Gate]>;
 pub type LatentOut = HbmTensor<bf16, Chip, m![Grp, Row, Latent]>;
 
 /// One gate slice's weights, [16, 384], 12 KB.
-type Wg = DmTensor<bf16, Chip, Cl, SlG, m![Gate % 16, In % 384]>;
+pub(super) type Wg = DmTensor<bf16, Chip, Cl, SlG, m![Gate % 16, In % 384]>;
 /// One down slice's weights, [24, 384], 18 KB.
-type Wd = DmTensor<bf16, Chip, Cl, SlD, m![Latent % 24, In % 384]>;
+pub(super) type Wd = DmTensor<bf16, Chip, Cl, SlD, m![Latent % 24, In % 384]>;
 /// The 16 rows in every gate slice's DM: all 16 rows, the slice's 384 inputs.
-type SpreadG = DmTensor<bf16, Chip, Cl, SlG, m![Grp, Row, In % 384]>;
+pub(super) type SpreadG = DmTensor<bf16, Chip, Cl, SlG, m![Grp, Row, In % 384]>;
 /// One group's rows in every slice's TRF, the rows as lanes.
-type LanesG = TrfTensor<bf16, Chip, Cl, SlG, m![Row], m![In % 384]>;
+pub(super) type LanesG = TrfTensor<bf16, Chip, Cl, SlG, m![Row], m![In % 384]>;
 /// One group's rows in every down slice's TRF, the rows as lanes.
-type LanesD = TrfTensor<bf16, Chip, Cl, SlD, m![Row], m![In % 384]>;
+pub(super) type LanesD = TrfTensor<bf16, Chip, Cl, SlD, m![Row], m![In % 384]>;
 /// The gate's FP32 sums after the inter-slice reduce, 16 outputs of a row next to each other.
-type Hg = DmTensor<f32, Chip, Cl, m![Gate / 16, 1 # 8], m![Grp, Row, Gate % 16]>;
+pub(super) type Hg = DmTensor<f32, Chip, Cl, m![Gate / 16, 1 # 8], m![Grp, Row, Gate % 16]>;
 /// The down-projection's sums, rounded once to BF16 by the cast at the contraction's end.
-type Hd = DmTensor<bf16, Chip, Cl, m![Latent / 24, 1 # 8], m![Grp, Row, Latent % 24]>;
+pub(super) type Hd = DmTensor<bf16, Chip, Cl, m![Latent / 24, 1 # 8], m![Grp, Row, Latent % 24]>;
 
 /// The 16 rows in every slice's DM, each slice its 384 inputs: loaded once over the slices, then the switch copies a
 /// piece to the 32 slices with the same `In / 384`. A `to_dm` that copies counted 11,088 cycles for the same.
-fn load_rows_g(device: &mut Device, rows: &RowsIn) -> SpreadG {
+pub(super) fn load_rows_g(device: &mut Device, rows: &RowsIn) -> SpreadG {
     let pieces: DmTensor<bf16, Chip, Cl, m![Grp, Row, In % 384 / 192, In / 384], m![In % 192]> =
         rows.to_dm(&mut device.tdma);
     device
@@ -77,7 +77,7 @@ fn load_rows_g(device: &mut Device, rows: &RowsIn) -> SpreadG {
 /// The same over the down-projection's slices: the rows depend only on `In / 384` and are constant
 /// over the output-group axis, so the gate's spread's slice axis is renamed to the down's rather
 /// than broadcasting the rows a second time.
-fn load_rows_d<'l>(
+pub(super) fn load_rows_d<'l>(
     spread_g: &'l SpreadG,
 ) -> DmTensorView<'l, bf16, Chip, Cl, SlD, m![Grp, Row, In % 384]> {
     // SAFETY: `Gate / 16` and `Latent / 24` are both 32 with the same wire structure (32 outer x
@@ -86,7 +86,7 @@ fn load_rows_d<'l>(
 }
 
 /// One group's 8 rows into the TRF as lanes, a row a lane, over the slice's 384 inputs.
-fn rows_trf_g(device: &mut Device, spread: &SpreadG, group: usize) -> LanesG {
+pub(super) fn rows_trf_g(device: &mut Device, spread: &SpreadG, group: usize) -> LanesG {
     device
         .sub
         .begin(spread.view().tile::<m![Grp], 1, m![1 # 2, Row, In % 384]>(group))
@@ -96,7 +96,7 @@ fn rows_trf_g(device: &mut Device, spread: &SpreadG, group: usize) -> LanesG {
 }
 
 /// The same over the down-projection's slices (the renamed spread of the gate's).
-fn rows_trf_d(
+pub(super) fn rows_trf_d(
     device: &mut Device,
     spread: &DmTensorView<'_, bf16, Chip, Cl, SlD, m![Grp, Row, In % 384]>,
     group: usize,
@@ -111,7 +111,7 @@ fn rows_trf_d(
 
 /// One group's gate sums: the contraction over the slice's 384 inputs, the inter-slice reduce over
 /// the 8 `In / 384` slices (FP32), committed to the group's slice of `h`.
-fn front_tile_g(device: &mut Device, w: &Wg, rows: &LanesG, h: &mut Hg, group: usize) {
+pub(super) fn front_tile_g(device: &mut Device, w: &Wg, rows: &LanesG, h: &mut Hg, group: usize) {
     device
         .main
         .begin(w.view())
@@ -131,7 +131,7 @@ fn front_tile_g(device: &mut Device, w: &Wg, rows: &LanesG, h: &mut Hg, group: u
 
 /// One group's down sums: the FP32 sums, the one rounding of `x` at the cast engine right after the
 /// inter-slice reduce, committed to the group's slice of `h` as BF16.
-fn down_tile_d(device: &mut Device, w: &Wd, rows: &LanesD, h: &mut Hd, group: usize) {
+pub(super) fn down_tile_d(device: &mut Device, w: &Wd, rows: &LanesD, h: &mut Hd, group: usize) {
     device
         .main
         .begin(w.view())

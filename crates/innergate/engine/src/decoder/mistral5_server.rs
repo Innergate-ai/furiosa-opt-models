@@ -1,16 +1,19 @@
-//! What the server loads for NemoChonk (Mistral 5) Nano (innergate, 2026-12-30): the model's halves on the two chips of
-//! `FURIOSA_PAIR`, up to 32 users in two groups of 16, one group on either chip at a time.
+//! What the server loads for NemoChonk (Mistral 5) Nano (innergate, 2026-12-31): the model on the two chips of
+//! `FURIOSA_PAIR` side by side ([`super::mistral5_engine::pair`]), 16 users on either.
 //!
-//! A call of the scheduler runs nothing. The first chip's thread ([`first`]) decides what is next, a step of a group, a
-//! chunk of two prompts or a user's move to its place, and hands every job on to the second chip's ([`second`]), which
-//! does the same jobs in the same order. A step's token is the next step's input (greedy only), so the chips step ahead of
-//! the calls by a few tokens a user. As with Qwen4's pair ([`super::qwen4_server`]), a call has only users whose token is
-//! made ([`ready`]), and a prompt comes without its last token, which follows once the prompt is read.
+//! A call of the scheduler runs nothing. The first chip's thread ([`first`]) decides what is next, a step of all users, a
+//! chunk of a pair of prompts on either chip or a user's move to its place, and hands every job to the second chip's
+//! ([`second`]) before it does its own part: both do all jobs in the same order, since the chips share the experts. A
+//! step's token is the next step's input (greedy only), so the chips step ahead of the calls by a few tokens a user. As
+//! with Qwen4's pair ([`super::qwen4_server`]), a call has only users whose token is made ([`ready`]), and a prompt comes
+//! without its last token, which follows once the prompt is read.
 //!
 //! [`super::mistral5_board`] knows who is where and decides.
 
-use super::mistral5_board::{Board, GROUPS, PAIRS, Place, ROWS, Turn, USERS, WINDOW};
-use super::mistral5_engine::{self as engine, CHUNK, Checkpoint as Files, Reading, Stage, block_on, embed, embed_chunk, embed_prompts, filling};
+use super::mistral5_board::{Board, CHIPS, PAIRS, Part, Place, ROWS, Turn, USERS, WINDOW};
+use super::mistral5_engine::pair::{Common, Half, Twins};
+use super::mistral5_engine::{self as engine, CHUNK, Checkpoint as Files, Reading, block_on, embed, embed_chunk, filling};
+use super::mistral5_pair::Pair;
 use super::mistral5_gdp_block::Times;
 use super::qwen4_engine::{Given, TOKEN_BYTES};
 use super::{Batch, CacheSpec, Decoder, Group, Kind, Limits, Output, Pool, Rows};
@@ -21,7 +24,7 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
 use std::convert::Infallible;
 use std::io;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -29,7 +32,7 @@ use std::time::{Duration, Instant};
 const CALL_ROWS: usize = 4096;
 /// Tokens a prompt's rows come in groups of.
 const TOKENS: usize = 128;
-const _: () = assert!(CHUNK == 2 * ROWS && USERS == engine::USERS && GROUPS == engine::GROUPS);
+const _: () = assert!(CHUNK == 2 * ROWS && USERS == engine::USERS);
 
 /// What the scheduler counts, in place of the memory, which the chips' threads hold: a page of an attention's pool, or a
 /// user's state of a recurrence, rounded up. The bytes are what vLLM makes of the config, a key and a value of 256 in BF16
@@ -38,20 +41,26 @@ const BLOCK: usize = 2048;
 const PAGE: usize = BLOCK * 256 * 2 * 2;
 const ATTENTION: usize = 8;
 const RECURRENCES: usize = 32;
-/// The pages of an attention's pool, for all users together, 5 MiB a chip each: six texts of the model's length. With 0.5 GiB
-/// of pages the chips had 20 and 18.5 GiB left (2026-12-30); these take 15.6.
-const PAGES: usize = 3200;
-/// What the scheduler may give out: not the filling's page, nor one for every place that steps with nobody in it. A user
-/// may take a page more than the scheduler counts, its filling being no whole pages; the blocks for its recurrences, which
-/// take none, make up for it.
-const BLOCKS: usize = PAGES - 1 - GROUPS * USERS;
+/// The pages of an attention's pool, for a chip's users together, 10 MiB for all attentions: two texts of the model's
+/// length. The weights take the rest of a chip; the server prints what is free. `NEMO_PAGES` sets another number.
+const PAGES: usize = 1100;
+/// The pages that are not the scheduler's. It counts all users together, and they may all be long on one chip: so it gets
+/// no more than one chip has. Not the filling's page, nor one for every place that steps with nobody in
+/// it. A user may take a page more than the scheduler counts, its filling being no whole pages; the blocks for its
+/// recurrences, which take none, make up for it.
+const KEPT: usize = 1 + CHIPS * USERS;
+
+fn pages() -> usize {
+    let least = KEPT + WINDOW / BLOCK + RECURRENCES / ATTENTION;
+    std::env::var("NEMO_PAGES").ok().and_then(|pages| pages.parse().ok()).unwrap_or(PAGES).max(least)
+}
 
 fn cache() -> CacheSpec {
     let group = |pool, first: usize, kind| Group { pool, layers: first..first + ATTENTION, kind, window: None };
     let mut groups = vec![group(0, 0, Kind::Paged)];
     groups.extend((1..=RECURRENCES / ATTENTION).map(|at| group(1, at * ATTENTION, Kind::State)));
     let pool = Pool { block: BLOCK, bytes: PAGE };
-    CacheSpec { pools: vec![pool; 2], groups, blocks: Some(BLOCKS) }
+    CacheSpec { pools: vec![pool; 2], groups, blocks: Some(pages() - KEPT) }
 }
 
 fn other(error: impl std::fmt::Display) -> io::Error {
@@ -120,25 +129,23 @@ pub fn ready(keys: &[u32], last: &[bool], patience: Duration) -> Vec<bool> {
     }
 }
 
-/// A job as the second chip gets it, the streams as the first chip left them.
-enum Job {
-    Admit { from: Option<(usize, usize)>, group: usize, row: usize },
-    Step { group: usize, at: [usize; USERS], streams: Vec<u8> },
-    Begin { pair: usize, fill: [usize; 2] },
-    Chunk { pair: usize, streams: Vec<u8> },
-    Free(Place),
-}
+/// The place of a chip's group of users that steps; the prompts' is [`engine::WAITING`].
+const STEPS: usize = 0;
 
-/// A chip's half of the model and its pairs of prompts.
-struct Half {
-    device: Device,
-    stage: Stage,
+/// A chip's part of the model, for its thread, and its pairs of prompts.
+struct Side {
+    half: Half,
+    files: Arc<Files>,
+    common: Arc<Common>,
     readings: [Option<Reading>; PAIRS],
-    /// Every so many chunks one runs a launch at a time and prints where its time went, and so does every so manieth
-    /// step (`NEMO_SPANS`); 0: none.
+    /// The prompts of the pairs that are being read, and their next rows.
+    prompts: [([Vec<usize>; 2], usize); PAIRS],
+    /// Every so many chunks one runs a launch at a time and prints where its time went; every so manieth step prints the
+    /// host's work and its waits (`NEMO_SPANS`); 0: none. Both chips must count alike.
     spans: usize,
-    chunks: usize,
-    steps: usize,
+    log: bool,
+    tally: Tally,
+    shown: Instant,
 }
 
 /// How often everything was done and how long it took, the longest first.
@@ -154,79 +161,123 @@ fn sums(times: Times) -> String {
     sums.iter().map(|(name, times, us)| format!("{name} {times}x {:.1}", us / 1e3)).collect::<Vec<_>>().join(", ")
 }
 
-impl Half {
-    fn admit(&mut self, from: Option<(usize, usize)>, group: usize, row: usize) -> io::Result<()> {
+impl Side {
+    fn admit(&mut self, from: Option<(usize, usize)>, row: usize) -> io::Result<()> {
         let reading = match from {
             Some((pair, which)) => {
                 Some((self.readings[pair].as_ref().ok_or_else(|| other("a prompt that nobody read"))?, which))
             }
             None => None,
         };
-        block_on(self.stage.admit(&mut self.device, reading, group, row))
+        block_on(self.half.stage.admit(&mut self.half.seat.chip, reading, STEPS, row))
     }
 
-    fn begin(&mut self, pair: usize, fill: [usize; 2]) -> io::Result<()> {
-        self.readings[pair] = Some(block_on(self.stage.begin_waiting(&mut self.device, pair, fill))?);
+    fn begin(&mut self, pair: usize, prompts: [Vec<usize>; 2]) -> io::Result<()> {
+        let fill = filling([prompts[0].len(), prompts[1].len()]);
+        self.prompts[pair] = (prompts, 0);
+        self.readings[pair] = Some(block_on(self.half.stage.begin_waiting(&mut self.half.seat.chip, pair, fill))?);
         Ok(())
     }
 
     fn free(&mut self, place: Place) {
         match place {
-            Place::Row { group, row } => self.stage.free(group, row),
-            Place::Pair(pair) => (0..2).for_each(|which| self.stage.free(engine::WAITING, 2 * pair + which)),
+            Place::Row { row, .. } => self.half.stage.free(STEPS, row),
+            Place::Pair { pair, .. } => (0..2).for_each(|which| self.half.stage.free(engine::WAITING, 2 * pair + which)),
         }
     }
 
-    fn chunk(&mut self, pair: usize, streams: Vec<u8>) -> io::Result<Vec<u8>> {
-        let reading = self.readings[pair].as_mut().ok_or_else(|| other("a chunk of no prompt"))?;
-        self.chunks += 1;
-        if self.spans == 0 || self.chunks % self.spans != 0 {
-            return block_on(self.stage.read(&mut self.device, reading, streams, &mut Times::queued()));
+    /// The next rows of `pair`, or only this chip's half of the experts for the other's.
+    fn chunk(&mut self, pair: Option<usize>) -> io::Result<()> {
+        let started = Instant::now();
+        self.tally.count += 1;
+        let mut own = None;
+        if let Some(pair) = pair {
+            let (prompts, next) = &mut self.prompts[pair];
+            let streams = embed_chunk(&self.files, [&prompts[0], &prompts[1]], *next, CHUNK / 2 / TOKENS)?;
+            *next += ROWS;
+            self.tally.rows += streams.len() / ROW;
+            own = Some((self.readings[pair].as_mut().ok_or_else(|| other("a chunk of no prompt"))?, streams));
         }
-        let (started, mut times) = (Instant::now(), Times::new());
-        let out = block_on(self.stage.read(&mut self.device, reading, streams, &mut times))?;
-        eprintln!("nemochonk: chunk {} of a chip, {:.1?} a launch at a time, ms: {}", self.chunks, started.elapsed(), sums(times));
-        Ok(out)
+        let alone = self.spans != 0 && self.tally.count % self.spans == 0;
+        let mut times = if alone { Times::new() } else { Times::queued() };
+        block_on(self.half.read(&self.common, own, false, &mut times))?;
+        if alone {
+            eprintln!("nemochonk: a chunk of chip {}, {:.1?} a launch at a time, ms: {}", self.half.seat.side, started.elapsed(), sums(times));
+        }
+        self.tally.chunks = (self.tally.chunks.0 + 1, self.tally.chunks.1 + started.elapsed());
+        Ok(())
     }
 
-    fn step(&mut self, group: usize, at: &[usize; USERS], streams: Vec<u8>) -> io::Result<Vec<u8>> {
-        self.steps += 1;
+    fn step(&mut self, tokens: &[usize; USERS], at: &[usize; USERS]) -> io::Result<[usize; USERS]> {
+        self.tally.count += 1;
         // The launches stay queued: only the host's work and its waits have times.
         let (started, mut times) = (Instant::now(), Times::queued());
-        let out = block_on(self.stage.run(&mut self.device, group, streams, at, &mut times, None))?;
-        if self.spans != 0 && self.steps % self.spans == 0 {
-            eprintln!("nemochonk: step {} of a chip, {:.1?}, on the host, ms: {}", self.steps, started.elapsed(), sums(times));
+        let streams = embed(&self.files, tokens)?;
+        let next = block_on(self.half.step(&self.common, STEPS, streams, at, &mut times, None))?;
+        if self.spans != 0 && self.tally.count % self.spans == 0 {
+            eprintln!("nemochonk: a step of chip {}, {:.1?}, on the host, ms: {}", self.half.seat.side, started.elapsed(), sums(times));
         }
-        Ok(out)
+        self.tally.steps = (self.tally.steps.0 + 1, self.tally.steps.1 + started.elapsed());
+        Ok(next)
     }
 
-    /// The first runs of every kernel, whose results nobody uses.
-    fn warm(&mut self, streams: Vec<u8>, step: Vec<u8>) -> io::Result<(Vec<u8>, Vec<u8>)> {
-        self.begin(0, [0; 2])?;
-        let streams = self.chunk(0, streams)?;
-        self.admit(Some((0, 0)), 0, 0)?;
-        let step = self.step(0, &[0; USERS], step)?;
-        self.free(Place::Row { group: 0, row: 0 });
-        self.free(Place::Pair(0));
-        Ok((streams, step))
+    /// Does this chip's part of `turn`.
+    fn act(&mut self, turn: &Turn, shared: &Shared) -> io::Result<()> {
+        let side = self.half.seat.side;
+        match turn {
+            Turn::Admit { chip, from, row } if *chip == side => {
+                let started = Instant::now();
+                self.admit(*from, *row)?;
+                self.tally.moves = (self.tally.moves.0 + 1, self.tally.moves.1 + started.elapsed());
+            }
+            Turn::Free(place @ (Place::Row { chip, .. } | Place::Pair { chip, .. })) if *chip == side => self.free(*place),
+            Turn::Admit { .. } | Turn::Free(_) => (),
+            Turn::Read(parts) => {
+                if let Some(Part { pair, begin: Some(prompts) }) = &parts[side] {
+                    self.begin(*pair, prompts.clone())?;
+                }
+                self.chunk(parts[side].as_ref().map(|part| part.pair))?;
+            }
+            Turn::Step { tokens, at } => {
+                let next = self.step(&tokens[side], &at[side])?;
+                shared.lock().stepped(side, &next);
+                shared.changed.notify_all();
+            }
+        }
+        if self.log {
+            self.tally.show(side, &mut self.shown);
+        }
+        Ok(())
     }
 
-    /// The same as if in the middle of long texts: what chooses among their tokens.
-    fn warm_long(&mut self, streams: Vec<u8>, step: Vec<u8>) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    /// The first runs of every kernel, whose results nobody uses: both chips must do the same.
+    fn warm(&mut self) -> io::Result<()> {
         // More than a launch's entries of any kernel.
         const FAR: usize = 20 * BLOCK;
-        self.begin(0, [0; 2])?;
-        if let Some(reading) = &mut self.readings[0] {
-            reading.done = FAR;
+        for far in [0, FAR] {
+            self.begin(0, [vec![1; TOKENS], vec![1; TOKENS]])?;
+            if let Some(reading) = &mut self.readings[0] {
+                // As if in the middle of long texts: what chooses among their tokens.
+                reading.done = far;
+            }
+            self.chunk(Some(0))?;
+            self.admit(Some((0, 0)), 0)?;
+            let mut at = [0; USERS];
+            at[0] = if far == 0 { 0 } else { far + TOKENS };
+            self.step(&[1; USERS], &at)?;
+            (0..USERS).for_each(|row| self.free(Place::Row { chip: 0, row }));
+            self.free(Place::Pair { chip: 0, pair: 0 });
         }
-        let streams = self.chunk(0, streams)?;
-        self.admit(Some((0, 0)), 0, 0)?;
-        let mut at = [0; USERS];
-        at[0] = FAR + TOKENS;
-        let step = self.step(0, &at, step)?;
-        (0..USERS).for_each(|row| self.free(Place::Row { group: 0, row }));
-        self.free(Place::Pair(0));
-        Ok((streams, step))
+        // Either chip alone.
+        for side in 0..CHIPS {
+            let own = side == self.half.seat.side;
+            if own {
+                self.begin(0, [vec![1; 2 * TOKENS], vec![]])?;
+            }
+            self.chunk(own.then_some(0))?;
+            self.free(Place::Pair { chip: side, pair: 0 });
+        }
+        Ok(())
     }
 }
 
@@ -239,24 +290,35 @@ impl Drop for Ending {
     }
 }
 
-/// What the first chip did, for `NEMO_LOG`.
+/// What a chip did, for `NEMO_LOG`.
 #[derive(Default)]
 struct Tally {
-    steps: (u32, usize, Duration),
-    chunks: (u32, usize, Duration),
+    steps: (u32, Duration),
+    chunks: (u32, Duration),
+    /// Of the chunks.
+    rows: usize,
     moves: (u32, Duration),
     waits: Duration,
-    /// The first chip's wait for room among the second's jobs.
-    handing: Duration,
+    /// Steps and chunks since the start.
+    count: usize,
+}
+
+impl Tally {
+    /// Prints it every five seconds, and starts anew.
+    fn show(&mut self, side: usize, shown: &mut Instant) {
+        if shown.elapsed() > Duration::from_secs(5) {
+            let t = std::mem::replace(self, Self { count: self.count, ..Self::default() });
+            eprintln!(
+                "nemochonk: chip {side} in {:.1?}: {} steps in {:.1?}, {} chunks of {} rows in {:.1?}, {} moves in {:.1?}, waited {:.1?}",
+                shown.elapsed(), t.steps.0, t.steps.1, t.chunks.0, t.rows, t.chunks.1, t.moves.0, t.moves.1, t.waits
+            );
+            *shown = Instant::now();
+        }
+    }
 }
 
 /// The first chip's thread.
-fn first(mut half: Half, files: &Files, shared: &Arc<Shared>, jobs: &SyncSender<Job>) -> io::Result<()> {
-    let log = std::env::var_os("NEMO_LOG").is_some();
-    let (mut tally, mut shown) = (Tally::default(), Instant::now());
-    // The prompts of the pairs that are being read, and their next rows.
-    let mut prompts: [([Vec<usize>; 2], usize); PAIRS] = Default::default();
-    let gone = |_| other("the second chip's thread has ended");
+fn first(mut side: Side, shared: &Arc<Shared>, jobs: &Sender<Arc<Turn>>) -> io::Result<()> {
     shared.lock().patient = true;
     loop {
         let started = Instant::now();
@@ -278,105 +340,29 @@ fn first(mut half: Half, files: &Files, shared: &Arc<Shared>, jobs: &SyncSender<
                 };
             }
         };
-        tally.waits += started.elapsed();
-        let started = Instant::now();
-        let mut read = |half: &mut Half, (prompts, next): &mut ([Vec<usize>; 2], usize), pair: usize| -> io::Result<()> {
-            let streams = embed_chunk(files, [&prompts[0], &prompts[1]], *next, CHUNK / 2 / TOKENS)?;
-            *next += ROWS;
-            let rows = streams.len();
-            let streams = half.chunk(pair, streams)?;
-            tally.chunks = (tally.chunks.0 + 1, tally.chunks.1 + rows, tally.chunks.2 + started.elapsed());
-            let handing = Instant::now();
-            jobs.send(Job::Chunk { pair, streams }).map_err(gone)?;
-            tally.handing += handing.elapsed();
+        side.tally.waits += started.elapsed();
+        let turn = Arc::new(turn);
+        jobs.send(turn.clone()).map_err(|_| other("the second chip's thread has ended"))?;
+        side.act(&turn, shared)?;
+        if matches!(*turn, Turn::Read(_)) {
+            // Prompts may be whole.
             shared.changed.notify_all();
-            Ok(())
-        };
-        match turn {
-            Turn::Admit { from, group, row } => {
-                half.admit(from, group, row)?;
-                jobs.send(Job::Admit { from, group, row }).map_err(gone)?;
-                tally.moves = (tally.moves.0 + 1, tally.moves.1 + started.elapsed());
-            }
-            Turn::Step { group, tokens, at } => {
-                let streams = half.step(group, &at, embed(files, &tokens)?)?;
-                tally.steps = (tally.steps.0 + 1, tally.steps.1 + USERS, tally.steps.2 + started.elapsed());
-                let handing = Instant::now();
-                jobs.send(Job::Step { group, at, streams }).map_err(gone)?;
-                tally.handing += handing.elapsed();
-            }
-            Turn::Begin { pair, prompts: new } => {
-                let fill = filling([new[0].len(), new[1].len()]);
-                prompts[pair] = (new, 0);
-                half.begin(pair, fill)?;
-                jobs.send(Job::Begin { pair, fill }).map_err(gone)?;
-                read(&mut half, &mut prompts[pair], pair)?;
-            }
-            Turn::Chunk { pair } => read(&mut half, &mut prompts[pair], pair)?,
-            Turn::Free(place) => {
-                half.free(place);
-                jobs.send(Job::Free(place)).map_err(gone)?;
-            }
-        }
-        if log {
-            tally.show("first", &mut shown);
         }
     }
 }
 
-impl Tally {
-    /// Prints it every five seconds, and starts anew.
-    fn show(&mut self, chip: &str, shown: &mut Instant) {
-        if shown.elapsed() > Duration::from_secs(5) {
-            let t = std::mem::take(self);
-            eprintln!(
-                "nemochonk: {chip} chip in {:.1?}: {} steps in {:.1?}, {} chunks of {} rows in {:.1?}, {} moves in {:.1?}, waited {:.1?}, for the other chip {:.1?}",
-                shown.elapsed(), t.steps.0, t.steps.2, t.chunks.0, t.chunks.1 / ROW, t.chunks.2, t.moves.0, t.moves.1, t.waits, t.handing
-            );
-            *shown = Instant::now();
-        }
+/// The second chip's thread.
+fn second(mut side: Side, shared: &Shared, jobs: &Receiver<Arc<Turn>>) -> io::Result<()> {
+    loop {
+        let started = Instant::now();
+        let Ok(turn) = jobs.recv() else { return Ok(()) };
+        side.tally.waits += started.elapsed();
+        side.act(&turn, shared)?;
     }
 }
 
 /// The bytes of a token's three streams.
 const ROW: usize = 3 * 3072 * 2;
-
-/// The second chip's thread.
-fn second(mut half: Half, shared: &Shared, jobs: Receiver<Job>) -> io::Result<()> {
-    let log = std::env::var_os("NEMO_LOG").is_some();
-    let (mut tally, mut shown, mut ended) = (Tally::default(), Instant::now(), Instant::now());
-    for job in jobs {
-        let started = Instant::now();
-        tally.waits += started - ended;
-        match job {
-            Job::Admit { from, group, row } => {
-                half.admit(from, group, row)?;
-                tally.moves = (tally.moves.0 + 1, tally.moves.1 + started.elapsed());
-            }
-            Job::Begin { pair, fill } => half.begin(pair, fill)?,
-            Job::Free(place) => half.free(place),
-            Job::Chunk { pair, streams } => {
-                let size = streams.len();
-                half.chunk(pair, streams)?;
-                shared.lock().chunked();
-                shared.changed.notify_all();
-                tally.chunks = (tally.chunks.0 + 1, tally.chunks.1 + size, tally.chunks.2 + started.elapsed());
-            }
-            Job::Step { group, at, streams } => {
-                half.step(group, &at, streams)?;
-                let tokens = block_on(half.stage.best(&mut half.device, &mut Times::queued()))?;
-                shared.lock().stepped(group, &tokens);
-                shared.changed.notify_all();
-                tally.steps = (tally.steps.0 + 1, tally.steps.1 + USERS, tally.steps.2 + started.elapsed());
-            }
-        }
-        ended = Instant::now();
-        if log {
-            tally.show("second", &mut shown);
-        }
-    }
-    Ok(())
-}
 
 pub struct Server {
     shared: Arc<Shared>,
@@ -425,51 +411,52 @@ impl Server {
         if count != ATTENTION + RECURRENCES {
             return Err(other(format!("the checkpoint has {count} blocks")));
         }
-        let half = |mut device: Device, range| -> io::Result<Half> {
-            let stage = block_on(Stage::load(&mut device, &files, range, PAGES))?;
-            let spans = std::env::var("NEMO_SPANS").ok().and_then(|spans| spans.parse().ok()).unwrap_or(0);
-            Ok(Half { device, stage, readings: Default::default(), spans, chunks: 0, steps: 0 })
+        let twins = Twins::load_on(Pair::beside(device, [one, two])?, &files, pages())?;
+        let spans = std::env::var("NEMO_SPANS").ok().and_then(|spans| spans.parse().ok()).unwrap_or(0);
+        let (halves, common) = twins.split();
+        let (files, common) = (Arc::new(files), Arc::new(common));
+        let side = |half| Side {
+            half,
+            files: files.clone(),
+            common: common.clone(),
+            readings: Default::default(),
+            prompts: Default::default(),
+            spans,
+            log: std::env::var_os("NEMO_LOG").is_some(),
+            tally: Tally::default(),
+            shown: Instant::now(),
         };
-        let open = |placement| Device::new(placement).map_err(other);
-        // Another handle of the caller's device, for the thread.
-        let device = furiosa_opt_rt::twin(|| open(own))?;
-        let (lower, upper) = std::thread::scope(|scope| {
-            let upper = scope.spawn(|| {
-                half(open(furiosa_opt_std::Placement { chips: vec![two], pes: 0..8 })?, count / 2..count)
-            });
-            let lower = half(device, 0..count / 2);
-            (lower, upper.join().unwrap_or_else(|_| Err(other("the second chip's load panicked"))))
-        });
-        let (mut lower, mut upper) = (lower?, upper?);
+        let mut sides = halves.map(side);
+        let free = |sides: &[Side; CHIPS]| {
+            sides.each_ref().map(|side| side.half.seat.chip.memory().usage()).map(|free| (free.available >> 20, free.largest >> 20))
+        };
+        eprintln!("nemochonk: {} pages a chip; free on the chips, and in one piece, MiB: {:?}", pages(), free(&sides));
         // A process may get a kernel's first run wrong.
         let started = Instant::now();
-        for _ in 0..2 {
-            let (streams, step) = lower.warm(embed(&files, &[1; 2 * TOKENS])?, embed(&files, &[1; USERS])?)?;
-            upper.warm(streams, step)?;
-            block_on(upper.stage.best(&mut upper.device, &mut Times::queued()))?;
-            let (streams, step) = lower.warm_long(embed(&files, &[1; 2 * TOKENS])?, embed(&files, &[1; USERS])?)?;
-            upper.warm_long(streams, step)?;
-            block_on(upper.stage.best(&mut upper.device, &mut Times::queued()))?;
-        }
-        eprintln!("nemochonk: chips {one} and {two}, {} users, warm in {:.1?}", GROUPS * USERS, started.elapsed());
+        let warm = |side: &mut Side| (0..2).try_for_each(|_| side.warm());
+        let [first_side, second_side] = &mut sides;
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| warm(second_side));
+            warm(first_side).and(second.join().unwrap_or_else(|_| Err(other("the second chip's first runs panicked"))))
+        })?;
+        eprintln!("nemochonk: chips {one} and {two} side by side, {} users, warm in {:.1?}, free {:?}", CHIPS * USERS, started.elapsed(), free(&sides));
 
         let shared = Arc::new(Shared::default());
-        // Never full: the board gives out few chunks and steps ahead of the second chip, and a user moves once. With room for
-        // two jobs, two moves behind a chunk held up the first chip until the second had read it.
-        let (jobs, to_do) = sync_channel(256);
+        let (jobs, to_do) = channel();
         let (one, two) = (shared.clone(), shared.clone());
+        let [first_side, second_side] = sides;
         let named = |name: &str| std::thread::Builder::new().name(name.into());
         let threads = vec![
             named("nemo-chip-1").spawn(move || {
                 let _ending = Ending(one.clone());
-                if let Err(error) = first(lower, &files, &one, &jobs) {
+                if let Err(error) = first(first_side, &one, &jobs) {
                     eprintln!("nemochonk: the first chip failed: {error}");
                     one.fail(error.to_string());
                 }
             })?,
             named("nemo-chip-2").spawn(move || {
                 let _ending = Ending(two.clone());
-                if let Err(error) = second(upper, &two, to_do) {
+                if let Err(error) = second(second_side, &two, &to_do) {
                     eprintln!("nemochonk: the second chip failed: {error}");
                     two.fail(error.to_string());
                 }
@@ -582,6 +569,6 @@ mod tests {
         let cache = cache();
         assert_eq!(cache.slots(), Some(ATTENTION));
         // A text of the model's length fits.
-        assert!(BLOCKS >= WINDOW / BLOCK + RECURRENCES / ATTENTION);
+        assert!(PAGES - KEPT >= WINDOW / BLOCK + RECURRENCES / ATTENTION);
     }
 }

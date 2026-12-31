@@ -31,6 +31,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+#[path = "mistral5_engine_pair.rs"]
+pub mod pair;
+
 /// Users a step.
 pub const USERS: usize = 16;
 /// Groups of users: while one chip runs a group, the other runs the other.
@@ -316,7 +319,13 @@ fn shapes(pattern: &[u8]) -> io::Result<Vec<Shape>> {
 }
 
 impl Block {
-    async fn load(device: &mut Device, checkpoint: &Checkpoint, shape: &Shape, pages: usize) -> io::Result<Self> {
+    async fn load(
+        device: &mut Device,
+        checkpoint: &Checkpoint,
+        shape: &Shape,
+        pages: usize,
+        parts: std::ops::Range<usize>,
+    ) -> io::Result<Self> {
         let p = format!("layers.{}", shape.mixer);
         let weight = |name: &str| checkpoint.bf16(&format!("{p}.{name}.weight"));
         let floats = |name: &str| -> io::Result<Vec<u8>> {
@@ -387,7 +396,7 @@ impl Block {
                 "bias.f32" => checkpoint.get(&format!("{p}.router_biases"), "F32"),
                 name => Err(io::Error::other(format!("no {name} in an expert layer"))),
             };
-            let bank = Bank::new(|e, m| {
+            let bank = Bank::share(parts, |e, m| {
                 let name = format!("{p}.experts.{e}.w{}.weight", m + 1);
                 let codes = checkpoint.get(&name, "U8")?;
                 let powers = checkpoint.get(&format!("{name}_scale"), "U8")?;
@@ -408,6 +417,143 @@ impl Block {
         };
         Ok(Self { reader, mixer, writer, forward })
     }
+
+    /// A step's block up to its experts: the mixer, and a dense layer, are done and written; of experts the router's
+    /// choice is, unless it was `chosen` already, and their rows are in the room's `rows`.
+    async fn mix(
+        &mut self,
+        device: &mut Device,
+        room: &mut Room,
+        group: usize,
+        positions: &attn::Positions,
+        chosen: bool,
+        times: &mut Times,
+    ) -> io::Result<()> {
+        let Room { streams: held, rows, routed, result, scratch, attention, moe } = room;
+        if let (Forward::Moe(weights, shortcut, ..), false) = (&self.forward, chosen) {
+            shortcut.run(device, &held.0, routed, times).await?;
+            weights.route(device, moe, routed, times).await?;
+        }
+        let next = match &self.forward {
+            Forward::None => None,
+            Forward::Dense(_, reader, _) | Forward::Moe(_, _, reader, _) => Some(reader),
+        };
+        match &mut self.mixer {
+            Mixer::Gdp(weights, memories) => {
+                let ends = gdp::Ends {
+                    coef: &self.reader.coef,
+                    norm: &self.reader.norm,
+                    keep: &self.writer.keep,
+                    put: &self.writer.put,
+                    next: next.map(|reader| (&reader.coef, &reader.norm)),
+                };
+                weights.block(device, &ends, &memories[group], &held.0, &held.1, rows, times).await?;
+                std::mem::swap(&mut held.0, &mut held.1);
+            }
+            Mixer::Attention(weights, cache) => {
+                self.reader.run(device, &held.0, rows, times).await?;
+                weights.run(device, attention, cache, positions, rows, result, times).await?;
+                self.writer.run(device, held, result, times).await?;
+                if let Some(reader) = next {
+                    reader.run(device, &held.0, rows, times).await?;
+                }
+            }
+        }
+        match &self.forward {
+            Forward::None => (),
+            Forward::Dense([w1, w2], _, writer) => {
+                let (w1, w2): (dense::W1, dense::W2) = (tensor(w1)?, tensor(w2)?);
+                let (f, mut half, mut u): (dense::RowsIn, dense::Scratch, dense::RowsOut) =
+                    (tensor(rows)?, tensor(scratch)?, tensor(result)?);
+                timed!(times, "dense", dense16, (&mut *device, &w1, &w2, &f, &mut half, &mut u));
+                writer.run(device, held, result, times).await?;
+            }
+            Forward::Moe(..) => (),
+        }
+        Ok(())
+    }
+
+    /// [`Block::mix`] of a chunk's rows; of experts the router's choice is made too.
+    #[allow(clippy::too_many_arguments)]
+    async fn mix_rows(
+        &mut self,
+        device: &mut Device,
+        prompt: &mut PromptRoom,
+        reading: &Reading,
+        tails: &mut std::slice::Iter<'_, HbmBuffer>,
+        chunk: &mut Chunk,
+        pages: &Pages,
+        times: &mut Times,
+    ) -> io::Result<()> {
+        let PromptRoom { streams: held, rows, routed, result, gdp, attention, moe } = prompt;
+        let (groups, count) = (chunk.groups, chunk.count());
+        let from = chunk.uploaded.as_ref().unwrap_or(&held.0);
+        self.reader.read(device, from, rows, count, times).await?;
+        if let Forward::Moe(weights, shortcut, ..) = &self.forward {
+            shortcut.read(device, from, routed, count, times).await?;
+            weights.route_rows(device, moe, routed, count, times).await?;
+        }
+        match &mut self.mixer {
+            Mixer::Gdp(weights, memories) => {
+                let tail = tails.next().ok_or_else(|| io::Error::other("a recurrence without a tail"))?;
+                let memory = &memories[reading.group];
+                for at in 0..groups {
+                    let (rows, result) = (part(rows, at, WIDE_BYTES)?, part(result, at, WIDE_BYTES)?);
+                    weights.read(device, gdp, memory, reading.pair, tail, &rows, &result, times).await?;
+                }
+            }
+            Mixer::Attention(weights, cache) => {
+                let own = reading.group * USERS + 2 * reading.pair;
+                let lists = [pages.of(own), pages.of(own + 1)];
+                for at in 0..groups {
+                    let (rows, result) = (part(rows, at, WIDE_BYTES)?, part(result, at, WIDE_BYTES)?);
+                    let first = reading.done + at * gdp_read::TOKENS;
+                    let masks = (&chunk.masks[at], reading.fill);
+                    weights.read(device, attention, cache, lists, first, masks, &rows, &result, times).await?;
+                }
+            }
+        }
+        if let Some(uploaded) = chunk.uploaded.take() {
+            // The writers' turns are between the room's two; only the first block reads the upload.
+            let mut turn = (uploaded, held.1.alias(..).map_err(other)?);
+            self.writer.read(device, &mut turn, result, count, times).await?;
+            std::mem::swap(&mut held.0, &mut held.1);
+        } else {
+            self.writer.read(device, held, result, count, times).await?;
+        }
+        match &self.forward {
+            Forward::None => (),
+            Forward::Dense([w1, w2], reader, writer) => {
+                reader.read(device, &held.0, rows, count, times).await?;
+                let (w1, w2): (dense_prompt::W1, dense_prompt::W2) = (tensor(w1)?, tensor(w2)?);
+                for at in 0..groups {
+                    let (f, mut sums): (PromptRows, many::Halves) = (tensor(&part(rows, at, WIDE_BYTES)?)?, tensor(&moe.halves)?);
+                    timed!(times, "dense", dense256, (&mut *device, &w1, &w2, &f, &mut sums));
+                    let (sums, mut u): (many::Halves, many::Joined) = (tensor(&moe.halves)?, tensor(&part(result, at, WIDE_BYTES)?)?);
+                    timed!(times, "end of the dense layer", dense_end256, (&mut *device, &sums, &mut u));
+                }
+                writer.read(device, held, result, count, times).await?;
+            }
+            Forward::Moe(_, _, reader, _) => reader.read(device, &held.0, rows, count, times).await?,
+        }
+        Ok(())
+    }
+
+    /// [`Block::add`] of a chunk's rows.
+    async fn add_rows(&self, device: &mut Device, prompt: &mut PromptRoom, count: usize, times: &mut Times) -> io::Result<()> {
+        if let Forward::Moe(.., writer) = &self.forward {
+            writer.read(device, &mut prompt.streams, &prompt.result, count, times).await?;
+        }
+        Ok(())
+    }
+
+    /// The experts' result, in the room's `result`, to the streams.
+    async fn add(&self, device: &mut Device, room: &mut Room, times: &mut Times) -> io::Result<()> {
+        if let Forward::Moe(.., writer) = &self.forward {
+            writer.run(device, &mut room.streams, &room.result, times).await?;
+        }
+        Ok(())
+    }
 }
 
 /// What the blocks of a chip share.
@@ -418,7 +564,6 @@ struct Room {
     routed: HbmBuffer,
     result: HbmBuffer,
     scratch: HbmBuffer,
-    gdp: gdp::Room,
     attention: attn::Room,
     moe: layer::Room,
 }
@@ -457,6 +602,17 @@ impl Stage {
         range: std::ops::Range<usize>,
         pages: usize,
     ) -> io::Result<Self> {
+        Self::load_parts(device, checkpoint, range, pages, 0..PARTS).await
+    }
+
+    /// As [`Stage::load`], but only the experts' `parts`, of [`PARTS`].
+    async fn load_parts(
+        device: &mut Device,
+        checkpoint: &Checkpoint,
+        range: std::ops::Range<usize>,
+        pages: usize,
+        parts: std::ops::Range<usize>,
+    ) -> io::Result<Self> {
         let shapes = shapes(&checkpoint.pattern)?;
         let wide = USERS * STREAMS * HIDDEN * 2;
         let room = Room {
@@ -465,7 +621,6 @@ impl Stage {
             routed: alloc(device, USERS * HIDDEN * 2)?,
             result: alloc(device, USERS * HIDDEN * 2)?,
             scratch: alloc(device, 2 * USERS * HIDDEN * 4)?,
-            gdp: gdp::Room::new(device)?,
             attention: attn::Room::new(device, pages).await?,
             moe: layer::Room::new(device).await?,
         };
@@ -473,7 +628,7 @@ impl Stage {
         let mut blocks = Vec::new();
         for i in range {
             let started = Instant::now();
-            blocks.push(Block::load(device, checkpoint, &shapes[i], pages).await?);
+            blocks.push(Block::load(device, checkpoint, &shapes[i], pages, parts.clone()).await?);
             eprintln!("nemochonk: block {i} loaded in {:.1} s", started.elapsed().as_secs_f64());
         }
         let head = if last {
@@ -525,9 +680,36 @@ impl Stage {
         times: &mut Times,
         mut seen: Option<&mut Vec<Vec<u8>>>,
     ) -> io::Result<Vec<u8>> {
-        let Room { streams: held, rows, routed, result, scratch, gdp, attention, moe } = &mut self.room;
+        let positions = self.enter(device, group, streams, at, times).await?;
+        let Self { blocks, room, .. } = self;
+        for block in blocks {
+            block.mix(device, room, group, &positions, false, times).await?;
+            if let Forward::Moe(weights, ..) = &block.forward {
+                weights.run(device, &room.moe, &room.rows, &room.result, times).await?;
+                block.add(device, room, times).await?;
+            }
+            if let Some(seen) = seen.as_deref_mut() {
+                seen.push(read(device, &room.streams.0).await?);
+            }
+        }
         let started = Instant::now();
-        held.0 = upload(device, streams).await?;
+        let streams = read(device, &room.streams.0).await?;
+        times.finish().await?;
+        times.push(("streams to the host", started.elapsed().as_secs_f64() * 1e6));
+        Ok(streams)
+    }
+
+    /// A step's streams to the chip, and what its attentions need to know of the users' places.
+    async fn enter(
+        &mut self,
+        device: &mut Device,
+        group: usize,
+        streams: Vec<u8>,
+        at: &[usize; USERS],
+        times: &mut Times,
+    ) -> io::Result<attn::Positions> {
+        let started = Instant::now();
+        self.room.streams.0 = upload(device, streams).await?;
         times.push(("streams to the chip", started.elapsed().as_secs_f64() * 1e6));
         let started = Instant::now();
         let fill = self.fill.get(group).copied().unwrap_or([0; USERS]);
@@ -539,44 +721,7 @@ impl Stage {
         }
         let positions = attn::Positions::new(device, &at, &fill, lists, group).await?;
         times.push(("positions to the chip", started.elapsed().as_secs_f64() * 1e6));
-        for block in &mut self.blocks {
-            block.reader.run(device, &held.0, rows, times).await?;
-            if let Forward::Moe(weights, shortcut, ..) = &block.forward {
-                shortcut.run(device, &held.0, routed, times).await?;
-                weights.route(device, moe, routed, times).await?;
-            }
-            match &mut block.mixer {
-                Mixer::Gdp(weights, memories) => weights.run(device, gdp, &memories[group], rows, result, times).await?,
-                Mixer::Attention(weights, cache) => {
-                    weights.run(device, attention, cache, &positions, rows, result, times).await?
-                }
-            }
-            block.writer.run(device, held, result, times).await?;
-            match &block.forward {
-                Forward::None => (),
-                Forward::Dense([w1, w2], reader, writer) => {
-                    reader.run(device, &held.0, rows, times).await?;
-                    let (w1, w2): (dense::W1, dense::W2) = (tensor(w1)?, tensor(w2)?);
-                    let (f, mut half, mut u): (dense::RowsIn, dense::Scratch, dense::RowsOut) =
-                        (tensor(rows)?, tensor(scratch)?, tensor(result)?);
-                    timed!(times, "dense", dense16, (&mut *device, &w1, &w2, &f, &mut half, &mut u));
-                    writer.run(device, held, result, times).await?;
-                }
-                Forward::Moe(weights, _, reader, writer) => {
-                    reader.run(device, &held.0, rows, times).await?;
-                    weights.run(device, moe, rows, result, times).await?;
-                    writer.run(device, held, result, times).await?;
-                }
-            }
-            if let Some(seen) = seen.as_deref_mut() {
-                seen.push(read(device, &held.0).await?);
-            }
-        }
-        let started = Instant::now();
-        let streams = read(device, &held.0).await?;
-        times.finish().await?;
-        times.push(("streams to the host", started.elapsed().as_secs_f64() * 1e6));
-        Ok(streams)
+        Ok(positions)
     }
 
     /// The best next token of each user, the lowest of equals, after the last [`Stage::run`].
@@ -648,6 +793,23 @@ fn part(buffer: &HbmBuffer, at: usize, size: usize) -> io::Result<HbmBuffer> {
     buffer.alias(at * size..(at + 1) * size).map_err(other)
 }
 
+/// A chunk on its way through a stage's blocks.
+struct Chunk {
+    /// Its streams, until the first block read them.
+    uploaded: Option<HbmBuffer>,
+    /// Groups of [`WIDE`] rows.
+    groups: usize,
+    /// Which rows are filling.
+    fill: Vec<bool>,
+    masks: Vec<Option<[HbmBuffer; 2]>>,
+}
+
+impl Chunk {
+    fn count(&self) -> usize {
+        self.fill.len()
+    }
+}
+
 /// Two users' prompts on their way through a stage.
 pub struct Reading {
     group: usize,
@@ -688,9 +850,29 @@ impl Stage {
         if self.prompt.is_none() {
             self.prompt = Some(PromptRoom::new(device).await?);
         }
+        let size = streams.len();
+        let mut chunk = self.enter_chunk(device, reading, streams).await?;
         let Self { blocks, prompt, pages, .. } = self;
         let Some(prompt) = prompt else { unreachable!() };
-        let PromptRoom { streams: held, rows, routed, result, gdp, attention, moe } = prompt;
+        let mut tails = reading.tails.iter();
+        for block in blocks {
+            block.mix_rows(device, prompt, reading, &mut tails, &mut chunk, pages, times).await?;
+            if let Forward::Moe(weights, ..) = &block.forward {
+                let PromptRoom { rows, result, moe, .. } = &*prompt;
+                weights.read(device, moe, (rows, result), &chunk.fill, times).await?;
+                block.add_rows(device, prompt, chunk.count(), times).await?;
+            }
+        }
+        reading.done += chunk.groups * gdp_read::TOKENS;
+        let out = read(device, &prompt.streams.0.alias(..size).map_err(other)?).await?;
+        times.finish().await?;
+        Ok(out)
+    }
+
+    /// A chunk's streams to the chip, room for its entries, and what its attentions must not see.
+    async fn enter_chunk(&mut self, device: &mut Device, reading: &Reading, streams: Vec<u8>) -> io::Result<Chunk> {
+        let Self { blocks, prompt, pages, .. } = self;
+        let Some(prompt) = prompt else { unreachable!() };
         let size = streams.len();
         let groups = size / (STREAMS * WIDE_BYTES);
         let count = groups * WIDE;
@@ -702,71 +884,13 @@ impl Stage {
         for which in 0..2 {
             pages.ensure(own + which, reading.fill[which], reading.done + groups * gdp_read::TOKENS)?;
         }
-        let lists = [pages.of(own), pages.of(own + 1)];
         let mut masks = Vec::new();
         if blocks.iter().any(|block| matches!(block.mixer, Mixer::Attention(..))) {
             for at in 0..groups {
-                masks.push(attention.masks(device, reading.done + at * gdp_read::TOKENS, reading.fill).await?);
+                masks.push(prompt.attention.masks(device, reading.done + at * gdp_read::TOKENS, reading.fill).await?);
             }
         }
-        let mut tails = reading.tails.iter();
-        // The first block reads the upload; the writers' turns are between the room's two.
-        let mut first = Some(uploaded);
-        for block in blocks {
-            let from = first.as_ref().unwrap_or(&held.0);
-            block.reader.read(device, from, rows, count, times).await?;
-            if let Forward::Moe(_, shortcut, ..) = &block.forward {
-                shortcut.read(device, from, routed, count, times).await?;
-            }
-            match &mut block.mixer {
-                Mixer::Gdp(weights, memories) => {
-                    let tail = tails.next().ok_or_else(|| io::Error::other("a recurrence without a tail"))?;
-                    let memory = &memories[reading.group];
-                    for at in 0..groups {
-                        let (rows, result) = (part(rows, at, WIDE_BYTES)?, part(result, at, WIDE_BYTES)?);
-                        weights.read(device, gdp, memory, reading.pair, tail, &rows, &result, times).await?;
-                    }
-                }
-                Mixer::Attention(weights, cache) => {
-                    for at in 0..groups {
-                        let (rows, result) = (part(rows, at, WIDE_BYTES)?, part(result, at, WIDE_BYTES)?);
-                        let first = reading.done + at * gdp_read::TOKENS;
-                        weights.read(device, attention, cache, lists, first, (&masks[at], reading.fill), &rows, &result, times).await?;
-                    }
-                }
-            }
-            if let Some(uploaded) = first.take() {
-                let mut turn = (uploaded, held.1.alias(..).map_err(other)?);
-                block.writer.read(device, &mut turn, result, count, times).await?;
-                std::mem::swap(&mut held.0, &mut held.1);
-            } else {
-                block.writer.read(device, held, result, count, times).await?;
-            }
-            match &block.forward {
-                Forward::None => (),
-                Forward::Dense([w1, w2], reader, writer) => {
-                    reader.read(device, &held.0, rows, count, times).await?;
-                    let (w1, w2): (dense_prompt::W1, dense_prompt::W2) = (tensor(w1)?, tensor(w2)?);
-                    for at in 0..groups {
-                        let (f, mut sums): (PromptRows, many::Halves) = (tensor(&part(rows, at, WIDE_BYTES)?)?, tensor(&moe.halves)?);
-                        timed!(times, "dense", dense256, (&mut *device, &w1, &w2, &f, &mut sums));
-                        let (sums, mut u): (many::Halves, many::Joined) = (tensor(&moe.halves)?, tensor(&part(result, at, WIDE_BYTES)?)?);
-                        timed!(times, "end of the dense layer", dense_end256, (&mut *device, &sums, &mut u));
-                    }
-                    writer.read(device, held, result, count, times).await?;
-                }
-                Forward::Moe(weights, _, reader, writer) => {
-                    // The router reads the streams from before the mixer: their rows wait in `routed`.
-                    reader.read(device, &held.0, rows, count, times).await?;
-                    weights.read(device, moe, (routed, rows, result), &fill, times).await?;
-                    writer.read(device, held, result, count, times).await?;
-                }
-            }
-        }
-        reading.done += groups * gdp_read::TOKENS;
-        let out = read(device, &held.0.alias(..size).map_err(other)?).await?;
-        times.finish().await?;
-        Ok(out)
+        Ok(Chunk { uploaded: Some(uploaded), groups, fill, masks })
     }
 
     /// Gives back the attentions' memory of a place of `group` whose user has left; [`WAITING`]'s are the pairs' places.
@@ -1068,6 +1192,18 @@ fn lists(folder: &Path, name: &str) -> io::Result<Vec<Vec<usize>>> {
     json[name].as_array().ok_or_else(bad)?.iter().map(|l| list(l).ok_or_else(bad)).collect()
 }
 
+/// The tokens of a real text of 4,096 or more, for the speeds: the file NEMO_SPEED names, a JSON object with `tokens`.
+/// Short texts over and over choose the same experts more often than real ones.
+fn speed_tokens() -> io::Result<Option<Vec<usize>>> {
+    let Ok(file) = std::env::var("NEMO_SPEED") else { return Ok(None) };
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(file)?).map_err(io::Error::other)?;
+    let tokens: Vec<usize> = json["tokens"].as_array().into_iter().flatten().filter_map(|t| t.as_u64()).map(|t| t as usize).collect();
+    if tokens.len() < 2 * CHUNK {
+        return Err(io::Error::other(format!("NEMO_SPEED has {} tokens, not {}", tokens.len(), 2 * CHUNK)));
+    }
+    Ok(Some(tokens))
+}
+
 /// The whole model on this device and chip NEMO_SECOND_CHIP, with the checkpoint in NEMO_MODEL and the case that
 /// `furiosa/nemochonk/tools/text_case.py` of our kernels repository made in NEMO_TEXT: the streams after every block at
 /// one step, the reference's next tokens with its own tokens fed back, and then the model's own text, written to
@@ -1169,6 +1305,19 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         .count();
     report.push((format!("text tokens of {} users that differ from the 16 users'", GROUPS * USERS), unlike as f64));
     report.push((format!("text tokens/s, {} users, both chips at work", GROUPS * USERS), (GROUPS * USERS) as f64 * rounds / seconds));
+
+    if let Some(tokens) = speed_tokens()? {
+        // Every user of a group is fed its own part of a real text; a group shares its experts with nobody.
+        const FED: usize = 80;
+        let texts: Vec<Vec<usize>> = (0..USERS).map(|u| tokens[u * (tokens.len() / USERS)..][..FED].to_vec()).collect();
+        for _ in 0..2 {
+            first.reset(device).await?;
+            second.reset(&mut device2).await?;
+            let (_, seconds, rounds) = pipeline(device, &mut first, &mut device2, &mut second, checkpoint, &texts, 1)?;
+            let name = format!("text tokens/s, real text, {} users, both chips at work", GROUPS * USERS);
+            report.push((name, (GROUPS * USERS) as f64 * rounds / seconds));
+        }
+    }
 
     let (whole, times) = &steps;
     report.push(("text us, the median step".into(), *whole));
@@ -1845,6 +1994,24 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let others = pairs[1..].iter().filter(|streams| **streams != pairs[0]).count();
     report.push((format!("read pipeline: pairs whose streams differ from the first's, of {}", pairs.len() - 1), others as f64));
     report.push((format!("read tokens/s, {USERS} x {} tokens, both chips at work", CHUNK / 2), (USERS * CHUNK / 2) as f64 / took));
+    if let Some(tokens) = speed_tokens()? {
+        // Each prompt its own part of the text while it lasts: 128 tokens of the one, 128 of the other.
+        let prompts: Vec<Vec<usize>> = (0..USERS / 2)
+            .map(|pair| {
+                let two = &tokens[pair % (tokens.len() / CHUNK) * CHUNK..][..CHUNK];
+                let (one, two) = two.split_at(CHUNK / 2);
+                one.chunks(gdp_read::TOKENS).zip(two.chunks(gdp_read::TOKENS)).flat_map(|(one, two)| [one, two].concat()).collect()
+            })
+            .collect();
+        for _ in 0..2 {
+            first.reset(device).await?;
+            second.reset(device2).await?;
+            let started = Instant::now();
+            read_pipeline(device, first, device2, second, checkpoint, 0, &prompts)?;
+            let took = started.elapsed().as_secs_f64();
+            report.push((format!("read tokens/s, real text, {USERS} x {} tokens, both chips at work", CHUNK / 2), (USERS * CHUNK / 2) as f64 / took));
+        }
+    }
     let lengths = [("awaited", CHUNK / 2), ("queued", CHUNK / 2), ("queued", LENGTH)];
     for ((what, length), seconds) in lengths.into_iter().zip(seconds) {
         let name = format!("read tokens/s, 2 x {length} tokens in one chunk, one chip after the other, {what}");
