@@ -53,12 +53,26 @@ impl Half {
         let Self { seat, stage } = self;
         let positions = stage.enter(&mut seat.chip, group, streams, at, times).await?;
         let Stage { blocks, room, .. } = &mut *stage;
-        for block in blocks {
-            block.mix(&mut seat.chip, room, group, &positions, times).await?;
-            if let Forward::Moe(moe, ..) = &block.forward {
+        let mut chosen = false;
+        for at in 0..blocks.len() {
+            let (block, after) = (&mut blocks[at..]).split_first_mut().expect("a block");
+            block.mix(&mut seat.chip, room, group, &positions, chosen, times).await?;
+            chosen = false;
+            if let Forward::Moe(moe, _, _, writer) = &block.forward {
                 shared::gather(seat, &common.between, times).await?;
-                shared::run(seat, moe, &room.moe, &common.between, &room.rows, &room.result, times).await?;
-                block.add(&mut seat.chip, room, times).await?;
+                shared::run(seat, moe, &room.moe, &common.between, &room.rows, times).await?;
+                // The next layer's choice goes with this one's end: the host sorts it while the next mixer runs.
+                if let Some(Forward::Moe(next, shortcut, ..)) = after.first().map(|block| &block.forward) {
+                    let turn =
+                        shared::Turn { keep: &writer.keep, put: &writer.put, next, coef: &shortcut.coef, norm: &shortcut.norm };
+                    let (from, to) = (&room.streams.0, &room.streams.1);
+                    shared::turn(seat, moe, &room.moe, &common.between, &turn, from, to, times).await?;
+                    std::mem::swap(&mut room.streams.0, &mut room.streams.1);
+                    chosen = true;
+                } else {
+                    shared::end(seat, moe, &room.moe, &common.between, &room.result, times).await?;
+                    block.add(&mut seat.chip, room, times).await?;
+                }
             }
             if let Some(seen) = seen.as_deref_mut() {
                 times.finish().await?;

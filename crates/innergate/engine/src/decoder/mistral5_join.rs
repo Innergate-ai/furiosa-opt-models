@@ -16,9 +16,9 @@ axes![Blk = 48, Latent = 768, UGrp = 2, User = 8, Hidden = 3072];
 type Chip = m![1];
 type One = m![1 # 8];
 /// A user a slice, eight a cluster.
-type Rows<D, E> = DmTensor<D, Chip, m![UGrp], m![User # 256], E>;
+pub(super) type Rows<D, E> = DmTensor<D, Chip, m![UGrp], m![User # 256], E>;
 /// 12 neighbouring outputs a slice, one cluster.
-type Up<D, E> = DmTensor<D, Chip, m![1 # 2], m![Hidden / 12], E>;
+pub(super) type Up<D, E> = DmTensor<D, Chip, m![1 # 2], m![Hidden / 12], E>;
 
 /// One expert launch's partial sums, `mistral5_experts::Partial`. 16 users pick up to 160 blocks, 64 a launch: three
 /// launches at most; the host passes a tensor of zeros for a launch it does not need.
@@ -75,7 +75,11 @@ fn total(device: &mut Device, partials: [&Partial; 3]) -> Rows<f32, m![Latent]> 
 }
 
 /// The RMSNorm, as `mistral5_wide::wide_read_rows16` does it.
-fn normalise(device: &mut Device, z: &Rows<f32, m![Latent]>, norm: &Norm) -> Rows<bf16, m![Latent]> {
+pub(super) fn normalise(
+    device: &mut Device,
+    z: &Rows<f32, m![Latent]>,
+    norm: &Rows<bf16, m![Latent]>,
+) -> Rows<bf16, m![Latent]> {
     let mean: Rows<f32, One> = device
         .main
         .begin(z.view())
@@ -106,7 +110,6 @@ fn normalise(device: &mut Device, z: &Rows<f32, m![Latent]>, norm: &Norm) -> Row
         .vector_widen_pad::<One>()
         .vector_final()
         .to_vrf();
-    let norm: Rows<bf16, m![Latent]> = norm.to_dm(&mut device.tdma);
     let norm: VrfTensor<f32, Chip, m![UGrp], m![User # 256], m![Latent]> = device
         .sub
         .begin(norm.view())
@@ -132,7 +135,7 @@ fn normalise(device: &mut Device, z: &Rows<f32, m![Latent]>, norm: &Norm) -> Row
 }
 
 /// Every user's row in all slices of a cluster.
-fn spread(device: &mut Device, x: &Rows<bf16, m![Latent]>) -> Up<bf16, m![UGrp, User, Latent]> {
+pub(super) fn spread(device: &mut Device, x: &Rows<bf16, m![Latent]>) -> Up<bf16, m![UGrp, User, Latent]> {
     let mut pieces: DmTensor<
         bf16,
         Chip,
@@ -156,7 +159,7 @@ fn spread(device: &mut Device, x: &Rows<bf16, m![Latent]>) -> Up<bf16, m![UGrp, 
 }
 
 /// Eight users' up-projection plus the shared expert's result, rounded.
-fn project(
+pub(super) fn project(
     device: &mut Device,
     weights: &Up<bf16, m![Hidden % 12, Latent]>,
     x: &Up<bf16, m![UGrp, User, Latent]>,
@@ -211,7 +214,8 @@ pub fn join16(
 ) {
     let weights: Up<bf16, m![Hidden % 12, Latent]> = up.to_dm(&mut device.tdma);
     let z = total(device, [first, second, third]);
-    let x = normalise(device, &z, norm);
+    let norm: Rows<bf16, m![Latent]> = norm.to_dm(&mut device.tdma);
+    let x = normalise(device, &z, &norm);
     let x = spread(device, &x);
     let shared: Up<f32, m![UGrp, Hidden % 12, User]> = shared.to_dm(&mut device.tdma);
     let mut pieces: Up<bf16, m![UGrp, User, Hidden % 12]> = DmTensor::new();
@@ -234,7 +238,8 @@ pub fn join_total16(
 ) {
     let weights: Up<bf16, m![Hidden % 12, Latent]> = up.to_dm(&mut device.tdma);
     let z: Rows<f32, m![Latent]> = z.to_dm(&mut device.tdma);
-    let x = normalise(device, &z, norm);
+    let norm: Rows<bf16, m![Latent]> = norm.to_dm(&mut device.tdma);
+    let x = normalise(device, &z, &norm);
     let x = spread(device, &x);
     let shared: Up<f32, m![UGrp, Hidden % 12, User]> = shared.to_dm(&mut device.tdma);
     let mut pieces: Up<bf16, m![UGrp, User, Hidden % 12]> = DmTensor::new();

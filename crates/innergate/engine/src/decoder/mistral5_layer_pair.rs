@@ -14,7 +14,11 @@ use super::mistral5_meet_prompt::{self as prompts, meet512, theirs512, theirs204
 use super::mistral5_prompt_blocks::{self as sorted, HALVES, MAX_SHARED, ROW_BYTES, TOKENS};
 use super::mistral5_meet::{self as exchange, gather32, meet32};
 use super::mistral5_pair::{self as pairs, Both, Pair, Seat};
+use super::mistral5_front as front;
+use super::mistral5_route as route;
 use super::mistral5_shared::{self as shared, shared16};
+use super::mistral5_turn::turn16;
+use super::mistral5_wide::{RowsHidden, RowsWide, Written};
 use super::qwen4_arena::tensor;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
@@ -120,7 +124,7 @@ pub(super) async fn gather(seat: &mut Seat, between: &PairRoom, times: &mut Time
     seat.together(launch).await
 }
 
-/// This chip's rows `f` to the block's results, after [`gather`]; how many blocks the experts took for both chips.
+/// This chip's rows `f` through the experts, after [`gather`], up to the sums of both chips; how many blocks the experts took for both chips.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     seat: &mut Seat,
@@ -128,7 +132,6 @@ pub(super) async fn run(
     room: &Room,
     between: &PairRoom,
     f: &HbmBuffer,
-    out: &HbmBuffer,
     times: &mut Times,
 ) -> io::Result<usize> {
     let started = Instant::now();
@@ -211,12 +214,61 @@ pub(super) async fn run(
         Ok(())
     };
     seat.together(launch).await?;
-    let z: join::Total = tensor(&between.total.sides[side])?;
-    let shared: join::Shared = tensor(&room.shared_out)?;
+    Ok(blocks.live)
+}
+
+/// The sums that [`run`] left to the block's result `out`.
+pub(super) async fn end(
+    seat: &mut Seat,
+    moe: &Moe,
+    room: &Room,
+    between: &PairRoom,
+    out: &HbmBuffer,
+    times: &mut Times,
+) -> io::Result<()> {
+    let (z, shared): (join::Total, join::Shared) = (tensor(&between.total.sides[seat.side])?, tensor(&room.shared_out)?);
     let (norm, up): (join::Norm, join::UpWeights) = (tensor(&moe.norm)?, tensor(&moe.up)?);
     let mut u: join::Out = tensor(out)?;
     timed!(times, "end of the experts", join_total16, (&mut seat.chip, &z, &norm, &up, &shared, &mut u));
-    Ok(blocks.live)
+    Ok(())
+}
+
+/// What a block writes its streams with, and the next layer's router with what it reads them with.
+pub(super) struct Turn<'a> {
+    pub(super) keep: &'a HbmBuffer,
+    pub(super) put: &'a HbmBuffer,
+    pub(super) next: &'a Moe,
+    pub(super) coef: &'a HbmBuffer,
+    pub(super) norm: &'a HbmBuffer,
+}
+
+/// [`end`], the write of its result into the streams `from`, to `to`, and [`Moe::route`] of the next layer, in one launch.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn turn(
+    seat: &mut Seat,
+    moe: &Moe,
+    room: &Room,
+    between: &PairRoom,
+    turn: &Turn<'_>,
+    from: &HbmBuffer,
+    to: &HbmBuffer,
+    times: &mut Times,
+) -> io::Result<()> {
+    let (z, shared): (join::Total, join::Shared) = (tensor(&between.total.sides[seat.side])?, tensor(&room.shared_out)?);
+    let (norm, up): (join::Norm, join::UpWeights) = (tensor(&moe.norm)?, tensor(&moe.up)?);
+    let (keep, put, coef): (RowsWide, RowsWide, RowsWide) = (tensor(turn.keep)?, tensor(turn.put)?, tensor(turn.coef)?);
+    let (by, from, mut to): (RowsHidden, RowsWide, Written) = (tensor(turn.norm)?, tensor(from)?, tensor(to)?);
+    let (gate, down): (front::GateW, front::DownW) = (tensor(&turn.next.gate)?, tensor(&turn.next.down)?);
+    let (bias, ranks): (route::RouteBias, route::RouteRanks) = (tensor(&turn.next.bias)?, tensor(&room.ranks)?);
+    let mut latent: front::LatentOut = tensor(&room.latent)?;
+    let mut picks: route::RoutePicked = tensor(&room.choice.alias(..CHOICE).map_err(other)?)?;
+    let mut weights: route::RouteWeights = tensor(&room.choice.alias(CHOICE..).map_err(other)?)?;
+    let args = (
+        &mut seat.chip, &norm, &up, &keep, &put, &coef, &by, &gate, &down, &bias, &ranks, &z, &shared, &from, &mut to,
+        &mut latent, &mut picks, &mut weights,
+    );
+    timed!(times, "end of the experts to the next choice", turn16, args);
+    Ok(())
 }
 
 /// The rows a launch of the experts makes.
@@ -395,7 +447,8 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
                         let started = Instant::now();
                         moe.route(&mut seat.chip, &room, &r, &mut times).await?;
                         gather(&mut seat, between, &mut times).await?;
-                        let blocks = run(&mut seat, &moe, &room, between, &f, &out, &mut times).await?;
+                        let blocks = run(&mut seat, &moe, &room, between, &f, &mut times).await?;
+                        end(&mut seat, &moe, &room, between, &out, &mut times).await?;
                         times.finish().await?;
                         whole.push(started.elapsed().as_secs_f64() * 1e6);
                         if run_at == 2 || run_at == 12 {

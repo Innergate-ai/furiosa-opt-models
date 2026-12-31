@@ -419,17 +419,18 @@ impl Block {
     }
 
     /// A step's block up to its experts: the mixer, and a dense layer, are done and written; of experts the router's
-    /// choice is, and their rows are in the room's `rows`.
+    /// choice is, unless it was `chosen` already, and their rows are in the room's `rows`.
     async fn mix(
         &mut self,
         device: &mut Device,
         room: &mut Room,
         group: usize,
         positions: &attn::Positions,
+        chosen: bool,
         times: &mut Times,
     ) -> io::Result<()> {
         let Room { streams: held, rows, routed, result, scratch, attention, moe } = room;
-        if let Forward::Moe(weights, shortcut, ..) = &self.forward {
+        if let (Forward::Moe(weights, shortcut, ..), false) = (&self.forward, chosen) {
             shortcut.run(device, &held.0, routed, times).await?;
             weights.route(device, moe, routed, times).await?;
         }
@@ -682,7 +683,7 @@ impl Stage {
         let positions = self.enter(device, group, streams, at, times).await?;
         let Self { blocks, room, .. } = self;
         for block in blocks {
-            block.mix(device, room, group, &positions, times).await?;
+            block.mix(device, room, group, &positions, false, times).await?;
             if let Forward::Moe(weights, ..) = &block.forward {
                 weights.run(device, &room.moe, &room.rows, &room.result, times).await?;
                 block.add(device, room, times).await?;
