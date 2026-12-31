@@ -307,11 +307,11 @@ impl PairPromptRoom {
     }
 }
 
-/// The experts' norm of a block in memory of both chips.
-pub(super) async fn shared_norm(pair: &mut Pair, moe: &Moe) -> io::Result<Both> {
-    let norm = read(&mut pair.chips[0], &moe.norm.alias(..ROW_BYTES).map_err(other)?).await?;
+/// The experts' norms of a block for the rows of chip 0 and of one for chip 1's, in memory of both chips.
+pub(super) async fn shared_norm(pair: &mut Pair, moes: [&Moe; 2]) -> io::Result<Both> {
     let both = Both::new(pair, ROW_BYTES)?;
-    for (chip, side) in pair.chips.iter_mut().zip(&both.sides) {
+    for ((chip, side), moe) in pair.chips.iter_mut().zip(&both.sides).zip(moes) {
+        let norm = read(chip, &moe.norm.alias(..ROW_BYTES).map_err(other)?).await?;
         let mut to = side.alias(..).map_err(other)?;
         chip.pdma.to_hbm(vec![(&norm[..], to.slice_mut(0, ..).map_err(other)?)]).await.map_err(other)?;
     }
@@ -319,11 +319,12 @@ pub(super) async fn shared_norm(pair: &mut Pair, moe: &Moe) -> io::Result<Both> 
 }
 
 /// This chip's rows `f` to the block's results, after [`Moe::route_rows`]: `fill` marks the rows of filling, and its length
-/// is the chip's rows, perhaps none. `norm` is the experts' norm in memory of both.
+/// is the chip's rows, perhaps none. `norm` is the experts' norm in memory of both, on either chip that of its own rows.
+/// `moes`: the experts of chip 0's rows and of chip 1's, which are at the same layer or not.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn read_rows(
     seat: &mut Seat,
-    moe: &Moe,
+    moes: [&Moe; 2],
     room: &PromptRoom,
     between: &PairPromptRoom,
     norm: &Both,
@@ -357,7 +358,12 @@ pub(super) async fn read_rows(
         _ => ([&picks2, &picks], [&fill2, fill]),
     };
     let mut bytes = Vec::new();
-    let launches = sorted::shared_tables(all, fills, side, &mut bytes).map_err(io::Error::other)?;
+    let first = if std::ptr::eq(moes[0], moes[1]) {
+        [sorted::shared_tables(all, fills, side, &mut bytes).map_err(io::Error::other)?, 0]
+    } else {
+        sorted::apart_tables(all, fills, side, &mut bytes).map_err(io::Error::other)?
+    };
+    let launches = first[0] + first[1];
     let picked = bytes.split_off(launches * PASSES * HALVES.pass_tables());
     // Every launch that read the last layer's offsets on this chip came before the picks just read; a chip without rows
     // read them before it could send what the other chip's picks waited for.
@@ -367,11 +373,12 @@ pub(super) async fn read_rows(
     times.push(("reading the picks", waited));
     times.push(("host's choice of blocks", started.elapsed().as_secs_f64() * 1e6 - waited));
 
-    let (w1, w2): (half::W1Codes, half::W2Codes) = (tensor(&moe.codes[0])?, tensor(&moe.codes[1])?);
-    let (s1, s2): (half::W1Scales, half::W2Scales) = (tensor(&moe.scales[0])?, tensor(&moe.scales[1])?);
-    let gains: half::Gains = tensor(&moe.gains)?;
     let latents: many::PromptLatent = tensor(&between.latents.sides[side])?;
     for l in 0..launches {
+        let moe = moes[usize::from(l >= first[0])];
+        let (w1, w2): (half::W1Codes, half::W2Codes) = (tensor(&moe.codes[0])?, tensor(&moe.codes[1])?);
+        let (s1, s2): (half::W1Scales, half::W2Scales) = (tensor(&moe.scales[0])?, tensor(&moe.scales[1])?);
+        let gains: half::Gains = tensor(&moe.gains)?;
         let mut passes = Vec::new();
         for p in 0..PASSES {
             let base = (l * PASSES + p) * HALVES.pass_tables();
@@ -408,7 +415,7 @@ pub(super) async fn read_rows(
         Ok(())
     };
     seat.together(launch).await?;
-    moe.end_rows(&mut seat.chip, room, (f, out), rows, times).await
+    moes[side].end_rows(&mut seat.chip, room, (f, out), rows, times).await
 }
 
 /// The case of `mistral5_layer` with its 16 users on the one chip and the same in another order on the other: the block's

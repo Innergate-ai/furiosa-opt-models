@@ -33,8 +33,9 @@ pub struct Cut {
 pub const WHOLE: Cut = Cut { pass_blocks: PASS_BLOCKS, parts: PARTS, codes: CODES };
 /// `mistral5_experts_half_prompt`'s: half of every expert, twice the blocks.
 pub const HALVES: Cut = Cut { pass_blocks: 2 * PASS_BLOCKS, parts: PARTS / 2, codes: CODES / 2 };
-/// The launches of two chips' chunks together at most.
-pub const MAX_SHARED: usize = 14;
+/// The launches of two chips' chunks at most: together, or at different layers, each its own.
+pub const MAX_SHARED: usize = 18;
+const _: () = assert!(2 * (TOKENS * PICKS + EXPERTS * (BLOCK_ROWS - 1)).div_ceil(PASSES * HALVES.pass_blocks * BLOCK_ROWS) <= MAX_SHARED);
 const _: () = assert!(2 * TOKENS * PICKS + EXPERTS * (BLOCK_ROWS - 1) <= MAX_SHARED * PASSES * HALVES.pass_blocks * BLOCK_ROWS);
 
 impl Cut {
@@ -133,6 +134,33 @@ pub fn shared_tables(picks: [&[i32]; 2], fill: [&[bool]; 2], chip: usize, out: &
     let sorted = sort(&[(picks[0], fill[0]), (picks[1], fill[1])])?;
     let places: [&[usize]; 2] = [&sorted.places[chip], &sorted.places[1 - chip]];
     Ok(write(&sorted, HALVES, |row| row ^ (chip * TOKENS), &places, out))
+}
+
+/// [`shared_tables`] of two chips that are at different layers: the launches of chip 0's rows, whose number it returns too,
+/// then those of chip 1's.
+pub fn apart_tables(picks: [&[i32]; 2], fill: [&[bool]; 2], chip: usize, out: &mut Vec<u8>) -> Result<[usize; 2], String> {
+    let (mut tables, mut places) = (Vec::new(), [Vec::new(), Vec::new()]);
+    let mut launches = [0; 2];
+    for of in (0..2).filter(|&of| !fill[of].is_empty()) {
+        // The other chip's part of the sort stays empty, its rows keep their numbers.
+        let (none, own) = ((&[][..], &[][..]), (picks[of], fill[of]));
+        let sorted = sort(&if of == 0 { [own, none] } else { [none, own] })?;
+        let mut part = Vec::new();
+        launches[of] = write(&sorted, HALVES, |row| row ^ (chip * TOKENS), &[], &mut part);
+        tables.extend(part);
+        // Behind the results of the launches before.
+        let before = if of == 1 { launches[0] * PASSES * HALVES.pass_blocks * BLOCK_ROWS } else { 0 };
+        places[of] = sorted.places[of].iter().map(|place| before + place).collect();
+    }
+    out.clear();
+    out.append(&mut tables);
+    for places in [&places[chip], &places[1 - chip]] {
+        let at = out.len();
+        out.resize(at + TOKENS * PICKS * 4, 0);
+        let bytes = places.iter().zip(out[at..].chunks_exact_mut(4));
+        bytes.for_each(|(&place, to)| to.copy_from_slice(&((place * ROW_BYTES) as i32).to_le_bytes()));
+    }
+    Ok(launches)
 }
 
 /// `picks` holds `PICKS` experts a row. Writes the tables of every launch, then the byte offsets of the picks' rows among
@@ -246,8 +274,14 @@ mod tests {
                 both[1].copy_within(0..PICKS, row * PICKS);
             }
             let (mut a, mut b) = (vec![3; 5], Vec::new());
-            let launches = shared_tables([&both[0], &both[1]], [&fill[0], &fill[1]], 0, &mut a).unwrap();
-            assert_eq!(launches, shared_tables([&both[0], &both[1]], [&fill[0], &fill[1]], 1, &mut b).unwrap());
+            for apart in [false, true] {
+            let make = |chip: usize, out: &mut Vec<u8>| {
+                let (picks, fill) = ([&both[0][..], &both[1][..]], [&fill[0][..], &fill[1][..]]);
+                if apart { apart_tables(picks, fill, chip, out).unwrap() } else { [shared_tables(picks, fill, chip, out).unwrap(), 0] }
+            };
+            let [first, second] = make(0, &mut a);
+            assert_eq!([first, second], make(1, &mut b));
+            let launches = first + second;
             assert!(launches <= MAX_SHARED);
             let launch_tables = PASSES * HALVES.pass_tables();
             assert_eq!(HALVES.pass_tables(), 512 + 2048 + 4096);
@@ -270,11 +304,14 @@ mod tests {
                         assert_eq!(get(base + 2560 + (b * 32 + place % 32) * 4), (whose * TOKENS + row) * ROW_BYTES);
                         assert_eq!(taken.insert(place), !fill[of][at / PICKS] || at < PICKS);
                         assert_eq!(*found[chip].entry((of, at)).or_insert(place), place);
+                        // At different layers either chip's rows have launches of their own.
+                        assert!(!apart || (place / 4096 >= first) == (of == 1));
                     }
                 }
             }
             // A row's place is the same on both chips: the halves of its sum meet.
             assert_eq!(found[0], found[1]);
+            }
         }
         assert!(shared_tables([&[], &[]], [&[], &[]], 0, &mut Vec::new()).is_err());
     }

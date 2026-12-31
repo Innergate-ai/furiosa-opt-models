@@ -8,7 +8,7 @@ use super::mistral5_gdp_block::{Times, timed};
 use furiosa_opt_std::prelude::*;
 use std::io;
 
-axes![Duo = 2, Whose = 2, Place = 57344, R512 = 512, R2048 = 2048];
+axes![Duo = 2, Whose = 2, Place = 73728, R512 = 512, R2048 = 2048];
 
 type Both = m![Duo];
 type Dm<D, E> = ChipDm<D, Both, E>;
@@ -16,7 +16,7 @@ type Dm<D, E> = ChipDm<D, Both, E>;
 type Order = m![Latent % 256 / 16, Latent / 256, Latent % 16];
 
 pub type Rows<R> = HbmTensor<bf16, Both, m![R, Latent]>;
-/// Up to 14 launches' rows.
+/// Up to 18 launches' rows.
 pub type Pool = HbmTensor<bf16, Both, m![Place, { Order }]>;
 /// The byte offsets in `Pool` of ten outputs a token.
 pub type At = HbmTensor<i32, Both, m![Token, Top]>;

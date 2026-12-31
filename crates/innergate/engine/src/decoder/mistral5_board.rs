@@ -19,6 +19,8 @@ const FARTHEST: usize = 6;
 pub(super) const PAIRS: usize = USERS / 2;
 /// A pair with more chunks to come than this lets others in between: a text of a million tokens takes minutes.
 const LONG: usize = 8;
+/// Entries of a page.
+const PAGE: usize = 2048;
 /// Tokens a prompt's rows come in groups of.
 const TOKENS: usize = 128;
 
@@ -90,6 +92,9 @@ pub(super) enum Turn {
     Step { tokens: [[usize; USERS]; CHIPS], at: [[usize; USERS]; CHIPS] },
     /// A chunk of both; one of them may have nothing to read.
     Read([Option<Part>; CHIPS]),
+    /// Two chunks of one lone prompt, the first by the chip `ahead`, the next by the other: each has a pair for it. With the
+    /// prompt first. Afterwards both chips have all of it so far.
+    Wave { ahead: usize, pairs: [usize; CHIPS], begin: Option<Vec<usize>> },
     /// Gives back the memory of a place.
     Free(Place),
 }
@@ -99,6 +104,16 @@ pub(super) enum Turn {
 struct Pair {
     /// The users that still need it.
     users: [Option<u64>; 2],
+}
+
+/// A lone prompt that both chips read.
+struct Wave {
+    user: u64,
+    /// The chip that its user stays on.
+    home: usize,
+    pairs: [usize; CHIPS],
+    /// Chunks to come.
+    left: usize,
 }
 
 /// The users and what the chips do for them.
@@ -116,6 +131,12 @@ pub(super) struct Board {
     under_way: [Option<[u64; USERS]>; CHIPS],
     /// Whether the chips stepped since the last chunk.
     stepped: bool,
+    /// Never one that nobody else's long prompt could have the other chip for.
+    wave: Option<Wave>,
+    /// Whether the last chunk was the wave's.
+    waved: bool,
+    /// Pages of entries that a chip has, if it is not 0: both chips read a prompt only if its copy leaves some.
+    pub(super) pages: usize,
     pub(super) failed: Option<String>,
     pub(super) closing: bool,
 }
@@ -242,6 +263,9 @@ impl Board {
 
     /// The chips' next job, noted as done: `None` to wait for a change.
     pub(super) fn turn(&mut self) -> Option<Turn> {
+        if self.users.values().any(|user| user.waits() && user.prompt.len() > LONG * ROWS) {
+            self.part();
+        }
         // Before anybody else gets the place.
         if let Some(place) = self.left.pop_front() {
             return Some(Turn::Free(place));
@@ -293,8 +317,81 @@ impl Board {
         Some(Turn::Admit { chip, from, row })
     }
 
-    /// The next job for the prompts.
+    /// A wave ends: its user's chip reads what is left alone, and the other forgets the prompt.
+    fn part(&mut self) {
+        let Some(Wave { user, home, pairs, left }) = self.wave.take() else { return };
+        let other = 1 - home;
+        // Neither is anybody's any more if the user has left.
+        if self.pairs[other][pairs[other]].users == [Some(user), None] {
+            self.pairs[other][pairs[other]].users = [None; 2];
+            self.left.push_back(Place::Pair { chip: other, pair: pairs[other] });
+            if left == 0 {
+                self.read_through(home, pairs[home]);
+            } else {
+                self.reads[home].push_back((pairs[home], left));
+            }
+        }
+    }
+
+    /// The pages that the users of `chip` have, a new one for each included.
+    fn paged(&self, chip: usize) -> usize {
+        let on = self.users.values().filter(|user| user.phase.chip() == Some(chip));
+        on.map(|user| user.prompt.len().max(user.next.map_or(0, |(_, at)| at)) / PAGE + 1).sum()
+    }
+
+    /// Two chunks of the prompt that both chips read, or of one that begins now: the only one that waits, with nothing else
+    /// to read on either chip.
+    fn wave(&mut self) -> Option<Turn> {
+        let mut begin = None;
+        if self.wave.is_none() {
+            let mut waiting = self.users.values().filter(|user| user.waits());
+            let user = waiting.next().filter(|_| waiting.next().is_none())?;
+            let (number, prompt, left) = (user.number, &user.prompt, chunks([user.prompt.len(), 0]));
+            let home = self.emptiest()[0];
+            let room = self.pages == 0 || self.paged(1 - home) + prompt.len() / PAGE + 1 <= self.pages * 3 / 4;
+            if left < 2 || !room || self.count_on(home) == USERS || self.reads.iter().any(|reads| !reads.is_empty()) {
+                return None;
+            }
+            let free = |chip: usize| self.pairs[chip].iter().position(|pair| pair.users == [None; 2]);
+            let pairs = [free(0)?, free(1)?];
+            begin = Some(prompt.clone());
+            (0..CHIPS).for_each(|chip| self.pairs[chip][pairs[chip]].users = [Some(number), None]);
+            for user in self.users.values_mut().filter(|user| user.number == number) {
+                user.phase = Phase::Reads { chip: home, pair: pairs[home], which: 0 };
+            }
+            self.wave = Some(Wave { user: number, home, pairs, left });
+        }
+        let wave = self.wave.as_mut()?;
+        wave.left -= 2;
+        let (ahead, pairs, left) = (wave.home, wave.pairs, wave.left);
+        self.waved = true;
+        // A last chunk is one chip's.
+        if left < 2 {
+            self.part();
+        }
+        Some(Turn::Wave { ahead, pairs, begin })
+    }
+
+    /// The next job for the prompts: the wave's takes turns with all others.
     fn read(&mut self) -> Option<Turn> {
+        if self.wave.as_ref().is_some_and(|wave| self.users.values().all(|user| user.number != wave.user)) {
+            self.wave = None;
+        }
+        for (chip, reads) in self.reads.iter_mut().enumerate() {
+            reads.retain(|&(pair, _)| self.pairs[chip][pair].users != [None; 2]);
+        }
+        if self.wave.is_none() || !self.waved {
+            if let Some(turn) = self.wave() {
+                return Some(turn);
+            }
+        }
+        self.waved = false;
+        let turn = self.read_apart();
+        if turn.is_none() && self.wave.is_some() { self.wave() } else { turn }
+    }
+
+    /// A chunk on each chip that has a prompt of its own.
+    fn read_apart(&mut self) -> Option<Turn> {
         let mut parts = [None, None];
         for chip in self.emptiest() {
             parts[chip] = self.read_on(chip);
@@ -404,6 +501,9 @@ mod tests {
             told.push(match turn {
                 // Has a test of its own.
                 Turn::Free(_) => continue,
+                Turn::Wave { ahead, pairs: [one, two], begin } => {
+                    format!("wave {ahead} {one} {two}{}", begin.map_or(String::new(), |prompt| format!("={}", prompt.len())))
+                }
                 Turn::Admit { chip, from, row } => format!("admit {from:?} {chip}.{row}"),
                 Turn::Read(parts) => {
                     let part = |part: Option<Part>| match part {
@@ -496,7 +596,7 @@ mod tests {
         assert_eq!(run(&mut board, 4), ["step at 0 0 | 0 0", "read - 0=4090+0", "step at 1 1 | 1 1", "read - 0"]);
         assert_eq!(run(&mut board, 1), ["step at 2 2 | 2 2"]);
         board.leave(4);
-        assert_eq!(run(&mut board, 1), ["read 0=4090+0 -"]);
+        assert_eq!(run(&mut board, 1), ["wave 0 0 1=4090"]);
         // A user too far ahead holds everybody.
         run(&mut board, 9);
         for user in board.users.values_mut() {
@@ -533,13 +633,41 @@ mod tests {
     #[test]
     fn mistral5_board_reads_short_prompts_beside_a_long_one() {
         let mut board = Board::default();
+        // Two long ones, a chip each.
         comes(&mut board, 1, 40 * ROWS);
-        assert_eq!(run(&mut board, 2), [format!("read 0={}+0 -", 40 * ROWS), "read 0 -".into()]);
-        comes(&mut board, 2, 4 * ROWS);
-        assert_eq!(run(&mut board, 3), ["read 0 0=4096+0", "read 0 0", "read 0 -"]);
-        // On its own chip they take turns.
+        comes(&mut board, 2, 40 * ROWS);
+        assert_eq!(run(&mut board, 2), [format!("read 0={0}+0 0={0}+0", 40 * ROWS), "read 0 0".into()]);
+        // Either takes turns with what comes to its chip.
         (3..7).for_each(|key| comes(&mut board, key, 2 * ROWS));
-        assert_eq!(run(&mut board, 4), ["read 1=2048+2048 1=2048+2048", "read 0 1", "read 1 -", "read 0 -"]);
+        assert_eq!(run(&mut board, 4), ["read 1=2048+2048 1=2048+2048", "read 0 0", "read 1 1", "read 0 0"]);
+    }
+
+    #[test]
+    fn mistral5_board_reads_one_prompt_on_both_chips() {
+        let mut board = Board::default();
+        comes(&mut board, 1, 9 * ROWS);
+        assert_eq!(run(&mut board, 1), ["wave 0 0 0=9216"]);
+        // A short one gets in between; the last of five chunks is one chip's, and the other's place is free before.
+        comes(&mut board, 2, 300);
+        assert_eq!(run(&mut board, 2), ["read - 1=300+0", "wave 0 0 0"]);
+        assert_eq!(board.turn(), Some(Turn::Free(Place::Pair { chip: 1, pair: 0 })));
+        assert_eq!(run(&mut board, 9), ["read 0 -"]);
+        assert!(board.ready(1, true) && board.ready(2, true));
+        // A long one gets a chip: the other goes on alone from what it has.
+        let mut board = Board::default();
+        comes(&mut board, 1, 100 * ROWS);
+        assert_eq!(run(&mut board, 2), ["wave 0 0 0=102400", "wave 0 0 0"]);
+        comes(&mut board, 2, 100 * ROWS);
+        assert_eq!(board.turn(), Some(Turn::Free(Place::Pair { chip: 1, pair: 0 })));
+        assert_eq!(run(&mut board, 2), ["read 0 0=102400+0", "read 0 0"]);
+        assert_eq!((board.reads[0][0], board.reads[1][0]), ((0, 44), (0, 48)));
+        // Without room for a copy one chip reads.
+        let mut board = Board { pages: 1100, ..Board::default() };
+        comes(&mut board, 1, WINDOW - 1);
+        assert_eq!(run(&mut board, 1), [format!("wave 0 0 0={}", WINDOW - 1)]);
+        let mut board = Board { pages: 600, ..Board::default() };
+        comes(&mut board, 1, WINDOW - 1);
+        assert_eq!(run(&mut board, 1), [format!("read 0={}+0 -", WINDOW - 1)]);
     }
 
     #[test]
@@ -554,11 +682,12 @@ mod tests {
         assert_eq!(board.turn(), Some(Turn::Free(Place::Row { chip: 0, row: 0 })));
         assert_eq!(board.turn(), Some(Turn::Admit { chip: 0, from: None, row: 0 }));
         // One that leaves while it is read.
-        board.take(4, &vec![5; 3 * ROWS], 0, true).unwrap();
-        while !matches!(board.turn(), Some(Turn::Read(_))) {}
+        board.take(4, &vec![5; 5 * ROWS], 0, true).unwrap();
+        assert!((0..9).any(|_| matches!(board.turn(), Some(Turn::Wave { .. }))));
         board.leave(4);
+        assert_eq!(board.turn(), Some(Turn::Free(Place::Pair { chip: 0, pair: 0 })));
         assert_eq!(board.turn(), Some(Turn::Free(Place::Pair { chip: 1, pair: 0 })));
-        assert!(board.turn().is_none_or(|turn| !matches!(turn, Turn::Read(_))));
+        assert!((0..9).all(|_| board.turn().is_none_or(|turn| !matches!(turn, Turn::Read(_) | Turn::Wave { .. }))));
     }
 
     #[test]

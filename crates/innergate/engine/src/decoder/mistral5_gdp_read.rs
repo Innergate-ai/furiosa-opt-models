@@ -29,7 +29,7 @@ const PAIR: usize = 2 * STATE;
 const PARTS: usize = 512;
 const COLS: usize = 40;
 /// Two prompts' tails: `mistral5_gdp_prompt::PromptTail`.
-const TAIL: usize = PARTS * 2 * 4 * COLS * 4;
+pub(super) const TAIL: usize = PARTS * 2 * 4 * COLS * 4;
 
 /// What goes from kernel to kernel, and the tables that are the same for every block of the model.
 pub(super) struct Room {
