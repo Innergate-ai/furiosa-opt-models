@@ -49,7 +49,7 @@ pub fn meet32(device: &mut Device, first: &Partials, second: &Partials, third: &
     );
     third.view().to_dm_view(
         &mut device.tdma,
-        parts.view_mut().tile::<m![Blk / 32], 1, m![1 #{!} 3, Blk / 16 % 2, UGrp, User, Latent / 256, Latent % 16]>(1),
+        parts.view_mut().tile::<m![Blk / 32], 1, m![1 #{!} 3, Blk / 16 % 2, UGrp, User, Latent / 256, Latent % 16]>(2),
     );
     let sums: Dm<Users, m![UGrp / 2, Latent / 256, Latent % 16]> = device
         .main
