@@ -109,8 +109,10 @@ def fit_grammar() -> None:
 def free_chat() -> None:
     """Lets chat without a grammar where the grammar asks nothing: vLLM's Mistral parser gives every request one, though
     with a free choice of tools and no JSON it takes any text, only shaping the calls the model makes anyway. A grammar
-    costs every step some work, and the engine reads all scores for it."""
+    costs every step some work, and the engine reads all scores for it. Where one stays, its JSON comes on [`one_line`]."""
     from vllm.parser.mistral import MistralParser
+
+    from innergate_opt_vllm.guide import one_line
 
     given = MistralParser.adjust_request
 
@@ -124,6 +126,9 @@ def free_chat() -> None:
         request = given(self, request)
         if free and getattr(request, "_grammar_from_parser", False):
             request.structured_outputs = None
+        given_rules = getattr(request, "structured_outputs", None)
+        if given_rules is not None and given_rules.grammar and getattr(request, "_grammar_from_parser", False):
+            given_rules.grammar = one_line(given_rules.grammar)
         return request
 
     MistralParser.adjust_request = adjust_request

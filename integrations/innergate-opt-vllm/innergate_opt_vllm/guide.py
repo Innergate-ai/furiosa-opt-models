@@ -9,7 +9,33 @@ the next token on.
 
 from __future__ import annotations
 
+import json
 from typing import Any, Callable, Protocol
+
+# JSON on one line, with at most a space after a comma or a colon. (A `whitespace_pattern` sets no limit: llguidance
+# lets it match again and again.)
+ONE_LINE = {"whitespace_flexible": False, "item_separator": ", ?", "key_separator": ": ?"}
+
+
+def one_line(grammar: str) -> str:
+    """A Lark grammar whose `%json` schemas are written as [`ONE_LINE`], unless a schema has an `x-guidance` of its own. With
+    free blanks a model that would rather not write JSON can write them until its last token."""
+    parts, at = [], 0
+    while (found := grammar.find("%json", at)) >= 0:
+        start = found + len("%json")
+        start += len(grammar[start:]) - len(grammar[start:].lstrip())
+        try:
+            schema, end = json.JSONDecoder().raw_decode(grammar, start)
+        except ValueError:
+            schema, end = None, start
+        parts.append(grammar[at:start])
+        if isinstance(schema, dict):
+            own = schema.get("x-guidance", ONE_LINE)
+            parts.append(json.dumps({**schema, "x-guidance": own}))
+        else:
+            parts.append(grammar[start:end])
+        at = end
+    return "".join([*parts, grammar[at:]])
 
 
 class Grammar(Protocol):

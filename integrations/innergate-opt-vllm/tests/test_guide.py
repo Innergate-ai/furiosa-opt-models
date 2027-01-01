@@ -228,3 +228,39 @@ def test_llguidance_json_schema_generation_and_replay() -> None:
         for cut in {0, len(tokens) // 2, len(tokens) - 1, len(tokens)}:
             replayed = Guide(compile_grammar, allocate_mask, None, [], tokens[:cut])
             assert replayed.first() == masks[cut]  # the same state, reached through output
+
+
+def test_one_line_ends_blanks() -> None:
+    llguidance = pytest.importorskip("llguidance")
+
+    class ByteTokenizer:
+        eos_token_id = 0
+        bos_token_id = None
+        tokens = [bytes([i]) for i in range(256)]
+        special_token_ids: list[int] = []
+
+        def __call__(self, text: str | bytes) -> list[int]:
+            return list(text.encode("utf-8") if isinstance(text, str) else bytes(text))
+
+    tokenizer = llguidance.LLTokenizer(llguidance.TokenizerWrapper(ByteTokenizer()), slices=[])
+    inner: dict[str, Any] = {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]}
+    for _ in range(6):
+        inner = {"type": "object", "properties": {"a": {"type": "array", "items": inner}}, "required": ["a"]}
+    lark = "start: WS? %json " + json.dumps(inner) + " WS? | \"no\" %json {}\nWS: /[ \\t\\r\\n]{1,8}/"
+
+    def taken(grammar: str, text: str) -> int:
+        matcher = llguidance.LLMatcher(tokenizer, grammar)
+        assert not matcher.get_error()
+        return matcher.validate_tokens(list(text.encode()))
+
+    value: Any = {"x": "%json { \n\n\n }"}
+    for _ in range(6):
+        value = {"a": [value, value]}
+    for text in (json.dumps(value), json.dumps(value, separators=(",", ":"))):
+        assert taken(guide.one_line(lark), text) == len(text.encode())
+    for start in ("{", '{"a":', '{"a": []', '{"a": ['):
+        endless = start + " \t  \n" * 100
+        assert taken(lark, endless) == len(endless)  # the trap
+        assert taken(guide.one_line(lark), endless) <= len(start) + 1
+    assert guide.one_line("start: /a+/") == "start: /a+/"
+    assert guide.one_line("start: %json true") == "start: %json true"
