@@ -795,19 +795,24 @@ impl Stage {
         // [token / 512, row], one value in two
         let all = floats(&read(device, &head.largest).await?);
         times.finish().await?;
+        times.push(("waiting for the head", started.elapsed().as_secs_f64() * 1e6));
+        let started = Instant::now();
+        const RUN: usize = 512 * 4;
+        let slices: [Vec<f32>; USERS] = std::array::from_fn(|user| (0..512).map(|high| all[(high * 2 * USERS + user) * 2]).collect());
+        // One transfer: a read for each user took longer than the head.
+        let parts = slices.iter().enumerate().map(|(user, slices)| (best(slices) * 2 * USERS + user) * RUN);
+        let parts = parts.map(|at| (&head.logits, at..at + RUN)).collect();
+        let mut runs = vec![0; USERS * RUN];
+        fetch(device, parts, &mut runs).await?;
         let mut tokens = [0; USERS];
-        for (user, token) in tokens.iter_mut().enumerate() {
-            let slices: Vec<f32> = (0..512).map(|high| all[(high * 2 * USERS + user) * 2]).collect();
-            let high = best(&slices);
-            let run = (high * 2 * USERS + user) * 512 * 4;
-            let run = head.logits.alias(run..run + 512 * 4).map_err(other)?;
-            let run = floats(&read(device, &run).await?);
-            let low = best(&run);
+        for (user, (token, run)) in tokens.iter_mut().zip(runs.chunks_exact(RUN)).enumerate() {
+            let (slices, run) = (&slices[user], floats(run));
+            let (high, low) = (best(slices), best(&run));
             *token = high * 512 + low;
             let but = |values: &[f32], at: usize| {
                 values.iter().enumerate().filter(|&(i, _)| i != at).fold(f32::MIN, |largest, (_, &v)| largest.max(v))
             };
-            self.leads[user] = run[low] - but(&run, low).max(but(&slices, high));
+            self.leads[user] = run[low] - but(&run, low).max(but(slices, high));
         }
         times.push(("host's best tokens", started.elapsed().as_secs_f64() * 1e6));
         Ok(tokens)

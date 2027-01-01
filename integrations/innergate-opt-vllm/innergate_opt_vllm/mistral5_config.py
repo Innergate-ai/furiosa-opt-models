@@ -106,6 +106,29 @@ def fit_grammar() -> None:
     GrammarFactory.get_lark_from_jinja = fitted
 
 
+def quick_parsers() -> None:
+    """Lets vLLM 0.31's parsers share the patterns of the tokens they drop. It compiles one for each of a tokenizer's special
+    tokens, about 1,000 here, for every parser, and makes two parsers for a chat: 100 ms of the API server's only thread, so
+    chats sent together reached the chips one by one. Nothing writes to what is shared."""
+    from vllm.parser.engine import streaming_parser_engine as engine
+
+    given = engine._build_drop_info
+    made: dict[tuple, tuple] = {}
+
+    def shared(config, tokenizer):  # noqa: ANN001, ANN202
+        terminals = tuple((t.name, t.pattern.pattern, t.is_literal, t.literal) for t in config.terminal_defs)
+        texts = (config.token_id_terminals.values(), config.terminal_literals, config.preserve_tokens)
+        key = (id(tokenizer), terminals, *(frozenset(part) for part in texts))
+        if key not in made:
+            if len(made) >= 64:
+                made.clear()
+            # With the tokenizer, so that no other one gets its id.
+            made[key] = (given(config, tokenizer), tokenizer)
+        return made[key][0]
+
+    engine._build_drop_info = shared
+
+
 def free_chat() -> None:
     """Lets chat without a grammar where the grammar asks nothing: vLLM's Mistral parser gives every request one, though
     with a free choice of tools and no JSON it takes any text, only shaping the calls the model makes anyway. A grammar

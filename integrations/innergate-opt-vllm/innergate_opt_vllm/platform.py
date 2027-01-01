@@ -153,6 +153,7 @@ class FuriosaPlatform(Platform):
 
             mistral5_config.fit_grammar()
             mistral5_config.free_chat()
+            mistral5_config.quick_parsers()
             cls.draws = True
             if vllm_config.cache_config.enable_prefix_caching:
                 # A state is a cache block at the end of a page, and the engine saves it there.
