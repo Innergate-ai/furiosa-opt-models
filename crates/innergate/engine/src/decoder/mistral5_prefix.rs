@@ -63,14 +63,26 @@ struct Page {
 #[derive(Default)]
 pub(super) struct Prefixes {
     pages: HashMap<u32, Page>,
-    /// The texts after which the host has the recurrences' states, by the scheduler's numbers for these.
-    states: HashMap<u32, (u64, Slot)>,
+    /// The texts after which the host has the recurrences' states, by the numbers for these, and when each was last used.
+    states: HashMap<u32, (u64, Slot, u64)>,
+    /// Our own numbers, one for a text for ever. The scheduler's will not do: once an answer runs into a new block it has a
+    /// number for a page that no chip keeps, offers that one from then on, and names no state but the last. Prompts of 100,000
+    /// tokens were read from their start for it.
+    names: HashMap<u64, u32>,
     /// Pages for the chips to drop.
     dropped: VecDeque<(usize, u32)>,
     clock: u64,
 }
 
+/// So many states stay on the host, 36 MB each.
+const STATES: usize = 1024;
+
 impl Prefixes {
+    /// The numbers of texts; none is [`NONE`] or 0.
+    pub(super) fn names(&mut self, texts: &[u64]) -> Vec<u32> {
+        texts.iter().map(|&text| { let next = self.names.len() as u32 + 1; *self.names.entry(text).or_insert(next) }).collect()
+    }
+
     /// After how many of its first pages a prompt of `length` tokens can go on, on either chip: the pages are there, and the
     /// state after the last. At least one token is left to read. `pages` and `states`: the scheduler's numbers, page by
     /// page; `texts`: `mistral5_pages::texts` of the prompt.
@@ -96,13 +108,16 @@ impl Prefixes {
         self.states.get(&number).filter(|state| state.0 == text).map(|state| &state.1)
     }
 
-    /// A prompt goes on from `pages`.
+    /// A prompt goes on from `pages` and the state after the last, which has the same number.
     pub(super) fn used(&mut self, pages: &[u32]) {
         self.clock += 1;
         for (at, number) in pages.iter().enumerate() {
             if let Some(page) = self.pages.get_mut(number) {
                 page.used = (self.clock, std::cmp::Reverse(at));
             }
+        }
+        if let Some(state) = pages.last().and_then(|number| self.states.get_mut(number)) {
+            state.2 = self.clock;
         }
     }
 
@@ -128,7 +143,12 @@ impl Prefixes {
     /// The host gets the state after a text as `number`.
     pub(super) fn saved(&mut self, number: u32, text: u64, slot: Slot) {
         if number != NONE {
-            self.states.insert(number, (text, slot));
+            self.clock += 1;
+            self.states.insert(number, (text, slot, self.clock));
+            if self.states.len() > STATES {
+                let oldest = self.states.iter().min_by_key(|(_, state)| state.2).map(|(&number, _)| number);
+                oldest.and_then(|number| self.states.remove(&number));
+            }
         }
     }
 
@@ -163,6 +183,16 @@ mod tests {
     use super::*;
 
     const PAGE: usize = super::super::mistral5_pages::PAGE;
+
+    #[test]
+    fn mistral5_prefix_names_texts_and_lets_old_states_go() {
+        let mut kept = Prefixes::default();
+        assert_eq!((kept.names(&[7, 8]), kept.names(&[7, 9, 8])), (vec![1, 2], vec![1, 3, 2]));
+        (0..STATES as u32).for_each(|at| kept.saved(1 + at, u64::from(at), Slot::default()));
+        kept.used(&[1]);
+        kept.saved(5000, 1 << 40, Slot::default());
+        assert!(kept.state(1, 0).is_some() && kept.state(2, 1).is_none() && kept.state(5000, 1 << 40).is_some());
+    }
 
     #[test]
     fn mistral5_prefix_goes_on_where_pages_and_state_are() {

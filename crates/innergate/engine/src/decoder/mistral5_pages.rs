@@ -33,17 +33,19 @@ struct Kept {
     used: u64,
 }
 
-/// The hash of a text up to the end of each of its whole pages.
+/// The hash of a text up to the end of each of its whole pages. It alone says whose pages a prompt goes on from, so it is
+/// keyed, anew in every process: nobody can make a text that passes for another's.
 pub(super) fn texts(tokens: &[usize]) -> Vec<u64> {
-    let mix = |hash: u64, token: usize| {
-        let hash = (hash ^ token as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        hash ^ hash >> 29
-    };
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    static KEY: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
     let page = |hash: &mut u64, page: &[usize]| {
-        *hash = page.iter().fold(*hash, |hash, &token| mix(hash, token));
+        let mut hasher = KEY.get_or_init(RandomState::new).build_hasher();
+        hasher.write_u64(*hash);
+        page.iter().for_each(|&token| hasher.write_usize(token));
+        *hash = hasher.finish();
         Some(*hash)
     };
-    tokens.chunks_exact(PAGE).scan(0x6a09_e667_f3bc_c908, page).collect()
+    tokens.chunks_exact(PAGE).scan(0, page).collect()
 }
 
 impl Pages {
