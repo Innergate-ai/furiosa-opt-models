@@ -12,6 +12,7 @@
 
 use super::mistral5_board::{Begin, Board, CHIPS, From, PAIRS, Part, Place, ROWS, Turn, USERS, WINDOW, lone};
 use super::mistral5_engine::pair::{Common, Half, Twins, mailed};
+use super::mistral5_guide::{Asker, Guide, Guided};
 use super::mistral5_prefix::Keep;
 use super::mistral5_sample::Sampling;
 use super::mistral5_engine::{self as engine, CHUNK, Checkpoint as Files, Reading, block_on, embed, embed_chunk, filling};
@@ -27,11 +28,13 @@ use furiosa_opt_std::runtime::HbmBuffer;
 use std::convert::Infallible;
 use std::io;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Rows of a call.
 const CALL_ROWS: usize = 4096;
+/// Tokens of the vocabulary.
+const VOCAB: usize = 262_144;
 /// Tokens a prompt's rows come in groups of.
 const TOKENS: usize = 128;
 const _: () = assert!(CHUNK == 2 * ROWS && USERS == engine::USERS);
@@ -74,6 +77,8 @@ fn other(error: impl std::fmt::Display) -> io::Error {
 struct Shared {
     board: Mutex<Board>,
     changed: Condvar,
+    /// Asks the users' grammars.
+    asker: OnceLock<Asker>,
 }
 
 impl Shared {
@@ -105,9 +110,14 @@ impl Shared {
 static OPEN: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
 
 /// Tells of a new user, or one that starts anew, whose first call brings only what follows `prompt`; see [`Board::introduce`].
-pub fn introduce(key: u32, prompt: Vec<usize>, how: Option<Sampling>) {
+/// `guide`: what lets only some tokens come for it, if any.
+pub fn introduce(key: u32, prompt: Vec<usize>, how: Option<Sampling>, guide: Option<Box<dyn Guide>>) {
     if let Some(shared) = OPEN.lock().unwrap_or_else(PoisonError::into_inner).clone() {
-        shared.lock().introduce(key, prompt, how);
+        let guide = guide.map(Guided::new);
+        if let (Some(guide), Some(asker)) = (&guide, shared.asker.get()) {
+            asker.ask(guide, None);
+        }
+        shared.lock().introduce(key, prompt, how, guide);
     }
 }
 
@@ -215,9 +225,12 @@ impl Stepper {
             }
             Turn::Free(place @ (Place::Row { chip, .. } | Place::Pair { chip, .. })) if *chip == side => free(half, *place),
             Turn::Admit { .. } | Turn::Free(_) | Turn::Drop { .. } | Turn::Read(_) | Turn::Wave { .. } => (),
-            Turn::Step { tokens, at, how } => {
-                half.stage.how = how[side];
+            Turn::Step { tokens, at, how, guides } => {
+                (half.stage.how, half.stage.guides) = (how[side], guides[side].clone());
                 let next = self.step(half, &tokens[side], &at[side])?;
+                if let Some(asker) = shared.asker.get() {
+                    guides[side].iter().zip(next).for_each(|(guide, token)| guide.iter().for_each(|guide| asker.ask(guide, Some(token))));
+                }
                 shared.lock().stepped(side, &next);
                 shared.changed.notify_all();
             }
@@ -614,6 +627,16 @@ impl Server {
 
         let shared = Arc::new(Shared::default());
         shared.lock().pages = pages();
+        // A weak one: the thread ends with the server.
+        let bell = Arc::downgrade(&shared);
+        let asker = Asker::start(VOCAB, move || {
+            if let Some(shared) = bell.upgrade() {
+                // Whoever looks at the board now will see the answer, or hear the bell.
+                drop(shared.lock());
+                shared.changed.notify_all();
+            }
+        })?;
+        let _ = shared.asker.set(asker);
         let (jobs, to_do) = channel();
         let (one, two) = (shared.clone(), shared.clone());
         let [first_side, second_side] = sides;

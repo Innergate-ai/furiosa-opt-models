@@ -124,11 +124,11 @@ def flush(runner: Runner) -> None:
 
 
 def greedy(params: SamplingParams) -> bool:
-    return params.sampling_type == SamplingType.GREEDY and drawn(params)
+    return params.sampling_type == SamplingType.GREEDY and params.structured_outputs is None and drawn(params)
 
 
 def drawn(params: SamplingParams) -> bool:
-    """Whether nothing but temperature, top-p, top-k, min-p and a seed shape the draw, and nobody asks for scores: what
+    """Whether nothing but temperature, top-p, top-k, min-p, a seed and a grammar shape the draw, and nobody asks for scores: what
     NemoChonk's engine does itself, as its chips step ahead of vLLM."""
     return (
         params.logprobs is None
@@ -143,7 +143,6 @@ def drawn(params: SamplingParams) -> bool:
         and not params.logit_bias
         and not params.allowed_token_ids
         and not params.bad_words
-        and params.structured_outputs is None
         and params.trace_decode_token_ids is None
         and not params.extra_args
     )

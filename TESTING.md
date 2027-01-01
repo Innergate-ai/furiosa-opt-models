@@ -63,7 +63,8 @@ curl -s localhost:8000/v1/chat/completions -H 'content-type: application/json' -
 
 It listens on 127.0.0.1 without a key. Up to 32 requests run at once; more wait.
 
-- **What a request may ask for:** `temperature`, `top_p`, `top_k`, `min_p` and `seed`; without a temperature it is 0. Logprobs, penalties, a forced tool call (`tool_choice` of `required` or a name) and JSON answers get HTTP 400. Tools with a free choice work.
+- **What a request may ask for:** `temperature`, `top_p`, `top_k`, `min_p` and `seed`; without a temperature it is 0. JSON answers (`response_format`), tools with a free choice, forced tool calls (`tool_choice` of `required` or a name) and vLLM's `structured_outputs` work, also streamed, and cost no measurable speed. Such JSON comes on one line (an `x-guidance` in the schema changes that). Logprobs and penalties get HTTP 400.
+- **Thinking counts towards `max_tokens`**, also before a JSON answer: with a small limit the answer may be empty or cut off. `reasoning_effort` is `low`, `high` or `max`.
 - **Prefix caching is on.** A follow-up reads only what is new, from the last whole block of 2,048 tokens on. A text that shares only its start with an earlier one goes on from the last 16,384 tokens they share (`NEMO_STATE_EVERY`). `--no-enable-prefix-caching` turns it off.
 - **The same prompt may get another answer, even at temperature 0**, where two tokens are nearly equal: the experts' outputs are added in an order that depends on what else is in the step. We have seen it for a prompt sent alone, too.
 - **A long prompt slows the other users down while it is read**: each of them gets a token about every 170 ms, and the prompt takes about 20% longer. `NEMO_STEP_MS` (150) sets how often they step: more favours prompts, also many short ones at once.

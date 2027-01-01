@@ -4,6 +4,7 @@ use super::super::tensor::Device;
 use super::super::{Context, Error};
 use super::{Constructor, Decoder};
 use furiosa_opt_engine as engine;
+use furiosa_opt_engine::decoder::mistral5_guide::Guide;
 use furiosa_opt_engine::decoder::mistral5_sample::Sampling;
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
@@ -41,17 +42,38 @@ fn ready(py: Python<'_>, keys: Vec<u32>, last: Vec<bool>, seconds: f64) -> PyRes
     Ok(py.detach(|| engine::decoder::mistral5_server::ready(&keys, &last, patience)))
 }
 
+/// A Python object that knows what may come next.
+struct Asked(Py<PyAny>);
+
+impl Asked {
+    fn ask(&self, call: impl FnOnce(Python<'_>, &Py<PyAny>) -> PyResult<Py<PyAny>>) -> io::Result<Option<Vec<u8>>> {
+        let mask = Python::attach(|py| -> PyResult<Option<pyo3::pybacked::PyBackedBytes>> { Ok(call(py, &self.0)?.extract(py)?) });
+        Ok(mask.map_err(|error| io::Error::other(error.to_string()))?.map(|mask| mask.to_vec()))
+    }
+}
+
+impl Guide for Asked {
+    fn first(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.ask(|py, guide| guide.call_method0(py, "first"))
+    }
+
+    fn after(&mut self, token: usize) -> io::Result<Option<Vec<u8>>> {
+        self.ask(|py, guide| guide.call_method1(py, "after", (token,)))
+    }
+}
+
 /// Tells of a new user, or one that starts anew, whose first call brings only what follows `prompt`: the scheduler has
 /// found that much in its cache. The engine reads again what it does not have. `sampling`: temperature, top-p, top-k (0 for
-/// all), min-p and seed of a user that does not take the best token.
+/// all), min-p and seed of a user that does not take the best token. `guide`: an object whose `first()` and `after(token)`
+/// give what may come next, a bit a token, or None for anything; called from a thread of the engine's.
 #[pyo3::pyfunction]
-#[pyo3(signature = (key, prompt, sampling=None))]
-fn introduce(py: Python<'_>, key: u32, prompt: Vec<usize>, sampling: Option<(f32, f32, usize, f32, u64)>) -> PyResult<()> {
+#[pyo3(signature = (key, prompt, sampling=None, guide=None))]
+fn introduce(py: Python<'_>, key: u32, prompt: Vec<usize>, sampling: Option<(f32, f32, usize, f32, u64)>, guide: Option<Py<PyAny>>) -> PyResult<()> {
     let how = sampling.map(|(temperature, top_p, top_k, min_p, seed)| Sampling { temperature, top_p, top_k, min_p, seed });
     if how.is_some_and(|how| !(how.temperature > 0.0 && how.temperature.is_finite() && how.top_p > 0.0 && (0.0..=1.0).contains(&how.min_p))) {
         return Err(pyo3::exceptions::PyValueError::new_err(format!("no way to draw tokens: {how:?}")));
     }
-    py.detach(|| engine::decoder::mistral5_server::introduce(key, prompt, how));
+    py.detach(|| engine::decoder::mistral5_server::introduce(key, prompt, how, guide.map(|guide| Box::new(Asked(guide)) as Box<dyn Guide>)));
     Ok(())
 }
 

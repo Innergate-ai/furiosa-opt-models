@@ -7,7 +7,7 @@
 # NEMO_STATE_EVERY  a prompt's running state is kept after every so many tokens (a multiple of 2048), about 36 MB of host memory each, for later
 #          texts with the same start; default 16384. --no-enable-prefix-caching turns all reuse off.
 # Run it in the Python environment the vLLM plugin was installed into. Text only; a request takes temperature, top_p, top_k, min_p and seed
-# (without a temperature: 0); no logprobs, penalties or grammars.
+# (without a temperature: 0), JSON schemas and forced tool calls; no logprobs or penalties.
 set -euo pipefail
 MODEL=${1:?usage: serve_nemochonk.sh MODEL_DIR [vllm args]}; shift
 DEVICES=${DEVICES:-0,1}; PORT=${PORT:-8000}; CTX=${CTX:-1048576}; FOLDER=${FOLDER:-$HOME/.cache/nemochonk-serve}

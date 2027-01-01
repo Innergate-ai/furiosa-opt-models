@@ -47,7 +47,7 @@ class FuriosaPlatform(Platform):
     ray_device_key: str = ""
     # The runtime's mask of the chips a process may open, which vLLM's local ranks index.
     device_control_env_var: str = "FURIOSA_VISIBLE_CHIPS"
-    # Whether the served model's engine draws tokens itself, by temperature, top-p, top-k, min-p and seed.
+    # Whether the served model's engine draws tokens itself, by temperature, top-p, top-k, min-p, seed and grammar.
     draws: bool = False
 
     @classmethod
@@ -247,8 +247,11 @@ class FuriosaPlatform(Platform):
         if isinstance(params, SamplingParams) and not (drawn if cls.draws else greedy)(params):
             # vLLM answers any other exception with an empty HTTP 500.
             raise VLLMValidationError(
-                f"innergate-opt-vllm serves {'temperature, top-p, top-k, min-p and seed' if cls.draws else 'only greedy decoding (temperature 0)'}, "
-                + "without logprobs or other logit changes, so no forced tool call or JSON answer either",
+                "this model is served with temperature, top-p, top-k, min-p, seed, JSON answers and forced tool calls, but without "
+                + "logprobs, penalties or other logit changes"
+                if cls.draws
+                else "innergate-opt-vllm serves only greedy decoding (temperature 0), without logprobs or "
+                + "logit changes, so no forced tool call or JSON answer either",
                 parameter="sampling_params",
             )
         if processed_inputs["type"] == "embeds":
