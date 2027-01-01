@@ -25,6 +25,8 @@ pub(super) struct Draft {
     out: Reader,
     both: HbmBuffer,
     seats: Seats,
+    /// For a check: the rows that the head read in the last step with guesses, and the tokens of all of them.
+    pub(super) seen: Option<(Vec<u8>, [usize; USERS])>,
 }
 
 /// What a user brings to a step with guessed tokens.
@@ -82,6 +84,7 @@ impl Draft {
             out: Reader::of(device, [1.0, 0.0, 0.0], checkpoint.bf16("mtp_norm.weight")?).await?,
             both: alloc(device, 2 * ROWS16)?,
             seats: Seats::new(),
+            seen: None,
         })
     }
 }
@@ -193,6 +196,9 @@ impl Half {
         let picked = stage.next(&mut self.seat.chip, &at, times).await;
         (std::mem::swap(&mut stage.how, &mut how), std::mem::swap(&mut stage.guides, &mut guides));
         let picked = picked?;
+        if let (Some(Draft { seen: Some(seen), .. }), Some(head)) = (&mut stage.draft, &stage.head) {
+            *seen = (read(&mut self.seat.chip, &head.rows.alias(..ROWS16).map_err(other)?).await?, picked);
+        }
 
         let mut kept = [0; SEATS];
         let mut gained = Vec::new();
@@ -343,6 +349,115 @@ pub async fn check_leap(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         pair::kinds(&mut report, &format!("{users} a chip, all steps with guesses"), fast);
     }
     Ok(report)
+}
+
+/// The same texts through the normal step and through steps with guesses, every token the text's own, whatever either would
+/// say: how far the rows that the head reads are apart, as a share of their size, for each of the four tokens of a user;
+/// and how many best tokens differ. The measure is the normal step with the users in other places. Tokens 200 to
+/// about 300 go in steps with guesses, the 20 after them in the normal step again.
+pub async fn check_leap_rows(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    const END: usize = 400;
+    let need = |name: &str| std::env::var(name).map_err(|_| io::Error::other(format!("{name} is not set")));
+    let checkpoint = Checkpoint::open(Path::new(&need("NEMO_MODEL")?))?;
+    let texts = guesses(Path::new(&need("NEMO_GUESSES")?))?;
+    let mut twins = pair::Twins::load(device, &checkpoint, CHECK_PAGES)?;
+    twins.load_draft(&checkpoint)?;
+    twins.keep_rows();
+    let embeds = |tokens: &[usize]| embed(&checkpoint, tokens);
+    let text = |side: usize, seat: usize, at: usize| texts[(seat + side) % texts.len()].2[at];
+    let all = || (0..2).flat_map(|side| (0..SEATS).map(move |user| (side, user)));
+    // Every token's row and best token, by chip, user and place in the text.
+    type Rows = Vec<(Vec<f32>, usize)>;
+    let mut times = [Times::queued(), Times::queued()];
+    let normal = |twins: &mut pair::Twins, places: [usize; SEATS], at: usize, times: &mut [Times; 2]| -> io::Result<[Vec<(Vec<f32>, usize)>; 2]> {
+        let mut tokens = [[1; USERS]; 2];
+        all().for_each(|(side, user)| tokens[side][places[user]] = text(side, user, at));
+        let mut ats = [0; USERS];
+        places.iter().for_each(|&place| ats[place] = at);
+        let next = twins.step(0, [embeds(&tokens[0])?, embeds(&tokens[1])?], [&ats; 2], times, None)?;
+        let rows = twins.head_rows()?;
+        Ok(std::array::from_fn(|side| places.iter().map(|&place| (row_of(&rows[side], place), next[side][place])).collect()))
+    };
+    let mut whole = Vec::new();
+    for places in [[3, 0, 14, 9], [8, 5, 1, 12]] {
+        twins.reset().await?;
+        let mut kept: [[Rows; SEATS]; 2] = Default::default();
+        for at in 0..END {
+            for (side, rows) in normal(&mut twins, places, at, &mut times)?.into_iter().enumerate() {
+                rows.into_iter().zip(&mut kept[side]).for_each(|(row, kept)| kept.push(row));
+            }
+        }
+        whole.push(kept);
+    }
+    let apart = |one: &[f32], two: &[f32]| {
+        let (d, size) = one.iter().zip(two).fold((0f64, 0f64), |(d, size), (&a, &b)| (d + f64::from(a - b).powi(2), size + f64::from(a).powi(2)));
+        (d / size).sqrt()
+    };
+    // The mean and the largest distance, and how many best tokens differ.
+    let mut sums: std::collections::BTreeMap<String, (f64, f64, usize, usize)> = Default::default();
+    let mut add = |what: String, one: &(Vec<f32>, usize), two: &(Vec<f32>, usize)| {
+        let (sum, d) = (sums.entry(what).or_default(), apart(&one.0, &two.0));
+        *sum = (sum.0 + d, sum.1.max(d), sum.2 + usize::from(one.1 != two.1), sum.3 + 1);
+    };
+    for (side, user) in all() {
+        for at in 200..END {
+            add("normal step, other places".into(), &whole[0][side][user][at], &whole[1][side][user][at]);
+        }
+    }
+    const AT: [usize; SEATS] = [3, 0, 14, 9];
+    twins.reset().await?;
+    for at in 0..200 {
+        normal(&mut twins, AT, at, &mut times)?;
+    }
+    {
+        let range = 200..300;
+        let mut done = [[range.start; SEATS]; 2];
+        while all().all(|(side, user)| done[side][user] < range.end) {
+            let fed = [0, 1].map(|side| -> Vec<Fed> {
+                (0..SEATS).map(|user| {
+                    let at = done[side][user];
+                    Fed { place: AT[user], at, tokens: std::array::from_fn(|v| text(side, user, at + v)), guesses: DEPTH - 1, most: DEPTH }
+                }).collect()
+            });
+            let gained = twins.leap(&embeds, [&fed[0], &fed[1]], &mut times)?;
+            let seen = twins.seen_rows()?;
+            for (side, user) in all() {
+                let at = done[side][user];
+                for v in (0..DEPTH) {
+                    let row = SEATS * v + user;
+                    let own = (row_of(&seen[side].0, row), seen[side].1[row]);
+                    add(format!("step with guesses, token {v}"), &whole[0][side][user][at + v], &own);
+                }
+                done[side][user] += gained[side][user].tokens.len();
+            }
+        }
+        twins.rise(&mut times)?;
+        for _ in 0..20 {
+            let (mut tokens, mut ats) = ([[1; USERS]; 2], [[0; USERS]; 2]);
+            for (side, user) in all() {
+                (tokens[side][AT[user]], ats[side][AT[user]]) = (text(side, user, done[side][user]), done[side][user]);
+            }
+            let next = twins.step(0, [embeds(&tokens[0])?, embeds(&tokens[1])?], [&ats[0], &ats[1]], &mut times, None)?;
+            let rows = twins.head_rows()?;
+            for (side, user) in all() {
+                let own = (row_of(&rows[side], AT[user]), next[side][AT[user]]);
+                add("normal step after guesses".into(), &whole[0][side][user][done[side][user]], &own);
+                done[side][user] += 1;
+            }
+        }
+    }
+    let mut report = Vec::new();
+    for (what, (sum, most, other, count)) in sums {
+        report.push((format!("{what}: mean distance"), sum / count as f64));
+        report.push((format!("{what}: largest distance"), most));
+        report.push((format!("{what}: other best tokens of {count}"), other as f64));
+    }
+    Ok(report)
+}
+
+/// Row `at` of BF16 rows.
+fn row_of(rows: &[u8], at: usize) -> Vec<f32> {
+    halves(&rows[at * HIDDEN * 2..(at + 1) * HIDDEN * 2]).into_iter().map(bf16::to_f32).collect()
 }
 
 /// The texts of `draft_acceptance.py`: the name, the prompt's length, and the prompt with the answer.

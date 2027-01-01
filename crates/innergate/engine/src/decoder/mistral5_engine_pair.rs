@@ -456,6 +456,27 @@ impl Twins {
         })
     }
 
+    /// The rows that the head read last, 16 a chip.
+    pub(super) fn head_rows(&mut self) -> io::Result<[Vec<u8>; 2]> {
+        let mut out = [Vec::new(), Vec::new()];
+        for (half, out) in self.halves.iter_mut().zip(&mut out) {
+            let head = half.stage.head.as_ref().ok_or_else(|| io::Error::other("no head"))?;
+            *out = block_on(read(&mut half.seat.chip, &head.rows.alias(..ROWS16).map_err(other)?))?;
+        }
+        Ok(out)
+    }
+
+    /// The rows and the best tokens of the last step with guesses, if it was to keep them.
+    pub(super) fn seen_rows(&mut self) -> io::Result<[(Vec<u8>, [usize; USERS]); 2]> {
+        let of = |half: &Half| half.stage.draft.as_ref().and_then(|draft| draft.seen.clone()).ok_or_else(|| io::Error::other("nothing seen"));
+        Ok([of(&self.halves[0])?, of(&self.halves[1])?])
+    }
+
+    /// Lets every step with guesses keep its rows for [`Twins::seen_rows`].
+    pub(super) fn keep_rows(&mut self) {
+        self.halves.iter_mut().filter_map(|half| half.stage.draft.as_mut()).for_each(|draft| draft.seen = Some(Default::default()));
+    }
+
     /// [`Half::rise`] of both.
     pub(super) fn rise(&mut self, times: &mut [Times; 2]) -> io::Result<()> {
         self.halves.iter_mut().zip(times).try_for_each(|(half, times)| block_on(half.rise(times)))

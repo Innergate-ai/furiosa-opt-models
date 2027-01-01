@@ -151,6 +151,7 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
                 "text" => mistral5_engine::check(device).await,
                 "textpair" => mistral5_engine::pair::check(device).await,
                 "leap" => mistral5_engine::draft::check_leap(device).await,
+                "leaprows" => mistral5_engine::draft::check_leap_rows(device).await,
                 "guess" => mistral5_engine::draft::check_guess(device).await,
                 "readpair" => mistral5_engine::pair::check_read(device).await,
                 "readlone" => mistral5_engine::pair::check_lone(device).await,
