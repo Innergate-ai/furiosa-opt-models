@@ -47,6 +47,8 @@ class FuriosaPlatform(Platform):
     ray_device_key: str = ""
     # The runtime's mask of the chips a process may open, which vLLM's local ranks index.
     device_control_env_var: str = "FURIOSA_VISIBLE_CHIPS"
+    # Whether the served model's engine draws tokens itself, by temperature, top-p, top-k, min-p and seed.
+    draws: bool = False
 
     @classmethod
     @override
@@ -151,6 +153,10 @@ class FuriosaPlatform(Platform):
 
             mistral5_config.fit_grammar()
             mistral5_config.free_chat()
+            cls.draws = True
+            if vllm_config.cache_config.enable_prefix_caching:
+                # A state is a cache block at the end of a page, and the engine saves it there.
+                vllm_config.cache_config.mamba_cache_mode = "align"
 
             asynchronous = vllm_config.scheduler_config.async_scheduling
             vllm_config.scheduler_config.scheduler_cls = (
@@ -232,17 +238,17 @@ class FuriosaPlatform(Platform):
     def validate_request(
         cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams
     ) -> None:
-        # The engine's calls take token IDs and return each row's greedy token, not its scores.
+        # The engine's calls take token IDs and return each row's next token, not its scores.
         from vllm.exceptions import VLLMValidationError
         from vllm.sampling_params import SamplingParams
 
-        from innergate_opt_vllm.generation import greedy
+        from innergate_opt_vllm.generation import drawn, greedy
 
-        if isinstance(params, SamplingParams) and not greedy(params):
+        if isinstance(params, SamplingParams) and not (drawn if cls.draws else greedy)(params):
             # vLLM answers any other exception with an empty HTTP 500.
             raise VLLMValidationError(
-                "innergate-opt-vllm serves only greedy decoding (temperature 0), without logprobs or "
-                + "logit changes, so no forced tool call or JSON answer either",
+                f"innergate-opt-vllm serves {'temperature, top-p, top-k, min-p and seed' if cls.draws else 'only greedy decoding (temperature 0)'}, "
+                + "without logprobs or other logit changes, so no forced tool call or JSON answer either",
                 parameter="sampling_params",
             )
         if processed_inputs["type"] == "embeds":

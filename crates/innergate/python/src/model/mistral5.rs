@@ -4,6 +4,7 @@ use super::super::tensor::Device;
 use super::super::{Context, Error};
 use super::{Constructor, Decoder};
 use furiosa_opt_engine as engine;
+use furiosa_opt_engine::decoder::mistral5_sample::Sampling;
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
 use pyo3_stub_gen::derive::gen_stub_pyclass;
@@ -15,6 +16,8 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ForCausalLM>()?;
     module.add_function(pyo3::wrap_pyfunction!(check, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(ready, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(introduce, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(numbers, module)?)?;
     Ok(())
 }
 
@@ -36,6 +39,27 @@ fn ready(py: Python<'_>, keys: Vec<u32>, last: Vec<bool>, seconds: f64) -> PyRes
     }
     let patience = std::time::Duration::from_secs_f64(seconds.clamp(0.0, 1.0));
     Ok(py.detach(|| engine::decoder::mistral5_server::ready(&keys, &last, patience)))
+}
+
+/// Tells of a new user, or one that starts anew, whose first call brings only what follows `prompt`: the scheduler has
+/// found that much in its cache. The engine reads again what it does not have. `sampling`: temperature, top-p, top-k (0 for
+/// all), min-p and seed of a user that does not take the best token.
+#[pyo3::pyfunction]
+#[pyo3(signature = (key, prompt, sampling=None))]
+fn introduce(py: Python<'_>, key: u32, prompt: Vec<usize>, sampling: Option<(f32, f32, usize, f32, u64)>) -> PyResult<()> {
+    let how = sampling.map(|(temperature, top_p, top_k, min_p, seed)| Sampling { temperature, top_p, top_k, min_p, seed });
+    if how.is_some_and(|how| !(how.temperature > 0.0 && how.temperature.is_finite() && how.top_p > 0.0 && (0.0..=1.0).contains(&how.min_p))) {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!("no way to draw tokens: {how:?}")));
+    }
+    py.detach(|| engine::decoder::mistral5_server::introduce(key, prompt, how));
+    Ok(())
+}
+
+/// The scheduler's block numbers for a user's whole pages and for the states after them, 0 for none, before the call that
+/// ends its prompt. The state after every `every` pages is kept too, for texts that will part from this one; 0: none.
+#[pyo3::pyfunction]
+fn numbers(py: Python<'_>, key: u32, pages: Vec<u32>, states: Vec<u32>, every: usize) {
+    py.detach(|| engine::decoder::mistral5_server::numbers(key, &pages, &states, every));
 }
 
 /// One kernel's check by name: (what, value) pairs, a second launch's microseconds among them.
@@ -87,6 +111,7 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
                 "gdpprep" => mistral5_gdp_prompt_prep::check(device).await,
                 "gdpback" => mistral5_gdp_prompt_back::check(device).await,
                 "gdpread" => mistral5_gdp_read::check(device).await,
+                "gdpends" => mistral5_gdp_read::check_ends(device).await,
                 "textread" => mistral5_engine::check_read(device).await,
                 "long" => mistral5_engine::check_long(device).await,
                 "longread" => mistral5_engine::check_long_read(device).await,
@@ -100,6 +125,7 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
                 "textpair" => mistral5_engine::pair::check(device).await,
                 "readpair" => mistral5_engine::pair::check_read(device).await,
                 "readlone" => mistral5_engine::pair::check_lone(device).await,
+                "resume" => mistral5_engine::pair::check_resume(device).await,
                 "readstep" => mistral5_engine::pair::check_between(device).await,
                 "shared" => mistral5_shared::check(device).await,
                 "join" => mistral5_join::check(device).await,

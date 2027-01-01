@@ -2,6 +2,9 @@
 //! 2026-12-31). A user stays on the chip that reads its prompt; both step at once, and read a chunk of a pair each at
 //! once. It touches no chip, and needs nothing but `std`: `rustc --test` runs its tests alone.
 
+use super::mistral5_pages::texts;
+use super::mistral5_prefix::{Keep, Prefixes, Slot};
+use super::mistral5_sample::Sampling;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 
@@ -60,6 +63,15 @@ pub(super) struct User {
     made: VecDeque<i32>,
     /// The last token a call took, and the position a call brings it back with.
     taken: (i32, usize),
+    /// Told by [`Board::introduce`], and no call has come yet.
+    introduced: bool,
+    /// How it draws its tokens; without, it takes the best.
+    how: Option<Sampling>,
+    /// The scheduler's numbers for the prompt's pages and for the states after them; 0 for none.
+    pages: Vec<u32>,
+    states: Vec<u32>,
+    /// [`texts`] of the whole prompt, once it waits.
+    texts: Vec<u64>,
 }
 
 impl User {
@@ -80,7 +92,23 @@ pub(super) enum Place {
 #[derive(Debug, PartialEq)]
 pub(super) struct Part {
     pub(super) pair: usize,
-    pub(super) begin: Option<[Vec<usize>; 2]>,
+    pub(super) begin: Option<Begin>,
+}
+
+/// How a pair begins: its prompts, the second perhaps empty, where a lone one goes on from, and what stays of each.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Begin {
+    pub(super) prompts: [Vec<usize>; 2],
+    pub(super) from: Option<From>,
+    pub(super) keep: [Keep; 2],
+}
+
+/// Pages that a chip has, by the scheduler's numbers and with their texts' hashes, and the state after the last.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct From {
+    pub(super) pages: Vec<u32>,
+    pub(super) texts: Vec<u64>,
+    pub(super) state: Slot,
 }
 
 /// What the chips do next.
@@ -88,22 +116,29 @@ pub(super) struct Part {
 pub(super) enum Turn {
     /// Moves a user to its place on its chip: from its place in a pair, or with no token read.
     Admit { chip: usize, from: Option<(usize, usize)>, row: usize },
-    /// A step of both: every place's token and position.
-    Step { tokens: [[usize; USERS]; CHIPS], at: [[usize; USERS]; CHIPS] },
+    /// A step of both: every place's token and position, and how it draws the next.
+    Step { tokens: [[usize; USERS]; CHIPS], at: [[usize; USERS]; CHIPS], how: [[Option<Sampling>; USERS]; CHIPS] },
     /// A chunk of both; one of them may have nothing to read.
     Read([Option<Part>; CHIPS]),
     /// Two chunks of one lone prompt, the first by the chip `ahead`, the next by the other: each has a pair for it. With the
     /// prompt first. Afterwards both chips have all of it so far.
-    Wave { ahead: usize, pairs: [usize; CHIPS], begin: Option<Vec<usize>> },
+    Wave { ahead: usize, pairs: [usize; CHIPS], begin: Option<Begin> },
     /// Gives back the memory of a place.
     Free(Place),
+    /// A chip lets go of the page it keeps under the scheduler's number.
+    Drop { chip: usize, number: u32 },
 }
 
 /// A pair of prompts.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Pair {
     /// The users that still need it.
     users: [Option<u64>; 2],
+    /// Its prompts' lengths, the rows read of either, and those of a chunk: the chips read on when one of two has left.
+    lengths: [usize; 2],
+    done: usize,
+    rows: usize,
+    keep: [Keep; 2],
 }
 
 /// A lone prompt that both chips read.
@@ -123,6 +158,10 @@ pub(super) struct Board {
     /// Users so far.
     count: u64,
     pairs: [[Pair; PAIRS]; CHIPS],
+    /// What the chips keep of texts that were read.
+    prefixes: Prefixes,
+    /// The state after every so many pages of a prompt is kept too; 0: none but where prompts part and end.
+    every: usize,
     /// Places whose users have left.
     left: VecDeque<Place>,
     /// A chip's pairs being read and their chunks to come, the next first.
@@ -153,22 +192,18 @@ fn chunks(lengths: [usize; 2]) -> usize {
     lengths[0].max(lengths[1]).div_ceil(if lone(lengths) { 2 * ROWS } else { ROWS })
 }
 
+/// [`chunks`] of prompts whose first, then a lone one, goes on after `start` pages.
+fn to_come(lengths: [usize; 2], start: usize) -> usize {
+    if start == 0 { chunks(lengths) } else { (lengths[0] - start * PAGE).div_ceil(2 * ROWS) }
+}
+
 impl Board {
     /// Takes tokens of a call: `keep` if the last of them is a prompt's last or the user's newest.
     pub(super) fn take(&mut self, key: u32, tokens: &[i64], cached: usize, keep: bool) -> io::Result<()> {
-        if cached == 0 {
-            self.leave(key);
-            self.count += 1;
-            let user = User {
-                number: self.count,
-                phase: Phase::Prompt,
-                prompt: Vec::new(),
-                whole: false,
-                next: None,
-                made: VecDeque::new(),
-                taken: (0, 0),
-            };
-            self.users.insert(key, user);
+        let introduced = self.users.get_mut(&key).is_some_and(|user| std::mem::take(&mut user.introduced));
+        if cached == 0 && !introduced {
+            self.introduce(key, Vec::new(), None);
+            self.users.entry(key).and_modify(|user| user.introduced = false);
         }
         let user = self.users.get_mut(&key).ok_or_else(|| io::Error::other("a continued user has left the chips"))?;
         if user.next.is_some() {
@@ -189,6 +224,40 @@ impl Board {
             (user.whole, user.next, user.taken) = (true, Some((last, at)), (0, at));
         }
         Ok(())
+    }
+
+    /// A new user, or one that starts anew, whose first call brings only what follows `prompt`: the scheduler has found
+    /// that much in its cache.
+    pub(super) fn introduce(&mut self, key: u32, prompt: Vec<usize>, how: Option<Sampling>) {
+        self.leave(key);
+        self.count += 1;
+        let user = User {
+            number: self.count,
+            phase: Phase::Prompt,
+            prompt,
+            whole: false,
+            next: None,
+            made: VecDeque::new(),
+            taken: (0, 0),
+            introduced: true,
+            how,
+            pages: Vec::new(),
+            states: Vec::new(),
+            texts: Vec::new(),
+        };
+        self.users.insert(key, user);
+    }
+
+    /// The scheduler's numbers for a user's pages and the states after them so far. It takes numbers away again when it
+    /// needs a state no more: what it once gave counts.
+    /// `every`: so many pages the scheduler looks for a state to have been kept, besides where prompts part and end.
+    pub(super) fn numbers(&mut self, key: u32, pages: &[u32], states: &[u32], every: usize) {
+        self.every = every;
+        let Some(user) = self.users.get_mut(&key) else { return };
+        for (own, given) in [(&mut user.pages, pages), (&mut user.states, states)] {
+            own.resize(own.len().max(given.len()), 0);
+            own.iter_mut().zip(given).filter(|(_, given)| **given != 0).for_each(|(own, given)| *own = *given);
+        }
     }
 
     /// A user's oldest token that no call took.
@@ -287,6 +356,10 @@ impl Board {
         if let Some(place) = self.left.pop_front() {
             return Some(Turn::Free(place));
         }
+        self.make_room();
+        if let Some((chip, number)) = self.prefixes.drops() {
+            return Some(Turn::Drop { chip, number });
+        }
         if let Some(turn) = self.admit() {
             return Some(turn);
         }
@@ -322,13 +395,15 @@ impl Board {
     /// The step of all who are in their places, noted as under way.
     fn step(&mut self) -> Turn {
         let (mut tokens, mut at, mut numbers) = ([[0; USERS]; CHIPS], [[0; USERS]; CHIPS], [[0; USERS]; CHIPS]);
+        let mut how = [[None; USERS]; CHIPS];
         for (chip, row, user) in self.placed() {
+            how[chip][row] = user.how;
             if let Some(next) = user.next.filter(|&(_, at)| at < WINDOW) {
                 ((tokens[chip][row], at[chip][row]), numbers[chip][row]) = (next, user.number);
             }
         }
         self.under_way = numbers.map(Some);
-        Turn::Step { tokens, at }
+        Turn::Step { tokens, at, how }
     }
 
     /// A place for a user whose first step is due, the oldest first.
@@ -369,10 +444,89 @@ impl Board {
         }
     }
 
-    /// The pages that the users of `chip` have, a new one for each included.
+    /// The most pages that the users of `chip` have, a new one for each included; those they share count for each.
     fn paged(&self, chip: usize) -> usize {
-        let on = self.users.values().filter(|user| user.phase.chip() == Some(chip));
-        on.map(|user| user.prompt.len().max(user.next.map_or(0, |(_, at)| at)) / PAGE + 1).sum()
+        let steps = self.placed().filter(|&(on, ..)| on == chip);
+        let steps = steps.map(|(.., user)| user.prompt.len().max(user.next.map_or(0, |(_, at)| at)) / PAGE + 1);
+        let read = self.pairs[chip].iter().filter(|pair| pair.users != [None; 2]);
+        steps.sum::<usize>() + read.flat_map(|pair| pair.lengths).map(|length| length / PAGE + 1).sum::<usize>()
+    }
+
+    /// Hashes the prompts that wait, and lets the chips keep only what leaves room for the users and any of these prompts:
+    /// before anybody asks what they keep.
+    fn make_room(&mut self) {
+        let mut most = 0;
+        for user in self.users.values_mut().filter(|user| user.waits()) {
+            if user.texts.len() != user.prompt.len() / PAGE {
+                user.texts = texts(&user.prompt);
+            }
+            most = most.max(user.prompt.len() / PAGE + 2);
+        }
+        if self.pages > 0 {
+            for chip in 0..CHIPS {
+                // The filling's page, and for users who come between two blocks or step into a new page.
+                let used = 1 + 2 * USERS + most + self.paged(chip);
+                self.prefixes.fit(chip, self.pages.saturating_sub(used));
+            }
+        }
+    }
+
+    /// After how many pages either chip can go on with a prompt.
+    fn starts(&self, user: &User) -> [usize; CHIPS] {
+        self.prefixes.start(user.prompt.len(), PAGE, &user.texts, &user.pages, &user.states)
+    }
+
+    /// Notes how `users` begin in `pairs`, and what the chips are told: a lone one goes on after `start` pages.
+    fn begins(&mut self, pairs: &[(usize, usize)], users: [Option<u64>; 2], start: usize) -> Begin {
+        let found = users.map(|number| self.users.values().find(|user| number == Some(user.number)));
+        let from = found[0].filter(|_| start > 0).and_then(|user| {
+            let state = self.prefixes.state(user.states[start - 1], user.texts[start - 1])?.clone();
+            Some(From { pages: user.pages[..start].to_vec(), texts: user.texts[..start].to_vec(), state })
+        });
+        let keep = found.map(|user| user.map_or_else(Keep::default, |user| {
+            let whole = user.texts.len();
+            let number = |numbers: &[u32], at: usize| numbers.get(at).copied().filter(|&number| number != 0);
+            let pages = (start..whole).filter_map(|at| Some((at, number(&user.pages, at)?, user.texts[at])));
+            // Where the same prompt with another end goes on, where this one parts from what others have read, and every so
+            // often, for the first that will part from it.
+            let parts = self.prefixes.here(&user.texts, &user.pages).into_iter().max().unwrap_or(0);
+            let mut ends: Vec<usize> = (1..whole).filter(|end| self.every > 0 && end % self.every == 0).chain([parts, whole]).collect();
+            ends.sort_unstable();
+            ends.dedup();
+            let state = |end: usize| Some((end, number(&user.states, end.checked_sub(1)?)?, user.texts[end - 1], Slot::default()));
+            Keep { pages: pages.collect(), states: ends.into_iter().filter(|&end| end > start).filter_map(state).collect() }
+        }));
+        let prompts = found.map(|user| user.map_or_else(Vec::new, |user| user.prompt.clone()));
+        let lengths = [prompts[0].len(), prompts[1].len()];
+        if let Some(from) = &from {
+            self.prefixes.used(&from.pages);
+        }
+        for &(chip, pair) in pairs {
+            let rows = if lone(lengths) { 2 * ROWS } else { ROWS };
+            self.pairs[chip][pair] = Pair { users, lengths, done: start * PAGE, rows, keep: keep.clone() };
+        }
+        Begin { prompts, from, keep }
+    }
+
+    /// The chips of `pairs` read `chunks` chunks of the same prompts: what they keep of them from then on.
+    fn progress(&mut self, pairs: &[(usize, usize)], chunks: usize) {
+        let Some(&(chip, pair)) = pairs.first() else { return };
+        let Pair { done, rows, ref mut keep, .. } = self.pairs[chip][pair];
+        let (keep, end) = (std::mem::take(keep), done + chunks * rows);
+        let now = |count: usize| (done + 1..=end).contains(&(count * PAGE));
+        let on = std::array::from_fn(|chip| pairs.iter().any(|&(own, _)| own == chip));
+        for keep in &keep {
+            for &(at, number, text) in keep.pages.iter().filter(|page| now(page.0 + 1)) {
+                self.prefixes.read(on, at, number, text);
+            }
+            for (_, number, text, slot) in keep.states.iter().filter(|state| now(state.0)) {
+                self.prefixes.saved(*number, *text, slot.clone());
+            }
+        }
+        for &(chip, pair) in pairs {
+            self.pairs[chip][pair].done = end;
+        }
+        self.pairs[chip][pair].keep = keep;
     }
 
     /// Two chunks of the prompt that both chips read, or of one that begins now: the only one that waits, with nothing else
@@ -382,16 +536,20 @@ impl Board {
         if self.wave.is_none() {
             let mut waiting = self.users.values().filter(|user| user.waits());
             let user = waiting.next().filter(|_| waiting.next().is_none())?;
-            let (number, prompt, left) = (user.number, &user.prompt, chunks([user.prompt.len(), 0]));
+            let (number, length, starts) = (user.number, user.prompt.len(), self.starts(user));
+            // Both go on from where both can, unless one alone is sooner done from where it can: two chips take about 0.63
+            // of the time of one.
+            let start = starts[0].min(starts[1]);
+            let (alone, both) = (length - starts[0].max(starts[1]) * PAGE, length - start * PAGE);
+            let left = to_come([length, 0], start);
             let home = self.emptiest()[0];
-            let room = self.pages == 0 || self.paged(1 - home) + prompt.len() / PAGE + 1 <= self.pages * 3 / 4;
-            if left < 2 || !room || self.count_on(home) == USERS || self.reads.iter().any(|reads| !reads.is_empty()) {
+            let room = self.pages == 0 || self.paged(1 - home) + length / PAGE + 1 <= self.pages * 3 / 4;
+            if left < 2 || alone * 100 < both * 63 || !room || self.count_on(home) == USERS || self.reads.iter().any(|reads| !reads.is_empty()) {
                 return None;
             }
             let free = |chip: usize| self.pairs[chip].iter().position(|pair| pair.users == [None; 2]);
             let pairs = [free(0)?, free(1)?];
-            begin = Some(prompt.clone());
-            (0..CHIPS).for_each(|chip| self.pairs[chip][pairs[chip]].users = [Some(number), None]);
+            begin = Some(self.begins(&[(0, pairs[0]), (1, pairs[1])], [Some(number), None], start));
             for user in self.users.values_mut().filter(|user| user.number == number) {
                 user.phase = Phase::Reads { chip: home, pair: pairs[home], which: 0 };
             }
@@ -401,6 +559,7 @@ impl Board {
         wave.left -= 2;
         let (ahead, pairs, left) = (wave.home, wave.pairs, wave.left);
         self.waved = true;
+        self.progress(&[(ahead, pairs[ahead]), (1 - ahead, pairs[1 - ahead])], 2);
         // A last chunk is one chip's.
         if left < 2 {
             self.part();
@@ -452,6 +611,7 @@ impl Board {
 
     /// Notes the first of the `left` chunks of `chip`'s `pair` as done.
     fn goes_on(&mut self, chip: usize, pair: usize, left: usize) {
+        self.progress(&[(chip, pair)], 1);
         if left == 1 {
             self.read_through(chip, pair);
         } else {
@@ -467,7 +627,7 @@ impl Board {
             let (a, b) = (user.prompt.len().div_ceil(ROWS), oldest.prompt.len().div_ceil(ROWS));
             a.abs_diff(b) <= LONG.max(a.min(b) / 4)
         };
-        let others = self.users.values().filter(|user| user.waits() && user.number != oldest.number);
+        let others = self.users.values().filter(|user| user.waits() && user.number != oldest.number && self.starts(user) == [0; CHIPS]);
         others.filter(near).min_by_key(|user| (groups(user).abs_diff(groups(oldest)), user.number)).map(|user| user.number)
     }
 
@@ -482,23 +642,28 @@ impl Board {
     fn begin(&mut self, chip: usize) -> Option<Part> {
         let pair = self.pairs[chip].iter().position(|pair| pair.users == [None; 2])?;
         let places = USERS.checked_sub(self.count_on(chip)).filter(|&places| places > 0)?;
-        let oldest = self.users.values().filter(|user| user.waits()).min_by_key(|user| user.number)?;
-        let alone = places == 1 || (oldest.prompt.len().div_ceil(ROWS) > LONG && self.idle(1 - chip));
+        // The other chip may have more of a prompt, and a place for its user.
+        let other = 1 - chip;
+        let open = self.count_on(other) < USERS && self.pairs[other].iter().any(|pair| pair.users == [None; 2]);
+        let mine = |user: &&User| {
+            let starts = self.starts(user);
+            !open || starts[chip] >= starts[other]
+        };
+        let oldest = self.users.values().filter(|user| user.waits()).filter(mine).min_by_key(|user| user.number)?;
+        let start = self.starts(oldest)[chip];
+        let alone = places == 1 || start > 0 || (oldest.prompt.len().div_ceil(ROWS) > LONG && self.idle(1 - chip));
         let second = self.partner(oldest).filter(|_| !alone);
         let oldest = oldest.number;
         let users = [Some(oldest), second];
-        let prompts = users.map(|number| {
-            let mut prompt = Vec::new();
-            for user in self.users.values_mut().filter(|user| Some(user.number) == number) {
-                let which = usize::from(Some(user.number) == users[1]);
+        for user in self.users.values_mut() {
+            if let Some(which) = users.iter().position(|&number| number == Some(user.number)) {
                 user.phase = Phase::Reads { chip, pair, which };
-                prompt.clone_from(&user.prompt);
             }
-            prompt
-        });
-        self.pairs[chip][pair].users = users;
-        self.goes_on(chip, pair, chunks([prompts[0].len(), prompts[1].len()]));
-        Some(Part { pair, begin: Some(prompts) })
+        }
+        let begin = self.begins(&[(chip, pair)], users, start);
+        let left = to_come([begin.prompts[0].len(), begin.prompts[1].len()], start);
+        self.goes_on(chip, pair, left);
+        Some(Part { pair, begin: Some(begin) })
     }
 
     /// The last chunk of `pair` goes out: whatever comes after it finds the prompts read.
@@ -530,27 +695,31 @@ impl Board {
 mod tests {
     use super::*;
 
+    fn after(begin: &Begin) -> String {
+        begin.from.as_ref().map_or(String::new(), |from| format!(" after {}", from.pages.len()))
+    }
+
     /// Runs the board's jobs as the chips would, a step's tokens at once: the jobs, in short.
     fn run(board: &mut Board, most: usize) -> Vec<String> {
         let mut told = Vec::new();
         while let Some(turn) = (told.len() < most).then(|| board.turn()).flatten() {
             told.push(match turn {
                 // Has a test of its own.
-                Turn::Free(_) => continue,
+                Turn::Free(_) | Turn::Drop { .. } => continue,
                 Turn::Wave { ahead, pairs: [one, two], begin } => {
-                    format!("wave {ahead} {one} {two}{}", begin.map_or(String::new(), |prompt| format!("={}", prompt.len())))
+                    format!("wave {ahead} {one} {two}{}", begin.map_or(String::new(), |begin| format!("={}{}", begin.prompts[0].len(), after(&begin))))
                 }
                 Turn::Admit { chip, from, row } => format!("admit {from:?} {chip}.{row}"),
                 Turn::Read(parts) => {
                     let part = |part: Option<Part>| match part {
                         None => "-".to_string(),
                         Some(Part { pair, begin: None }) => format!("{pair}"),
-                        Some(Part { pair, begin: Some([a, b]) }) => format!("{pair}={}+{}", a.len(), b.len()),
+                        Some(Part { pair, begin: Some(begin) }) => format!("{pair}={}+{}{}", begin.prompts[0].len(), begin.prompts[1].len(), after(&begin)),
                     };
                     let [one, two] = parts.map(part);
                     format!("read {one} {two}")
                 }
-                Turn::Step { at, tokens } => {
+                Turn::Step { at, tokens, .. } => {
                     (0..CHIPS).for_each(|chip| board.stepped(chip, &tokens[chip].map(|token| token + 1)));
                     format!("step at {} {} | {} {}", at[0][0], at[0][1], at[1][0], at[1][1])
                 }
@@ -865,5 +1034,160 @@ mod tests {
         assert_eq!(run(&mut board, 1), ["read 1=200000+190000 0"]);
         // A lone prompt has all 2,048 rows of a chunk; with a second each has half.
         assert_eq!((chunks([4096, 0]), chunks([4097, 0]), chunks([4096, 1]), chunks([100, 0])), (2, 3, 4, 1));
+    }
+
+    /// A conversation's next turn goes on where the last prompt ended, on the chip or chips that read it.
+    #[test]
+    fn mistral5_board_goes_on_after_what_was_read() {
+        let mut board = Board::default();
+        let mut turn = |board: &mut Board, key: u32, found: usize, length: usize| {
+            board.introduce(key, vec![5; found], None);
+            let numbers = |first: u32| -> Vec<u32> { (0..(length / PAGE) as u32).map(|at| first + at).collect() };
+            board.numbers(key, &numbers(100), &numbers(200), 0);
+            board.take(key, &vec![5; length - found], found, false).unwrap();
+            assert!(!board.ready(key, true));
+            let told = run(board, 9);
+            board.leave(key);
+            told
+        };
+        assert_eq!(turn(&mut board, 1, 0, 5 * PAGE + 9), ["wave 0 0 0=10249", "wave 0 0 0", "wave 0 0 0"]);
+        assert_eq!(turn(&mut board, 2, 5 * PAGE, 6 * PAGE + 9), ["wave 0 0 0=12297 after 5"]);
+        assert_eq!(turn(&mut board, 3, 6 * PAGE, 6 * PAGE + 700), ["read 0=12988+0 after 6 -"]);
+        // One chip has read further: it goes on alone.
+        assert_eq!(turn(&mut board, 4, 6 * PAGE, 7 * PAGE + 1), ["wave 0 0 0=14337 after 6"]);
+        assert_eq!(turn(&mut board, 5, 7 * PAGE, 7 * PAGE + 1), ["read 0=14337+0 after 7 -"]);
+        // Another text under the same numbers is read from its start, whatever the scheduler found.
+        board.introduce(6, vec![6; 7 * PAGE], None);
+        board.numbers(6, &(100..107).collect::<Vec<_>>(), &(200..207).collect::<Vec<_>>(), 0);
+        board.take(6, &[6; 10], 7 * PAGE, false).unwrap();
+        assert!(!board.ready(6, true));
+        assert_eq!(run(&mut board, 1), ["wave 0 0 0=14346"]);
+    }
+
+    /// Conversations that grow and branch, a scheduler that gives numbers away again, and chips that do the board's jobs
+    /// later, each at its own pace: pages and states are there when a chip comes to them, and no pool runs out.
+    #[test]
+    fn mistral5_board_keeps_what_the_chips_have() {
+        use super::super::mistral5_pages::Pages;
+        use std::sync::Arc;
+        const POOL: usize = 90;
+        let (mut reused, mut read, mut dropped, mut least) = (0, 0, 0, POOL);
+        for seed in 1..30u64 {
+            let mut state = seed * 0x9E37_79B9_7F4A_7C15;
+            let mut random = |below: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 16) as usize % below
+            };
+            let mut board = Board { pages: POOL, ..Board::default() };
+            // A chip's places: rows, then pairs; and what it reads in each pair.
+            let mut chips: Vec<Pages> = (0..CHIPS).map(|_| Pages::new(POOL, USERS + 2 * PAIRS)).collect();
+            let mut reads: Vec<Vec<Option<(Begin, usize)>>> = (0..CHIPS).map(|_| (0..PAIRS).map(|_| None).collect()).collect();
+            let mut jobs: [VecDeque<Arc<Turn>>; CHIPS] = Default::default();
+            // The scheduler: a number for every text it has seen, the oldest given to the next.
+            let mut numbers: VecDeque<(u64, u32)> = (1..220).map(|number| (0, number)).collect();
+            let mut number = |text: u64| {
+                let at = numbers.iter().position(|&(own, _)| own == text).unwrap_or(0);
+                let (_, number) = numbers.remove(at).unwrap();
+                numbers.push_back((text, number));
+                number
+            };
+            let mut talks: Vec<Vec<usize>> = (0..6).map(|talk| vec![talk % 2; 3 * PAGE]).collect();
+            let mut running: Vec<(u32, usize)> = Vec::new();
+            for key in 0..4000u32 {
+                if running.len() < 6 && random(4) == 0 {
+                    let talk = &mut talks[random(6)];
+                    talk.extend(vec![2 + random(3); random(2 * PAGE)]);
+                    if talk.len() > 12 * PAGE {
+                        talk.truncate(random(12) * PAGE + 100);
+                    }
+                    let hashes = texts(talk);
+                    let given: [Vec<u32>; 2] = [1, 2].map(|kind| hashes.iter().map(|&text| number(text.wrapping_mul(kind) | 1)).collect());
+                    let found = random(hashes.len() + 1) * PAGE;
+                    board.introduce(key, talk[..found].to_vec(), None);
+                    board.numbers(key, &given[0], &given[1], [0, 1, 4][seed as usize % 3]);
+                    let rest: Vec<i64> = talk[found..].iter().map(|&token| token as i64).collect();
+                    if rest.is_empty() {
+                        board.leave(key);
+                        continue;
+                    }
+                    board.take(key, &rest, found, false).unwrap();
+                    board.ready(key, true);
+                    running.push((key, 40 + random(200)));
+                }
+                running.iter_mut().for_each(|user| user.1 -= 1);
+                running.iter().filter(|user| user.1 == 0).for_each(|user| board.leave(user.0));
+                running.retain(|user| user.1 > 0);
+                for _ in 0..random(4) {
+                    let Some(turn) = board.turn() else { break };
+                    let turn = Arc::new(turn);
+                    jobs.iter_mut().for_each(|jobs| jobs.push_back(turn.clone()));
+                }
+                // Chip 0 may be ahead of chip 1 or behind it, but both do a chunk together.
+                for chip in 0..CHIPS {
+                    for _ in 0..random(5) {
+                        let Some(turn) = jobs[chip].pop_front() else { break };
+                        let pages = &mut chips[chip];
+                        let mut chunk = |pair: usize, begin: Option<&Begin>, rows: Option<usize>, saves: bool| {
+                            let place = USERS + 2 * pair;
+                            if let Some(begin) = begin {
+                                (0..2).for_each(|which| pages.release(place + which));
+                                let mut done = 0;
+                                if let Some(From { pages: blocks, texts, state }) = &begin.from {
+                                    assert_eq!(pages.found(blocks, texts), blocks.len(), "seed {seed}, key {key}, chip {chip}");
+                                    // Both chips are at the same chunk in truth: the other's state may come a little later.
+                                    if let Some(state) = state.wait(std::time::Duration::ZERO) {
+                                        assert_eq!(state[..], texts.last().unwrap().to_le_bytes());
+                                    }
+                                    pages.share(place, blocks);
+                                    done = blocks.len() * PAGE;
+                                    reused += blocks.len();
+                                }
+                                reads[chip][pair] = Some((begin.clone(), done));
+                            }
+                            let (begin, done) = reads[chip][pair].as_mut().unwrap();
+                            let lengths = [begin.prompts[0].len(), begin.prompts[1].len()];
+                            let (from, end) = (*done, *done + rows.unwrap_or(if lone(lengths) { 2 * ROWS } else { ROWS }));
+                            *done = end;
+                            for (which, keep) in begin.keep.iter().enumerate() {
+                                let length = begin.prompts[which].len();
+                                if length > 0 {
+                                    pages.ensure(place + which, length, end).unwrap();
+                                }
+                                for &(at, number, text) in keep.pages.iter().filter(|page| (from + 1..=end).contains(&((page.0 + 1) * PAGE))) {
+                                    pages.keep(place + which, at, number, text);
+                                    read += 1;
+                                }
+                                for (_, _, text, slot) in keep.states.iter().filter(|state| saves && (from + 1..=end).contains(&(state.0 * PAGE))) {
+                                    slot.fill(text.to_le_bytes().to_vec());
+                                }
+                            }
+                        };
+                        match &*turn {
+                            Turn::Read(parts) => {
+                                if let Some(Part { pair, begin }) = &parts[chip] {
+                                    chunk(*pair, begin.as_ref(), None, true);
+                                }
+                            }
+                            Turn::Wave { ahead, pairs, begin } => chunk(pairs[chip], begin.as_ref(), Some(4 * ROWS), chip == *ahead),
+                            Turn::Drop { chip: own, number } if *own == chip => {
+                                pages.forget(*number);
+                                dropped += 1;
+                            }
+                            Turn::Free(Place::Pair { chip: own, pair }) if *own == chip => {
+                                (0..2).for_each(|which| pages.release(USERS + 2 * pair + which));
+                            }
+                            _ => (),
+                        }
+                        least = least.min(chips[chip].spare());
+                        assert_eq!(chips[chip].evicted, 0, "seed {seed}, key {key}: chip {chip} had to make room itself");
+                    }
+                }
+            }
+        }
+        let told = format!("{reused} pages reused, {read} read, {dropped} dropped, never fewer than {least} free");
+        println!("{told}");
+        assert!(reused > 2000 && read > 2000 && dropped > 2000 && least < POOL / 2, "{told}");
     }
 }

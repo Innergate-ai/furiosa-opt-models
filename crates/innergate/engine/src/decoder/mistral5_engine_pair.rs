@@ -147,6 +147,7 @@ impl Half {
     ) -> io::Result<[usize; USERS]> {
         let Self { seat, stage } = self;
         let positions = stage.enter(&mut seat.chip, group, streams, at, times).await?;
+        let users_at = *at;
         let Stage { blocks, room, .. } = &mut *stage;
         let mut chosen = false;
         for at in 0..blocks.len() {
@@ -174,7 +175,7 @@ impl Half {
                 seen.push(read(&mut seat.chip, &room.streams.0).await?);
             }
         }
-        stage.best(&mut seat.chip, times).await
+        stage.next(&mut seat.chip, &users_at, times).await
     }
 
     /// A chunk of this chip's two prompts, as [`Stage::read`], through all blocks; without one it only lends its half of
@@ -253,7 +254,7 @@ impl Half {
         reading.done = own.start;
         let mut chunk = stage.enter_chunk(&mut seat.chip, reading, streams).await?;
         // Of the other's rows too: a chip gets their entries.
-        stage.pages.ensure(reading.group * USERS + 2 * reading.pair, reading.fill[0], parts[1].end)?;
+        stage.pages.ensure(reading.group * USERS + 2 * reading.pair, reading.ends[0], parts[1].end)?;
         let blocks = &stage.blocks;
         let count = blocks.len();
         // Every block's number among the recurrences.
@@ -312,6 +313,22 @@ impl Half {
         reading.done = parts[1].end;
         Ok(out)
     }
+}
+
+/// The recurrences' states that chip `sender` left for the other in its last chunk of a wave, as [`Stage::save`] gives them:
+/// they are on the host already.
+pub(in crate::decoder) fn mailed(half: &Half, common: &Common, sender: usize) -> io::Result<Vec<u8>> {
+    let (mut states, mut tails) = (Vec::new(), Vec::new());
+    for (at, block) in half.stage.blocks.iter().enumerate() {
+        if let Mixer::Gdp(..) = block.mixer {
+            let mail = common.mail[at][sender].lock().map_err(|_| io::Error::other("the other chip's thread panicked"))?;
+            let (state, tail) = mail[..gdp_read::STATE + gdp_read::TAIL].split_at(gdp_read::STATE);
+            states.extend_from_slice(state);
+            tails.extend(gdp_read::one_tail(tail, 0));
+        }
+    }
+    states.append(&mut tails);
+    Ok(states)
 }
 
 impl Twins {
@@ -631,18 +648,25 @@ pub async fn check_read(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     Ok(report)
 }
 
+/// The tokens of a check's text: not a whole number of groups, `NEMO_CHECK_PAGES` pages or 4. From 5 pages on
+/// attention chooses its entries, and beyond 16 the search for the cut-offs starts where that of the rows before ended.
+fn check_length() -> io::Result<usize> {
+    let pages: usize = std::env::var("NEMO_CHECK_PAGES").map_or(Ok(4), |pages| pages.parse()).map_err(io::Error::other)?;
+    Ok(pages * PAGE - 700)
+}
+
 /// A real text of more than 2,048 tokens as a lone prompt, which has both places of its chunks, against the same text in
 /// both places as two prompts, and read by both chips in turns: every token's streams, what the decode step says after
 /// either, and what a chunk takes.
 pub async fn check_lone(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     /// Not a whole number of groups.
-    const LENGTH: usize = 4 * CHUNK - 700;
+    let length = check_length()?;
     const NEW: usize = 32;
     let need = |name: &str| std::env::var(name).map_err(|_| io::Error::other(format!("{name} is not set")));
     let checkpoint = Checkpoint::open(Path::new(&need("NEMO_MODEL")?))?;
     let all = speed_tokens()?.ok_or_else(|| io::Error::other("NEMO_SPEED is not set"))?;
-    let all: Vec<usize> = all.iter().cycle().take(LENGTH + 1).copied().collect();
-    let (text, last) = (&all[..LENGTH], all[LENGTH]);
+    let all: Vec<usize> = all.iter().cycle().take(length + 1).copied().collect();
+    let (text, last) = (&all[..length], all[length]);
     let mut twins = Twins::load(device, &checkpoint, CHECK_PAGES)?;
     let row = STREAMS * HIDDEN * 2;
     let mut report = Vec::new();
@@ -690,12 +714,12 @@ pub async fn check_lone(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         for (side, reading) in readings.into_iter().enumerate() {
             twins.end(side, reading).await?;
         }
-        rows.drain(..fill.rows[0] * row);
+        rows.truncate(length * row);
         let (mut said, mut token) = (Vec::new(), last);
         for step in 0..NEW {
             let own = |of: usize, user: usize, value: usize| if (of, user) == (side, 0) { value } else { 0 };
             let streams = [0, 1].map(|of| embed(&checkpoint, &std::array::from_fn::<_, USERS, _>(|user| own(of, user, token))));
-            let at: [[usize; USERS]; 2] = std::array::from_fn(|of| std::array::from_fn(|user| own(of, user, LENGTH + step)));
+            let at: [[usize; USERS]; 2] = std::array::from_fn(|of| std::array::from_fn(|user| own(of, user, length + step)));
             let [one, two] = streams;
             token = twins.step(0, [one?, two?], [&at[0], &at[1]], &mut timers(true), None)?[side][0];
             said.push(token);
@@ -705,16 +729,116 @@ pub async fn check_lone(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     for (name, one, two) in [("lone against two", 1, 0), ("chip 1 against chip 0", 2, 1), ("both against one", 3, 1), ("chip 1 ahead against chip 0", 4, 3), ("going on on chip 1", 5, 3)] {
         let ((got, new), (want, own)) = (&made[one], &made[two]);
         let mut errors: Vec<f64> = got.chunks_exact(row).zip(want.chunks_exact(row)).map(|(g, w)| error(g, w)).collect();
-        let first = errors.iter().position(|&error| error > 0.0).unwrap_or(LENGTH);
-        report.push((format!("lone: {name}: tokens with the same bits before the first other, of {LENGTH}"), first as f64));
-        let tail = errors[LENGTH - 16..].iter().copied().fold(0f64, f64::max);
+        let first = errors.iter().position(|&error| error > 0.0).unwrap_or(length);
+        report.push((format!("lone: {name}: tokens with the same bits before the first other, of {length}"), first as f64));
+        let tail = errors[length - 16..].iter().copied().fold(0f64, f64::max);
         errors.sort_by(f64::total_cmp);
-        report.push((format!("lone: {name}: the median token's rms error over rms"), errors[LENGTH / 2]));
-        report.push((format!("lone: {name}: the 99th of 100"), errors[LENGTH * 99 / 100]));
+        report.push((format!("lone: {name}: the median token's rms error over rms"), errors[length / 2]));
+        report.push((format!("lone: {name}: the 99th of 100"), errors[length * 99 / 100]));
         report.push((format!("lone: {name}: the worst of the last 16"), tail));
         report.push((format!("lone: {name}: control, the token after"), error(&got[row..], &want[..want.len() - row])));
         let same = new.iter().zip(own).take_while(|(a, b)| a == b).count();
         report.push((format!("lone: {name}: equal new tokens until the first other, of {NEW}"), same as f64));
+    }
+    Ok(report)
+}
+
+/// A text read from its start, its state saved and its pages kept after every page, against the same text from each of
+/// these on, by a user in another place: the bits of every row, and what the decode step says. Also from what a prompt
+/// of two leaves, and the time that saving and going on take. And the text with another behind its end, where its filling
+/// is otherwise: nothing may see it, neither the text nor the steps after it.
+pub async fn check_resume(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    let length = check_length()?;
+    const NEW: usize = 32;
+    let need = |name: &str| std::env::var(name).map_err(|_| io::Error::other(format!("{name} is not set")));
+    let checkpoint = Checkpoint::open(Path::new(&need("NEMO_MODEL")?))?;
+    let all = speed_tokens()?.ok_or_else(|| io::Error::other("NEMO_SPEED is not set"))?;
+    let all: Vec<usize> = all.iter().cycle().take(length + 1).copied().collect();
+    let (text, last) = (&all[..length], all[length]);
+    let backwards: Vec<usize> = text.iter().rev().copied().collect();
+    let hashes = pages::texts(text);
+    let mut twins = Twins::load(device, &checkpoint, CHECK_PAGES)?;
+    let row = STREAMS * HIDDEN * 2;
+    let mut report = Vec::new();
+    // By the page after which it was saved: of the lone text, then of the second of two.
+    let mut saved: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
+    let mut made: Vec<(Vec<u8>, Vec<usize>)> = Vec::new();
+    // Name; the place of the prompt among two; the pair of places; whose state it goes on from, after how many pages.
+    let cases = [
+        ("whole", 0, 0, None),
+        ("second of two", 1, 0, None),
+        ("after 1 page", 0, 1, Some((0, 1))),
+        ("after 3 pages", 0, 2, Some((0, 3))),
+        ("after 2 pages of the second of two", 0, 1, Some((1, 2))),
+        ("after all whole pages", 0, 1, Some((0, length / PAGE))),
+        ("whole, a text behind it", 0, 0, None),
+        ("second of two, a text behind it", 1, 0, None),
+    ];
+    // The text, and the other one, with tokens behind that are not theirs.
+    let longer = |text: &[usize]| -> Vec<usize> { text.iter().chain(&all[1000..1000 + 2 * WIDE]).copied().collect() };
+    let (text_on, backwards_on) = (longer(text), longer(&backwards));
+    for (name, which, pair, from) in cases {
+        twins.reset().await?;
+        let prompts = if which == 0 { [text, &[][..]] } else { [&backwards[..], text] };
+        let fill = filling(prompts.map(<[usize]>::len));
+        let mut reading = twins.begin(0, 0, pair, fill).await?;
+        let place = 2 * pair + which;
+        if let Some((of, count)) = from {
+            let blocks: Vec<u32> = (0..count as u32).map(|at| at + 100 * of as u32).collect();
+            let Half { seat, stage } = &mut twins.halves[0];
+            report.push((format!("resume: {name}: pages found, of {count}"), stage.pages.found(&blocks, &hashes) as f64));
+            let started = Instant::now();
+            stage.resume(&mut seat.chip, &mut reading, count * PAGE, &saved[of][count - 1], &blocks).await?;
+            report.push((format!("resume: {name}: ms to go on"), started.elapsed().as_secs_f64() * 1e3));
+        }
+        let mut rows = Vec::new();
+        while reading.done < fill.rows {
+            let behind = if which == 0 { [&text_on[..], &[][..]] } else { [&backwards_on[..], &text_on[..]] };
+            let shown = if name.ends_with("behind it") { behind } else { prompts };
+            let mut streams = embed_chunk(&checkpoint, shown, reading.done, CHUNK / WIDE)?;
+            streams.truncate((fill.rows - reading.done) * if fill.lone { 1 } else { 2 } * row);
+            let own = [Some((&mut reading, streams)), None];
+            let out = &twins.read(own, [&mut Stepping::default(), &mut Stepping::default()], &mut timers(true))?[0];
+            let step = if fill.lone { 1 } else { 2 };
+            out.chunks_exact(gdp_read::TOKENS * row).skip(which).step_by(step).for_each(|part| rows.extend_from_slice(part));
+            if from.is_none() && reading.done % PAGE == 0 && reading.done <= length {
+                let Half { seat, stage } = &mut twins.halves[0];
+                let (at, started) = (reading.done / PAGE - 1, Instant::now());
+                saved[which].push(stage.save(&mut seat.chip, &reading, which).await?);
+                report.push((format!("resume: {name}: ms to save after page {at}"), started.elapsed().as_secs_f64() * 1e3));
+                stage.pages.keep(place, at, (at + 100 * which) as u32, hashes[at]);
+            }
+        }
+        twins.end(0, reading).await?;
+        rows.truncate((length - from.map_or(0, |(_, count)| count * PAGE)) * row);
+        let (mut said, mut token) = (Vec::new(), last);
+        for step in 0..NEW {
+            let own = |of: usize, user: usize, value: usize| if (of, user) == (0, place) { value } else { 0 };
+            let streams = [0, 1].map(|of| embed(&checkpoint, &std::array::from_fn::<_, USERS, _>(|user| own(of, user, token))));
+            let at: [[usize; USERS]; 2] = std::array::from_fn(|of| std::array::from_fn(|user| own(of, user, length + step)));
+            let [one, two] = streams;
+            token = twins.step(0, [one?, two?], [&at[0], &at[1]], &mut timers(true), None)?[0][place];
+            said.push(token);
+        }
+        made.push((rows, said));
+    }
+    for (at, (name, _, _, from)) in cases.iter().enumerate().skip(1) {
+        // The second of two against the lone text: what other company alone changes.
+        let of = if at == 1 { 0 } else { from.map_or(cases[at].1, |(of, _)| of) };
+        let (got, new) = &made[at];
+        let (want, own) = (&made[of].0[made[of].0.len() - got.len()..], &made[of].1);
+        let differ = got.chunks_exact(2).zip(want.chunks_exact(2)).filter(|(a, b)| a != b).count();
+        report.push((format!("resume: {name}: values other than without, of {}", got.len() / 2), differ as f64));
+        report.push((format!("resume: {name}: rms error over rms"), error(got, want)));
+        let mut errors: Vec<f64> = got.chunks_exact(row).zip(want.chunks_exact(row)).map(|(got, want)| error(got, want)).collect();
+        report.push((format!("resume: {name}: tokens with the same bits before the first other, of {}", errors.len()), errors.iter().position(|&error| error > 0.0).unwrap_or(errors.len()) as f64));
+        errors.sort_by(f64::total_cmp);
+        for (part, name_of) in [(50, "median"), (99, "99th of 100")] {
+            report.push((format!("resume: {name}: a token's rms error over rms, {name_of}"), errors[errors.len() * part / 100]));
+        }
+        report.push((format!("resume: {name}: control, a token later"), error(&got[row..], &want[..want.len() - row])));
+        let same = new.iter().zip(own).take_while(|(a, b)| a == b).count();
+        report.push((format!("resume: {name}: equal new tokens until the first other, of {NEW}"), same as f64));
     }
     Ok(report)
 }
@@ -789,6 +913,8 @@ pub async fn check_between(device: &mut Device) -> io::Result<Vec<(String, f64)>
                 let count = both[0].said.len() * ALL;
                 report.push((format!("{what}: tokens that differ from the steps alone, of {count}"), unlike(&both, &alone[0]) as f64));
             }
+            // What stands behind the prompt is nobody's.
+            rows.truncate(LENGTH * STREAMS * HIDDEN * 2);
             made.push(rows);
         }
         let differ = made[0].chunks_exact(2).zip(made[1].chunks_exact(2)).filter(|(a, b)| a != b).count();

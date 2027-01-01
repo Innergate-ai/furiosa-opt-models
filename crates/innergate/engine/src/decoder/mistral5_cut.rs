@@ -151,7 +151,8 @@ impl Search {
             .zip(&self.entries)
             .flat_map(|([a, b], &entries)| {
                 // A row that sees no more than it may choose takes all.
-                let (low, high) = if entries <= SEEN { (-FAR, -FAR) } else { (a.cut().max(-512.0), b.cut().min(512.0)) };
+                // One that sees nothing takes none.
+                let (low, high) = if entries == 0 { (FAR, FAR) } else if entries <= SEEN { (-FAR, -FAR) } else { (a.cut().max(-512.0), b.cut().min(512.0)) };
                 (0..CUTS).map(move |i| low + (high - low) * i as f32 / (CUTS - 1) as f32)
             })
             .collect()
@@ -187,7 +188,7 @@ impl Search {
     }
 
     pub(super) fn cuts(&self) -> Vec<f32> {
-        self.rows.iter().map(Between::cut).collect()
+        self.rows.iter().zip(&self.entries).map(|(row, &entries)| if entries == 0 { FAR } else { row.cut() }).collect()
     }
 }
 
