@@ -8,6 +8,7 @@ use super::mistral5_guide::Guided;
 use super::mistral5_sample::Sampling;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use std::io;
 
 /// Users of a chip, and a prompt's tokens a chunk, as the engine has them.
@@ -76,6 +77,7 @@ pub(super) struct User {
     states: Vec<u32>,
     /// [`texts`] of the whole prompt, once it waits.
     texts: Vec<u64>,
+    came: Instant,
 }
 
 impl User {
@@ -182,6 +184,8 @@ pub(super) struct Board {
     current: [Option<usize>; CHIPS],
     /// Pages of entries that a chip has, if it is not 0: both chips read a prompt only if its copy leaves some.
     pub(super) pages: usize,
+    /// How long a short prompt waits for others to be read with, while users step.
+    pub(super) gather: Duration,
     pub(super) failed: Option<String>,
     pub(super) closing: bool,
 }
@@ -249,6 +253,7 @@ impl Board {
             pages: Vec::new(),
             states: Vec::new(),
             texts: Vec::new(),
+            came: Instant::now(),
         };
         self.users.insert(key, user);
     }
@@ -370,7 +375,7 @@ impl Board {
         }
         // The chips step once between two chunks.
         let steps = self.steps();
-        if !steps || self.stepped {
+        if (!steps || self.stepped) && self.gathers().is_none() {
             if let Some(turn) = self.read() {
                 self.stepped = false;
                 return Some(turn);
@@ -381,6 +386,21 @@ impl Board {
         }
         self.stepped = true;
         Some(self.step())
+    }
+
+    /// How much longer the prompts that wait are kept for others to come: a chunk takes nearly as long for one as for one in
+    /// each of its four places. Not if nobody steps, if a prompt fills its place, or if the chips read anyway.
+    pub(super) fn gathers(&self) -> Option<Duration> {
+        if self.gather.is_zero() || self.wave.is_some() || self.reads.iter().any(|reads| !reads.is_empty()) || self.placed().next().is_none() {
+            return None;
+        }
+        let waiting: Vec<&User> = self.users.values().filter(|user| user.waits()).collect();
+        let fills = |user: &&User| user.prompt.len() - self.starts(user).into_iter().max().unwrap_or(0) * PAGE >= ROWS;
+        if waiting.len() >= 2 * CHIPS || waiting.iter().any(fills) {
+            return None;
+        }
+        let longest = waiting.iter().map(|user| user.came.elapsed()).max()?;
+        self.gather.checked_sub(longest).filter(|rest| !rest.is_zero())
     }
 
     /// What the chips do in the middle of a chunk: users leave and come as between chunks, but for the prompts being read, and
@@ -768,6 +788,46 @@ mod tests {
         let told = run(&mut board, 3);
         assert_eq!(told, ["admit Some((0, 1)) 0.1", "admit Some((0, 0)) 1.0", "step at 304 2000 | 10 0"]);
         assert_eq!((board.token(8), board.token(9)), (Some(51), Some(61)));
+    }
+
+    #[test]
+    fn mistral5_board_gathers_short_prompts_while_others_step() {
+        let hour = Duration::from_secs(3600);
+        let mut board = Board { gather: hour, ..Board::default() };
+        // Nobody steps: it is read at once.
+        comes(&mut board, 1, 10);
+        assert_eq!(run(&mut board, 9), ["read 0=10+0 -"]);
+        assert!(board.ready(1, true));
+        board.take(1, &[40], 10, true).unwrap();
+        assert_eq!(run(&mut board, 2), ["admit Some((0, 0)) 0.0", "step at 10 0 | 0 0"]);
+        // Three wait, whether or not there is a step to do, and the fourth starts them all.
+        for key in 2..5 {
+            comes(&mut board, key, 10 * key as usize);
+            assert!(run(&mut board, 9).iter().all(|told| told.starts_with("step")));
+            assert!(board.gathers().is_some_and(|rest| rest < hour));
+        }
+        comes(&mut board, 5, 50);
+        assert!(board.gathers().is_none());
+        assert_eq!(run(&mut board, 1), ["read 0=40+50 0=20+30"]);
+        (2..6).for_each(|key| board.leave(key));
+        run(&mut board, 9);
+        // One that fills its place does not wait.
+        comes(&mut board, 6, ROWS + 1);
+        assert!(run(&mut board, 9).iter().any(|told| told.starts_with("read")));
+        board.leave(6);
+        run(&mut board, 9);
+        // Nor does one whose time is up, or that nobody steps beside any more.
+        comes(&mut board, 7, 10);
+        assert!(run(&mut board, 9).iter().all(|told| told.starts_with("step")));
+        board.gather = Duration::from_millis(1);
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(run(&mut board, 9).iter().any(|told| told.starts_with("read")));
+        board.leave(7);
+        board.gather = hour;
+        comes(&mut board, 8, 10);
+        assert!(!run(&mut board, 9).iter().any(|told| told.starts_with("read")));
+        board.leave(1);
+        assert!(run(&mut board, 9).iter().any(|told| told.starts_with("read")));
     }
 
     #[test]
