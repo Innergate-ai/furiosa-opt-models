@@ -36,6 +36,11 @@ struct Kept {
 /// The hash of a text up to the end of each of its whole pages. It alone says whose pages a prompt goes on from, so it is
 /// keyed, anew in every process: nobody can make a text that passes for another's.
 pub(super) fn texts(tokens: &[usize]) -> Vec<u64> {
+    texts_by(tokens, PAGE)
+}
+
+/// The same up to the end of every whole `size` tokens.
+pub(super) fn texts_by(tokens: &[usize], size: usize) -> Vec<u64> {
     use std::hash::{BuildHasher, Hasher, RandomState};
     static KEY: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
     let page = |hash: &mut u64, page: &[usize]| {
@@ -45,7 +50,7 @@ pub(super) fn texts(tokens: &[usize]) -> Vec<u64> {
         *hash = hasher.finish();
         Some(*hash)
     };
-    tokens.chunks_exact(PAGE).scan(0, page).collect()
+    tokens.chunks_exact(size).scan(0, page).collect()
 }
 
 impl Pages {
@@ -122,6 +127,22 @@ impl Pages {
             self.holders[kept.page as usize] += 1;
             self.held[place].push(kept.page);
         }
+    }
+
+    /// A page of its own for `place`, after those it shares, to go on in the one kept as `block`, which is not full: the
+    /// two pages, for the caller to copy what the first has.
+    pub(super) fn part(&mut self, place: usize, block: u32) -> io::Result<(u32, u32)> {
+        self.clock += 1;
+        let kept = self.kept.get_mut(&block).ok_or_else(|| io::Error::other("a part of a page that nobody keeps"))?;
+        kept.used = self.clock;
+        let from = kept.page;
+        // Not to be given away for its own copy.
+        self.holders[from as usize] += 1;
+        let to = self.give();
+        self.drop(from);
+        let to = to.ok_or_else(|| io::Error::other("the attentions' memory has no free page"))?;
+        self.held[place].push(to);
+        Ok((from, to))
     }
 
     /// Gives `place` what it lacks for `entries` entries, of which those from `end` on are filling.
@@ -229,6 +250,24 @@ mod tests {
         pages.ensure(0, ALL, PAGE).unwrap();
         pages.keep(0, 0, 70, 5);
         assert_eq!((pages.found(&[70], &hashes), pages.found(&[70], &[5])), (0, 1));
+    }
+
+    #[test]
+    fn mistral5_pages_go_on_in_a_copy() {
+        let mut pages = Pages::new(4, 2);
+        pages.ensure(0, usize::MAX, PAGE + 7).unwrap();
+        pages.keep(0, 0, 70, 1);
+        pages.keep(0, 1, 71, 2);
+        pages.share(1, &[70]);
+        assert_eq!(pages.part(1, 71).unwrap(), (2, 3));
+        assert_eq!((pages.of(0), pages.of(1)), (&[1, 2][..], &[1, 3][..]));
+        assert!(pages.part(1, 72).is_err() && pages.part(1, 71).is_err());
+        // The page that is copied does not go for its copy, though nobody else holds it.
+        (0..2).for_each(|place| pages.release(place));
+        pages.share(1, &[]);
+        pages.ensure(0, usize::MAX, PAGE).unwrap();
+        assert_eq!(pages.part(1, 71).unwrap().0, 2);
+        assert_eq!((pages.found(&[71], &[2]), pages.found(&[70], &[1]), pages.holders[2]), (1, 0, 1));
     }
 
     /// Users come, share, go on and leave at random: every page is somebody's, kept or free, and nobody writes a page

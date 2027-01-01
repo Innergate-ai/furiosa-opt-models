@@ -512,6 +512,24 @@ impl Block {
                     if reading.lone {
                         ends[1] = gdp_read::TOKENS;
                     }
+                    // What a chunk begins with is there before it.
+                    let places = if reading.lone { 1 } else { 2 };
+                    for &(which, rows) in reading.marks.iter().filter(|&&(which, rows)| at > 0 && which < places && first[which] == rows) {
+                        let from = (2 * reading.pair + which) * gdp_read::STATE;
+                        let mut found = vec![0; gdp_read::STATE + gdp_read::TAIL];
+                        fetch(device, vec![(&memory.state, from..from + gdp_read::STATE), (tail, 0..gdp_read::TAIL)], &mut found).await?;
+                        let (state, both) = found.split_at(gdp_read::STATE);
+                        let mut marked = reading.marked.borrow_mut();
+                        if number == 0 {
+                            marked.retain(|found| found.0 != (which, rows));
+                            marked.push(((which, rows), Default::default()));
+                        }
+                        let Some((_, [states, tails])) = marked.iter_mut().find(|found| found.0 == (which, rows)) else {
+                            return Err(io::Error::other("a state without those before it"));
+                        };
+                        states.extend_from_slice(state);
+                        tails.extend(gdp_read::one_tail(both, which));
+                    }
                     let left = weights.read_until(device, gdp, memory, reading.pair, tail, &of(rows)?, &of(result)?, ends, times).await?;
                     for which in 0..if reading.lone { 1 } else { 2 } {
                         if ends[which] == 0 || first[which] + ends[which] != reading.ends[which] {
@@ -895,6 +913,10 @@ pub struct Reading {
     tails: Vec<HbmBuffer>,
     /// The same of prompts of two that have ended, by recurrence and prompt: the other may go on.
     ended: std::cell::RefCell<Vec<[Option<Vec<u8>>; 2]>>,
+    /// Rows `(prompt, rows)` after which the states are wanted in the middle of a chunk, whole groups of 128.
+    pub(super) marks: Vec<(usize, usize)>,
+    /// What was found there: every recurrence's state, and its tail.
+    marked: std::cell::RefCell<Vec<((usize, usize), [Vec<u8>; 2])>>,
 }
 
 impl Reading {
@@ -906,6 +928,15 @@ impl Reading {
     /// The rows of a prompt: what it had before this reading, and what was read here.
     pub(super) fn done_of(&self, which: usize) -> usize {
         self.starts[which] + self.done
+    }
+
+    /// The state after one of the [`Reading::marks`], as [`Stage::save`] gives it, if a chunk has come by.
+    pub(super) fn marked(&self, which: usize, rows: usize) -> Option<Vec<u8>> {
+        let mut marked = self.marked.borrow_mut();
+        let at = marked.iter().position(|found| found.0 == (which, rows))?;
+        let [mut states, tails] = marked.swap_remove(at).1;
+        states.extend(tails);
+        Some(states)
     }
 
     /// As if `rows` had been read before, whatever they were.
@@ -949,7 +980,7 @@ impl Stage {
         // A prompt of nothing has the tail before a text.
         let none = fill.ends.map(|end| (end == 0).then(|| vec![0; gdp_read::TAIL]));
         let ended = std::cell::RefCell::new(vec![none; tails.len()]);
-        Ok(Reading { group, pair, starts: [0; 2], done: 0, lone: fill.lone, ends: fill.ends, tails, ended })
+        Ok(Reading { group, pair, starts: [0; 2], done: 0, lone: fill.lone, ends: fill.ends, tails, ended, marks: Vec::new(), marked: Default::default() })
     }
 
     /// The next tokens of both prompts, up to [`CHUNK`]: groups of 128 of the one and 128 of the other, their streams
@@ -1088,10 +1119,12 @@ impl Stage {
 
     /// Goes on with the prompt `which` of a reading that has just begun as if its first `rows` had been read: `saved` by
     /// [`Stage::save`] after them, on any chip, and `blocks` the kept pages of these rows, all of them found on this one.
-    /// A lone one's two starts both become `rows`; the tails' buffers keep what the other place had.
+    /// The last block may be one that these rows do not fill: the prompt goes on in a copy. A lone one's two starts both
+    /// become `rows`; the tails' buffers keep what the other place had.
     pub async fn resume(&mut self, device: &mut Device, reading: &mut Reading, which: usize, rows: usize, saved: &[u8], blocks: &[u32]) -> io::Result<()> {
         let count = reading.tails.len();
-        let whole = rows > 0 && rows == blocks.len() * super::mistral5_pages::PAGE && rows < reading.ends[which];
+        const PAGE: usize = super::mistral5_pages::PAGE;
+        let whole = rows > 0 && rows % WIDE == 0 && blocks.len() == rows.div_ceil(PAGE) && rows < reading.ends[which];
         if reading.done != 0 || !whole || saved.len() != count * (gdp_read::STATE + gdp_read::ONE) {
             return Err(io::Error::other(format!("a prompt does not go on after {rows} rows of {} pages", blocks.len())));
         }
@@ -1105,18 +1138,47 @@ impl Stage {
             }
         }
         device.pdma.to_hbm(pairs).await.map_err(other)?;
-        for (buffer, tail) in reading.tails.iter_mut().zip(tails.chunks_exact(gdp_read::ONE)) {
-            // The buffer holds both prompts' tails: this prompt's goes in, the other's stays.
-            let mut both = read(device, buffer).await?;
-            gdp_read::put_tail(&mut both, tail, which);
-            device.pdma.to_hbm(vec![(&both[..], buffer.slice_mut(0, ..).map_err(other)?)]).await.map_err(other)?;
+        // The buffers hold both prompts' tails: this prompt's goes in, the other's stays.
+        let mut both = vec![0; count * gdp_read::TAIL];
+        fetch(device, reading.tails.iter().map(|tail| (tail, 0..gdp_read::TAIL)).collect(), &mut both).await?;
+        let mut pairs = Vec::new();
+        for ((buffer, both), tail) in reading.tails.iter_mut().zip(both.chunks_exact_mut(gdp_read::TAIL)).zip(tails.chunks_exact(gdp_read::ONE)) {
+            gdp_read::put_tail(both, tail, which);
+            pairs.push((&*both, buffer.slice_mut(0, ..).map_err(other)?));
         }
-        self.pages.share(reading.group * USERS + 2 * reading.pair + which, blocks);
+        device.pdma.to_hbm(pairs).await.map_err(other)?;
+        let place = reading.group * USERS + 2 * reading.pair + which;
+        self.pages.share(place, &blocks[..rows / PAGE]);
+        if rows % PAGE != 0 {
+            let (from, to) = self.pages.part(place, blocks[rows / PAGE])?;
+            self.copy_entries(device, [from, to].map(|page| page as usize * PAGE), rows % PAGE).await?;
+        }
         reading.starts[which] = rows;
         if reading.lone {
             reading.starts[1] = rows;
         }
         Ok(())
+    }
+
+    /// Copies `count` entries of every attention, by where they lie in the pools.
+    async fn copy_entries(&mut self, device: &mut Device, [from, to]: [usize; 2], count: usize) -> io::Result<()> {
+        use super::mistral5_attn_block::{ENTRY, KEY};
+        const SIZES: [usize; 3] = [ENTRY, ENTRY, KEY];
+        let caches = || self.blocks.iter().filter_map(|block| if let Mixer::Attention(_, cache) = &block.mixer { Some(cache) } else { None });
+        let parts: Vec<_> = caches().flat_map(|cache| [&cache.keys, &cache.values, &cache.index].into_iter().zip(SIZES)).map(|(pool, size)| (pool, from * size..(from + count) * size)).collect();
+        let mut bytes = vec![0; parts.iter().map(|part| part.1.len()).sum()];
+        fetch(device, parts, &mut bytes).await?;
+        let (mut left, mut pairs) = (&bytes[..], Vec::new());
+        for block in &mut self.blocks {
+            if let Mixer::Attention(_, cache) = &mut block.mixer {
+                for (pool, size) in [&mut cache.keys, &mut cache.values, &mut cache.index].into_iter().zip(SIZES) {
+                    let (own, rest) = left.split_at(count * size);
+                    pairs.push((own, pool.slice_mut(0, to * size..(to + count) * size).map_err(other)?));
+                    left = rest;
+                }
+            }
+        }
+        device.pdma.to_hbm(pairs).await.map_err(other)
     }
 
     /// Gives place `user` of `group` to the prompt `which` of `reading`, once, or to a user of no token yet. The entries stay

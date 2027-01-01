@@ -2,7 +2,7 @@
 //! 2026-12-31). A user stays on the chip that reads its prompt; both step at once, and read a chunk of a pair each at
 //! once. It touches no chip, and needs nothing but `std`: `rustc --test` runs its tests alone.
 
-use super::mistral5_pages::texts;
+use super::mistral5_pages::{texts, texts_by};
 use super::mistral5_prefix::{Keep, Prefixes, Slot};
 use super::mistral5_guide::Guided;
 use super::mistral5_sample::Sampling;
@@ -29,6 +29,8 @@ const LONG: usize = 8;
 const PAGE: usize = 2048;
 /// Tokens a prompt's rows come in groups of.
 const TOKENS: usize = 128;
+/// A prompt's end is kept to so many tokens: what follows begins with a lone prompt's group of its chunk.
+const GRAIN: usize = 2 * TOKENS;
 
 /// Where a user is.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -79,6 +81,8 @@ pub(super) struct User {
     states: Vec<u32>,
     /// [`texts`] of the whole prompt, once it waits.
     texts: Vec<u64>,
+    /// [`texts_by`] of it, every [`GRAIN`], if ends are kept.
+    ends: Vec<u64>,
     came: Instant,
 }
 
@@ -111,9 +115,11 @@ pub(super) struct Begin {
     pub(super) keep: [Keep; 2],
 }
 
-/// Pages that a chip has, by the scheduler's numbers and with their texts' hashes, and the state after the last.
+/// Pages that a chip has, by their numbers and with their texts' hashes, and the state after the last. Of a last page that
+/// these `rows` do not fill the prompt gets a copy.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct From {
+    pub(super) rows: usize,
     pub(super) pages: Vec<u32>,
     pub(super) texts: Vec<u64>,
     pub(super) state: Slot,
@@ -170,6 +176,8 @@ pub(super) struct Board {
     prefixes: Prefixes,
     /// The state after every so many pages of a prompt is kept too; 0: none but where prompts part and end.
     every: usize,
+    /// Whether the state where a prompt ends is kept too, and the page it ends in.
+    pub(super) ends: bool,
     /// Places whose users have left.
     left: VecDeque<Place>,
     /// A chip's pairs being read and their chunks to come, the next first.
@@ -202,9 +210,9 @@ fn chunks(lengths: [usize; 2]) -> usize {
     lengths[0].max(lengths[1]).div_ceil(if lone(lengths) { 2 * ROWS } else { ROWS })
 }
 
-/// [`chunks`] of prompts whose first, then a lone one, goes on after `start` pages.
+/// [`chunks`] of prompts whose first, then a lone one, goes on after `start` rows.
 fn to_come(lengths: [usize; 2], start: usize) -> usize {
-    if start == 0 { chunks(lengths) } else { (lengths[0] - start * PAGE).div_ceil(2 * ROWS) }
+    if start == 0 { chunks(lengths) } else { (lengths[0] - start).div_ceil(2 * ROWS) }
 }
 
 impl Board {
@@ -255,6 +263,7 @@ impl Board {
             pages: Vec::new(),
             states: Vec::new(),
             texts: Vec::new(),
+            ends: Vec::new(),
             kept: false,
             came: Instant::now(),
         };
@@ -395,7 +404,7 @@ impl Board {
             return None;
         }
         let waiting: Vec<&User> = self.users.values().filter(|user| user.waits()).collect();
-        let fills = |user: &&User| user.prompt.len() - self.starts(user).into_iter().max().unwrap_or(0) * PAGE >= ROWS;
+        let fills = |user: &&User| user.prompt.len() - self.starts(user).into_iter().max().unwrap_or(0) >= ROWS;
         if waiting.len() >= 2 * CHIPS || waiting.iter().any(fills) {
             return None;
         }
@@ -492,6 +501,9 @@ impl Board {
                     user.states.clone_from(&user.pages);
                 }
             }
+            if self.ends && user.kept && user.ends.len() != user.prompt.len() / GRAIN {
+                user.ends = texts_by(&user.prompt, GRAIN);
+            }
             most = most.max(user.prompt.len() / PAGE + 2);
         }
         if self.pages > 0 {
@@ -503,30 +515,52 @@ impl Board {
         }
     }
 
-    /// After how many pages either chip can go on with a prompt.
+    /// After how many rows either chip can go on with a prompt.
     fn starts(&self, user: &User) -> [usize; CHIPS] {
-        self.prefixes.start(user.prompt.len(), PAGE, &user.texts, &user.pages, &user.states)
+        self.prefixes.furthest(user.prompt.len(), PAGE, GRAIN, &user.texts, &user.pages, &user.states, &user.ends)
     }
 
-    /// Notes how `users` begin in `pairs`, and what the chips are told: a lone one goes on after `start` pages.
+    /// The same after whole pages only.
+    fn whole_starts(&self, user: &User) -> [usize; CHIPS] {
+        self.prefixes.start(user.prompt.len(), PAGE, &user.texts, &user.pages, &user.states).map(|pages| pages * PAGE)
+    }
+
+    /// Notes how `users` begin in `pairs`, and what the chips are told: a lone one goes on after `start` rows.
     fn begins(&mut self, pairs: &[(usize, usize)], users: [Option<u64>; 2], start: usize) -> Begin {
         let found = users.map(|number| self.users.values().find(|user| number == Some(user.number)));
         let from = found[0].filter(|_| start > 0).and_then(|user| {
-            let state = self.prefixes.state(user.states[start - 1], user.texts[start - 1])?.clone();
-            Some(From { pages: user.pages[..start].to_vec(), texts: user.texts[..start].to_vec(), state })
+            let whole = start / PAGE;
+            let (mut pages, mut texts) = (user.pages[..whole].to_vec(), user.texts[..whole].to_vec());
+            if start % PAGE != 0 {
+                texts.push(user.ends[start / GRAIN - 1]);
+                pages.extend(self.prefixes.names(&texts[whole..]));
+            }
+            let state = self.prefixes.state(*pages.last()?, *texts.last()?)?.clone();
+            Some(From { rows: start, pages, texts, state })
         });
         let keep = found.map(|user| user.map_or_else(Keep::default, |user| {
             let whole = user.texts.len();
             let number = |numbers: &[u32], at: usize| numbers.get(at).copied().filter(|&number| number != 0);
-            let pages = (start..whole).filter_map(|at| Some((at, number(&user.pages, at)?, user.texts[at])));
+            let mut pages: Vec<_> = (start / PAGE..whole).filter_map(|at| Some(((at + 1) * PAGE, number(&user.pages, at)?, user.texts[at]))).collect();
             // Where the same prompt with another end goes on, where this one parts from what others have read, and every so
             // often, for the first that will part from it.
             let parts = self.prefixes.here(&user.texts, &user.pages).into_iter().max().unwrap_or(0);
             let mut ends: Vec<usize> = (1..whole).filter(|end| self.every > 0 && end % self.every == 0).chain([parts, whole]).collect();
             ends.sort_unstable();
             ends.dedup();
-            let state = |end: usize| Some((end, number(&user.states, end.checked_sub(1)?)?, user.texts[end - 1], Slot::default()));
-            Keep { pages: pages.collect(), states: ends.into_iter().filter(|&end| end > start).filter_map(state).collect() }
+            let state = |end: usize| Some((end * PAGE, number(&user.states, end.checked_sub(1)?)?, user.texts[end - 1], Slot::default()));
+            let mut states: Vec<_> = ends.into_iter().filter(|&end| end * PAGE > start).filter_map(state).collect();
+            // Where the prompt ends: its next turn goes on there. Not if both chips read the last chunks: neither has the
+            // state then that is between two of their letters.
+            let last = (user.prompt.len() - 1) / GRAIN;
+            let both = pairs.len() > 1 && to_come([user.prompt.len(), 0], start) % 2 == 0;
+            if !user.ends.is_empty() && last * GRAIN > start && last * GRAIN % PAGE != 0 && !both {
+                let text = user.ends[last - 1];
+                let number = self.prefixes.names(&[text])[0];
+                pages.push((last * GRAIN, number, text));
+                states.push((last * GRAIN, number, text, Slot::default()));
+            }
+            Keep { pages, states }
         }));
         let prompts = found.map(|user| user.map_or_else(Vec::new, |user| user.prompt.clone()));
         let lengths = [prompts[0].len(), prompts[1].len()];
@@ -535,7 +569,7 @@ impl Board {
         }
         for &(chip, pair) in pairs {
             let rows = if lone(lengths) { 2 * ROWS } else { ROWS };
-            self.pairs[chip][pair] = Pair { users, lengths, done: start * PAGE, rows, keep: keep.clone() };
+            self.pairs[chip][pair] = Pair { users, lengths, done: start, rows, keep: keep.clone() };
         }
         Begin { prompts, from, keep }
     }
@@ -545,11 +579,11 @@ impl Board {
         let Some(&(chip, pair)) = pairs.first() else { return };
         let Pair { done, rows, ref mut keep, .. } = self.pairs[chip][pair];
         let (keep, end) = (std::mem::take(keep), done + chunks * rows);
-        let now = |count: usize| (done + 1..=end).contains(&(count * PAGE));
+        let now = |rows: usize| (done + 1..=end).contains(&rows);
         let on = std::array::from_fn(|chip| pairs.iter().any(|&(own, _)| own == chip));
         for keep in &keep {
-            for &(at, number, text) in keep.pages.iter().filter(|page| now(page.0 + 1)) {
-                self.prefixes.read(on, at, number, text);
+            for &(end, number, text) in keep.pages.iter().filter(|page| now(page.0)) {
+                self.prefixes.read(on, (end - 1) / PAGE, number, text);
             }
             for (_, number, text, slot) in keep.states.iter().filter(|state| now(state.0)) {
                 self.prefixes.saved(*number, *text, slot.clone());
@@ -568,11 +602,11 @@ impl Board {
         if self.wave.is_none() {
             let mut waiting = self.users.values().filter(|user| user.waits());
             let user = waiting.next().filter(|_| waiting.next().is_none())?;
-            let (number, length, starts) = (user.number, user.prompt.len(), self.starts(user));
-            // Both go on from where both can, unless one alone is sooner done from where it can: two chips take about 0.63
+            let (number, length, starts, whole) = (user.number, user.prompt.len(), self.starts(user), self.whole_starts(user));
+            // Both go on from where both can, the end of a page, unless one alone is sooner done from where it can: two chips take about 0.63
             // of the time of one.
-            let start = starts[0].min(starts[1]);
-            let (alone, both) = (length - starts[0].max(starts[1]) * PAGE, length - start * PAGE);
+            let start = whole[0].min(whole[1]);
+            let (alone, both) = (length - starts[0].max(starts[1]), length - start);
             let left = to_come([length, 0], start);
             let home = self.emptiest()[0];
             let room = self.pages == 0 || self.paged(1 - home) + length / PAGE + 1 <= self.pages * 3 / 4;
@@ -728,7 +762,7 @@ mod tests {
     use super::*;
 
     fn after(begin: &Begin) -> String {
-        begin.from.as_ref().map_or(String::new(), |from| format!(" after {}", from.pages.len()))
+        begin.from.as_ref().map_or(String::new(), |from| if from.rows % PAGE == 0 { format!(" after {}", from.rows / PAGE) } else { format!(" after {} and {}", from.rows / PAGE, from.rows % PAGE) })
     }
 
     /// Runs the board's jobs as the chips would, a step's tokens at once: the jobs, in short.
@@ -1144,6 +1178,39 @@ mod tests {
         assert_eq!(run(&mut board, 1), ["wave 0 0 0=14346"]);
     }
 
+    /// Turns of a talk go on where the prompt before ended, to 256 tokens, also in the middle of a page.
+    #[test]
+    fn mistral5_board_goes_on_where_a_prompt_ended() {
+        let mut board = Board { ends: true, ..Board::default() };
+        let mut turn = |board: &mut Board, key: u32, prompt: &[usize]| {
+            board.introduce(key, prompt[..prompt.len() - 1].to_vec(), None, None);
+            board.numbers(key, &[1; 9], &[1; 9], 0);
+            board.take(key, &[prompt[prompt.len() - 1] as i64], prompt.len() - 1, false).unwrap();
+            assert!(!board.ready(key, true));
+            let told = run(board, 9);
+            board.leave(key);
+            told
+        };
+        let mut talk = vec![5; 2 * PAGE + 700];
+        // Three chunks, the last one chip's alone.
+        assert_eq!(turn(&mut board, 1, &talk), ["wave 0 0 0=4796", "read 0 -"]);
+        talk.extend(vec![6; 1000]);
+        assert_eq!(turn(&mut board, 2, &talk), ["read 0=5796+0 after 2 and 512 -"]);
+        // A page filled meanwhile, and one begun.
+        talk.extend(vec![7; 900]);
+        assert_eq!(turn(&mut board, 3, &talk), ["read 0=6696+0 after 2 and 1536 -"]);
+        talk.extend(vec![8; 30]);
+        assert_eq!(turn(&mut board, 4, &talk), ["read 0=6726+0 after 3 and 512 -"]);
+        // It parts from the second turn: what the first left still does.
+        let mut other = talk[..2 * PAGE + 800].to_vec();
+        other.extend([9; 50]);
+        assert_eq!(turn(&mut board, 5, &other), ["read 0=4946+0 after 2 and 512 -"]);
+        // A short one, which fills no page.
+        assert_eq!(turn(&mut board, 6, &[3; 600]), ["read 0=600+0 -"]);
+        assert_eq!(turn(&mut board, 7, &[3; 601]), ["read 0=601+0 after 0 and 512 -"]);
+        assert_eq!(turn(&mut board, 8, &[3; 512]), ["read 0=512+0 -"]);
+    }
+
     /// Conversations that grow and branch, a scheduler that gives numbers away again, and chips that do the board's jobs
     /// later, each at its own pace: pages and states are there when a chip comes to them, and no pool runs out.
     /// A user whose grammar is not made yet gets no place, and those who came later step meanwhile.
@@ -1181,7 +1248,7 @@ mod tests {
         use super::super::mistral5_pages::Pages;
         use std::sync::Arc;
         const POOL: usize = 90;
-        let (mut reused, mut read, mut dropped, mut least) = (0, 0, 0, POOL);
+        let (mut reused, mut read, mut dropped, mut parted, mut least) = (0, 0, 0, 0, POOL);
         for seed in 1..30u64 {
             let mut state = seed * 0x9E37_79B9_7F4A_7C15;
             let mut random = |below: usize| {
@@ -1190,7 +1257,9 @@ mod tests {
                 state ^= state << 17;
                 (state >> 16) as usize % below
             };
-            let mut board = Board { pages: POOL, ..Board::default() };
+            let mut board = Board { pages: POOL, ends: seed % 2 == 1, ..Board::default() };
+            // What lies in every page: the text up to the end of each grain.
+            let mut lies = [[[0u64; PAGE / GRAIN]; POOL]; CHIPS];
             // A chip's places: rows, then pairs; and what it reads in each pair.
             let mut chips: Vec<Pages> = (0..CHIPS).map(|_| Pages::new(POOL, USERS + 2 * PAIRS)).collect();
             let mut reads: Vec<Vec<Option<(Begin, usize)>>> = (0..CHIPS).map(|_| (0..PAIRS).map(|_| None).collect()).collect();
@@ -1238,20 +1307,30 @@ mod tests {
                 for chip in 0..CHIPS {
                     for _ in 0..random(5) {
                         let Some(turn) = jobs[chip].pop_front() else { break };
-                        let pages = &mut chips[chip];
+                        let (pages, lies) = (&mut chips[chip], &mut lies[chip]);
                         let mut chunk = |pair: usize, begin: Option<&Begin>, rows: Option<usize>, saves: bool| {
                             let place = USERS + 2 * pair;
                             if let Some(begin) = begin {
                                 (0..2).for_each(|which| pages.release(place + which));
                                 let mut done = 0;
-                                if let Some(From { pages: blocks, texts, state }) = &begin.from {
+                                if let Some(From { rows, pages: blocks, texts, state }) = &begin.from {
                                     assert_eq!(pages.found(blocks, texts), blocks.len(), "seed {seed}, key {key}, chip {chip}");
                                     // Both chips are at the same chunk in truth: the other's state may come a little later.
                                     if let Some(state) = state.wait(std::time::Duration::ZERO) {
                                         assert_eq!(state[..], texts.last().unwrap().to_le_bytes());
                                     }
-                                    pages.share(place, blocks);
-                                    done = blocks.len() * PAGE;
+                                    pages.share(place, &blocks[..rows / PAGE]);
+                                    if rows % PAGE != 0 {
+                                        let (from, to) = pages.part(place, blocks[rows / PAGE]).unwrap();
+                                        let own = rows % PAGE / GRAIN;
+                                        let copy = lies[from as usize];
+                                        lies[to as usize][..own].copy_from_slice(&copy[..own]);
+                                        parted += 1;
+                                    }
+                                    for (at, text) in texts_by(&begin.prompts[0][..*rows], GRAIN).into_iter().enumerate() {
+                                        assert_eq!(lies[pages.of(place)[at * GRAIN / PAGE] as usize][at % (PAGE / GRAIN)], text, "seed {seed}, key {key}, chip {chip}, grain {at}");
+                                    }
+                                    done = *rows;
                                     reused += blocks.len();
                                 }
                                 reads[chip][pair] = Some((begin.clone(), done));
@@ -1264,12 +1343,21 @@ mod tests {
                                 let length = begin.prompts[which].len();
                                 if length > 0 {
                                     pages.ensure(place + which, length, end).unwrap();
+                                    let own = pages.of(place + which);
+                                    let texts = texts_by(&begin.prompts[which], GRAIN);
+                                    for at in from / GRAIN..end.min(length) / GRAIN {
+                                        lies[own[at * GRAIN / PAGE] as usize][at % (PAGE / GRAIN)] = texts[at];
+                                    }
+                                    // The user's answer goes behind its prompt, over what lay there.
+                                    if end >= length && length % PAGE != 0 {
+                                        lies[own[length / PAGE] as usize][length % PAGE / GRAIN..].fill(1);
+                                    }
                                 }
-                                for &(at, number, text) in keep.pages.iter().filter(|page| (from + 1..=end).contains(&((page.0 + 1) * PAGE))) {
-                                    pages.keep(place + which, at, number, text);
+                                for &(last, number, text) in keep.pages.iter().filter(|page| (from + 1..=end).contains(&page.0)) {
+                                    pages.keep(place + which, (last - 1) / PAGE, number, text);
                                     read += 1;
                                 }
-                                for (_, _, text, slot) in keep.states.iter().filter(|state| saves && (from + 1..=end).contains(&(state.0 * PAGE))) {
+                                for (_, _, text, slot) in keep.states.iter().filter(|state| saves && (from + 1..=end).contains(&state.0)) {
                                     slot.fill(text.to_le_bytes().to_vec());
                                 }
                             }
@@ -1296,8 +1384,8 @@ mod tests {
                 }
             }
         }
-        let told = format!("{reused} pages reused, {read} read, {dropped} dropped, never fewer than {least} free");
+        let told = format!("{reused} pages reused, {read} read, {dropped} dropped, {parted} went on in a page, never fewer than {least} free");
         println!("{told}");
-        assert!(reused > 2000 && read > 2000 && dropped > 2000 && least < POOL / 2, "{told}");
+        assert!(reused > 2000 && read > 2000 && dropped > 2000 && parted > 300 && least < POOL / 2, "{told}");
     }
 }

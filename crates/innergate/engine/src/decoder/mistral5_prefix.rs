@@ -42,8 +42,8 @@ impl std::fmt::Debug for Slot {
     }
 }
 
-/// What stays of a prompt that is read: its whole pages `(number in the text, the scheduler's number, hash up to its end)`,
-/// and the states after some of them.
+/// What stays of a prompt that is read: its pages, the last perhaps not full, `(tokens up to its end, number, hash up to
+/// there)`, and the states after some of them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Keep {
     pub(super) pages: Vec<(usize, u32, u64)>,
@@ -92,6 +92,20 @@ impl Prefixes {
             let there = there[chip].min(length.saturating_sub(1) / page);
             let state = |&count: &usize| states.get(count - 1).is_some_and(|&number| self.state(number, texts[count - 1]).is_some());
             (1..=there).rev().find(state).unwrap_or(0)
+        })
+    }
+
+    /// After how many of its first tokens a prompt can go on: [`Prefixes::start`]'s whole pages, or further, where another
+    /// prompt ended that this one goes on from. `ends`: `mistral5_pages::texts_by` of the prompt, every `grain` tokens.
+    pub(super) fn furthest(&self, length: usize, page: usize, grain: usize, texts: &[u64], pages: &[u32], states: &[u32], ends: &[u64]) -> [usize; CHIPS] {
+        let (whole, there) = (self.start(length, page, texts, pages, states), self.here(texts, pages));
+        std::array::from_fn(|chip| {
+            let most = (length.saturating_sub(1) / grain).min(ends.len()).min((there[chip] + 1) * page / grain - 1);
+            let kept = |&count: &usize| {
+                let (text, number) = (ends[count - 1], self.names.get(&ends[count - 1]));
+                number.is_some_and(|&number| self.pages.get(&number).is_some_and(|page| page.text == text && page.on[chip]) && self.state(number, text).is_some())
+            };
+            (1..=most).rev().take_while(|count| count * grain > whole[chip] * page).find(kept).map_or(whole[chip] * page, |count| count * grain)
         })
     }
 
