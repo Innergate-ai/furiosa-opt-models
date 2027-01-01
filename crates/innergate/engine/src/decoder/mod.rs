@@ -57,6 +57,7 @@ mod mistral5_cut;
 pub mod mistral5_index_scores;
 pub mod mistral5_blocks;
 pub mod mistral5_dense;
+pub mod mistral5_draft_enter;
 pub mod mistral5_expert;
 pub mod mistral5_board;
 pub mod mistral5_engine;
