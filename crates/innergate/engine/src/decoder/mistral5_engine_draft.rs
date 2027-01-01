@@ -27,6 +27,8 @@ pub(super) struct Draft {
     seats: Seats,
     /// For a check: the rows that the head read in the last step with guesses, and the tokens of all of them.
     pub(super) seen: Option<(Vec<u8>, [usize; USERS])>,
+    /// The same of the streams after every block.
+    pub(super) blocks: Option<Vec<Vec<u8>>>,
 }
 
 /// What a user brings to a step with guessed tokens.
@@ -85,6 +87,7 @@ impl Draft {
             both: alloc(device, 2 * ROWS16)?,
             seats: Seats::new(),
             seen: None,
+            blocks: None,
         })
     }
 }
@@ -180,7 +183,11 @@ impl Half {
             olds: upload(chip, table(olds)).await?,
         };
         times.push(("a step with guesses begins", started.elapsed().as_secs_f64() * 1e6));
-        self.through(common, 0, &positions, Some(&starts), times, None).await?;
+        let mut blocks = draft.blocks.as_ref().map(|_| Vec::new());
+        self.through(common, 0, &positions, Some(&starts), times, blocks.as_mut()).await?;
+        if let (Some(blocks), Some(draft)) = (blocks, &mut self.stage.draft) {
+            draft.blocks = Some(blocks);
+        }
 
         // The rows draw as their users do, a guess's row as the token at its own place would.
         let stage = &mut self.stage;
@@ -451,6 +458,80 @@ pub async fn check_leap_rows(device: &mut Device) -> io::Result<Vec<(String, f64
         report.push((format!("{what}: mean distance"), sum / count as f64));
         report.push((format!("{what}: largest distance"), most));
         report.push((format!("{what}: other best tokens of {count}"), other as f64));
+    }
+    Ok(report)
+}
+
+/// One step with guesses against the normal steps of the same four tokens, after the same 200 and 201 normal steps: by block
+/// and by token the distance of the streams, a mean of the eight users. A block whose first token's distance is not the
+/// other kind of step's fault shows in `again`, the normal steps taken twice.
+pub async fn check_leap_blocks(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    let need = |name: &str| std::env::var(name).map_err(|_| io::Error::other(format!("{name} is not set")));
+    let checkpoint = Checkpoint::open(Path::new(&need("NEMO_MODEL")?))?;
+    let texts = guesses(Path::new(&need("NEMO_GUESSES")?))?;
+    let letters: Vec<String> = shapes(&checkpoint.pattern)?.iter().map(|shape| {
+        format!("{}{}", if shape.attention { "attention" } else { "recurrence" }, if shape.moe { "+experts" } else if shape.dense.is_some() { "+dense" } else { "" })
+    }).collect();
+    let mut twins = pair::Twins::load(device, &checkpoint, CHECK_PAGES)?;
+    twins.load_draft(&checkpoint)?;
+    twins.keep_rows();
+    let embeds = |tokens: &[usize]| embed(&checkpoint, tokens);
+    let text = |side: usize, seat: usize, at: usize| texts[(seat + side) % texts.len()].2[at];
+    let all = || (0..2).flat_map(|side| (0..SEATS).map(move |user| (side, user)));
+    const AT: [usize; SEATS] = [3, 0, 14, 9];
+    let mut times = [Times::queued(), Times::queued()];
+    let normal = |twins: &mut pair::Twins, places: [usize; SEATS], at: usize, times: &mut [Times; 2], seen: Option<&mut [Vec<Vec<u8>>; 2]>| -> io::Result<()> {
+        let mut tokens = [[1; USERS]; 2];
+        all().for_each(|(side, user)| tokens[side][places[user]] = text(side, user, at));
+        let mut ats = [0; USERS];
+        places.iter().for_each(|&place| ats[place] = at);
+        twins.step(0, [embeds(&tokens[0])?, embeds(&tokens[1])?], [&ats; 2], times, seen).map(drop)
+    };
+    const ROW: usize = STREAMS * HIDDEN * 2;
+    let row = |blocks: &[Vec<u8>], block: usize, row: usize| -> Vec<f32> {
+        halves(&blocks[block][row * ROW..(row + 1) * ROW]).into_iter().map(bf16::to_f32).collect()
+    };
+    let apart = |one: &[f32], two: &[f32]| {
+        let (d, size) = one.iter().zip(two).fold((0f64, 0f64), |(d, size), (&a, &b)| (d + f64::from(a - b).powi(2), size + f64::from(a).powi(2)));
+        (d / size).sqrt()
+    };
+    let mut report = Vec::new();
+    // The normal steps, twice; the second time in other places.
+    let mut whole: Vec<Vec<[Vec<Vec<u8>>; 2]>> = Vec::new();
+    let places = [AT, [8, 5, 1, 12]];
+    for places in places {
+        twins.reset().await?;
+        for at in 0..200 {
+            normal(&mut twins, places, at, &mut times, None)?;
+        }
+        let mut steps = Vec::new();
+        for v in 0..DEPTH {
+            let mut seen = [Vec::new(), Vec::new()];
+            normal(&mut twins, places, 200 + v, &mut times, Some(&mut seen))?;
+            steps.push(seen);
+        }
+        whole.push(steps);
+    }
+    twins.reset().await?;
+    for at in 0..200 {
+        normal(&mut twins, AT, at, &mut times, None)?;
+    }
+    twins.keep_blocks();
+    let fed = [0, 1].map(|side| -> Vec<Fed> {
+        (0..SEATS).map(|user| Fed { place: AT[user], at: 200, tokens: std::array::from_fn(|v| text(side, user, 200 + v)), guesses: DEPTH - 1, most: DEPTH }).collect()
+    });
+    twins.leap(&embeds, [&fed[0], &fed[1]], &mut times)?;
+    let leapt = twins.seen_blocks()?;
+    for (block, what) in letters.iter().enumerate() {
+        for v in 0..DEPTH {
+            let (mut sum, mut again) = (0.0, 0.0);
+            for (side, user) in all() {
+                let own = row(&whole[0][v][side], block, AT[user]);
+                sum += apart(&own, &row(&leapt[side], block, SEATS * v + user));
+                again += apart(&own, &row(&whole[1][v][side], block, places[1][user]));
+            }
+            report.push((format!("block {block:2} {what}, token {v}: {:.2e}, again", sum / 8.0), again / 8.0));
+        }
     }
     Ok(report)
 }

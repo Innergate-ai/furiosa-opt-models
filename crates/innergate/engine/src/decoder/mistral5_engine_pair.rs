@@ -477,6 +477,17 @@ impl Twins {
         self.halves.iter_mut().filter_map(|half| half.stage.draft.as_mut()).for_each(|draft| draft.seen = Some(Default::default()));
     }
 
+    /// Lets steps with guesses keep the streams after every block, and gives those of the last.
+    pub(super) fn keep_blocks(&mut self) {
+        self.halves.iter_mut().filter_map(|half| half.stage.draft.as_mut()).for_each(|draft| draft.blocks = Some(Vec::new()));
+    }
+
+    pub(super) fn seen_blocks(&mut self) -> io::Result<[Vec<Vec<u8>>; 2]> {
+        let of = |half: &mut Half| half.stage.draft.as_mut().and_then(|draft| draft.blocks.take()).ok_or_else(|| io::Error::other("nothing seen"));
+        let [one, two] = &mut self.halves;
+        Ok([of(one)?, of(two)?])
+    }
+
     /// [`Half::rise`] of both.
     pub(super) fn rise(&mut self, times: &mut [Times; 2]) -> io::Result<()> {
         self.halves.iter_mut().zip(times).try_for_each(|(half, times)| block_on(half.rise(times)))
