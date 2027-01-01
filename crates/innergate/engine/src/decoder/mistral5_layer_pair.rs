@@ -45,14 +45,36 @@ const PASS_TABLES: usize = TAKEN + PASS_BLOCKS * BLOCK_ROWS * 4;
 const LAUNCH_TABLES: usize = PASSES * PASS_TABLES + PASS_BLOCKS * ALL * PLACES * 2;
 const PARTIAL: usize = PASS_BLOCKS * ALL * LATENT * 4;
 
+/// How many passes each launch runs for `live` blocks: four, and for the rest no more than it needs. Three are a launch of two
+/// and one of one: each pass loads 32 blocks whether they are needed or not.
+fn passes(live: usize) -> Vec<usize> {
+    let rest = live % LAUNCH_BLOCKS;
+    let last: &[usize] = match rest.div_ceil(PASS_BLOCKS) {
+        0 if live > 0 => &[],
+        0 | 1 => &[1],
+        2 => &[2],
+        // Only if there is a place for its sums.
+        3 if live / LAUNCH_BLOCKS + 2 <= LAUNCHES => &[2, 1],
+        _ => &[4],
+    };
+    [vec![PASSES; live / LAUNCH_BLOCKS], last.to_vec()].concat()
+}
+
+/// The launch, its pass and the place in it of every block that [`passes`] has room for, in order.
+fn seats(passes: &[usize]) -> Vec<(usize, usize, usize)> {
+    let all = passes.iter().enumerate().flat_map(|(l, &count)| (0..count).map(move |p| (l, p)));
+    all.flat_map(|(l, p)| (0..PASS_BLOCKS).map(move |b| (l, p, b))).collect()
+}
+
 /// The tables of every launch for the chip `side`, which counts its own users first.
 fn tables(blocks: &AllBlocks, shares: &[f32], side: usize) -> Vec<u8> {
-    let mut out = vec![0; blocks.launches * LAUNCH_TABLES];
+    let passes = passes(blocks.live);
+    let seats = seats(&passes);
+    let mut out = vec![0; passes.len() * LAUNCH_TABLES];
     let codes = MID / 2 * LATENT / 2;
     let own = |row: usize| row ^ (side * ROWS);
     let mut put = |at: usize, value: usize| out[at..at + 4].copy_from_slice(&(value as i32).to_le_bytes());
-    for i in 0..blocks.launches * LAUNCH_BLOCKS {
-        let (l, p, b) = (i / LAUNCH_BLOCKS, i % LAUNCH_BLOCKS / PASS_BLOCKS, i % PASS_BLOCKS);
+    for (i, &(l, p, b)) in seats.iter().enumerate() {
         let at = l * LAUNCH_TABLES + p * PASS_TABLES;
         let e = usize::from(blocks.expert[i]);
         put(at + b * 4, e * codes);
@@ -65,10 +87,9 @@ fn tables(blocks: &AllBlocks, shares: &[f32], side: usize) -> Vec<u8> {
     for (row, places) in blocks.place.iter().enumerate() {
         for (pick, &place) in places.iter().enumerate() {
             let (i, inside) = (usize::from(place) / BLOCK_ROWS, usize::from(place) % BLOCK_ROWS);
-            let inside = i % LAUNCH_BLOCKS / PASS_BLOCKS * BLOCK_ROWS + inside;
-            let at = i / LAUNCH_BLOCKS * LAUNCH_TABLES
-                + PASSES * PASS_TABLES
-                + ((i % PASS_BLOCKS * ALL + own(row)) * PLACES + inside) * 2;
+            let (l, p, b) = seats[i];
+            let inside = p * BLOCK_ROWS + inside;
+            let at = l * LAUNCH_TABLES + PASSES * PASS_TABLES + ((b * ALL + own(row)) * PLACES + inside) * 2;
             out[at..at + 2].copy_from_slice(&bf16::from_f32(shares[row * PICKS + pick]).to_bits().to_le_bytes());
         }
     }
@@ -162,7 +183,8 @@ pub(super) async fn run(
     let gains: half::Gains = tensor(&moe.gains)?;
     let at_places: half::GainOffsets = tensor(&between.at_places[side])?;
     let latent: half::Latent = tensor(&between.all.sides[side])?;
-    for l in 0..blocks.launches {
+    let counts = passes(blocks.live);
+    for (l, &count) in counts.iter().enumerate() {
         let part_of = |at: usize, size: usize| uploaded.alias(l * LAUNCH_TABLES + at..l * LAUNCH_TABLES + at + size).map_err(other);
         let mut passes = Vec::new();
         for at in (0..PASSES).map(|p| p * PASS_TABLES) {
@@ -179,13 +201,12 @@ pub(super) async fn run(
         };
         let mut sums: half::Partial = tensor(&between.parts[l].sides[side])?;
         let device = &mut *device;
-        // The last launch may hold few blocks.
-        match blocks.live - l * LAUNCH_BLOCKS {
-            0..=32 => {
+        match count {
+            1 => {
                 let args = (device, &w1, &s1, &w2, &s2, &gains, &latent, pass(0), &taken, &at_places, &mut sums);
                 timed!(times, "experts, 1 pass", halves32x1, args);
             }
-            33..=64 => {
+            2 => {
                 let args = (device, &w1, &s1, &w2, &s2, &gains, &latent, pass(0), pass(1), &taken, &at_places, &mut sums);
                 timed!(times, "experts, 2 passes", halves32x2, args);
             }
@@ -205,7 +226,7 @@ pub(super) async fn run(
     timed!(times, "shared expert", shared16, (&mut *device, &w1, &w2, &f, &mut scratch, &mut sums));
 
     let sums = |l: usize| -> io::Result<exchange::Partials> {
-        pairs::tensor(if l < blocks.launches { &between.parts[l].joint } else { &between.zeros.joint })
+        pairs::tensor(if l < counts.len() { &between.parts[l].joint } else { &between.zeros.joint })
     };
     let launch = async |joint: &mut Device| {
         let (first, second, third) = (sums(0)?, sums(1)?, sums(2)?);
@@ -481,4 +502,72 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         report.extend(made?);
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every pick must meet its expert and its row in the launch where its weight stands, in passes that run.
+    #[test]
+    fn mistral5_expert_tables_lead_every_pick_to_its_expert() {
+        let mut seen = std::collections::BTreeSet::new();
+        for spread in [1usize, 2, 3, 6, 8, 9, 12, 16, 20, 24, 30, 40, 64, 128, 256, 512] {
+            for salt in 0..40usize {
+                let mut random = (salt * 7919 + spread) as u64 + 1;
+                let mut next = || {
+                    random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    (random >> 33) as usize
+                };
+                let mut chosen = [[0i32; PICKS]; ALL];
+                for row in &mut chosen {
+                    for p in 0..PICKS {
+                        row[p] = loop {
+                            let e = (next() % (spread * 10).min(EXPERTS)) as i32;
+                            if !row[..p].contains(&e) {
+                                break e;
+                            }
+                        };
+                    }
+                }
+                let shares: Vec<f32> = (0..ALL * PICKS).map(|i| (i + 1) as f32 / 512.0).collect();
+                let mut blocks = AllBlocks::empty();
+                mistral5_blocks::sort(&chosen, ALL, &mut blocks);
+                let passes = passes(blocks.live);
+                let slots = passes.iter().sum::<usize>() * PASS_BLOCKS;
+                assert!(passes.len() <= LAUNCHES && slots >= blocks.live, "{passes:?} for {}", blocks.live);
+                assert!(slots < blocks.live + PASS_BLOCKS || blocks.live > 2 * LAUNCH_BLOCKS, "{passes:?} for {}", blocks.live);
+                seen.insert(passes.clone());
+                for side in 0..2 {
+                    let tables = tables(&blocks, &shares, side);
+                    let int = |at: usize| i32::from_le_bytes(tables[at..at + 4].try_into().unwrap()) as usize;
+                    let mut found = vec![0; ALL * PICKS];
+                    for (l, &count) in passes.iter().enumerate() {
+                        for (b, row, place) in (0..PASS_BLOCKS * ALL * PLACES).map(|i| (i / PLACES / ALL, i / PLACES % ALL, i % PLACES)) {
+                            let at = l * LAUNCH_TABLES + PASSES * PASS_TABLES + ((b * ALL + row) * PLACES + place) * 2;
+                            let share = bf16::from_bits(u16::from_le_bytes(tables[at..at + 2].try_into().unwrap())).to_f32();
+                            if share == 0.0 {
+                                continue;
+                            }
+                            let (p, inside) = (place / BLOCK_ROWS, place % BLOCK_ROWS);
+                            assert!(p < count, "a weight in pass {p} of {count}");
+                            let table = l * LAUNCH_TABLES + p * PASS_TABLES;
+                            let expert = int(table + b * 4) / (MID / 2 * LATENT / 2);
+                            assert_eq!(int(table + SCALES + b * 4), expert * (MID / 2 * LATENT / 2) / 16);
+                            assert_eq!(int(table + TAKEN + (b * BLOCK_ROWS + inside) * 4), row * LATENT * 2);
+                            let user = row ^ (side * ROWS);
+                            let pick = chosen[user].iter().position(|&e| e as usize == expert).expect("an expert that the row chose");
+                            assert_eq!(share, bf16::from_f32(shares[user * PICKS + pick]).to_f32());
+                            found[user * PICKS + pick] += 1;
+                        }
+                    }
+                    assert!(found.iter().all(|&times| times == 1));
+                }
+            }
+        }
+        // Each way was met.
+        for passes in [vec![2], vec![2, 1], vec![4], vec![4, 1], vec![4, 2], vec![4, 2, 1], vec![4, 4]] {
+            assert!(seen.contains(&passes), "{passes:?} not in {seen:?}");
+        }
+    }
 }
