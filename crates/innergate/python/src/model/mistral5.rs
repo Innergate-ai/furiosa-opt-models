@@ -105,6 +105,7 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
                 "dense" => mistral5_dense::check(device).await,
                 "attnblock" => mistral5_attn_block::check(device).await,
                 "indexscores" => mistral5_index_scores::check(device).await,
+                "gdpfour" => mistral5_gdp_flat::check4x4(device).await,
                 "expert" => mistral5_expert::check(device).await,
                 "experts" => mistral5_experts::check(device).await,
                 "front" => mistral5_front::check(device).await,
