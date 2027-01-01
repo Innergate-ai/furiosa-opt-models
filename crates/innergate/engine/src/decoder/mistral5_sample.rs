@@ -49,10 +49,12 @@ impl Sampling {
         });
         // The heaviest first, the lower token of equals.
         let order = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
-        if self.top_k > 0 && self.top_k < logits.len() {
-            logits.select_nth_unstable_by(self.top_k - 1, order);
-            logits.truncate(self.top_k);
-            // What is left lies in an order that depends on what was there: the draw must not.
+        if self.top_k > 0 {
+            if self.top_k < logits.len() {
+                logits.select_nth_unstable_by(self.top_k - 1, order);
+                logits.truncate(self.top_k);
+            }
+            // Also if there were no more: whether some are missing must not change the order, nor what is drawn.
             logits.sort_unstable_by(order);
         }
         let sum = |logits: &[(u32, f32)]| logits.iter().map(|&(_, weight)| f64::from(weight)).sum::<f64>();
@@ -89,6 +91,71 @@ fn uniform(seed: u64, position: usize) -> f64 {
         z ^ z >> 31
     };
     (mix(mix(seed) ^ position as u64) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Tokens of a run of logits, and the bits of a word of [`Allowed`].
+const RUN: usize = 512;
+const BITS: usize = 32;
+
+/// The tokens that may come next, a bit each, the lowest token in the lowest bit of the first word.
+#[derive(Debug, PartialEq)]
+pub struct Allowed(Vec<u32>);
+
+impl Allowed {
+    /// From little-endian words; `None` if `bytes` is not one bit for each of `tokens` tokens exactly.
+    pub fn new(bytes: &[u8], tokens: usize) -> Option<Self> {
+        let words = || bytes.chunks_exact(4).map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])).collect();
+        (tokens % BITS == 0 && bytes.len() * 8 == tokens).then(|| Self(words()))
+    }
+
+    /// Whether `token` may come.
+    pub fn has(&self, token: usize) -> bool {
+        self.0.get(token / BITS).is_some_and(|word| word >> (token % BITS) & 1 == 1)
+    }
+}
+
+/// The next token at `position`. `run(high)` gives the 512 little-endian FP32 logits of the tokens from `high * 512` on, for
+/// `high` below `runs`. Without `how` the best allowed token, the lowest of equals; with it a draw among the allowed ones, as
+/// [`Sampling::draw`]. If nothing is allowed, as if all were: the grammar has ended, and nobody reads on.
+pub(super) fn choose<'a>(run: impl Fn(usize) -> &'a [u8], runs: usize, how: Option<&Sampling>, allowed: Option<&Allowed>, position: usize) -> usize {
+    let value = |bytes: &[u8]| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    // Calls `each` with every allowed token of a run and its logit, in order. A mask is mostly empty or mostly full.
+    let visit = |high: usize, each: &mut dyn FnMut(usize, f32)| {
+        for (at, logits) in run(high).chunks_exact(4 * BITS).enumerate() {
+            let first = high * RUN + at * BITS;
+            let mut word = allowed.map_or(u32::MAX, |allowed| allowed.0.get(first / BITS).copied().unwrap_or(0));
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                each(first + bit, value(&logits[4 * bit..]));
+                word &= word - 1;
+            }
+        }
+    };
+    let top = |high: usize| match allowed {
+        None => run(high).chunks_exact(4).map(value).fold(f32::NEG_INFINITY, f32::max),
+        Some(_) => {
+            let mut top = f32::NEG_INFINITY;
+            visit(high, &mut |_, logit| top = top.max(logit));
+            top
+        }
+    };
+    let tops: Vec<(usize, f32)> = (0..runs).map(|high| (high, top(high))).filter(|&(_, top)| top > f32::NEG_INFINITY).collect();
+    let Some(best) = tops.iter().map(|&(_, top)| top).reduce(f32::max) else {
+        return if allowed.is_some() { choose(run, runs, how, None, position) } else { 0 };
+    };
+    let least = how.map_or(best, |how| how.least(best, &tops.iter().map(|&(_, top)| top).collect::<Vec<_>>()));
+    let mut near = Vec::with_capacity(if how.is_some() { 1 << 14 } else { 16 });
+    for &(high, _) in tops.iter().filter(|&&(_, top)| top >= least) {
+        visit(high, &mut |token, logit| {
+            if logit >= least {
+                near.push((token as u32, logit));
+            }
+        });
+    }
+    match how {
+        Some(how) => how.draw(&mut near, position),
+        None => near[0].0 as usize,
+    }
 }
 
 #[cfg(test)]
@@ -191,5 +258,63 @@ mod tests {
             copies.iter_mut().enumerate().for_each(|(position, logits)| { std::hint::black_box(how.draw(logits, position)); });
             println!("a draw from 262,144 logits over {spread}, top-p {top_p}: {:.2} ms", started.elapsed().as_secs_f64() * 50.0);
         }
+    }
+
+    fn bytes(logits: &[(u32, f32)]) -> Vec<u8> {
+        logits.iter().flat_map(|&(_, logit)| logit.to_le_bytes()).collect()
+    }
+
+    /// Masks of other densities, and none.
+    fn masks(tokens: usize) -> Vec<Option<Allowed>> {
+        let some = |part: f64, salt: u64| {
+            let mut words = vec![0u32; tokens / BITS];
+            (0..tokens).filter(|&token| uniform(salt, token) < part).for_each(|token| words[token / BITS] |= 1 << (token % BITS));
+            words
+        };
+        let mut few = vec![0u32; tokens / BITS];
+        few[tokens / BITS - 1] = 1 << 31;
+        let one = Allowed(few.clone());
+        (few[0], few[20]) = (1, 6);
+        let mut all: Vec<_> = [one, Allowed(few)].into_iter().map(Some).collect();
+        all.extend([0.001, 0.01, 0.5, 2.0].into_iter().zip(1..).map(|(part, salt)| Some(Allowed(some(part, salt)))));
+        all.push(None);
+        all
+    }
+
+    #[test]
+    fn mistral5_choose_takes_the_best_or_draws_as_if_the_others_were_not_there() {
+        const TOKENS: usize = 16 * RUN;
+        for (round, allowed) in masks(TOKENS).iter().enumerate() {
+            let mut logits = logits(TOKENS, 30.0);
+            // Equals: the lowest of them wins.
+            logits.iter_mut().filter(|(token, _)| token % 3 == 1).for_each(|(_, logit)| *logit = logit.round());
+            let (raw, may) = (bytes(&logits), |token: usize| allowed.as_ref().is_none_or(|allowed| allowed.has(token)));
+            let run = |high: usize| &raw[high * RUN * 4..][..RUN * 4];
+            let rest: Vec<(u32, f32)> = logits.iter().copied().filter(|&(token, _)| may(token as usize)).collect();
+            let best = rest.iter().copied().reduce(|best, other| if other.1 > best.1 { other } else { best }).unwrap();
+            assert_eq!(choose(run, 16, None, allowed.as_ref(), 3), best.0 as usize, "round {round}");
+            for how in [ALL, Sampling { top_k: 5, ..ALL }, Sampling { top_p: 0.9, ..ALL }, Sampling { min_p: 0.1, temperature: 3.0, ..ALL }] {
+                for position in 0..100 {
+                    let token = choose(run, 16, Some(&how), allowed.as_ref(), position);
+                    assert!(may(token));
+                    assert_eq!(token, how.draw(&mut rest.clone(), position), "{how:?}, round {round}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mistral5_choose_knows_its_masks() {
+        let logits = logits(2 * RUN, 9.0);
+        let raw = bytes(&logits);
+        let run = |high: usize| &raw[high * RUN * 4..][..RUN * 4];
+        let nothing = Allowed::new(&[0; 128], 2 * RUN).unwrap();
+        assert_eq!(choose(run, 2, None, Some(&nothing), 0), choose(run, 2, None, None, 0));
+        assert_eq!(choose(run, 2, Some(&ALL), Some(&nothing), 5), choose(run, 2, Some(&ALL), None, 5));
+        assert!([0, 127, 129, 256].into_iter().all(|length| Allowed::new(&vec![0; length], 2 * RUN).is_none()));
+        let mut ends = [0u8; 128];
+        (ends[0], ends[127]) = (1, 0x80);
+        let ends = Allowed::new(&ends, 2 * RUN).unwrap();
+        assert!(ends.has(0) && ends.has(1023) && !ends.has(1) && !ends.has(1022) && !ends.has(1024));
     }
 }

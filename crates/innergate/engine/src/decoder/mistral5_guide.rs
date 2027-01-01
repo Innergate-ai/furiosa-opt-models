@@ -80,7 +80,10 @@ impl Guided {
         }
         let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut guide = self.guide.lock().unwrap_or_else(PoisonError::into_inner);
-            token.map_or_else(|| guide.first(), |token| guide.after(token))
+            match token {
+                Some(token) => guide.after(token),
+                None => guide.first(),
+            }
         }));
         let next = match asked.unwrap_or_else(|_| Err(io::Error::other("it panicked"))) {
             Ok(None) => Next::Is(None),
@@ -115,7 +118,7 @@ impl Asker {
         Ok(Self(to))
     }
 
-    /// Asks what may come first, or after `token`.
+    /// Asks what may come first, or after `token`, once the last answer is there.
     pub(super) fn ask(&self, guided: &Arc<Guided>, token: Option<usize>) {
         let mut next = guided.next();
         if !matches!(*next, Next::Failed(_)) {
@@ -173,6 +176,10 @@ mod tests {
                 assert!(user.ready());
                 asker.ask(user, Some(token));
             }
+        }
+        // Nobody asks again before the last answer.
+        for user in [&one, &two] {
+            assert!(user.allowed().unwrap().unwrap().has(5));
         }
         // The one fails and lets anything come from then on, whatever it is asked; the other goes on.
         asker.ask(&one, Some(5));

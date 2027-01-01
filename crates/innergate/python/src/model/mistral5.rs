@@ -47,7 +47,7 @@ struct Asked(Py<PyAny>);
 
 impl Asked {
     fn ask(&self, call: impl FnOnce(Python<'_>, &Py<PyAny>) -> PyResult<Py<PyAny>>) -> io::Result<Option<Vec<u8>>> {
-        let mask = Python::attach(|py| call(py, &self.0)?.extract::<Option<pyo3::pybacked::PyBackedBytes>>(py));
+        let mask = Python::attach(|py| -> PyResult<Option<pyo3::pybacked::PyBackedBytes>> { Ok(call(py, &self.0)?.extract(py)?) });
         Ok(mask.map_err(|error| io::Error::other(error.to_string()))?.map(|mask| mask.to_vec()))
     }
 }
