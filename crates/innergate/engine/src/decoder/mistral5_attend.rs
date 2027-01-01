@@ -35,6 +35,7 @@
 use super::qwen4_attn::{AttendedRows, D, G, Kv, Ps, Query};
 use super::qwen4_kvattn_decode::e2::{attend_groups, Keys, Values};
 use super::qwen4_kvattn_decode::{B4, Bias2, E2, P8};
+use super::mistral5_attend_together::attend_mqa4_together;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
 use std::io;
@@ -68,7 +69,7 @@ fn query_pieces(device: &mut Device, query: &Query) -> Pieces {
 }
 
 /// [`super::qwen4_attend_users::spread_pass`]: the query to every slice.
-fn spread_pass(device: &mut Device, pieces: &Pieces) -> Dm<m![G, D]> {
+pub(in crate::decoder) fn spread_pass(device: &mut Device, pieces: &Pieces) -> Dm<m![G, D]> {
     device
         .main
         .begin(pieces.view())
@@ -268,13 +269,15 @@ fn fp8_e4m3_f64(byte: u8) -> f64 {
     }
 }
 
-/// [`attend_mqa4_blocks`] and [`attend_mqa4_picked`] against an f64 host reference (innergate
-/// check): four users with different caches, queries and lengths (1, 7, 1,000 and 2,048 visible
-/// positions), random FP8-exact keys and values of small magnitude. The report carries, for each
-/// kernel, the largest absolute error over the reference's largest magnitude; the count of values
-/// that differ between the two kernels when the picked table lists the same positions in the same
-/// places (must be 0, a hidden position's weight is exactly zero so its filler never shows); and
-/// the microseconds of a second launch of each (the first launch of an image can miscompute).
+/// [`attend_mqa4_blocks`], [`attend_mqa4_picked`] and [`attend_mqa4_together`] against an f64 host
+/// reference (innergate check): four users with different caches, queries and lengths (1, 7, 1,000
+/// and 2,048 visible positions), random FP8-exact keys and values of small magnitude. The report
+/// carries, for each kernel, the largest absolute error over the reference's largest magnitude; the
+/// count of values that differ between the kernels when their tables list the same positions in the
+/// same places (must be 0, a hidden position's weight is exactly zero so its filler never shows),
+/// the blocks and together kernels against each other included; and the microseconds of the blocks
+/// and together kernels' fastest of launches 2 to 5 and the picked kernel's second launch (the
+/// first launch of an image can miscompute).
 pub async fn check(device: &mut Device) -> std::io::Result<Vec<(String, f64)>> {
     use std::time::Instant;
     let other = |e: furiosa_opt_std::Error| std::io::Error::other(e.to_string());
@@ -411,6 +414,10 @@ pub async fn check(device: &mut Device) -> std::io::Result<Vec<(String, f64)>> {
     let mut p1: AttendedRows = HbmTensor::alloc(device).map_err(other)?;
     let mut p2: AttendedRows = HbmTensor::alloc(device).map_err(other)?;
     let mut p3: AttendedRows = HbmTensor::alloc(device).map_err(other)?;
+    let mut t0: AttendedRows = HbmTensor::alloc(device).map_err(other)?;
+    let mut t1: AttendedRows = HbmTensor::alloc(device).map_err(other)?;
+    let mut t2: AttendedRows = HbmTensor::alloc(device).map_err(other)?;
+    let mut t3: AttendedRows = HbmTensor::alloc(device).map_err(other)?;
     let mut launch_blocks = |device: &mut Device| {
         launch(
             attend_mqa4_blocks,
@@ -443,12 +450,37 @@ pub async fn check(device: &mut Device) -> std::io::Result<Vec<(String, f64)>> {
         )
         .submit()
     };
-    // A first (warm-up) launch of each, then a timed second launch of each.
+    let mut launch_together = |device: &mut Device| {
+        launch(
+            attend_mqa4_together,
+            (
+                &mut *device,
+                &key_pool,
+                &value_pool,
+                &block_tables[0], &queries[0], &biases[0],
+                &block_tables[1], &queries[1], &biases[1],
+                &block_tables[2], &queries[2], &biases[2],
+                &block_tables[3], &queries[3], &biases[3],
+                &mut t0, &mut t1, &mut t2, &mut t3,
+            ),
+        )
+        .submit()
+    };
+    // A first (warm-up) launch of each: the first launch of an image can miscompute. The blocks and
+    // together kernels are then timed as the fastest of launches 2 to 5; the picked kernel as before.
     launch_blocks(device).await.map_err(other)?;
     launch_picked(device).await.map_err(other)?;
-    let t = Instant::now();
-    launch_blocks(device).await.map_err(other)?;
-    let blocks_us = t.elapsed().as_secs_f64() * 1e6;
+    launch_together(device).await.map_err(other)?;
+    let mut blocks_us = f64::INFINITY;
+    let mut together_us = f64::INFINITY;
+    for _ in 1..5 {
+        let t = Instant::now();
+        launch_blocks(device).await.map_err(other)?;
+        blocks_us = blocks_us.min(t.elapsed().as_secs_f64() * 1e6);
+        let t = Instant::now();
+        launch_together(device).await.map_err(other)?;
+        together_us = together_us.min(t.elapsed().as_secs_f64() * 1e6);
+    }
     let t = Instant::now();
     launch_picked(device).await.map_err(other)?;
     let picked_us = t.elapsed().as_secs_f64() * 1e6;
@@ -461,10 +493,15 @@ pub async fn check(device: &mut Device) -> std::io::Result<Vec<(String, f64)>> {
     for out in [&mut p0, &mut p1, &mut p2, &mut p3] {
         by_picked.push(out.to_host::<m![Kv, G, D]>(&mut device.pdma).await.map_err(other)?.into_vec());
     }
+    let mut by_together: Vec<Vec<bf16>> = Vec::new();
+    for out in [&mut t0, &mut t1, &mut t2, &mut t3] {
+        by_together.push(out.to_host::<m![Kv, G, D]>(&mut device.pdma).await.map_err(other)?.into_vec());
+    }
 
     let mut worst_blocks = 0f64;
     let mut worst_picked = 0f64;
     let mut differing = 0f64;
+    let mut together_differing = 0f64;
     for user in 0..LENGTHS.len() {
         let reference = &references[user];
         let largest = reference
@@ -483,12 +520,17 @@ pub async fn check(device: &mut Device) -> std::io::Result<Vec<(String, f64)>> {
         worst_blocks = worst_blocks.max(error_blocks / largest);
         worst_picked = worst_picked.max(error_picked / largest);
         let mut user_diff = 0f64;
+        let mut user_together_diff = 0f64;
         for (at, &value) in by_kernel[user].iter().enumerate() {
             if value.to_bits() != by_picked[user][at].to_bits() {
                 user_diff += 1.0;
             }
+            if value.to_bits() != by_together[user][at].to_bits() {
+                user_together_diff += 1.0;
+            }
         }
         differing += user_diff;
+        together_differing += user_together_diff;
     }
 
     Ok(vec![
@@ -501,7 +543,9 @@ pub async fn check(device: &mut Device) -> std::io::Result<Vec<(String, f64)>> {
             worst_picked,
         ),
         ("blocks vs picked differing values".into(), differing),
-        ("blocks second launch us".into(), blocks_us),
+        ("together vs blocks differing values".into(), together_differing),
+        ("blocks fastest launch us".into(), blocks_us),
+        ("together second launch us".into(), together_us),
         ("picked second launch us".into(), picked_us),
     ])
 }
