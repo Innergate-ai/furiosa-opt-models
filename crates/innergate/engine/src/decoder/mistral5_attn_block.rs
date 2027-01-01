@@ -9,7 +9,7 @@ use super::mistral5_attn_ends::{self as ends, attn_back16, attn_front16};
 use super::mistral5_engine::fetch;
 use super::mistral5_gdp_block::{Read, Times, alloc, le, timed, upload};
 use super::mistral5_index_front::{self as index, indexfront};
-use super::mistral5_index_scores::{self as scores, index_scores16};
+use super::mistral5_index_scores::{self as scores, index_scores_slots};
 use super::mistral5_layer::{compare, floats, halves, other, read};
 use super::mistral5_pages::{self as pages, PAGE};
 use super::mistral5_pick::Picker;
@@ -114,9 +114,9 @@ pub(super) struct Room {
 pub(super) struct IndexRoom {
     queries: HbmBuffer,
     weights: HbmBuffer,
-    /// Where the keys of every tile of a group's users lie, and the pages that a table goes by: for each user the tile's.
-    tiles: Vec<Vec<(Vec<u32>, scores::Tables)>>,
-    /// The tiles' scores one after the other, [`SCORES`] bytes each; as many as were wanted at most.
+    /// Of every group the launches of the scores: a launch's tiles, and the tables that say so.
+    tiles: Vec<Vec<(Vec<Tile>, scores::Tables, scores::QueryTable, scores::WeightTable)>>,
+    /// The launches' scores one after the other, [`SCORES`] bytes each; as many as were wanted at most.
     scores: HbmBuffer,
     /// Every row's list of entries, twice: a list a cluster.
     lists: HbmBuffer,
@@ -127,41 +127,64 @@ pub(super) struct IndexRoom {
     pub(super) chosen: Option<Vec<Vec<u32>>>,
 }
 
-/// The bytes of a tile's scores, and of a row's lists.
+/// A row's tile of keys by the pages it lies in.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Tile {
+    row: usize,
+    pages: [u32; TILE / PAGE],
+}
+
+/// The tiles of the rows whose texts are longer than they see, one row's after the other, [`ROWS`] to a launch: what a
+/// launch takes does not depend on whose tiles they are. And the number of every row's first.
+fn tiles(held: &[Vec<u32>], entries: &[(usize, usize)]) -> (Vec<Vec<Tile>>, Vec<usize>) {
+    let (mut all, mut firsts) = (Vec::new(), Vec::new());
+    for (row, (held, &(from, at))) in held.iter().zip(entries).enumerate() {
+        firsts.push(all.len());
+        if at + 1 > from + SEEN {
+            // Page 0 where a row has no more: its scores are not looked at.
+            let page = |tile: usize, i: usize| held.get(tile * (TILE / PAGE) + i).copied().unwrap_or(0);
+            all.extend((0..=at / TILE).map(|tile| Tile { row, pages: std::array::from_fn(|i| page(tile, i)) }));
+        }
+    }
+    (all.chunks(ROWS).map(<[Tile]>::to_vec).collect(), firsts)
+}
+
+/// The bytes of a launch's scores, and of a row's lists.
 const SCORES: usize = ROWS * TILE * 4;
 const LISTS: usize = 2 * SEEN * 4;
 /// Pages of a pool at most: a gather's offsets are bytes in 32 bits.
 const MOST_PAGES: usize = (i32::MAX as usize + 1) / (PAGE * ENTRY);
 
 impl IndexRoom {
-    /// Makes the tables and the room for the first `count` tiles of a group whose rows hold `held`.
-    async fn ready(&mut self, device: &mut Device, group: usize, held: &[Vec<u32>], count: usize) -> io::Result<()> {
-        const PAGES: usize = TILE / PAGE;
+    /// Makes the tables and the room for a group's launches.
+    async fn ready(&mut self, device: &mut Device, group: usize, launches: &[Vec<Tile>]) -> io::Result<()> {
         if self.tiles.len() <= group {
             self.tiles.resize_with(group + 1, Vec::new);
         }
-        for at in 0..count {
-            // Page 0 where a row has no more: its scores are not looked at.
-            let page = |row: usize, i: usize| held[row].get(at * PAGES + i).copied().unwrap_or(0);
-            let of: Vec<u32> = (0..ROWS).flat_map(|row| (0..PAGES).map(move |i| page(row, i))).collect();
-            if self.tiles[group].get(at).is_some_and(|(known, _)| *known == of) {
+        for (at, of) in launches.iter().enumerate() {
+            if self.tiles[group].get(at).is_some_and(|known| known.0 == *of) {
                 continue;
             }
-            // [a slice's 16 tokens, row]
+            let of = |slot: usize| of.get(slot).copied().unwrap_or_default();
+            // [a slice's 16 tokens, slot]
             let mut table = Vec::with_capacity(TILE / 16 * ROWS * 4);
             for first in (0..TILE).step_by(16) {
-                for row in 0..ROWS {
-                    let entry = of[row * PAGES + first / PAGE] as usize * PAGE + first % PAGE;
+                for slot in 0..ROWS {
+                    let entry = of(slot).pages[first / PAGE] as usize * PAGE + first % PAGE;
                     table.extend_from_slice(&((entry * KEY) as i32).to_le_bytes());
                 }
             }
-            let table = (of, tensor(&upload(device, table).await?)?);
+            let bytes = |values: Vec<i32>| values.into_iter().flat_map(i32::to_le_bytes).collect::<Vec<u8>>();
+            let (queries, weights) = scores::slot_tables(&std::array::from_fn(|slot| of(slot).row));
+            let (keys, queries) = (tensor(&upload(device, table).await?)?, tensor(&upload(device, bytes(queries)).await?)?);
+            let table = (launches[at].clone(), keys, queries, tensor(&upload(device, bytes(weights)).await?)?);
             if at < self.tiles[group].len() {
                 self.tiles[group][at] = table;
             } else {
                 self.tiles[group].push(table);
             }
         }
+        let count = launches.len();
         if self.moved.0.len() < count * SCORES {
             let size = (count * SCORES).next_power_of_two();
             (self.scores, self.moved.0) = (alloc(device, size)?, HugeBuf::new(size));
@@ -376,15 +399,14 @@ impl Attention {
             return Ok(None);
         }
 
-        let last = positions.entries.iter().map(|&(_, at)| at).max().unwrap_or(0);
         let started = std::time::Instant::now();
-        index.ready(device, positions.group, &positions.held, last / TILE + 1).await?;
+        let (launches, firsts) = tiles(&positions.held, &positions.entries);
+        index.ready(device, positions.group, &launches).await?;
         times.push(("tables of the tiles", started.elapsed().as_secs_f64() * 1e6));
-        let tiles = &index.tiles[positions.group][..=last / TILE];
-        let (q, w): (scores::Queries, scores::Weights) = (tensor(&index.queries)?, tensor(&index.weights)?);
-        for (at, (_, table)) in tiles.iter().enumerate() {
+        let tiles = &index.tiles[positions.group][..launches.len()];
+        for (at, (_, table, queries, weights)) in tiles.iter().enumerate() {
             let mut out: scores::Scores = tensor(&index.scores.alias(at * SCORES..(at + 1) * SCORES).map_err(other)?)?;
-            timed!(times, "indexer scores", index_scores16, (&mut *device, &*keys, table, &q, &w, &mut out));
+            timed!(times, "indexer scores", index_scores_slots, (&mut *device, &*keys, table, &index.queries, queries, &index.weights, weights, &mut out));
         }
         let started = std::time::Instant::now();
         times.finish().await?;
@@ -392,7 +414,9 @@ impl Attention {
         let started = std::time::Instant::now();
         let size = tiles.len() * SCORES;
         let (found, lists) = &mut index.moved;
-        fetch(device, vec![(&index.scores, 0..size)], &mut found[..size]).await?;
+        if size > 0 {
+            fetch(device, vec![(&index.scores, 0..size)], &mut found[..size]).await?;
+        }
         // SAFETY: any bits are an `f32`; the memory is a page's start or a `Vec`'s, and what is not aligned is refused.
         let (before, found, _) = unsafe { found[..size].align_to::<f32>() };
         if !before.is_empty() {
@@ -402,11 +426,16 @@ impl Attention {
         let started = std::time::Instant::now();
         (lists.par_chunks_exact_mut(LISTS).zip(&mut index.pickers).zip(&positions.entries).enumerate()).for_each(
             |(row, ((lists, (picker, scores, places)), &(from, at)))| {
-                // [tile, a slice's 16 tokens, row, token]
+                // [launch, a slice's 16 tokens, slot, token]
                 scores.clear();
-                for run in 0..=at / 16 {
-                    let of = &found[(run * ROWS + row) * 16..][..16];
-                    scores.extend_from_slice(of);
+                if at + 1 > from + SEEN {
+                    for run in 0..=at / 16 {
+                        let tile = firsts[row] + run / (TILE / 16);
+                        scores.extend_from_slice(&found[((tile / ROWS * (TILE / 16) + run % (TILE / 16)) * ROWS + tile % ROWS) * 16..][..16]);
+                    }
+                } else {
+                    // It sees them all, whatever their scores.
+                    scores.resize(at + 1, 0.0);
                 }
                 picker.pick(&[&scores[from..=at]], places);
                 let held = &positions.held[row];
@@ -490,6 +519,22 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mistral5_tiles_of_long_rows_only() {
+        // Row 1 has three tiles, row 3 sees all it has, row 4 begins late, row 5 has as many tokens as it sees and one.
+        let held: Vec<Vec<u32>> = (0..ROWS as u32).map(|row| (0..12).map(|page| 100 * row + page).collect()).collect();
+        let mut entries = vec![(0, 0); ROWS];
+        (entries[1], entries[3], entries[4], entries[5]) = ((0, 2 * TILE + 5), (0, SEEN - 1), (TILE, TILE + SEEN - 1), (0, SEEN));
+        let (launches, firsts) = tiles(&held, &entries);
+        assert_eq!((launches.len(), &firsts[..7]), (1, &[0, 0, 3, 3, 3, 3, 4][..]));
+        let rows: Vec<usize> = launches[0].iter().map(|tile| tile.row).collect();
+        assert_eq!(rows, [1, 1, 1, 5]);
+        assert_eq!((launches[0][2].pages, launches[0][3].pages), ([108, 109, 110, 111], [500, 501, 502, 503]));
+        // Everybody long: as many launches as tiles of one.
+        let (launches, firsts) = tiles(&held, &vec![(0, 3 * TILE - 1); ROWS]);
+        assert_eq!((launches.len(), launches[2].len(), firsts[15]), (3, ROWS, 45));
+    }
+
     use super::{masks, ROWS};
 
     /// The way the biases were built before: value by value, seen or not.
