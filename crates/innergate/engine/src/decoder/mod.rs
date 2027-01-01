@@ -96,6 +96,7 @@ pub mod mistral5_index_prompt_mask;
 pub mod mistral5_index_prompt_front;
 pub mod mistral5_join;
 pub mod mistral5_layer;
+pub mod mistral5_attend_loads;
 pub mod mistral5_loads;
 pub mod mistral5_route;
 pub mod mistral5_shared;
