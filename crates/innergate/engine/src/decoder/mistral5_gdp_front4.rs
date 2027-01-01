@@ -83,22 +83,35 @@ pub fn gdp_front4x4(
         .commit_view(run.view_mut().tile::<m![Seven], 3, m![User, Seven = 3 #{!} 8, Col]>(0));
     let taps: Dm<f32, m![Tap, Col, Eight]> = taps.to_dm(&mut device.tdma);
     front::project(device, &weights, &rows, &mut x, 1);
-    into_run(device, &x, &mut run);
-    // A window a tap of the run: the run at `tap .. tap + 4` is the window at `tap`, in order.
+    let (silu, last, _) = conv4(device, &x, &taps, run, |device, run| {
+        run.view().to_hbm_view(&mut device.tdma, after.view_mut())
+    });
+    silu.view().to_hbm_view(&mut device.tdma, activated.view_mut());
+    last.view().to_hbm_view(&mut device.tdma, plain.view_mut());
+}
+
+/// [`gdp_front4x4`] from the projections on: the run's new four at three to seven, the window a tap of
+/// the run, the convolution, the SiLU and the plain last block. `store` takes the run under the passes
+/// after, where a block of sixteen users keeps its tail. Returns the activated and the plain as
+/// [`super::mistral5_gdp_front::Activated`] and `Plain` hold them, row `4 v + u`, and the run.
+pub(super) fn conv4(
+    device: &mut Device,
+    x: &Dm<bf16, m![Grp, Col, Row]>,
+    taps: &Dm<f32, m![Tap, Col, Eight]>,
+    mut run: Dm<bf16, m![User, Seven, Col]>,
+    store: impl FnOnce(&mut Device, &Dm<bf16, m![User, Seven, Col]>),
+) -> (Dm<f32, m![Grp, Row, Col]>, Dm<f32, m![Grp, Row, Col % 8]>, Dm<bf16, m![User, Seven, Col]>) {
+    into_run(device, x, &mut run);
+    // A window a tap of the run: the run at `tap .. tap + 4` is the window at `tap`, in order. Four copies, the
+    // `#[unroll]` of `gdp_front4x4` by hand: a plain function may not carry the attribute.
     let mut window: Dm<bf16, m![Tap, Four, User, Col]> = DmTensor::new();
-    #[unroll]
-    for tap in 0..4 {
-        let four = run.view().tile::<m![Seven], 4, m![User, Seven = 4 # 8, Col]>(tap);
-        // SAFETY: four of the seven in order, under the window's name for them.
-        unsafe { four.reshape::<Chip, m![Half], m![Part], m![User, Four # 8, Col]>() }
-            .to_dm_view(
-                &mut device.tdma,
-                window.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Four, User, Col]>(tap),
-            );
-    }
-    let taps = taps_vrf(device, &taps);
+    window_tap(device, &run, &mut window, 0);
+    window_tap(device, &run, &mut window, 1);
+    window_tap(device, &run, &mut window, 2);
+    window_tap(device, &run, &mut window, 3);
+    let taps = taps_vrf(device, taps);
     let mixed: Dm<f32, m![Four, User, Col]> = convolve(device, &window, &taps);
-    run.view().to_hbm_view(&mut device.tdma, after.view_mut());
+    store(device, &run);
     let silu: Dm<f32, m![Four, User, Col]> = device
         .main
         .begin(mixed.view())
@@ -124,8 +137,22 @@ pub fn gdp_front4x4(
     // SAFETY: row `4 v + u` is row `8 Grp + Row` in the same wire order.
     let silu: Dm<f32, m![Grp, Row, Col]> = unsafe { silu.reshape() };
     let last: Dm<f32, m![Grp, Row, Col % 8]> = unsafe { last.reshape() };
-    silu.view().to_hbm_view(&mut device.tdma, activated.view_mut());
-    last.view().to_hbm_view(&mut device.tdma, plain.view_mut());
+    (silu, last, run)
+}
+
+/// One window copy: the run at `tap .. tap + 4` into the window at `tap`.
+fn window_tap(
+    device: &mut Device,
+    run: &Dm<bf16, m![User, Seven, Col]>,
+    window: &mut Dm<bf16, m![Tap, Four, User, Col]>,
+    tap: usize,
+) {
+    let four = run.view().tile::<m![Seven], 4, m![User, Seven = 4 # 8, Col]>(tap);
+    // SAFETY: four of the seven in order, under the window's name for them.
+    unsafe { four.reshape::<Chip, m![Half], m![Part], m![User, Four # 8, Col]>() }.to_dm_view(
+        &mut device.tdma,
+        window.view_mut().tile::<m![Tap], 1, m![1 #{!} 4, Four, User, Col]>(tap),
+    );
 }
 
 /// The projections `x` into the run at three, in the run's order: row `4 v + u` is `(Grp, Row)`,
@@ -196,7 +223,7 @@ fn convolve(
 }
 
 /// Fills an output with `nan`, as a check fills its outputs before a launch.
-async fn fill<D: MaterializableScalar, A: M>(
+pub(super) async fn fill<D: MaterializableScalar, A: M>(
     device: &mut Device,
     out: &mut HbmTensor<D, Chip, A>,
     nan: D,

@@ -353,14 +353,18 @@ fn channel4(
 
 /// [`flat`]'s three sub-steps over the `Duo` axis at turn `v`: that turn's keys and channels out
 /// of the whole tensors, the state after the token, and the output committed into turn `v`'s two
-/// rows of `out` -- the eight rows go to HBM in the one store after the last turn.
-fn flat4(
+/// rows of `out` -- the eight rows go to HBM in the one store after the last turn. `meanwhile` runs
+/// after the first update (3), in the second (4), before the third (0), after the third's delta (1),
+/// after the output's product (5) and before the last sum (2), as [`flat`]'s does, for loads under
+/// the passes.
+pub(super) fn flat4(
     device: &mut Device,
     mut s: Dm<m![Duo, Kd, Vr]>,
     keys: &Dm<m![Four, Turn, Duo, Kd]>,
     inputs: &Dm<m![Many, Turn, Duo, Vr]>,
     v: usize,
     out: &mut Dm<m![Turn, Duo, Vr]>,
+    mut meanwhile: impl FnMut(&mut Device, usize),
 ) -> Dm<m![Duo, Kd, Vr]> {
     let v0 = channel4(device, inputs, 0, v);
     let v1 = channel4(device, inputs, 1, v);
@@ -379,25 +383,30 @@ fn flat4(
         let delta = delta(device, &gsk, &v0, &b0);
         let rank_one = outer(device, &delta, &k);
         s = decayed_sum(device, &s, &g, &rank_one);
+        meanwhile(device, 3);
     }
     // delta1 = beta1 (v1 - S^T k1); S = S + k1 (x) delta1.
     {
         let k = key4(device, keys, 2, v);
         let sk = state_dot(device, &s, &k);
+        meanwhile(device, 4);
         let delta = delta(device, &sk, &v1, &b1);
         let rank_one = outer(device, &delta, &k);
         s = sum(device, &s, &rank_one);
     }
+    meanwhile(device, 0);
     // o = S^T q + kq delta2, delta2 = beta2 (v2 - S^T k2); S = S + k2 (x) delta2.
     let k = key4(device, keys, 3, v);
     let sk = state_dot(device, &s, &k);
     let delta = delta(device, &sk, &v2, &b2);
+    meanwhile(device, 1);
     let rank_one = outer(device, &delta, &k);
     drop(k);
     let sq = {
         let q = key4(device, keys, 0, v);
         state_dot(device, &s, &q)
     };
+    meanwhile(device, 5);
     let dkq = channels(device, &delta, FpBinaryOp::MulF(FpMulAlu::Mul0), &kq);
     let dkq = vrf_channels(device, &dkq);
     device
@@ -413,6 +422,7 @@ fn flat4(
         .vector_final()
         .commit_trim::<m![Vr]>()
         .commit_view(out.view_mut().tile::<m![Turn], 1, m![1 #{!} 4, Duo, Vr]>(v));
+    meanwhile(device, 2);
     s = sum(device, &s, &rank_one);
     s
 }
@@ -420,7 +430,7 @@ fn flat4(
 /// Turn `v`'s state into place `v` of `after`: the pair's two rows at Round 2v, 2v + 1. The
 /// place's Round reads as `[Turn, Duo]`, so the store names the source's `Duo` axis: turn `v`'s
 /// tile is at Turn `v`, the pair's rows the Duo axis.
-fn store4(device: &mut Device, s: &Dm<m![Duo, Kd, Vr]>, v: usize, after: &mut State) {
+pub(super) fn store4(device: &mut Device, s: &Dm<m![Duo, Kd, Vr]>, v: usize, after: &mut State) {
     // SAFETY: Round's row 2v + p is turn v's pair p: regroup Round to (Turn, Duo), Turn outermost.
     let after: HbmTensorViewMut<'_, f32, Chip, m![Turn, Duo, Two, Hg, Hh, Vc, Kd, Vr]> =
         unsafe { after.view_mut().reshape() };
@@ -456,13 +466,13 @@ pub fn gdp_flat4x4(
     let keys: Dm<m![Four, Turn, Duo, Kd]> = unsafe { keys.reshape() };
     let inputs: Dm<m![Many, Turn, Duo, Vr]> = unsafe { inputs.reshape() };
     let mut out: Dm<m![Turn, Duo, Vr]> = DmTensor::new();
-    let s = flat4(device, s, &keys, &inputs, 0, &mut out);
+    let s = flat4(device, s, &keys, &inputs, 0, &mut out, |_, _| ());
     store4(device, &s, 0, after);
-    let s = flat4(device, s, &keys, &inputs, 1, &mut out);
+    let s = flat4(device, s, &keys, &inputs, 1, &mut out, |_, _| ());
     store4(device, &s, 1, after);
-    let s = flat4(device, s, &keys, &inputs, 2, &mut out);
+    let s = flat4(device, s, &keys, &inputs, 2, &mut out, |_, _| ());
     store4(device, &s, 2, after);
-    let s = flat4(device, s, &keys, &inputs, 3, &mut out);
+    let s = flat4(device, s, &keys, &inputs, 3, &mut out, |_, _| ());
     store4(device, &s, 3, after);
     // SAFETY: Round's row 2v + p is turn v's pair p: (Turn, Duo) regroups to Round, Turn outermost.
     let out: Dm<m![Round, Vr]> = unsafe { out.reshape() };
