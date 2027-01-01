@@ -26,7 +26,7 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
 use std::io;
 
-axes![User16 = 16, Three = 3];
+axes![User16 = 16, Three = 3, Raw = 128];
 
 /// The tail kernels' data memory: the two clusters of the front, the 256 slices.
 type TailDm<E> = DmTensor<bf16, Chip, m![Half], m![Part], E>;
@@ -100,11 +100,13 @@ pub fn tail_out16(device: &mut Device, tail: &Tail, olds: &mut Olds) {
 /// the tail's `[Tap, Grp, Col, Row]`.
 #[device(chip = 1)]
 pub fn tail_home16(device: &mut Device, pool: &HbmBuffer, from: &OldPlaces, tail: &mut Tail) {
-    let old: TailDm<m![User16, Three, Col]> = HbmTensorView::<bf16, Chip, m![Three, Col]>::gather_buffer(pool)
+    // 256 bytes, the last 16 for nothing: the firmware stops at a gather of pieces of 240. So the pool goes on by 16
+    // bytes after the last place.
+    let old: TailDm<m![User16, Raw]> = HbmTensorView::<bf16, Chip, m![Raw]>::gather_buffer(pool)
         .by_byte_offsets(from)
         .to_dm(&mut device.tdma);
     // SAFETY: user 8 Grp + Row, the same order.
-    let old: TailDm<m![Grp, Row, Three, Col]> = unsafe { old.reshape() };
+    let old: TailDm<m![Grp, Row, (Three, Col) # 128]> = unsafe { old.reshape() };
     let turned: TailDm<m![Three, Grp, Col, Row]> = device
         .main
         .begin(old.view())

@@ -23,7 +23,7 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
 use std::io;
 
-axes![User = 4, Seven = 8, Three = 3, Four = 4];
+axes![User = 4, Seven = 8, Raw = 128, Four = 4];
 
 type Chip = m![1];
 
@@ -65,18 +65,22 @@ pub fn gdp_front4x4(
     let weights: Dm<bf16, m![Col, In]> = weights.to_dm(&mut device.tdma);
     let mut x: Dm<bf16, m![Grp, Col, Row]> = DmTensor::new();
     front::project(device, &weights, &rows, &mut x, 0);
-    // The old three of every user, gathered by their offsets.
-    let old: DmTensor<bf16, Chip, m![Half], m![Part], m![User, Three, Col]> =
-        HbmTensorView::<bf16, Chip, m![Three, Col]>::gather_buffer(before)
-            .by_byte_offsets(from)
-            .to_dm(&mut device.tdma);
-    // SAFETY: the three projections are the run's first three Seven positions, in order.
-    let old = unsafe { old.reshape::<Chip, m![Half], m![Part], m![User, Seven = 3, Col]>() };
+    // The old three of every user, 240 bytes, and 16 of what follows: the firmware stops at a gather of pieces of 240
+    // bytes (`slice->length % 240 == 0` failed). A run has a fourth after any three that a step begins with.
+    let old: Dm<bf16, m![User, Raw]> = HbmTensorView::<bf16, Chip, m![Raw]>::gather_buffer(before)
+        .by_byte_offsets(from)
+        .to_dm(&mut device.tdma);
+    // SAFETY: the run's first three places, then what nobody reads.
+    let old: Dm<bf16, m![User, (Seven = 3, Col) # 128]> = unsafe { old.reshape() };
     let mut run: Dm<bf16, m![User, Seven, Col]> = DmTensor::new();
-    old.view().to_dm_view(
-        &mut device.tdma,
-        run.view_mut().tile::<m![Seven], 3, m![User, Seven = 3 #{!} 8, Col]>(0),
-    );
+    // A pass and no copy: the DMA refuses these strides.
+    device
+        .main
+        .begin(old.view())
+        .fetch::<m![User, Seven = 3, Col / 8], m![Col % 8]>()
+        .collect::<m![User, Seven = 3, Col / 8], m![Col % 8 # 16]>()
+        .commit_trim::<m![Col % 8]>()
+        .commit_view(run.view_mut().tile::<m![Seven], 3, m![User, Seven = 3 #{!} 8, Col]>(0));
     let taps: Dm<f32, m![Tap, Col, Eight]> = taps.to_dm(&mut device.tdma);
     front::project(device, &weights, &rows, &mut x, 1);
     into_run(device, &x, &mut run);
