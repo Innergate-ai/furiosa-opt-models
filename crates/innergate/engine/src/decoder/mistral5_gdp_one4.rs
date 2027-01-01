@@ -67,21 +67,7 @@ pub fn gdp_block4x4(
                 .by_byte_offsets(state_from)
                 .to_dm(&mut device.tdma)
         },
-        |device, _| {
-            // The old three of every user, gathered by their offsets, as `gdp_front4x4` does.
-            let old: DmTensor<bf16, Chip, m![Half], m![Part], m![User, Three, Col]> =
-                HbmTensorView::<bf16, Chip, m![Three, Col]>::gather_buffer(olds)
-                    .by_byte_offsets(old_from)
-                    .to_dm(&mut device.tdma);
-            // SAFETY: the three projections are the run's first three Seven positions, in order.
-            let old = unsafe { old.reshape::<Chip, m![Half], m![Part], m![User, Seven = 3, Col]>() };
-            let mut run: front::Dm<bf16, m![User, Seven, Col]> = DmTensor::new();
-            old.view().to_dm_view(
-                &mut device.tdma,
-                run.view_mut().tile::<m![Seven], 3, m![User, Seven = 3 #{!} 8, Col]>(0),
-            );
-            run
-        },
+        |device, _| front4::olds(device, olds, old_from),
         |device, x, taps, run| front4::conv4(device, x, taps, run, |_, _| ()),
         |device, run, _| run.view().to_hbm_view(&mut device.tdma, runs.view_mut()),
         None,
@@ -133,19 +119,7 @@ pub fn gdp_block_next4x4(
                 .by_byte_offsets(state_from)
                 .to_dm(&mut device.tdma)
         },
-        |device, _| {
-            let old: DmTensor<bf16, Chip, m![Half], m![Part], m![User, Three, Col]> =
-                HbmTensorView::<bf16, Chip, m![Three, Col]>::gather_buffer(olds)
-                    .by_byte_offsets(old_from)
-                    .to_dm(&mut device.tdma);
-            let old = unsafe { old.reshape::<Chip, m![Half], m![Part], m![User, Seven = 3, Col]>() };
-            let mut run: front::Dm<bf16, m![User, Seven, Col]> = DmTensor::new();
-            old.view().to_dm_view(
-                &mut device.tdma,
-                run.view_mut().tile::<m![Seven], 3, m![User, Seven = 3 #{!} 8, Col]>(0),
-            );
-            run
-        },
+        |device, _| front4::olds(device, olds, old_from),
         |device, x, taps, run| front4::conv4(device, x, taps, run, |_, _| ()),
         |device, run, _| run.view().to_hbm_view(&mut device.tdma, runs.view_mut()),
         Some((&next_coef, &mut coef)),

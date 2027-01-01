@@ -6,7 +6,7 @@
 //! this step's four. Row `r = 8 Grp + Row = 4 v + u` is token `v = 2 Grp + Row / 4` of user
 //! `u = Row % 4`, and the convolution of token `v` reads the run at `v + tap`, tap three the
 //! current token. A step that kept tokens `0..=a` of a user makes the next step's three old ones
-//! the run at `a + 1 .. a + 4`, 240 bytes a user at one offset, so undoing a guess copies nothing:
+//! the run at `a + 1 .. a + 4`, three offsets a user, so undoing a guess copies nothing:
 //! the host only moves the offsets in [`Froms`].
 //!
 //! The old three are gathered into every slice by their byte offsets, as
@@ -23,29 +23,40 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
 use std::io;
 
-axes![User = 4, Seven = 8, Raw = 128, Four = 4];
+axes![User = 4, Seven = 8, Three = 3, Four = 4];
 
 type Chip = m![1];
 
 /// A slice's and a user's seven projections: the three old, then this step's four. The eighth place means nothing: with
 /// it a slice's run is 2,560 bytes; its 2,240 bytes, no whole number of 256, took 53,780 cycles to store.
 pub type Runs = HbmTensor<bf16, Chip, m![Half, Part, User, Seven, Col]>;
-/// The byte offsets into `before`, which holds a [`Runs`], of every slice's and user's 240 bytes.
-pub type Froms = HbmTensor<i32, Chip, m![Half, Part, User]>;
+/// The byte offsets into `before`, which holds a [`Runs`], of every slice's and user's three old projections, one a
+/// projection: the chip takes only offsets that are whole multiples of the piece it gathers ("aligned windows" in the
+/// SDK), and three projections from any place on are not.
+pub type Froms = HbmTensor<i32, Chip, m![Half, Part, User, Three]>;
 
-/// The offsets of the run at `a + 1 .. a + 4` of every slice's and user's, one a (slice, user):
-/// `kept[u] = a` is how many tokens of user `u` the step kept, and the next step's three old ones
-/// are the run at `a + 1 .. a + 4`.
+/// [`Froms`] of a step that goes on after one which kept tokens `0..=kept[u]` of user `u`: the run's `kept[u] + 1` and
+/// the two after it.
 pub(super) fn froms(kept: &[usize; 4]) -> Vec<i32> {
-    let slice = User::SIZE * Seven::SIZE * Col::SIZE * 2;
-    let user = Seven::SIZE * Col::SIZE * 2;
-    let projection = Col::SIZE * 2;
-    (0..Half::SIZE * Part::SIZE * User::SIZE)
+    let one = Col::SIZE * 2;
+    (0..Half::SIZE * Part::SIZE * User::SIZE * Three::SIZE)
         .map(|at| {
-            let (u, s) = (at % User::SIZE, at / User::SIZE);
-            (s * slice + u * user + (kept[u] + 1) * projection) as i32
+            let (run, old) = (at / Three::SIZE, at % Three::SIZE);
+            ((run * Seven::SIZE + kept[run % User::SIZE] + 1 + old) * one) as i32
         })
         .collect()
+}
+
+/// A run with every user's old three projections in its first places.
+pub(super) fn olds(device: &mut Device, before: &HbmBuffer, from: &Froms) -> Dm<bf16, m![User, Seven, Col]> {
+    let old: Dm<bf16, m![User, Three, Col]> = HbmTensorView::<bf16, Chip, m![Col]>::gather_buffer(before)
+        .by_byte_offsets(from)
+        .to_dm(&mut device.tdma);
+    // SAFETY: the run's first three places, in order.
+    let old: Dm<bf16, m![User, Seven = 3, Col]> = unsafe { old.reshape() };
+    let mut run: Dm<bf16, m![User, Seven, Col]> = DmTensor::new();
+    old.view().to_dm_view(&mut device.tdma, run.view_mut().tile::<m![Seven], 3, m![User, Seven = 3 #{!} 8, Col]>(0));
+    run
 }
 
 /// The front of the recurrence for four users of four consecutive tokens each.
@@ -65,22 +76,7 @@ pub fn gdp_front4x4(
     let weights: Dm<bf16, m![Col, In]> = weights.to_dm(&mut device.tdma);
     let mut x: Dm<bf16, m![Grp, Col, Row]> = DmTensor::new();
     front::project(device, &weights, &rows, &mut x, 0);
-    // The old three of every user, 240 bytes, and 16 of what follows: the firmware stops at a gather of pieces of 240
-    // bytes (`slice->length % 240 == 0` failed). A run has a fourth after any three that a step begins with.
-    let old: Dm<bf16, m![User, Raw]> = HbmTensorView::<bf16, Chip, m![Raw]>::gather_buffer(before)
-        .by_byte_offsets(from)
-        .to_dm(&mut device.tdma);
-    // SAFETY: the run's first three places, then what nobody reads.
-    let old: Dm<bf16, m![User, (Seven = 3, Col) # 128]> = unsafe { old.reshape() };
-    let mut run: Dm<bf16, m![User, Seven, Col]> = DmTensor::new();
-    // A pass and no copy: the DMA refuses these strides.
-    device
-        .main
-        .begin(old.view())
-        .fetch::<m![User, Seven = 3, Col / 8], m![Col % 8]>()
-        .collect::<m![User, Seven = 3, Col / 8], m![Col % 8 # 16]>()
-        .commit_trim::<m![Col % 8]>()
-        .commit_view(run.view_mut().tile::<m![Seven], 3, m![User, Seven = 3 #{!} 8, Col]>(0));
+    let mut run = olds(device, before, from);
     let taps: Dm<f32, m![Tap, Col, Eight]> = taps.to_dm(&mut device.tdma);
     front::project(device, &weights, &rows, &mut x, 1);
     let (silu, last, _) = conv4(device, &x, &taps, run, |device, run| {
@@ -452,20 +448,12 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
 mod tests {
     use super::*;
 
-    /// The offsets of the run at `a + 1 .. a + 4` of every slice's and user's, in slice-major
-    /// order: a slice's run is 2560 bytes, a user's 640, and the old three start at `(a + 1) * 80`.
     #[test]
     fn froms_offsets() {
-        let kept = [0, 3, 1, 2];
-        let froms = froms(&kept);
-        assert_eq!(froms.len(), Half::SIZE * Part::SIZE * User::SIZE);
-        let at = |slice: usize, user: usize| froms[slice * User::SIZE + user] as usize;
-        assert_eq!(at(0, 0), 1 * 80);
-        assert_eq!(at(0, 1), 1 * 640 + 4 * 80);
-        assert_eq!(at(0, 2), 2 * 640 + 2 * 80);
-        assert_eq!(at(0, 3), 3 * 640 + 3 * 80);
-        assert_eq!(at(1, 2), 2560 + 2 * 640 + 2 * 80);
-        let last = Half::SIZE * Part::SIZE - 1;
-        assert_eq!(at(last, 3), 511 * 2560 + 3 * 640 + 3 * 80);
+        let froms = froms(&[0, 3, 1, 2]);
+        assert_eq!(froms.len(), 512 * 4 * 3);
+        // A slice's runs are 2,560 bytes, a user's 640, a projection 80.
+        assert_eq!(froms[..6], [80, 160, 240, 640 + 320, 640 + 400, 640 + 480]);
+        assert_eq!(froms[(511 * 4 + 2) * 3 + 2], 511 * 2560 + 2 * 640 + 4 * 80);
     }
 }

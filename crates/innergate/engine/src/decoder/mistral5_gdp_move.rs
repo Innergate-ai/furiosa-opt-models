@@ -26,7 +26,7 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
 use std::io;
 
-axes![User16 = 16, Three = 3, Raw = 128];
+axes![User16 = 16, Three = 3];
 
 /// The tail kernels' data memory: the two clusters of the front, the 256 slices.
 type TailDm<E> = DmTensor<bf16, Chip, m![Half], m![Part], E>;
@@ -36,9 +36,8 @@ type TailDm<E> = DmTensor<bf16, Chip, m![Half], m![Part], E>;
 /// entry `(t, h, j, c, r)` is user `2r + t`'s place's bytes at `(h, j, c)`.
 pub type StatePlaces = HbmTensor<i32, Chip, m![Two, Hg, Hh, Vc, Round]>;
 
-/// [`tail_home16`]' table: the byte offset of every slice's and user's 240 bytes, `[Half, Part,
-/// User16]`.
-pub type OldPlaces = HbmTensor<i32, Chip, m![Half, Part, User16]>;
+/// [`tail_home16`]' table: the byte offset of every slice's and user's three projections, each a multiple of its 80 bytes.
+pub type OldPlaces = HbmTensor<i32, Chip, m![Half, Part, User16, Three]>;
 
 /// The guessing step's tails: a slice's and user's three projections `[Three, Col]` in one run of
 /// 240 bytes, oldest first.
@@ -100,13 +99,12 @@ pub fn tail_out16(device: &mut Device, tail: &Tail, olds: &mut Olds) {
 /// the tail's `[Tap, Grp, Col, Row]`.
 #[device(chip = 1)]
 pub fn tail_home16(device: &mut Device, pool: &HbmBuffer, from: &OldPlaces, tail: &mut Tail) {
-    // 256 bytes, the last 16 for nothing: the firmware stops at a gather of pieces of 240. So the pool goes on by 16
-    // bytes after the last place.
-    let old: TailDm<m![User16, Raw]> = HbmTensorView::<bf16, Chip, m![Raw]>::gather_buffer(pool)
+    // One projection a piece: an offset is a whole multiple of the piece.
+    let old: TailDm<m![User16, Three, Col]> = HbmTensorView::<bf16, Chip, m![Col]>::gather_buffer(pool)
         .by_byte_offsets(from)
         .to_dm(&mut device.tdma);
     // SAFETY: user 8 Grp + Row, the same order.
-    let old: TailDm<m![Grp, Row, (Three, Col) # 128]> = unsafe { old.reshape() };
+    let old: TailDm<m![Grp, Row, Three, Col]> = unsafe { old.reshape() };
     let turned: TailDm<m![Three, Grp, Col, Row]> = device
         .main
         .begin(old.view())
@@ -125,7 +123,8 @@ pub fn tail_home16(device: &mut Device, pool: &HbmBuffer, from: &OldPlaces, tail
 pub(super) fn old_places(base: &[usize; 16], users: usize, per_user: usize, place: &[(usize, usize); 16]) -> Vec<i32> {
     let one = Col::SIZE * 2;
     (0..Half::SIZE * Part::SIZE)
-        .flat_map(|slice| (0..16).map(move |u| (base[u] + ((slice * users + place[u].0) * per_user + place[u].1) * one) as i32))
+        .flat_map(|slice| (0..48).map(move |at| (slice, at / 3, at % 3)))
+        .map(|(slice, u, old)| (base[u] + ((slice * users + place[u].0) * per_user + place[u].1 + old) * one) as i32)
         .collect()
 }
 

@@ -1104,7 +1104,7 @@ mod tests {
         // The (Hg, Hh, Vc) block inside the place: the last head's last chunk.
         assert_eq!(
             at(&table, 1, 1, 11, 7, 1),
-            10 * per_place + ((1 * Hh::SIZE + 11) * Vc::SIZE + 7) * per_block
+            10 * per_place + ((Hh::SIZE + 11) * Vc::SIZE + 7) as i32 * per_block
         );
         // The place's own Two does not enter the offset: places 4 and 5 are one Round's two
         // sides, and a user starting at either has the same bytes for the same (Hg, Hh, Vc),
