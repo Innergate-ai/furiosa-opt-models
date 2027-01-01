@@ -80,6 +80,7 @@ pub mod mistral5_gdp_front4;
 pub mod mistral5_gdp_move;
 pub mod mistral5_gdp_prep;
 pub mod mistral5_gdp_read;
+mod mistral5_guess;
 mod mistral5_pages;
 mod mistral5_prefix;
 pub mod mistral5_sample;
