@@ -200,9 +200,13 @@ fn three(values: Vec<f32>) -> io::Result<[f32; STREAMS]> {
 
 impl Reader {
     async fn load(device: &mut Device, checkpoint: &Checkpoint, logit: &str, norm: &str) -> io::Result<Self> {
-        let factors = three(checkpoint.values(logit)?)?.map(sigmoid);
+        Self::of(device, three(checkpoint.values(logit)?)?.map(sigmoid), checkpoint.bf16(norm)?).await
+    }
+
+    /// Reads the streams' sum by `factors`, normed by `norm`.
+    async fn of(device: &mut Device, factors: [f32; 3], norm: Vec<u8>) -> io::Result<Self> {
         let coef = upload(device, spread(factors)).await?;
-        let norm = upload(device, checkpoint.bf16(norm)?.repeat(USERS)).await?;
+        let norm = upload(device, norm.repeat(USERS)).await?;
         Ok(Self { coef, norm, by: upload(device, once(factors)).await? })
     }
 
@@ -231,6 +235,11 @@ impl Writer {
         let forget = three(checkpoint.values(&format!("{prefix}.writer.discount.retention_logit"))?)?;
         let put = three(checkpoint.values(&format!("{prefix}.writer.write_logit"))?)?;
         let (keep, put) = (forget.map(|x| 1.0 - checkpoint.forget * sigmoid(-x)), put.map(|x| 2.0 * sigmoid(x)));
+        Self::of(device, keep, put).await
+    }
+
+    /// Every stream becomes `keep` of itself and `put` of what is written.
+    async fn of(device: &mut Device, keep: [f32; 3], put: [f32; 3]) -> io::Result<Self> {
         let by = upload(device, once(keep.into_iter().zip(put).flat_map(|(keep, put)| [keep, put]))).await?;
         Ok(Self { keep: upload(device, spread(keep)).await?, put: upload(device, spread(put)).await?, by })
     }
@@ -295,6 +304,8 @@ struct Block {
 
 /// The letters of a block and its numbers among the checkpoint's layers: the mixer's, and a dense layer's.
 struct Shape {
+    /// The layer that guesses tokens, `mtp_layers.0`: an attention with experts and plain residuals instead of streams.
+    draft: bool,
     attention: bool,
     mixer: usize,
     dense: Option<usize>,
@@ -310,6 +321,7 @@ fn shapes(pattern: &[u8]) -> io::Result<Vec<Shape>> {
         }
         let next = pattern.get(at + 1);
         shapes.push(Shape {
+            draft: false,
             attention: pattern[at] == b'*',
             mixer: at,
             dense: (next == Some(&b'-')).then_some(at + 1),
@@ -328,15 +340,20 @@ impl Block {
         pages: usize,
         parts: std::ops::Range<usize>,
     ) -> io::Result<Self> {
-        let p = format!("layers.{}", shape.mixer);
+        let p = if shape.draft { "mtp_layers.0".to_string() } else { format!("layers.{}", shape.mixer) };
         let weight = |name: &str| checkpoint.bf16(&format!("{p}.{name}.weight"));
         let floats = |name: &str| -> io::Result<Vec<u8>> {
             Ok(checkpoint.values(&format!("{p}.attention.{name}"))?.into_iter().flat_map(f32::to_le_bytes).collect())
         };
-        let connection = format!("{p}.attention_connection");
-        let reader = format!("{connection}.reader.read_logit");
-        let reader = Reader::load(device, checkpoint, &reader, &format!("{p}.attention_norm.weight")).await?;
-        let writer = Writer::load(device, checkpoint, &connection).await?;
+        let norm = format!("{p}.attention_norm.weight");
+        // Without streams the residual is the first, and the second keeps what went into the layer, for the router.
+        let (reader, writer) = if shape.draft {
+            (Reader::of(device, [1.0, 0.0, 0.0], checkpoint.bf16(&norm)?).await?, Writer::of(device, [1.0; 3], [1.0, 0.0, 0.0]).await?)
+        } else {
+            let connection = format!("{p}.attention_connection");
+            let reader = format!("{connection}.reader.read_logit");
+            (Reader::load(device, checkpoint, &reader, &norm).await?, Writer::load(device, checkpoint, &connection).await?)
+        };
         // The names of `gdp_case.py`, `attn_case.py` and `layer_case.py`.
         let mixer = if shape.attention {
             let read: Read<'_> = &|name| match name.strip_suffix(".bf16") {
@@ -406,14 +423,25 @@ impl Block {
                 // The first matrix's parts are its rows' runs already.
                 Ok(Some(if m == 0 { (codes, scales, gain) } else { (by_part(&codes, 2048), by_part(&scales, 128), gain) }))
             })?;
-            let connection = format!("{p}.ffn_connection");
-            let (shortcut, reader) = (format!("{p}.shortcut_moe_reader.read_logit"), format!("{connection}.reader.read_logit"));
-            Forward::Moe(
-                Box::new(Moe::load(device, read, bank).await?),
-                Reader::load(device, checkpoint, &shortcut, &format!("{p}.shortcut_moe_pre_norm.weight")).await?,
-                Reader::load(device, checkpoint, &reader, &format!("{p}.ffn_norm.weight")).await?,
-                Writer::load(device, checkpoint, &connection).await?,
-            )
+            let moe = Box::new(Moe::load(device, read, bank).await?);
+            let norms = [format!("{p}.shortcut_moe_pre_norm.weight"), format!("{p}.ffn_norm.weight")];
+            if shape.draft {
+                Forward::Moe(
+                    moe,
+                    Reader::of(device, [0.0, 1.0, 0.0], checkpoint.bf16(&norms[0])?).await?,
+                    Reader::of(device, [1.0, 0.0, 0.0], checkpoint.bf16(&norms[1])?).await?,
+                    Writer::of(device, [1.0; 3], [1.0, 0.0, 0.0]).await?,
+                )
+            } else {
+                let connection = format!("{p}.ffn_connection");
+                let (shortcut, reader) = (format!("{p}.shortcut_moe_reader.read_logit"), format!("{connection}.reader.read_logit"));
+                Forward::Moe(
+                    moe,
+                    Reader::load(device, checkpoint, &shortcut, &norms[0]).await?,
+                    Reader::load(device, checkpoint, &reader, &norms[1]).await?,
+                    Writer::load(device, checkpoint, &connection).await?,
+                )
+            }
         } else {
             Forward::None
         };
