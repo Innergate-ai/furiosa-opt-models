@@ -69,6 +69,29 @@ impl Home {
     }
 }
 
+/// A launch may not take a buffer of which it writes a part, whatever it reads there. So the parts lie in memory as B, A, C,
+/// and a step takes the two beside each other that it does not write. Room `room` counted from the first of these, when
+/// the step writes C (`second`) or B.
+pub(crate) fn seen_room(room: usize, second: bool) -> usize {
+    match (room / PLACES, second) {
+        (0, false) => room,
+        (0, true) => room + PLACES,
+        (1, true) | (2, false) => room - PLACES,
+        _ => panic!("room {room} is in the part that the step writes"),
+    }
+}
+
+/// The same of a byte of the projections.
+pub(crate) fn seen_byte(byte: usize, second: bool) -> usize {
+    match (byte < PART_A, byte < PART_A + SEAT_PART, second) {
+        (true, _, false) => byte,
+        (true, _, true) => byte + SEAT_PART,
+        (false, true, true) => byte - PART_A,
+        (false, false, false) => byte - SEAT_PART,
+        _ => panic!("byte {byte} is in the part that the step writes"),
+    }
+}
+
 /// Who sits where: for each seat an Option of (the place of the normal step, its Home), and which part the next step
 /// writes.
 pub(crate) struct Seats {
@@ -269,6 +292,29 @@ mod tests {
         assert_eq!(seats.sit(8), Some(1));
         assert_eq!(seats.leave(3), Some(Home::Place(3)));
         assert_eq!(seats.seated().collect::<Vec<_>>(), [(1, 8)]);
+    }
+
+    #[test]
+    fn seen_parts_are_beside_each_other() {
+        // In memory: B, A, C. The first byte and room of each part there.
+        let (rooms, bytes) = ([16, 0, 32], [SEAT_PART, 0, SEAT_PART + PART_A]);
+        for second in [false, true] {
+            // What a step takes begins at A if it writes B, else at B.
+            let first = if second { [0, 0] } else { [rooms[0], bytes[0]] };
+            for room in (0..48).filter(|room| room / 16 != if second { 2 } else { 1 }) {
+                let lies = match room / 16 { 0 => 16 + room, 1 => room - 16, _ => room };
+                assert_eq!(seen_room(room, second) + first[0], lies);
+                assert!(seen_room(room, second) < 32);
+            }
+            for byte in (0..PART_A + 2 * SEAT_PART).step_by(PROJ) {
+                let part = if byte < PART_A { 0 } else { 1 + (byte - PART_A) / SEAT_PART };
+                if part == if second { 2 } else { 1 } {
+                    continue;
+                }
+                let lies = match part { 0 => SEAT_PART + byte, 1 => byte - PART_A, _ => byte };
+                assert_eq!(seen_byte(byte, second) + first[1], lies);
+            }
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ use super::super::mistral5_layer_pair as shared;
 use super::pair::{Common, Half};
 use super::super::mistral5_gdp_move::state_places;
 use super::super::mistral5_gdp_flat::places;
-use super::super::mistral5_guess::{DEPTH, Home, SEATS, Seats, settle};
+use super::super::mistral5_guess::{DEPTH, Home, SEATS, Seats, seen_byte, seen_room, settle};
 use super::super::mistral5_pages::FILLING;
 use super::*;
 
@@ -169,10 +169,12 @@ impl Half {
         (0..USERS).filter(|&row| held[row] == [FILLING]).for_each(|row| at[row] = row);
         room.streams.0 = upload(chip, embed(&tokens)?).await?;
         let positions = attn::Positions::new(chip, &at, &[0; USERS], held, 0).await?;
+        let second = draft.seats.writes_second();
+        let olds = draft.seats.old_offsets().into_iter().map(|at| seen_byte(at as usize, second) as i32);
         let starts = gdp::Starts {
-            second: draft.seats.writes_second(),
-            states: upload(chip, table(places(&draft.seats.starts()))).await?,
-            olds: upload(chip, table(draft.seats.old_offsets())).await?,
+            second,
+            states: upload(chip, table(places(&draft.seats.starts().map(|room| seen_room(room, second))))).await?,
+            olds: upload(chip, table(olds)).await?,
         };
         times.push(("a step with guesses begins", started.elapsed().as_secs_f64() * 1e6));
         self.through(common, 0, &positions, Some(&starts), times, None).await?;
@@ -227,14 +229,16 @@ impl Half {
         if draft.seats.seated().next().is_none() {
             return Ok(());
         }
+        let second = draft.seats.writes_second();
         let homes = draft.seats.rise();
-        let olds = (0..512).flat_map(|slice| homes.iter().flat_map(move |home| home.olds(slice))).map(|at| at as i32);
+        let olds = (0..512).flat_map(|slice| homes.iter().flat_map(move |home| home.olds(slice))).map(|at| seen_byte(at, second) as i32);
         let chip = &mut seat.chip;
-        let states = upload(chip, table(state_places(&homes.map(Home::room)))).await?;
+        let states = upload(chip, table(state_places(&homes.map(|home| seen_room(home.room(), second))))).await?;
+        let straight = upload(chip, table(state_places(&std::array::from_fn(|place| place)))).await?;
         let olds = upload(chip, table(olds)).await?;
         for block in blocks.iter() {
             if let Mixer::Gdp(Gdp { pools: Some(pools), .. }, memories) = &block.mixer {
-                pools.home(chip, &memories[0], (&states, &olds), times).await?;
+                pools.home(chip, &memories[0], second, (&states, &straight, &olds), times).await?;
             }
         }
         times.finish().await
