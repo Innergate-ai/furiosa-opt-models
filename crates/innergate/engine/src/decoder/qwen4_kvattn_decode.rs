@@ -366,7 +366,7 @@ pub fn attend_rows(
 type Halves = m![G / 4];
 type Gq = m![G % 4];
 
-fn query4(device: &mut Device, q: &Dm<m![G, D]>, h: usize) -> Vrf<m![G % 4, D]> {
+pub(in crate::decoder) fn query4(device: &mut Device, q: &Dm<m![G, D]>, h: usize) -> Vrf<m![G % 4, D]> {
     device
         .sub
         .begin(q.view().tile::<Halves, 1, m![1 # 2, G % 4, D]>(h))
@@ -600,7 +600,7 @@ macro_rules! attend_blocks {
                 DmTensor<T, Chip, Cl, Sl, m![D / 32, { Positions }, D % 32]>;
 
             /// Four positions a flit: twelve are no whole number of eights.
-            fn bias_vrf(device: &mut Device, b: &Dm<m![$P]>) -> Vrf<m![$P / 4, $P % 4 # 8]> {
+            pub(in crate::decoder) fn bias_vrf(device: &mut Device, b: &Dm<m![$P]>) -> Vrf<m![$P / 4, $P % 4 # 8]> {
                 device
                     .sub
                     .begin(b.view())
@@ -719,7 +719,7 @@ macro_rules! attend_blocks {
                     .to_vrf()
             }
 
-            fn weighted8(
+            pub(in crate::decoder) fn weighted8(
                 device: &mut Device,
                 v: &DmTensor<bf16, Chip, Cl, Sl, m![D / 32, $P, D % 32]>,
                 w: &Vrf<m![G, $P, 1 # 8]>,
