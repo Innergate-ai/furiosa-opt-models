@@ -3,7 +3,8 @@
 //!
 //! The case comes from `furiosa/nemochonk/tools/attn_case.py` of our kernels repository, in the folder NEMO_ATTN.
 
-use super::mistral5_attend::{PickedTable, Table2Kv, attend_mqa4_blocks, attend_mqa4_picked};
+use super::mistral5_attend::{PickedTable, Table2Kv, attend_mqa4_picked};
+use super::mistral5_attend_together::attend_mqa4_together;
 use super::mistral5_attn_ends::{self as ends, attn_back16, attn_front16};
 use super::mistral5_engine::fetch;
 use super::mistral5_gdp_block::{Read, Times, alloc, le, timed, upload};
@@ -339,7 +340,7 @@ impl Attention {
                 &mut *device, &cache.keys, &cache.values, t(0), &q[0], &b[0], t(1), &q[1], &b[1], t(2), &q[2], &b[2],
                 t(3), &q[3], &b[3], o0, o1, o2, o3,
             );
-            timed!(times, "attention heads", attend_mqa4_blocks, args);
+            timed!(times, "attention heads", attend_mqa4_together, args);
         }
 
         let (o, wo): (ends::Attended, ends::BackW) = (tensor(&room.attended)?, tensor(&self.back)?);

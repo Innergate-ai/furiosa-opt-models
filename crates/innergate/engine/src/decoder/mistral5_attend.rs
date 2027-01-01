@@ -545,7 +545,7 @@ pub async fn check(device: &mut Device) -> std::io::Result<Vec<(String, f64)>> {
         ("blocks vs picked differing values".into(), differing),
         ("together vs blocks differing values".into(), together_differing),
         ("blocks fastest launch us".into(), blocks_us),
-        ("together second launch us".into(), together_us),
+        ("together fastest launch us".into(), together_us),
         ("picked second launch us".into(), picked_us),
     ])
 }
