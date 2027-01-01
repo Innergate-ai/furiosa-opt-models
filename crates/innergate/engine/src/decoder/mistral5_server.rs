@@ -292,19 +292,20 @@ impl Side {
         let Half { seat, stage } = &mut self.half;
         let mut reading = block_on(stage.begin_waiting(&mut seat.chip, pair, filling([prompts[0].len(), prompts[1].len()])))?;
         let mut next = 0;
-        if let Some(From { pages, texts, state }) = from {
+        if let Some(From { rows, pages, texts, state }) = from {
             // The board says so, and the chip has done all its jobs before.
             if stage.pages.found(&pages, &texts) != pages.len() {
                 return Err(other(format!("chip {} lacks pages of a text that it should have", seat.side)));
             }
             // The other chip may still be about to save it.
             let state = state.wait(Duration::from_secs(60)).ok_or_else(|| other("a text's state did not come"))?;
-            next = pages.len() * BLOCK;
-            block_on(stage.resume(&mut seat.chip, &mut reading, next, &state, &pages))?;
+            next = rows;
+            block_on(stage.resume(&mut seat.chip, &mut reading, 0, next, &state, &pages))?;
             if self.log {
                 eprintln!("nemochonk: chip {} goes on after {next} of {} tokens, {:.1?}", seat.side, prompts[0].len(), started.elapsed());
             }
         }
+        reading.marks = keep.iter().enumerate().flat_map(|(which, keep)| keep.states.iter().map(move |state| (which, state.0))).collect();
         (self.prompts[pair], self.keep[pair]) = ((prompts, next), keep);
         self.readings[pair] = Some(reading);
         Ok(())
@@ -319,19 +320,21 @@ impl Side {
     /// `ahead`, whose chunks' states lie on the host.
     fn stays(&mut self, pair: usize, from: usize, ahead: Option<usize>) -> io::Result<()> {
         let Some(reading) = &self.readings[pair] else { return Ok(()) };
-        let (end, side) = (reading.done(), self.half.seat.side);
-        let within = |count: usize| (from + 1..=end).contains(&(count * BLOCK));
+        let side = self.half.seat.side;
         let mut fills = Vec::new();
         for (which, keep) in self.keep[pair].iter().enumerate() {
-            for &(at, number, text) in keep.pages.iter().filter(|page| within(page.0 + 1)) {
-                self.half.stage.pages.keep(engine::WAITING * USERS + 2 * pair + which, at, number, text);
+            let end = reading.done_of(which);
+            let within = |rows: usize| (from + 1..=end).contains(&rows);
+            for &(end, number, text) in keep.pages.iter().filter(|page| within(page.0)) {
+                self.half.stage.pages.keep(engine::WAITING * USERS + 2 * pair + which, (end - 1) / BLOCK, number, text);
             }
-            fills.extend(keep.states.iter().filter(|state| within(state.0)).map(|&(count, .., ref slot)| (which, count * BLOCK, slot)));
+            fills.extend(keep.states.iter().filter(|state| within(state.0)).map(|&(rows, .., ref slot)| (which, rows, rows == end, slot)));
         }
-        for (which, rows, slot) in fills {
+        for (which, rows, last, slot) in fills {
             match ahead {
                 Some(ahead) if ahead != side => (),
                 Some(ahead) => slot.fill(mailed(&self.half, &self.own.common, if rows == from + CHUNK { ahead } else { 1 - ahead })?),
+                None if !last => slot.fill(reading.marked(which, rows).ok_or_else(|| other("a chunk went by where a state was wanted"))?),
                 None => slot.fill(block_on(self.half.stage.save(&mut self.half.seat.chip, reading, which))?),
             }
         }
@@ -635,6 +638,7 @@ impl Server {
 
         let shared = Arc::new(Shared::default());
         shared.lock().pages = pages();
+        shared.lock().ends = std::env::var("NEMO_ENDS").map_or(true, |ends| ends != "0");
         let gather = std::env::var("NEMO_GATHER_MS").ok().and_then(|ms| ms.parse().ok());
         shared.lock().gather = gather.map_or(GATHER, Duration::from_millis);
         // A weak one: the thread ends with the server.

@@ -245,13 +245,13 @@ impl Half {
         times: &mut Times,
     ) -> io::Result<Vec<u8>> {
         let Self { seat, stage } = self;
-        let (side, size, done) = (seat.side, streams.len(), reading.done);
+        let (side, size, done) = (seat.side, streams.len(), reading.done_of(0));
         if !reading.lone || counts[0] != CHUNK || size != counts[usize::from(side != ahead)] * STREAMS * HIDDEN * 2 {
             return Err(io::Error::other(format!("{size} bytes of streams for chunks of {counts:?} rows")));
         }
         let parts = [done..done + counts[0], done + counts[0]..done + counts[0] + counts[1]];
         let (own, theirs) = if side == ahead { (&parts[0], &parts[1]) } else { (&parts[1], &parts[0]) };
-        reading.done = own.start;
+        reading.done = own.start - reading.starts[0];
         let mut chunk = stage.enter_chunk(&mut seat.chip, reading, streams).await?;
         // Of the other's rows too: a chip gets their entries.
         stage.pages.ensure(reading.group * USERS + 2 * reading.pair, reading.ends[0], parts[1].end)?;
@@ -310,7 +310,7 @@ impl Half {
                 receive(&mut seat.chip, block, recurrences[at].0, reading, pages, theirs, &common.mail[at][1 - ahead]).await?;
             }
         }
-        reading.done = parts[1].end;
+        reading.done = parts[1].end - reading.starts[0];
         Ok(out)
     }
 }
@@ -761,16 +761,23 @@ pub async fn check_resume(device: &mut Device) -> io::Result<Vec<(String, f64)>>
     let row = STREAMS * HIDDEN * 2;
     let mut report = Vec::new();
     // By the page after which it was saved: of the lone text, then of the second of two.
-    let mut saved: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
+    let mut saved: [std::collections::HashMap<usize, Vec<u8>>; 2] = Default::default();
+    // In the middle of a chunk and of a page; where the text ends, to 256 tokens.
+    const MARK: usize = 2 * PAGE + 3 * WIDE;
+    let ending = (length - 1) / WIDE * WIDE;
+    let block = |of: usize, rows: usize| (if rows % PAGE == 0 { rows / PAGE - 1 } else { 1000 + rows / WIDE } + 10_000 * of) as u32;
     let mut made: Vec<(Vec<u8>, Vec<usize>)> = Vec::new();
-    // Name; the place of the prompt among two; the pair of places; whose state it goes on from, after how many pages.
+    // Name; the place of the prompt among two; the pair of places; whose state it goes on from, after how many rows.
     let cases = [
         ("whole", 0, 0, None),
         ("second of two", 1, 0, None),
-        ("after 1 page", 0, 1, Some((0, 1))),
-        ("after 3 pages", 0, 2, Some((0, 3))),
-        ("after 2 pages of the second of two", 0, 1, Some((1, 2))),
-        ("after all whole pages", 0, 1, Some((0, length / PAGE))),
+        ("after 1 page", 0, 1, Some((0, PAGE))),
+        ("after 3 pages", 0, 2, Some((0, 3 * PAGE))),
+        ("after 2 pages of the second of two", 0, 1, Some((1, 2 * PAGE))),
+        ("after all whole pages", 0, 1, Some((0, length / PAGE * PAGE))),
+        ("in the middle of a page", 0, 2, Some((0, MARK))),
+        ("in a page of the second of two", 0, 1, Some((1, MARK))),
+        ("where the text ended", 0, 3, Some((0, ending))),
         ("whole, a text behind it", 0, 0, None),
         ("second of two, a text behind it", 1, 0, None),
     ];
@@ -783,20 +790,28 @@ pub async fn check_resume(device: &mut Device) -> io::Result<Vec<(String, f64)>>
         let fill = filling(prompts.map(<[usize]>::len));
         let mut reading = twins.begin(0, 0, pair, fill).await?;
         let place = 2 * pair + which;
-        if let Some((of, count)) = from {
-            let blocks: Vec<u32> = (0..count as u32).map(|at| at + 100 * of as u32).collect();
+        // Going on, the state after a page that ends in the middle of a chunk: the same as before.
+        reading.marks = if from.is_none() { vec![(which, MARK), (which, ending)] } else { vec![(which, 3 * PAGE)] };
+        if let Some((of, rows)) = from {
+            let mut blocks: Vec<u32> = (1..=rows / PAGE).map(|count| block(of, count * PAGE)).collect();
+            let mut hashes = hashes[..blocks.len()].to_vec();
+            if rows % PAGE != 0 {
+                blocks.push(block(of, rows));
+                hashes.push(rows as u64);
+            }
+            let count = blocks.len();
             let Half { seat, stage } = &mut twins.halves[0];
             report.push((format!("resume: {name}: pages found, of {count}"), stage.pages.found(&blocks, &hashes) as f64));
             let started = Instant::now();
-            stage.resume(&mut seat.chip, &mut reading, count * PAGE, &saved[of][count - 1], &blocks).await?;
+            stage.resume(&mut seat.chip, &mut reading, which, rows, &saved[of][&rows], &blocks).await?;
             report.push((format!("resume: {name}: ms to go on"), started.elapsed().as_secs_f64() * 1e3));
         }
         let mut rows = Vec::new();
-        while reading.done < fill.rows {
+        while reading.done_of(which) < fill.rows {
             let behind = if which == 0 { [&text_on[..], &[][..]] } else { [&backwards_on[..], &text_on[..]] };
             let shown = if name.ends_with("behind it") { behind } else { prompts };
-            let mut streams = embed_chunk(&checkpoint, shown, reading.done, CHUNK / WIDE)?;
-            streams.truncate((fill.rows - reading.done) * if fill.lone { 1 } else { 2 } * row);
+            let mut streams = embed_chunk(&checkpoint, shown, reading.done_of(which), CHUNK / WIDE)?;
+            streams.truncate((fill.rows - reading.done_of(which)) * if fill.lone { 1 } else { 2 } * row);
             let own = [Some((&mut reading, streams)), None];
             let out = &twins.read(own, [&mut Stepping::default(), &mut Stepping::default()], &mut timers(true))?[0];
             let step = if fill.lone { 1 } else { 2 };
@@ -804,13 +819,23 @@ pub async fn check_resume(device: &mut Device) -> io::Result<Vec<(String, f64)>>
             if from.is_none() && reading.done % PAGE == 0 && reading.done <= length {
                 let Half { seat, stage } = &mut twins.halves[0];
                 let (at, started) = (reading.done / PAGE - 1, Instant::now());
-                saved[which].push(stage.save(&mut seat.chip, &reading, which).await?);
+                saved[which].insert(reading.done, stage.save(&mut seat.chip, &reading, which).await?);
                 report.push((format!("resume: {name}: ms to save after page {at}"), started.elapsed().as_secs_f64() * 1e3));
-                stage.pages.keep(place, at, (at + 100 * which) as u32, hashes[at]);
+                stage.pages.keep(place, at, block(which, reading.done), hashes[at]);
+            }
+            for rows in [MARK, ending, 3 * PAGE] {
+                let Some(state) = reading.marked(which, rows) else { continue };
+                if let Some((of, _)) = from {
+                    let differ = state.iter().zip(&saved[of][&rows]).filter(|(a, b)| a != b).count();
+                    report.push((format!("resume: {name}: bytes of the state after 3 pages other than before, of {}", state.len()), differ as f64));
+                } else {
+                    saved[which].insert(rows, state);
+                    twins.halves[0].stage.pages.keep(place, rows / PAGE, block(which, rows), rows as u64);
+                }
             }
         }
         twins.end(0, reading).await?;
-        rows.truncate((length - from.map_or(0, |(_, count)| count * PAGE)) * row);
+        rows.truncate((length - from.map_or(0, |(_, rows)| rows)) * row);
         let (mut said, mut token) = (Vec::new(), last);
         for step in 0..NEW {
             let own = |of: usize, user: usize, value: usize| if (of, user) == (0, place) { value } else { 0 };
