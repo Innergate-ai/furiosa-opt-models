@@ -507,14 +507,14 @@ impl Block {
                 let (launches, step) = if reading.lone { (2 * groups, WIDE_BYTES / 2) } else { (groups, WIDE_BYTES) };
                 for at in 0..launches {
                     let of = |rows: &HbmBuffer| rows.alias(at * step..at * step + WIDE_BYTES).map_err(other);
-                    let first = reading.done + at * gdp_read::TOKENS;
-                    let mut ends = reading.ends.map(|end| end.saturating_sub(first).min(gdp_read::TOKENS));
+                    let first = [reading.done_of(0) + at * gdp_read::TOKENS, reading.done_of(1) + at * gdp_read::TOKENS];
+                    let mut ends = std::array::from_fn(|which| reading.ends[which].saturating_sub(first[which]).min(gdp_read::TOKENS));
                     if reading.lone {
                         ends[1] = gdp_read::TOKENS;
                     }
                     let left = weights.read_until(device, gdp, memory, reading.pair, tail, &of(rows)?, &of(result)?, ends, times).await?;
                     for which in 0..if reading.lone { 1 } else { 2 } {
-                        if ends[which] == 0 || first + ends[which] != reading.ends[which] {
+                        if ends[which] == 0 || first[which] + ends[which] != reading.ends[which] {
                             continue;
                         }
                         let bytes = match &left {
@@ -880,7 +880,9 @@ pub struct Reading {
     group: usize,
     /// The users are `2 pair` and `2 pair + 1`.
     pair: usize,
-    /// The rows read so far, of either.
+    /// The rows each prompt had before this reading, from a kept state.
+    pub(super) starts: [usize; 2],
+    /// The rows read here of either, the same of both, without the starts.
     pub(super) done: usize,
     /// Whether the first prompt is alone and has the second's rows too: of 256 rows its first 128, then its next. The
     /// recurrences, which must go in order, take them one 128 after the other; all else takes them at once.
@@ -901,21 +903,21 @@ impl Reading {
         groups * if self.lone { WIDE } else { gdp_read::TOKENS }
     }
 
-    /// The rows read of either prompt.
-    pub(super) fn done(&self) -> usize {
-        self.done
+    /// The rows of a prompt: what it had before this reading, and what was read here.
+    pub(super) fn done_of(&self, which: usize) -> usize {
+        self.starts[which] + self.done
     }
 
     /// As if `rows` had been read before, whatever they were.
     pub(super) fn skip(&mut self, rows: usize) {
-        self.done += rows;
+        self.starts = self.starts.map(|start| start + rows);
         self.ends = self.ends.map(|end| end + rows);
     }
 
     /// The first row of each place of a chunk's group `at`.
     fn firsts(&self, at: usize) -> [usize; 2] {
-        let first = self.done + self.rows(at);
-        [first, first + if self.lone { gdp_read::TOKENS } else { 0 }]
+        let first = [self.done_of(0) + self.rows(at), self.done_of(1) + self.rows(at)];
+        [first[0], if self.lone { first[0] + gdp_read::TOKENS } else { first[1] }]
     }
 }
 
@@ -947,7 +949,7 @@ impl Stage {
         // A prompt of nothing has the tail before a text.
         let none = fill.ends.map(|end| (end == 0).then(|| vec![0; gdp_read::TAIL]));
         let ended = std::cell::RefCell::new(vec![none; tails.len()]);
-        Ok(Reading { group, pair, done: 0, lone: fill.lone, ends: fill.ends, tails, ended })
+        Ok(Reading { group, pair, starts: [0; 2], done: 0, lone: fill.lone, ends: fill.ends, tails, ended })
     }
 
     /// The next tokens of both prompts, up to [`CHUNK`]: groups of 128 of the one and 128 of the other, their streams
@@ -998,7 +1000,7 @@ impl Stage {
         let fill: Vec<bool> = (0..count).map(place).map(|(prompt, at)| at >= reading.ends[prompt]).collect();
         let own = reading.group * USERS + 2 * reading.pair;
         for which in 0..if reading.lone { 1 } else { 2 } {
-            pages.ensure(own + which, reading.ends[which], reading.done + reading.rows(groups))?;
+            pages.ensure(own + which, reading.ends[which], reading.done_of(which) + reading.rows(groups))?;
         }
         let mut masks = Vec::new();
         if blocks.iter().any(|block| matches!(block.mixer, Mixer::Attention(..))) {
@@ -1063,8 +1065,8 @@ impl Stage {
     /// The state of every recurrence after the rows read so far, none of which is behind the end of prompt `which`: 36 MB.
     /// With the prompt's pages it is all that [`Stage::resume`] needs.
     pub async fn save(&self, device: &mut Device, reading: &Reading, which: usize) -> io::Result<Vec<u8>> {
-        if reading.done > reading.ends[which] {
-            return Err(io::Error::other(format!("a state after {} rows of a prompt of {}", reading.done, reading.ends[which])));
+        if reading.done_of(which) > reading.ends[which] {
+            return Err(io::Error::other(format!("a state after {} rows of a prompt of {}", reading.done_of(which), reading.ends[which])));
         }
         let first = (2 * reading.pair + which) * gdp_read::STATE;
         let (mut states, mut tails) = (Vec::new(), Vec::new());
@@ -1084,17 +1086,17 @@ impl Stage {
         Ok(saved)
     }
 
-    /// Goes on with a lone prompt that has just begun as if its first `rows` had been read: `saved` by [`Stage::save`] after
-    /// them, on any chip, and `blocks` the kept pages of these rows, all of them found on this one.
-    pub async fn resume(&mut self, device: &mut Device, reading: &mut Reading, rows: usize, saved: &[u8], blocks: &[u32]) -> io::Result<()> {
+    /// Goes on with the prompt `which` of a reading that has just begun as if its first `rows` had been read: `saved` by
+    /// [`Stage::save`] after them, on any chip, and `blocks` the kept pages of these rows, all of them found on this one.
+    /// A lone one's two starts both become `rows`; the tails' buffers keep what the other place had.
+    pub async fn resume(&mut self, device: &mut Device, reading: &mut Reading, which: usize, rows: usize, saved: &[u8], blocks: &[u32]) -> io::Result<()> {
         let count = reading.tails.len();
-        let whole = rows > 0 && rows == blocks.len() * super::mistral5_pages::PAGE && rows < reading.ends[0];
-        if !reading.lone || reading.done != 0 || !whole || saved.len() != count * (gdp_read::STATE + gdp_read::ONE) {
+        let whole = rows > 0 && rows == blocks.len() * super::mistral5_pages::PAGE && rows < reading.ends[which];
+        if reading.done != 0 || !whole || saved.len() != count * (gdp_read::STATE + gdp_read::ONE) {
             return Err(io::Error::other(format!("a prompt does not go on after {rows} rows of {} pages", blocks.len())));
         }
         let (states, tails) = saved.split_at(count * gdp_read::STATE);
-        let tails: Vec<Vec<u8>> = tails.chunks_exact(gdp_read::ONE).map(gdp_read::first_tail).collect();
-        let first = 2 * reading.pair * gdp_read::STATE;
+        let first = (2 * reading.pair + which) * gdp_read::STATE;
         let (mut pairs, mut states) = (Vec::new(), states.chunks_exact(gdp_read::STATE));
         for block in &mut self.blocks {
             if let Mixer::Gdp(_, memories) = &mut block.mixer {
@@ -1102,12 +1104,18 @@ impl Stage {
                 pairs.push((state, memories[reading.group].state.slice_mut(0, first..first + gdp_read::STATE).map_err(other)?));
             }
         }
-        for (buffer, tail) in reading.tails.iter_mut().zip(&tails) {
-            pairs.push((&tail[..], buffer.slice_mut(0, ..).map_err(other)?));
-        }
         device.pdma.to_hbm(pairs).await.map_err(other)?;
-        self.pages.share(reading.group * USERS + 2 * reading.pair, blocks);
-        reading.done = rows;
+        for (buffer, tail) in reading.tails.iter_mut().zip(tails.chunks_exact(gdp_read::ONE)) {
+            // The buffer holds both prompts' tails: this prompt's goes in, the other's stays.
+            let mut both = read(device, buffer).await?;
+            gdp_read::put_tail(&mut both, tail, which);
+            device.pdma.to_hbm(vec![(&both[..], buffer.slice_mut(0, ..).map_err(other)?)]).await.map_err(other)?;
+        }
+        self.pages.share(reading.group * USERS + 2 * reading.pair + which, blocks);
+        reading.starts[which] = rows;
+        if reading.lone {
+            reading.starts[1] = rows;
+        }
         Ok(())
     }
 

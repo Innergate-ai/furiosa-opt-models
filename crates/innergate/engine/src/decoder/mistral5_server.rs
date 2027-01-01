@@ -300,7 +300,7 @@ impl Side {
             // The other chip may still be about to save it.
             let state = state.wait(Duration::from_secs(60)).ok_or_else(|| other("a text's state did not come"))?;
             next = pages.len() * BLOCK;
-            block_on(stage.resume(&mut seat.chip, &mut reading, next, &state, &pages))?;
+            block_on(stage.resume(&mut seat.chip, &mut reading, 0, next, &state, &pages))?;
             if self.log {
                 eprintln!("nemochonk: chip {} goes on after {next} of {} tokens, {:.1?}", seat.side, prompts[0].len(), started.elapsed());
             }
@@ -319,10 +319,11 @@ impl Side {
     /// `ahead`, whose chunks' states lie on the host.
     fn stays(&mut self, pair: usize, from: usize, ahead: Option<usize>) -> io::Result<()> {
         let Some(reading) = &self.readings[pair] else { return Ok(()) };
-        let (end, side) = (reading.done(), self.half.seat.side);
-        let within = |count: usize| (from + 1..=end).contains(&(count * BLOCK));
+        let side = self.half.seat.side;
         let mut fills = Vec::new();
         for (which, keep) in self.keep[pair].iter().enumerate() {
+            let end = reading.done_of(which);
+            let within = |count: usize| (from + 1..=end).contains(&(count * BLOCK));
             for &(at, number, text) in keep.pages.iter().filter(|page| within(page.0 + 1)) {
                 self.half.stage.pages.keep(engine::WAITING * USERS + 2 * pair + which, at, number, text);
             }

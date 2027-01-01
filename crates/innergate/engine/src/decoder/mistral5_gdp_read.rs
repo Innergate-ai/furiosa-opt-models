@@ -90,6 +90,13 @@ pub(super) fn first_tail(one: &[u8]) -> Vec<u8> {
     one.chunks_exact(part).flat_map(|one| one.iter().copied().chain(std::iter::repeat_n(0, part))).collect()
 }
 
+/// Puts prompt `which`'s [`one_tail`] bytes into two prompts' tails, leaving the other prompt's as they are.
+pub(super) fn put_tail(buffer: &mut [u8], one: &[u8], which: usize) {
+    let part = ONE / PARTS;
+    assert!(buffer.len() == 2 * one.len(), "two's tails of {} bytes for one of {}", buffer.len(), one.len());
+    buffer.chunks_exact_mut(2 * part).zip(one.chunks_exact(part)).for_each(|(both, one)| both[which * part..][..part].copy_from_slice(one));
+}
+
 /// The states of users `2 pair` and `2 pair + 1`.
 fn pair_state(memory: &Memory, pair: usize) -> io::Result<HbmBuffer> {
     memory.state.alias(pair * PAIR..(pair + 1) * PAIR).map_err(other)
@@ -535,4 +542,31 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     }
     report.push(("the five together us, 2 x 128 tokens".to_string(), all));
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pseudo-random bytes, the same on every run.
+    fn random(bytes: usize) -> Vec<u8> {
+        let mut seed = 0x5855_5f53_4352_4544u64;
+        (0..bytes).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed as u8 }).collect()
+    }
+
+    #[test]
+    fn put_tail_leaves_the_other_prompt() {
+        let tails = random(TAIL);
+        for which in 0..2 {
+            let (one, other) = (one_tail(&tails, which), one_tail(&tails, 1 - which));
+            let mut both = tails.clone();
+            put_tail(&mut both, &one, which);
+            assert_eq!(one_tail(&both, which), one);
+            assert_eq!(one_tail(&both, 1 - which), other);
+        }
+        let one = random(ONE);
+        let mut zeros = vec![0; TAIL];
+        put_tail(&mut zeros, &one, 0);
+        assert_eq!(first_tail(&one), zeros);
+    }
 }

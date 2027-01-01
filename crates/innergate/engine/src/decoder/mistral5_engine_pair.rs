@@ -245,13 +245,13 @@ impl Half {
         times: &mut Times,
     ) -> io::Result<Vec<u8>> {
         let Self { seat, stage } = self;
-        let (side, size, done) = (seat.side, streams.len(), reading.done);
+        let (side, size, done) = (seat.side, streams.len(), reading.done_of(0));
         if !reading.lone || counts[0] != CHUNK || size != counts[usize::from(side != ahead)] * STREAMS * HIDDEN * 2 {
             return Err(io::Error::other(format!("{size} bytes of streams for chunks of {counts:?} rows")));
         }
         let parts = [done..done + counts[0], done + counts[0]..done + counts[0] + counts[1]];
         let (own, theirs) = if side == ahead { (&parts[0], &parts[1]) } else { (&parts[1], &parts[0]) };
-        reading.done = own.start;
+        reading.done = own.start - reading.starts[0];
         let mut chunk = stage.enter_chunk(&mut seat.chip, reading, streams).await?;
         // Of the other's rows too: a chip gets their entries.
         stage.pages.ensure(reading.group * USERS + 2 * reading.pair, reading.ends[0], parts[1].end)?;
@@ -310,7 +310,7 @@ impl Half {
                 receive(&mut seat.chip, block, recurrences[at].0, reading, pages, theirs, &common.mail[at][1 - ahead]).await?;
             }
         }
-        reading.done = parts[1].end;
+        reading.done = parts[1].end - reading.starts[0];
         Ok(out)
     }
 }
@@ -788,15 +788,15 @@ pub async fn check_resume(device: &mut Device) -> io::Result<Vec<(String, f64)>>
             let Half { seat, stage } = &mut twins.halves[0];
             report.push((format!("resume: {name}: pages found, of {count}"), stage.pages.found(&blocks, &hashes) as f64));
             let started = Instant::now();
-            stage.resume(&mut seat.chip, &mut reading, count * PAGE, &saved[of][count - 1], &blocks).await?;
+            stage.resume(&mut seat.chip, &mut reading, which, count * PAGE, &saved[of][count - 1], &blocks).await?;
             report.push((format!("resume: {name}: ms to go on"), started.elapsed().as_secs_f64() * 1e3));
         }
         let mut rows = Vec::new();
-        while reading.done < fill.rows {
+        while reading.done_of(which) < fill.rows {
             let behind = if which == 0 { [&text_on[..], &[][..]] } else { [&backwards_on[..], &text_on[..]] };
             let shown = if name.ends_with("behind it") { behind } else { prompts };
-            let mut streams = embed_chunk(&checkpoint, shown, reading.done, CHUNK / WIDE)?;
-            streams.truncate((fill.rows - reading.done) * if fill.lone { 1 } else { 2 } * row);
+            let mut streams = embed_chunk(&checkpoint, shown, reading.done_of(which), CHUNK / WIDE)?;
+            streams.truncate((fill.rows - reading.done_of(which)) * if fill.lone { 1 } else { 2 } * row);
             let own = [Some((&mut reading, streams)), None];
             let out = &twins.read(own, [&mut Stepping::default(), &mut Stepping::default()], &mut timers(true))?[0];
             let step = if fill.lone { 1 } else { 2 };
