@@ -213,7 +213,8 @@ pub fn gdp_flat16(
 }
 
 /// [`gdp_flat16`] between its loads and stores: the state after the token, and the output. `meanwhile` runs
-/// after the second update (0), before the third (1) and before the last sum (2), for loads under the passes.
+/// after the second update (0), before the third (1) and before the last sum (2), after the first
+/// update (3), in the second (4) and after the output's product (5), for loads under the passes.
 pub(super) fn flat(
     device: &mut Device,
     mut s: Dm<m![Round, Kd, Vr]>,
@@ -238,11 +239,13 @@ pub(super) fn flat(
         let delta = delta(device, &gsk, &v0, &b0);
         let rank_one = outer(device, &delta, &k);
         s = decayed_sum(device, &s, &g, &rank_one);
+        meanwhile(device, 3);
     }
     // delta1 = beta1 (v1 - S^T k1); S = S + k1 (x) delta1.
     {
         let k = key(device, keys, 2);
         let sk = state_dot(device, &s, &k);
+        meanwhile(device, 4);
         let delta = delta(device, &sk, &v1, &b1);
         let rank_one = outer(device, &delta, &k);
         s = sum(device, &s, &rank_one);
@@ -259,6 +262,7 @@ pub(super) fn flat(
         let q = key(device, keys, 0);
         state_dot(device, &s, &q)
     };
+    meanwhile(device, 5);
     let dkq = channels(device, &delta, FpBinaryOp::MulF(FpMulAlu::Mul0), &kq);
     let dkq = vrf_channels(device, &dkq);
     let o = channels(device, &sq, FpBinaryOp::AddF, &dkq);

@@ -174,7 +174,7 @@ fn rest(
     state: &mut State,
     (scales, decays, norm, wo): (&Scales, &Decays, &back::Norm, &back::Weights),
     prepared: impl FnOnce(&mut Device),
-    meanwhile: impl FnMut(&mut Device, usize),
+    mut meanwhile: impl FnMut(&mut Device, usize),
 ) -> DmTensor<bf16, Chip, m![UGrp], m![User # 256], m![Out]> {
     // Through HBM, from where the slices' views load in 8,100 cycles against 25,100 from slice to slice.
     let silu: HbmTensor<f32, Chip, m![Half, Part, Grp, Row, Col]> = silu.to_hbm(&mut device.tdma);
@@ -213,8 +213,26 @@ fn rest(
     prepared(device);
     let keys = to_heads(device, &normed, &few, &mut all);
 
-    let up: Up<bf16, m![Out % 12, XIn]> = wo.to_dm(&mut device.tdma);
-    let (s, o) = flat(device, s, &keys, &all, meanwhile);
+    // Three of a slice's 12 outputs' weights at a time, each under a pass as long as their load (the sums over the state),
+    // and the short loads under the shorter passes: whole they kept the passes waiting for 14,000 cycles.
+    let mut up: Up<bf16, m![Out % 12, XIn]> = DmTensor::new();
+    let mut part_of_wo = |device: &mut Device, at: usize| {
+        wo.view()
+            .tile::<m![Out % 12 / 3], 1, m![Out / 12, 1 # 4, Out % 3, XIn]>(at)
+            .to_dm_view(&mut device.tdma, up.view_mut().tile::<m![Out % 12 / 3], 1, m![1 #{!} 4, Out % 3, XIn]>(at));
+    };
+    part_of_wo(device, 0);
+    let (s, o) = flat(device, s, &keys, &all, |device, at| match at {
+        3 => part_of_wo(device, 1),
+        4 => meanwhile(device, 0),
+        0 => {
+            part_of_wo(device, 2);
+            meanwhile(device, 1);
+        }
+        1 => (),
+        5 => meanwhile(device, 2),
+        _ => part_of_wo(device, 3),
+    });
     back::back(device, &up, &o, &z, norm, |device| {
         s.view().to_hbm_view(&mut device.tdma, state.view_mut());
     })

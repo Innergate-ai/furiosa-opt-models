@@ -45,7 +45,7 @@ type Sl = m![Ps];
 type Dm<E> = DmTensor<f32, Chip, Cl, Sl, E>;
 /// A user's query pieces: [`super::qwen4_attend_users::query_pieces`]'s load before its switch
 /// pass, the type [`super::qwen4_attend_users::spread_pass`] takes.
-type Pieces = DmTensor<f32, Chip, Cl, m![G, D / 8], m![D % 8]>;
+pub(super) type Pieces = DmTensor<f32, Chip, Cl, m![G, D / 8], m![D % 8]>;
 /// The blocks kernel's gather payload: four positions in a row of the one KV head, 1,024 bytes, no
 /// `Kv` axis.
 type MqaPayload = m![B4, D];
@@ -250,7 +250,7 @@ const HIDDEN: f32 = -1e30;
 const POSITIONS: usize = 2048;
 const POSITION_BYTES: usize = 256;
 /// One user's cache region: 2,048 positions x 256 bytes.
-const REGION: usize = POSITIONS * POSITION_BYTES;
+pub(super) const REGION: usize = POSITIONS * POSITION_BYTES;
 /// The four users' visible-position counts: 1, 7, 1,000 and 2,048.
 const LENGTHS: [usize; 4] = [1, 7, 1_000, 2_048];
 
