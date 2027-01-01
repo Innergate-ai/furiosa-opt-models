@@ -158,6 +158,15 @@ impl Seats {
         self.second = !second;
     }
 
+    /// Everybody leaves: where every place's user has its state and projections, the unseated at home.
+    pub(crate) fn rise(&mut self) -> [Home; PLACES] {
+        let mut homes = std::array::from_fn(Home::Place);
+        for (place, home) in self.seats.iter_mut().filter_map(Option::take) {
+            homes[place] = home;
+        }
+        homes
+    }
+
     /// (seat, place) of every taken seat.
     pub(crate) fn seated(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.seats.iter().enumerate().filter_map(|(seat, slot)| slot.map(|(place, _)| (seat, place)))
@@ -260,6 +269,19 @@ mod tests {
         assert_eq!(seats.sit(8), Some(1));
         assert_eq!(seats.leave(3), Some(Home::Place(3)));
         assert_eq!(seats.seated().collect::<Vec<_>>(), [(1, 8)]);
+    }
+
+    #[test]
+    fn rise_empties_the_seats() {
+        let mut seats = Seats::new();
+        seats.sit(5);
+        seats.sit(9);
+        seats.stepped(&[2, 0, 0, 0]);
+        let homes = seats.rise();
+        assert_eq!(homes[5], Home::Out { second: false, seat: 0, kept: 2 });
+        assert_eq!(homes[9], Home::Out { second: false, seat: 1, kept: 0 });
+        assert!((0..16).filter(|place| ![5, 9].contains(place)).all(|place| homes[place] == Home::Place(place)));
+        assert_eq!(seats.seated().count(), 0);
     }
 
     #[test]

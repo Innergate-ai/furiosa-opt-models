@@ -454,13 +454,15 @@ impl Block {
     }
 
     /// A step's block up to its experts: the mixer, and a dense layer, are done and written; of experts the router's
-    /// choice is, unless it was `chosen` already, and their rows are in the room's `rows`.
+    /// choice is, unless it was `chosen` already, and their rows are in the room's `rows`. With `starts` the rows are four
+    /// tokens of each of four users.
     async fn mix(
         &mut self,
         device: &mut Device,
         room: &mut Room,
         group: usize,
         positions: &attn::Positions,
+        starts: Option<&gdp::Starts>,
         chosen: bool,
         times: &mut Times,
     ) -> io::Result<()> {
@@ -482,7 +484,10 @@ impl Block {
                     put: &self.writer.put,
                     next: next.map(|reader| (&reader.coef, &reader.norm)),
                 };
-                weights.block(device, &ends, &memories[group], &held.0, &held.1, rows, times).await?;
+                match starts {
+                    Some(starts) => weights.block4(device, &ends, starts, &held.0, &held.1, rows, times).await?,
+                    None => weights.block(device, &ends, &memories[group], &held.0, &held.1, rows, times).await?,
+                }
                 std::mem::swap(&mut held.0, &mut held.1);
             }
             Mixer::Attention(weights, cache) => {
@@ -743,9 +748,12 @@ impl Stage {
         (0..PLACES).for_each(|place| self.pages.release(place));
         for block in &mut self.blocks {
             match &mut block.mixer {
-                Mixer::Gdp(_, memories) => {
-                    for memory in memories {
+                Mixer::Gdp(weights, memories) => {
+                    for memory in memories.iter_mut() {
                         *memory = gdp::Memory::empty(device).await?;
+                    }
+                    if let Some(pools) = &mut weights.pools {
+                        *pools = gdp::Pools::new(device, &mut memories[0]).await?;
                     }
                 }
                 Mixer::Attention(..) => (),
@@ -768,7 +776,7 @@ impl Stage {
         let positions = self.enter(device, group, streams, at, times).await?;
         let Self { blocks, room, .. } = self;
         for block in blocks {
-            block.mix(device, room, group, &positions, false, times).await?;
+            block.mix(device, room, group, &positions, None, false, times).await?;
             if let Forward::Moe(weights, ..) = &block.forward {
                 weights.run(device, &room.moe, &room.rows, &room.result, times).await?;
                 block.add(device, room, times).await?;

@@ -143,16 +143,29 @@ impl Half {
         streams: Vec<u8>,
         at: &[usize; USERS],
         times: &mut Times,
-        mut seen: Option<&mut Vec<Vec<u8>>>,
+        seen: Option<&mut Vec<Vec<u8>>>,
     ) -> io::Result<[usize; USERS]> {
+        let positions = self.stage.enter(&mut self.seat.chip, group, streams, at, times).await?;
+        self.through(common, group, &positions, None, times, seen).await?;
+        self.stage.next(&mut self.seat.chip, at, times).await
+    }
+
+    /// The streams that entered, through all blocks: a token of each user of `group`, or with `starts` four tokens of four.
+    pub(super) async fn through(
+        &mut self,
+        common: &Common,
+        group: usize,
+        positions: &attn::Positions,
+        starts: Option<&gdp::Starts>,
+        times: &mut Times,
+        mut seen: Option<&mut Vec<Vec<u8>>>,
+    ) -> io::Result<()> {
         let Self { seat, stage } = self;
-        let positions = stage.enter(&mut seat.chip, group, streams, at, times).await?;
-        let users_at = *at;
         let Stage { blocks, room, .. } = &mut *stage;
         let mut chosen = false;
         for at in 0..blocks.len() {
             let (block, after) = (&mut blocks[at..]).split_first_mut().expect("a block");
-            block.mix(&mut seat.chip, room, group, &positions, chosen, times).await?;
+            block.mix(&mut seat.chip, room, group, positions, starts, chosen, times).await?;
             chosen = false;
             if let Forward::Moe(moe, _, _, writer) = &block.forward {
                 shared::gather(seat, &common.between, times).await?;
@@ -175,7 +188,7 @@ impl Half {
                 seen.push(read(&mut seat.chip, &room.streams.0).await?);
             }
         }
-        stage.next(&mut seat.chip, &users_at, times).await
+        Ok(())
     }
 
     /// A chunk of this chip's two prompts, as [`Stage::read`], through all blocks; without one it only lends its half of
@@ -396,7 +409,13 @@ impl Twins {
     pub(super) fn load_draft(&mut self, checkpoint: &Checkpoint) -> io::Result<()> {
         let load = |half: &mut Half| {
             let parts = half.seat.side * PARTS / 2..(half.seat.side + 1) * PARTS / 2;
-            half.stage.draft = Some(block_on(draft::Draft::load(&mut half.seat.chip, checkpoint, parts))?);
+            let chip = &mut half.seat.chip;
+            half.stage.draft = Some(block_on(draft::Draft::load(chip, checkpoint, parts))?);
+            for block in &mut half.stage.blocks {
+                if let Mixer::Gdp(weights, memories) = &mut block.mixer {
+                    weights.pools = Some(block_on(gdp::Pools::new(chip, &mut memories[0]))?);
+                }
+            }
             Ok(())
         };
         let [one, two] = &mut self.halves;
@@ -426,6 +445,20 @@ impl Twins {
             let second = scope.spawn(|| block_on(two.guess(common, &rows2, at[1], page[1], times2)));
             joined(block_on(one.guess(common, &rows1, at[0], page[0], times1)), second.join())
         })
+    }
+
+    /// [`Half::leap`] of both, a thread each.
+    pub(super) fn leap(&mut self, embed: draft::Embed<'_>, fed: [&[draft::Fed]; 2], times: &mut [Times; 2]) -> io::Result<[Vec<draft::Gained>; 2]> {
+        let ([one, two], common, [times1, times2]) = (&mut self.halves, &self.common, times);
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| block_on(two.leap(common, embed, fed[1], |_| false, times2)));
+            joined(block_on(one.leap(common, embed, fed[0], |_| false, times1)), second.join())
+        })
+    }
+
+    /// [`Half::rise`] of both.
+    pub(super) fn rise(&mut self, times: &mut [Times; 2]) -> io::Result<()> {
+        self.halves.iter_mut().zip(times).try_for_each(|(half, times)| block_on(half.rise(times)))
     }
 
     /// Each chip's part, for its own thread.
@@ -537,7 +570,7 @@ fn timers(queue: bool) -> [Times; 2] {
 }
 
 /// What the two threads' spans add up to, by kind.
-fn kinds(report: &mut Vec<(String, f64)>, what: &str, times: [Times; 2]) {
+pub(super) fn kinds(report: &mut Vec<(String, f64)>, what: &str, times: [Times; 2]) {
     for (side, times) in times.into_iter().enumerate() {
         let (count, us) = times.submitted;
         report.push((format!("{what} us, chip {side}: {count} launches' submissions"), us));

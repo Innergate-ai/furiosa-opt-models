@@ -6,6 +6,10 @@
 use super::super::mistral5_draft_enter::{self as enter, draft_enter16};
 use super::super::mistral5_layer_pair as shared;
 use super::pair::{Common, Half};
+use super::super::mistral5_gdp_move::state_places;
+use super::super::mistral5_gdp_flat::places;
+use super::super::mistral5_guess::{DEPTH, Home, SEATS, Seats, settle};
+use super::super::mistral5_pages::FILLING;
 use super::*;
 
 /// The page for rows that nobody is to see, behind the users'.
@@ -20,6 +24,38 @@ pub(super) struct Draft {
     embedding: Vec<f32>,
     out: Reader,
     both: HbmBuffer,
+    seats: Seats,
+}
+
+/// What a user brings to a step with guessed tokens.
+pub(super) struct Fed {
+    /// Its place of the normal step.
+    pub(super) place: usize,
+    /// How many tokens were before these.
+    pub(super) at: usize,
+    /// Its next token, and the `guesses` after it; the rest is anything.
+    pub(super) tokens: [usize; DEPTH],
+    pub(super) guesses: usize,
+    /// How many new tokens it may have at most.
+    pub(super) most: usize,
+}
+
+/// What it has from it: the new tokens, and guesses at those after them.
+pub(super) struct Gained {
+    pub(super) tokens: Vec<usize>,
+    pub(super) guesses: [usize; DEPTH - 1],
+}
+
+fn table(values: impl IntoIterator<Item = i32>) -> Vec<u8> {
+    values.into_iter().flat_map(i32::to_le_bytes).collect()
+}
+
+/// A token's row of the embedding, in each of the streams.
+pub(super) type Embed<'a> = &'a (dyn Fn(&[usize]) -> io::Result<Vec<u8>> + Sync);
+
+/// Of every token's streams the first.
+fn once_each(streams: &[u8]) -> Vec<u8> {
+    streams.chunks_exact(HIDDEN * 2).step_by(STREAMS).flatten().copied().collect()
 }
 
 /// `x / sqrt(mean(x^2) + 1e-5) * w` of every row, in BF16.
@@ -45,6 +81,7 @@ impl Draft {
             embedding: checkpoint.values("mtp_norm_e.weight")?,
             out: Reader::of(device, [1.0, 0.0, 0.0], checkpoint.bf16("mtp_norm.weight")?).await?,
             both: alloc(device, 2 * ROWS16)?,
+            seats: Seats::new(),
         })
     }
 }
@@ -76,7 +113,7 @@ impl Half {
         let (hidden, mut both) = (tensor(&rows)?, tensor(&draft.both)?);
         let mut streams: enter::Streams = tensor(&room.streams.0)?;
         timed!(times, "draft's entry", draft_enter16, (&mut *chip, &linear, &norm, &hidden, &mut both, &mut streams));
-        draft.block.mix(chip, room, 0, &positions, false, times).await?;
+        draft.block.mix(chip, room, 0, &positions, None, false, times).await?;
         let Forward::Moe(moe, ..) = &draft.block.forward else { unreachable!("made so") };
         shared::gather(seat, &common.between, times).await?;
         shared::run(seat, moe, &room.moe, &common.between, &room.rows, times).await?;
@@ -85,6 +122,237 @@ impl Half {
         draft.out.run(&mut seat.chip, &room.streams.0, &rows, times).await?;
         stage.top(&mut seat.chip, times).await
     }
+
+    /// A step for up to four users, each its next token and guesses at those after it, and then new guesses. A user that is
+    /// not among them stands still, and [`Half::rise`] comes before its next normal step. An end token is what `last` says.
+    /// The other half must step so too.
+    pub(super) async fn leap(
+        &mut self,
+        common: &Common,
+        embed: Embed<'_>,
+        fed: &[Fed],
+        last: impl Fn(usize) -> bool,
+        times: &mut Times,
+    ) -> io::Result<Vec<Gained>> {
+        let Self { seat, stage } = &mut *self;
+        let started = Instant::now();
+        let chip = &mut seat.chip;
+        let Stage { draft: Some(draft), blocks, room, pages, .. } = &mut *stage else {
+            return Err(io::Error::other("this stage has no draft layer"));
+        };
+        if draft.seats.seated().any(|(_, place)| !fed.iter().any(|fed| fed.place == place)) {
+            return Err(io::Error::other("a user with guesses left its seat without its state"));
+        }
+        // The normal step's projections, if anybody comes from there.
+        if fed.iter().any(|fed| !draft.seats.seated().any(|(_, place)| place == fed.place)) {
+            for block in blocks.iter() {
+                if let Mixer::Gdp(Gdp { pools: Some(pools), .. }, memories) = &block.mixer {
+                    pools.out(chip, &memories[0], times).await?;
+                }
+            }
+        }
+        let mut seats = Vec::new();
+        for fed in fed {
+            let held = draft.seats.seated().find(|&(_, place)| place == fed.place).map(|(seat, _)| seat);
+            let seat = held.or_else(|| draft.seats.sit(fed.place));
+            seats.push(seat.ok_or_else(|| io::Error::other("more users with guesses than seats"))?);
+        }
+        let (mut tokens, mut at, mut held) = ([0; USERS], [0; USERS], vec![vec![FILLING]; USERS]);
+        for (fed, &seat) in fed.iter().zip(&seats) {
+            pages.ensure(fed.place, usize::MAX, fed.at + DEPTH)?;
+            for v in 0..DEPTH {
+                let row = SEATS * v + seat;
+                (tokens[row], at[row], held[row]) = (fed.tokens[v], fed.at + v, pages.of(fed.place).to_vec());
+            }
+        }
+        // Rows of nobody write to different entries of the filling.
+        (0..USERS).filter(|&row| held[row] == [FILLING]).for_each(|row| at[row] = row);
+        room.streams.0 = upload(chip, embed(&tokens)?).await?;
+        let positions = attn::Positions::new(chip, &at, &[0; USERS], held, 0).await?;
+        let starts = gdp::Starts {
+            second: draft.seats.writes_second(),
+            states: upload(chip, table(places(&draft.seats.starts()))).await?,
+            olds: upload(chip, table(draft.seats.old_offsets())).await?,
+        };
+        times.push(("a step with guesses begins", started.elapsed().as_secs_f64() * 1e6));
+        self.through(common, 0, &positions, Some(&starts), times, None).await?;
+
+        // The rows draw as their users do, a guess's row as the token at its own place would.
+        let stage = &mut self.stage;
+        let (mut how, mut guides): ([Option<Sampling>; USERS], [Option<Arc<Guided>>; USERS]) = ([None; USERS], Default::default());
+        for (fed, &seat) in fed.iter().zip(&seats) {
+            (0..DEPTH).for_each(|v| how[SEATS * v + seat] = stage.how[fed.place]);
+            guides[seat] = stage.guides[fed.place].clone();
+            if guides[seat].is_some() && fed.guesses > 0 {
+                return Err(io::Error::other("a user with a grammar cannot guess"));
+            }
+        }
+        (std::mem::swap(&mut stage.how, &mut how), std::mem::swap(&mut stage.guides, &mut guides));
+        let picked = stage.next(&mut self.seat.chip, &at, times).await;
+        (std::mem::swap(&mut stage.how, &mut how), std::mem::swap(&mut stage.guides, &mut guides));
+        let picked = picked?;
+
+        let mut kept = [0; SEATS];
+        let mut gained = Vec::new();
+        for (fed, &seat) in fed.iter().zip(&seats) {
+            let own = std::array::from_fn(|v| picked[SEATS * v + seat]);
+            let (keeps, tokens) = settle(&fed.tokens, &own, fed.guesses, fed.most, &last);
+            kept[seat] = keeps;
+            gained.push(Gained { tokens, guesses: [0; DEPTH - 1] });
+        }
+        stage.draft.as_mut().expect("seen above").seats.stepped(&kept);
+
+        // The first guess's launches also bring the draft layer's entries of all kept tokens, each from the model's own row.
+        let mut page = [NOBODY; USERS];
+        let mut next = picked;
+        for (fed, &seat) in fed.iter().zip(&seats) {
+            (0..=kept[seat]).for_each(|v| page[SEATS * v + seat] = fed.place as u32);
+        }
+        for depth in 0..DEPTH - 1 {
+            next = self.guess(common, &once_each(&embed(&next)?), &at, &page, times).await?;
+            page = [NOBODY; USERS];
+            for ((fed, &seat), gained) in fed.iter().zip(&seats).zip(&mut gained) {
+                let row = SEATS * kept[seat] + seat;
+                gained.guesses[depth] = next[row];
+                (at[row], page[row]) = (fed.at + kept[seat] + depth + 1, fed.place as u32);
+            }
+        }
+        Ok(gained)
+    }
+
+    /// All users' states back to where the normal step has them.
+    pub(super) async fn rise(&mut self, times: &mut Times) -> io::Result<()> {
+        let Self { seat, stage } = self;
+        let Stage { draft: Some(draft), blocks, .. } = &mut *stage else { return Ok(()) };
+        if draft.seats.seated().next().is_none() {
+            return Ok(());
+        }
+        let homes = draft.seats.rise();
+        let olds = (0..512).flat_map(|slice| homes.iter().flat_map(move |home| home.olds(slice))).map(|at| at as i32);
+        let chip = &mut seat.chip;
+        let states = upload(chip, table(state_places(&homes.map(Home::room)))).await?;
+        let olds = upload(chip, table(olds)).await?;
+        for block in blocks.iter() {
+            if let Mixer::Gdp(Gdp { pools: Some(pools), .. }, memories) = &block.mixer {
+                pools.home(chip, &memories[0], (&states, &olds), times).await?;
+            }
+        }
+        times.finish().await
+    }
+}
+
+/// The five texts of `NEMO_GUESSES`, whose answers the model gave a token a step: their prompts in the normal step, then
+/// half of the answers in steps with guesses, back to the normal step for 20 tokens, and on with guesses. How many tokens
+/// differ from the known answers, tokens a step, and milliseconds a step. A chip has four texts at once; after that one.
+pub async fn check_leap(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    let need = |name: &str| std::env::var(name).map_err(|_| io::Error::other(format!("{name} is not set")));
+    let checkpoint = Checkpoint::open(Path::new(&need("NEMO_MODEL")?))?;
+    let texts = guesses(Path::new(&need("NEMO_GUESSES")?))?;
+    let mut twins = pair::Twins::load(device, &checkpoint, CHECK_PAGES)?;
+    twins.load_draft(&checkpoint)?;
+    let embeds = |tokens: &[usize]| embed(&checkpoint, tokens);
+    // Places of the normal step that are not the seats' numbers, and other texts on the second chip.
+    const AT: [usize; SEATS] = [3, 0, 14, 9];
+    let count = texts.len();
+    let mut report = Vec::new();
+    for users in [SEATS, 1] {
+        // Alone: the second and the third.
+        let text = |side: usize, seat: usize| &texts[(seat + side + usize::from(users == 1)) % count];
+        twins.reset().await?;
+        let mut done = [[0usize; SEATS]; 2];
+        let mut said: [[Vec<usize>; SEATS]; 2] = Default::default();
+        let (mut slow, mut fast) = ([Times::queued(), Times::queued()], [Times::queued(), Times::queued()]);
+        // A step a token: a user's own once its prompt is over. Who has a prompt shorter than `wait` is not there yet, so that
+        // all prompts end together.
+        let mut normal = |wait: usize, twins: &mut pair::Twins, done: &mut [[usize; SEATS]; 2], said: &mut [[Vec<usize>; SEATS]; 2]| -> io::Result<()> {
+            let token = |said: &[[Vec<usize>; SEATS]; 2], side: usize, user: usize, at: usize| {
+                let (_, prompt, tokens) = text(side, user);
+                if at < *prompt { tokens[at] } else { said[side][user][at - prompt] }
+            };
+            let (mut tokens, mut at, mut page) = ([[1; USERS]; 2], [[0; USERS]; 2], [[NOBODY; USERS]; 2]);
+            let here: Vec<_> = (0..2).flat_map(|side| (0..users).map(move |user| (side, user))).filter(|&(side, user)| text(side, user).1 >= wait).collect();
+            for &(side, user) in &here {
+                (tokens[side][AT[user]], at[side][AT[user]]) = (token(said, side, user, done[side][user]), done[side][user]);
+                page[side][AT[user]] = AT[user] as u32;
+            }
+            let next = twins.step(0, [embeds(&tokens[0])?, embeds(&tokens[1])?], [&at[0], &at[1]], &mut slow, None)?;
+            let mut follow = next;
+            for &(side, user) in &here {
+                done[side][user] += 1;
+                if done[side][user] >= text(side, user).1 {
+                    said[side][user].push(next[side][AT[user]]);
+                }
+                follow[side][AT[user]] = token(said, side, user, done[side][user]);
+            }
+            twins.guess(&checkpoint, follow, [&at[0], &at[1]], [&page[0], &page[1]], &mut slow)?;
+            Ok(())
+        };
+        let longest = (0..2).flat_map(|side| (0..users).map(move |user| text(side, user).1)).max().unwrap_or(0);
+        for wait in (1..=longest).rev() {
+            normal(wait, &mut twins, &mut done, &mut said)?;
+        }
+        let (mut steps, mut new, mut spent) = (0usize, 0usize, 0.0);
+        let left = |done: &[[usize; SEATS]; 2], side: usize, user: usize| text(side, user).2.len().saturating_sub(done[side][user] + DEPTH + 1);
+        for turn in 0..2 {
+            let mut guessed: [[Option<[usize; DEPTH - 1]>; SEATS]; 2] = Default::default();
+            let goal = if turn == 0 { 300 } else { 0 };
+            while (0..2).all(|side| (0..users).all(|user| left(&done, side, user) > goal)) {
+                let fed = [0, 1].map(|side| -> Vec<Fed> {
+                    (0..users).map(|user| {
+                        let mut tokens = [*said[side][user].last().expect("the prompt's end said one"); DEPTH];
+                        if let Some(guesses) = guessed[side][user] {
+                            tokens[1..].copy_from_slice(&guesses);
+                        }
+                        let guesses = if guessed[side][user].is_some() { DEPTH - 1 } else { 0 };
+                        Fed { place: AT[user], at: done[side][user], tokens, guesses, most: usize::MAX }
+                    }).collect()
+                });
+                let started = Instant::now();
+                let gained = twins.leap(&embeds, [&fed[0], &fed[1]], &mut fast)?;
+                spent += started.elapsed().as_secs_f64();
+                steps += 1;
+                for (side, gained) in gained.into_iter().enumerate() {
+                    for (user, gained) in gained.into_iter().enumerate() {
+                        new += gained.tokens.len();
+                        done[side][user] += gained.tokens.len();
+                        said[side][user].extend(gained.tokens);
+                        guessed[side][user] = Some(gained.guesses);
+                    }
+                }
+            }
+            twins.rise(&mut fast)?;
+            if turn == 0 {
+                for _ in 0..20 {
+                    normal(0, &mut twins, &mut done, &mut said)?;
+                }
+            }
+        }
+        for (side, user) in (0..2).flat_map(|side| (0..users).map(move |user| (side, user))) {
+            let (name, prompt, tokens) = text(side, user);
+            let (said, known) = (&said[side][user], &tokens[*prompt..]);
+            let same = said.iter().zip(known).take_while(|(said, known)| said == known).count();
+            report.push((format!("{users} a chip, chip {side}, {name}: tokens"), said.len() as f64));
+            report.push((format!("{users} a chip, chip {side}, {name}: the first that differs"), if same == said.len().min(known.len()) { -1.0 } else { same as f64 }));
+        }
+        report.push((format!("{users} a chip: new tokens a user and step"), new as f64 / (2 * users * steps) as f64));
+        report.push((format!("{users} a chip: ms a step with its guesses"), spent * 1e3 / steps as f64));
+        pair::kinds(&mut report, &format!("{users} a chip, all steps with guesses"), fast);
+    }
+    Ok(report)
+}
+
+/// The texts of `draft_acceptance.py`: the name, the prompt's length, and the prompt with the answer.
+fn guesses(file: &Path) -> io::Result<Vec<(String, usize, Vec<usize>)>> {
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(file)?).map_err(io::Error::other)?;
+    let mut texts = Vec::new();
+    for (name, text) in json.as_object().ok_or_else(|| io::Error::other("no texts"))? {
+        let of = |what: &str| -> Vec<usize> {
+            text[what].as_array().into_iter().flatten().filter_map(|token| token.as_u64()).map(|token| token as usize).collect()
+        };
+        let (prompt, answer) = (of("prompt"), of("answer"));
+        texts.push((name.clone(), prompt.len(), [prompt, answer].concat()));
+    }
+    Ok(texts)
 }
 
 /// The draft layer on the greedy answers of `NEMO_GUESSES` (json: name, then `prompt` and `answer`): the model reads a text
@@ -94,15 +362,7 @@ impl Half {
 pub async fn check_guess(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let need = |name: &str| std::env::var(name).map_err(|_| io::Error::other(format!("{name} is not set")));
     let checkpoint = Checkpoint::open(Path::new(&need("NEMO_MODEL")?))?;
-    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(need("NEMO_GUESSES")?)?).map_err(io::Error::other)?;
-    let mut texts: Vec<(String, usize, Vec<usize>)> = Vec::new();
-    for (name, text) in json.as_object().ok_or_else(|| io::Error::other("no texts"))? {
-        let of = |what: &str| -> Vec<usize> {
-            text[what].as_array().into_iter().flatten().filter_map(|token| token.as_u64()).map(|token| token as usize).collect()
-        };
-        let (prompt, answer) = (of("prompt"), of("answer"));
-        texts.push((name.clone(), prompt.len(), [prompt, answer].concat()));
-    }
+    let mut texts = guesses(Path::new(&need("NEMO_GUESSES")?))?;
     texts.truncate(USERS);
     let mut twins = pair::Twins::load(device, &checkpoint, CHECK_PAGES)?;
     twins.load_draft(&checkpoint)?;

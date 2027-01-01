@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io;
 
 /// Where rows behind a prompt's end go, whose entries nobody sees: the same page for everybody, and never given out.
-const FILLING: u32 = 0;
+pub(super) const FILLING: u32 = 0;
 
 /// Entries of a page: as many as a token attends to, so a short text's attention reads one page.
 pub(super) const PAGE: usize = super::mistral5_pick::SEEN;
