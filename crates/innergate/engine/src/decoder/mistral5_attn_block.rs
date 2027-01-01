@@ -210,6 +210,21 @@ pub(super) struct Positions {
     listed: bool,
 }
 
+/// The biases of what the attention sees, as they go to the chip: ROWS rows of 2048 FP32 values, little endian,
+/// 0.0 where an entry is seen and -1e30 elsewhere. Seen: with `listed`, entry `at - from` or before; else `from` to `at`.
+fn masks(at: &[usize; ROWS], from: &[usize; ROWS], listed: bool) -> Vec<u8> {
+    let mut all = (-1e30f32).to_le_bytes().repeat(ROWS * 2048);
+    for (row, (&at, &from)) in at.iter().zip(from).enumerate() {
+        // The entries seen, within what a row holds: `listed` counts back from the token, else from `from`.
+        let (first, last) = if listed { (0, at.saturating_sub(from)) } else { (from, at) };
+        let last = last.min(2047);
+        if first <= last {
+            all[row * 2048 * 4 + first * 4..][..(last - first + 1) * 4].fill(0);
+        }
+    }
+    all
+}
+
 impl Positions {
     /// Sixteen tokens of the user with `pages` from its `first`th on. The kernels treat them as 16 users' tokens: all are
     /// cached before any attends, and each sees the entries up to its own.
@@ -233,13 +248,18 @@ impl Positions {
         let offsets = |size: usize| -> Vec<u8> {
             at.iter().zip(&held).flat_map(|(&at, held)| ((pages::entry(held, at) * size) as i32).to_le_bytes()).collect()
         };
-        let (keys, offsets) = (upload(device, offsets(KEY)).await?, upload(device, offsets(ENTRY)).await?);
-        let sees = |from: usize, at: usize, entry: usize| {
-            let seen = if listed { entry <= at - from } else { (from..=at).contains(&entry) };
-            if seen { 0f32 } else { -1e30 }
-        };
-        let visible = at.iter().zip(from).flat_map(|(&at, &from)| (0..2048).map(move |entry| sees(from, at, entry)));
-        let all = upload(device, visible.flat_map(f32::to_le_bytes).collect()).await?;
+        let (key_bytes, offset_bytes, all_bytes) = (offsets(KEY), offsets(ENTRY), masks(at, from, listed));
+        let (mut keys, mut offsets, mut all) = (
+            alloc(device, key_bytes.len())?,
+            alloc(device, offset_bytes.len())?,
+            alloc(device, all_bytes.len())?,
+        );
+        let pairs = vec![
+            (&key_bytes[..], keys.slice_mut(0, ..).map_err(other)?),
+            (&offset_bytes[..], offsets.slice_mut(0, ..).map_err(other)?),
+            (&all_bytes[..], all.slice_mut(0, ..).map_err(other)?),
+        ];
+        device.pdma.to_hbm(pairs).await.map_err(other)?;
         let mut biases = Vec::new();
         for row in 0..ROWS {
             biases.push(tensor(&all.alias(row * 2048 * 4..(row + 1) * 2048 * 4).map_err(other)?)?);
@@ -465,4 +485,46 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         report.push((format!("us, {what}"), times[times.len() / 2]));
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{masks, ROWS};
+
+    /// The way the biases were built before: value by value, seen or not.
+    fn old(at: &[usize; ROWS], from: &[usize; ROWS], listed: bool) -> Vec<u8> {
+        let sees = |from: usize, at: usize, entry: usize| {
+            let seen = if listed { entry <= at - from } else { (from..=at).contains(&entry) };
+            if seen { 0f32 } else { -1e30 }
+        };
+        at.iter()
+            .zip(from)
+            .flat_map(|(&at, &from)| (0..2048).map(move |entry| sees(from, at, entry)))
+            .flat_map(f32::to_le_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn mistral5_masks_are_as_before() {
+        let ats = [0, 1, 2047, 2048, 5000];
+        for &listed in &[false, true] {
+            for &at in &ats {
+                let mut froms = vec![0, 1, at, 2048];
+                froms.sort_unstable();
+                froms.dedup();
+                for &from in froms.iter().filter(|&&from| from <= at) {
+                    let (one_at, one_from) = ([at; ROWS], [from; ROWS]);
+                    assert_eq!(
+                        masks(&one_at, &one_from, listed),
+                        old(&one_at, &one_from, listed),
+                        "listed {listed}, at {at}, from {from}"
+                    );
+                }
+            }
+            // Rows mixed over the same entries.
+            let at = std::array::from_fn(|row| ats[row % ats.len()]);
+            let from = std::array::from_fn(|row| (row * 7919) % (at[row] + 1));
+            assert_eq!(masks(&at, &from, listed), old(&at, &from, listed), "listed {listed}, mixed rows");
+        }
+    }
 }
