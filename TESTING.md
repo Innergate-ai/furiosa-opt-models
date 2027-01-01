@@ -73,14 +73,14 @@ It listens on 127.0.0.1 without a key. Up to 32 requests run at once; more wait.
 
 The two cards work side by side: each has 16 of the users and half of every expert. A prompt that comes alone is read by both, a chunk each.
 
-Measured through the server on two cards, pieces of ordinary text, 2026-12-31:
+Measured through the server on two cards, pieces of ordinary text, 2026-12-31 and 2027-01-01:
 
 | Load | Result |
 | --- | --- |
 | 32 prompts of 1,000 tokens at once | 3,590 to 4,270 tokens/s read |
 | 32 prompts of 2,000 tokens at once | 4,240 tokens/s read |
-| 32 users, 300 new tokens each | 647 to 657 tokens/s written, the start included |
-| 32 short chats, 200 new tokens each, plain or JSON | 570 to 730 tokens/s written, the start included |
+| 32 users, 200 new tokens each, the likeliest token / drawn | 739 / 657 to 660 tokens/s written, the start included |
+| 32 short chats, 200 new tokens each, plain or JSON | 606 to 758 tokens/s written, the start included |
 | A follow-up of 1,100 tokens in a chat of 25,000 to 31,000 | first token after 1.4 to 1.7 s; 10 to 12 s without prefix caching |
 | 32 users, 1,000 tokens read and 300 written | 490 tokens/s written, 2,120 of both |
 | one prompt of 120,000 tokens | first token after 53 s, then 48 ms a token |
