@@ -29,7 +29,7 @@ use super::mistral5_gdp::{Hg, Hh, Kd, Vc, Vr};
 use super::mistral5_gdp16::{Chip, Cl, Two};
 use furiosa_opt_std::prelude::*;
 
-axes![Blk = 16, J = 24, Tok = 8, CRow = 36, Few = 4, Masks = 6, Blk2 = 2, By8 = 3, Eq8 = 8, Ln8 = 8, Jr = 24, Low = 3];
+axes![Blk = 16, J = 24, Tok = 8, CRow = 36, Few = 4, Masks = 6, Blk2 = 2, By8 = 3, Eq8 = 8, Ln8 = 8, Jr = 24, Low = 3, Copy = 16, Ring = 16];
 
 pub(crate) type Sl = m![Two, Hh # 16, Blk / 2];
 pub(crate) type Dm<E> = DmTensor<f32, Chip, Cl, Sl, E>;
@@ -90,6 +90,27 @@ fn unit8(device: &mut Device, masks: &BlockMasks) -> Dm<m![Eq8, Ln8]> {
         .tile::<m![By8], 1, m![1 # Masks, 1 # By8, Eq8, Low, Ln8]>(0)
         .tile::<m![Low], 1, m![1 # Masks, 1 # By8, Eq8, 1 # Low, Ln8]>(0)
         .to_dm(&mut device.tdma)
+}
+
+/// The tables in every slice: a sixteenth a slice, sixteen copies of each, then one pass through the switch. Written
+/// whole to every slice by the load they took 32,679 cycles.
+fn tables(device: &mut Device, masks: &BlockMasks) -> Dm<m![Masks, Jr, J]> {
+    let rows: DmTensor<f32, Chip, Cl, m![Copy, Masks / 3, Jr / 3], m![Masks % 3, Jr % 3, J]> =
+        masks.to_dm(&mut device.tdma);
+    let whole: DmTensor<f32, Chip, Cl, m![Copy, Ring], m![Masks, Jr, J]> = device
+        .main
+        .begin(rows.view())
+        .fetch::<m![Masks % 3, Jr % 3, J / 8], m![J % 8]>()
+        .switch::<m![Copy, Ring], m![Masks % 3, Jr % 3, J / 8, Masks / 3, Jr / 3]>(SwitchConfig::Broadcast01 {
+            slice1: 16,
+            slice0: 1,
+            time0: 1,
+        })
+        .collect::<m![Masks % 3, Jr % 3, J / 8, Masks / 3, Jr / 3], m![J % 8]>()
+        .commit_trim::<m![J % 8]>()
+        .commit();
+    // SAFETY: every slice holds the same tables, whatever its name.
+    unsafe { whole.reshape() }
 }
 
 /// A mask table whole into the VRF: `[Jr, J]`.
@@ -270,7 +291,7 @@ fn load(device: &mut Device, queries: &BlockQueries, keys: &BlockKeys, gates: &B
         keys: keys.to_dm(&mut device.tdma),
         queries: queries.to_dm(&mut device.tdma),
         gates: gates.to_dm(&mut device.tdma),
-        masks: masks.to_dm(&mut device.tdma),
+        masks: tables(device, masks),
         unit: unit8(device, masks),
     }
 }
