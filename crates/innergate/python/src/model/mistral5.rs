@@ -150,6 +150,7 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
                 "promptdense" => mistral5_prompt_dense::check(device).await,
                 "text" => mistral5_engine::check(device).await,
                 "textpair" => mistral5_engine::pair::check(device).await,
+                "guess" => mistral5_engine::draft::check_guess(device).await,
                 "readpair" => mistral5_engine::pair::check_read(device).await,
                 "readlone" => mistral5_engine::pair::check_lone(device).await,
                 "resume" => mistral5_engine::pair::check_resume(device).await,

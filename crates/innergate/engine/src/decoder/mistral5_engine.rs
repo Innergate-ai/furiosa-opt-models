@@ -4,6 +4,8 @@
 //! A step's streams go from the first chip to the second over the host. Every launch is awaited: this is the version
 //! that must be right; overlapping comes after it.
 
+#[allow(unused_imports)] // `timed!` in the modules below names it so
+use super::qwen4_arena;
 use super::mistral5_guide::Guided;
 use super::mistral5_sample::{Allowed, Sampling, choose};
 use super::mistral5_attn_block::{self as attn, Attention};
@@ -33,6 +35,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+#[path = "mistral5_engine_draft.rs"]
+pub mod draft;
 #[path = "mistral5_engine_pair.rs"]
 pub mod pair;
 
@@ -360,8 +364,9 @@ impl Block {
                 Some(name) => weight(&format!("attention.{name}")),
                 None => checkpoint.bf16(&format!("{p}.attention.{name}")),
             };
-            let indexer = attn::Indexer::load(device, read).await?;
-            let weights = Attention::load(device, read, Some(indexer)).await?;
+            // The draft layer sees no more than a page: nothing to choose.
+            let indexer = if shape.draft { None } else { Some(attn::Indexer::load(device, read).await?) };
+            let weights = Attention::load(device, read, indexer).await?;
             Mixer::Attention(weights, attn::Cache::empty(device, pages).await?)
         } else {
             let read: Read<'_> = &|name| match name {
@@ -656,6 +661,8 @@ pub struct Stage {
     blocks: Vec<Block>,
     room: Room,
     head: Option<Head>,
+    /// What guesses tokens, if it was asked for.
+    draft: Option<draft::Draft>,
     /// Made by the first prompt.
     prompt: Option<PromptRoom>,
     /// How far every user's last best token led the second.
@@ -728,7 +735,7 @@ impl Stage {
         } else {
             None
         };
-        Ok(Self { blocks, room, head, prompt: None, leads: [0.0; USERS], moved: None, pages: Pages::new(pages, PLACES), how: [None; USERS], guides: Default::default(), logits: None })
+        Ok(Self { blocks, room, head, draft: None, prompt: None, leads: [0.0; USERS], moved: None, pages: Pages::new(pages, PLACES), how: [None; USERS], guides: Default::default(), logits: None })
     }
 
     /// Forgets every user.
@@ -834,6 +841,12 @@ impl Stage {
         let head = self.head.as_ref().ok_or_else(|| io::Error::other("this stage has no head"))?;
         let first = head.rows.alias(..USERS * HIDDEN * 2).map_err(other)?;
         head.reader.run(device, &self.room.streams.0, &first, times).await?;
+        self.top(device, times).await
+    }
+
+    /// The best token by the head of each of the rows that it has.
+    async fn top(&mut self, device: &mut Device, times: &mut Times) -> io::Result<[usize; USERS]> {
+        let head = self.head.as_ref().ok_or_else(|| io::Error::other("this stage has no head"))?;
         let (weights, rows): (head::Weights, head::HeadRows) = (tensor(&head.weights)?, tensor(&head.rows)?);
         let (mut out, mut largest): (head::HeadLogits, head::HeadBest) = (tensor(&head.logits)?, tensor(&head.largest)?);
         timed!(times, "head", head32, (&mut *device, &weights, &rows, &mut out, &mut largest));

@@ -24,7 +24,7 @@ pub(in crate::decoder) struct Half {
 
 /// What the chips' launches share.
 pub(in crate::decoder) struct Common {
-    between: PairRoom,
+    pub(super) between: PairRoom,
     prompts: PairPromptRoom,
     /// Every block's norm of the experts' sums, if it has experts.
     norms: Vec<Option<Both>>,
@@ -390,6 +390,42 @@ impl Twins {
         let ([seat1, seat2], [stage1, stage2]) = (pair.seats(), stages);
         let halves = [Half { seat: seat1, stage: stage1 }, Half { seat: seat2, stage: stage2 }];
         Ok(Self { halves, common: Common { between, prompts, norms, waves, mail } })
+    }
+
+    /// The draft layer too, on both chips.
+    pub(super) fn load_draft(&mut self, checkpoint: &Checkpoint) -> io::Result<()> {
+        let load = |half: &mut Half| {
+            let parts = half.seat.side * PARTS / 2..(half.seat.side + 1) * PARTS / 2;
+            half.stage.draft = Some(block_on(draft::Draft::load(&mut half.seat.chip, checkpoint, parts))?);
+            Ok(())
+        };
+        let [one, two] = &mut self.halves;
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| load(two));
+            joined(load(one), second.join())
+        })?;
+        Ok(())
+    }
+
+    /// [`Half::guess`] of both, a thread each, for the tokens of every row.
+    pub(super) fn guess(
+        &mut self,
+        checkpoint: &Checkpoint,
+        tokens: [[usize; USERS]; 2],
+        at: [&[usize; USERS]; 2],
+        page: [&[u32; USERS]; 2],
+        times: &mut [Times; 2],
+    ) -> io::Result<[[usize; USERS]; 2]> {
+        // Of the three streams' rows the first.
+        let rows = |tokens: &[usize]| -> io::Result<Vec<u8>> {
+            Ok(embed(checkpoint, tokens)?.chunks_exact(HIDDEN * 2).step_by(STREAMS).flatten().copied().collect())
+        };
+        let (rows1, rows2) = (rows(&tokens[0])?, rows(&tokens[1])?);
+        let ([one, two], common, [times1, times2]) = (&mut self.halves, &self.common, times);
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| block_on(two.guess(common, &rows2, at[1], page[1], times2)));
+            joined(block_on(one.guess(common, &rows1, at[0], page[0], times1)), second.join())
+        })
     }
 
     /// Each chip's part, for its own thread.
