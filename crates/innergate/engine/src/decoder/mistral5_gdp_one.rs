@@ -38,7 +38,31 @@ pub fn gdp_block16(
     result: &mut Written,
 ) {
     let (ends, tables) = ((coef, streams_norm, keep, put), (weights, taps, scales, decays, norm, wo));
-    let out = block(device, ends, tables, streams, (tail, state), |_| ());
+    let out = block(
+        device,
+        ends,
+        tables,
+        streams,
+        tail,
+        state,
+        |device, state| state.to_dm(&mut device.tdma),
+        |device, tail| {
+            let mut window: front::Window = DmTensor::new();
+            tail.view().to_dm_view(
+                &mut device.tdma,
+                window.view_mut().tile::<m![Tap], 3, m![Tap = 3 #{!} 4, Grp, Col, Row]>(0),
+            );
+            window
+        },
+        |device, x, taps, window| front::convolve(device, x, window, taps, |_, _| ()),
+        |device, window, tail| front::keep_tail(device, &window, tail),
+        None,
+        |device, s, keys, all, points| {
+            let (s, o) = flat(device, s, &keys, &all, |device, at| points.fire(device, at));
+            (o, s)
+        },
+        |device, s, state| s.view().to_hbm_view(&mut device.tdma, state.view_mut()),
+    );
     out.view().to_hbm_view(&mut device.tdma, result.view_mut());
 }
 
@@ -67,9 +91,31 @@ pub fn gdp_block_next16(
 ) {
     let (ends, tables) = ((coef, streams_norm, keep, put), (weights, taps, scales, decays, norm, wo));
     let mut coef: wide::Line = DmTensor::new();
-    let out = block(device, ends, tables, streams, (tail, state), |device| {
-        wide::lines_view(next_coef).to_dm_view(&mut device.tdma, coef.view_mut());
-    });
+    let out = block(
+        device,
+        ends,
+        tables,
+        streams,
+        tail,
+        state,
+        |device, state| state.to_dm(&mut device.tdma),
+        |device, tail| {
+            let mut window: front::Window = DmTensor::new();
+            tail.view().to_dm_view(
+                &mut device.tdma,
+                window.view_mut().tile::<m![Tap], 3, m![Tap = 3 #{!} 4, Grp, Col, Row]>(0),
+            );
+            window
+        },
+        |device, x, taps, window| front::convolve(device, x, window, taps, |_, _| ()),
+        |device, window, tail| front::keep_tail(device, &window, tail),
+        Some((&next_coef, &mut coef)),
+        |device, s, keys, all, points| {
+            let (s, o) = flat(device, s, &keys, &all, |device, at| points.fire(device, at));
+            (o, s)
+        },
+        |device, s, state| s.view().to_hbm_view(&mut device.tdma, state.view_mut()),
+    );
     let read = wide::read_lines(device, &coef, &out, next_norm, |device, at| {
         if at == 0 {
             out.view().to_hbm_view(&mut device.tdma, result.view_mut());
@@ -79,15 +125,43 @@ pub fn gdp_block_next16(
 }
 
 /// The block's work up to the written streams; the projections' weights come in five parts under everything that does
-/// not wait for them. `late` runs before the recurrence's last sum, for loads under it.
-fn block(
+/// not wait for them. The three places where [`super::mistral5_gdp_one4`]'s block of four users of four tokens differs
+/// take a hook each: the state's load (`state_load`, under the first group's last projection, with `state` for the
+/// 16-user block and none for the four), the window's (`window`, at the second group's end), and the convolution
+/// (`conv`, after all ten projections, returning what the tail store keeps). `late`'s lines load under the
+/// recurrence's passes, as do the up-projection's four parts; `core` is the recurrence itself, `flat` or four
+/// `flat4`; `final` takes the state the core left, under the back's projection.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn block<St, W, T, Ta, S, C, F>(
     device: &mut Device,
     (coef, streams_norm, keep, put): Ends<'_>,
     (weights, taps, scales, decays, norm, wo): Tables<'_>,
     streams: &RowsWide,
-    (tail, state): (&mut Tail, &mut State),
-    mut late: impl FnMut(&mut Device),
-) -> wide::Line {
+    mut tail: Ta,
+    mut state: S,
+    state_load: impl FnOnce(&mut Device, &mut S) -> St,
+    window: impl FnOnce(&mut Device, &mut Ta) -> W,
+    conv: impl FnOnce(
+        &mut Device,
+        &front::Dm<bf16, m![Grp, Col, Row]>,
+        &front::Dm<f32, m![Tap, Col, Same]>,
+        W,
+    ) -> (front::Dm<f32, m![Grp, Row, Col]>, front::Dm<f32, m![Grp, Row, Col % 8]>, T),
+    prepared: impl FnOnce(&mut Device, T, Ta),
+    late: Option<(&RowsWide, &mut wide::Line)>,
+    core: C,
+    finish: F,
+) -> wide::Line
+where
+    C: FnOnce(
+        &mut Device,
+        St,
+        Dm<m![Four, Round, Kd]>,
+        Dm<m![Many, Round, Vr]>,
+        &mut Points,
+    ) -> (Dm<m![Round, Vr]>, St),
+    F: FnOnce(&mut Device, St, S),
+{
     let from = wide::lines_of(device, streams);
     let coef = wide::lines_of(device, coef);
     let mut w0: Weights8 = DmTensor::new();
@@ -120,34 +194,36 @@ fn block(
     front::project8(device, &w2, &lanes, &mut x, (0, 2));
     part(device, weights, &mut w4, 4);
     front::project8(device, &w3, &lanes, &mut x, (0, 3));
-    let s: Dm<m![Round, Kd, Vr]> = state.to_dm(&mut device.tdma);
+    let s = state_load(device, &mut state);
     front::project8(device, &w4, &lanes, &mut x, (0, 4));
     drop(lanes);
     let lanes = front::lanes(device, &rows, 1);
     front::project8(device, &w0, &lanes, &mut x, (1, 0));
     front::project8(device, &w1, &lanes, &mut x, (1, 1));
     front::project8(device, &w2, &lanes, &mut x, (1, 2));
-    let mut window: front::Window = DmTensor::new();
-    tail.view()
-        .to_dm_view(&mut device.tdma, window.view_mut().tile::<m![Tap], 3, m![Tap = 3 #{!} 4, Grp, Col, Row]>(0));
+    let gathered = window(device, &mut tail);
     front::project8(device, &w3, &lanes, &mut x, (1, 3));
     let taps: front::Dm<f32, m![Tap, Col, Same]> = taps.to_dm(&mut device.tdma);
     front::project8(device, &w4, &lanes, &mut x, (1, 4));
     drop(lanes);
     drop((w0, w1, w2, w3, w4));
-    let (silu, last, window) = front::convolve(device, &x, window, &taps, |_, _| ());
-    let keep_tail = |device: &mut Device| front::keep_tail(device, &window, tail);
+    let (silu, last, carried) = conv(device, &x, &taps, gathered);
+    let prepared = move |device: &mut Device| prepared(device, carried, tail);
     let mut kept: wide::Line = DmTensor::new();
     let mut added: wide::Line = DmTensor::new();
-    let y = rest(device, (&silu, &last), s, state, (scales, decays, norm, wo), keep_tail, |device, at| {
-        if at == 0 {
-            wide::lines_view(keep).to_dm_view(&mut device.tdma, kept.view_mut());
-        } else if at == 1 {
-            wide::lines_view(put).to_dm_view(&mut device.tdma, added.view_mut());
-        } else {
-            late(device);
-        }
-    });
+    let y = rest(
+        device,
+        (&silu, &last),
+        s,
+        (keep, put),
+        (scales, decays, norm, wo),
+        prepared,
+        late,
+        (&mut kept, &mut added),
+        state,
+        core,
+        finish,
+    );
     // Through HBM: a row goes to its three lines.
     let y: HbmTensor<bf16, Chip, m![UGrp, User, Out]> = y.to_hbm(&mut device.tdma);
     // SAFETY: row 8 UGrp + User, the same order.
@@ -166,16 +242,72 @@ fn part(device: &mut Device, weights: &front::Weights, to: &mut Weights8, block:
         .to_dm_view(&mut device.tdma, to.view_mut());
 }
 
-/// Everything after the projections: the block's result; `state` is brought forward from `s`.
-fn rest(
+/// Three of a slice's 12 outputs' weights, one quarter of `wo`, into its place under a pass.
+pub(super) fn part_of_wo(device: &mut Device, wo: &back::Weights, up: &mut Up<bf16, m![Out % 12, XIn]>, at: usize) {
+    wo.view()
+        .tile::<m![Out % 12 / 3], 1, m![Out / 12, 1 # 4, Out % 3, XIn]>(at)
+        .to_dm_view(&mut device.tdma, up.view_mut().tile::<m![Out % 12 / 3], 1, m![1 #{!} 4, Out % 3, XIn]>(at));
+}
+
+/// The loads under the recurrence's passes: [`flat`]'s six points, in their order, each with the load it
+/// carried in a block of sixteen users -- three of a slice's 12 outputs' weights at a time, and the
+/// three streams' lines. A block of four users of four tokens fires the same points under its turns'
+/// passes, through [`flat4`]'s own.
+pub(super) struct Points<'a> {
+    wo: &'a back::Weights,
+    up: &'a mut Up<bf16, m![Out % 12, XIn]>,
+    keep: &'a RowsWide,
+    put: &'a RowsWide,
+    kept: &'a mut wide::Line,
+    added: &'a mut wide::Line,
+    late: Option<(&'a RowsWide, &'a mut wide::Line)>,
+}
+
+impl<'a> Points<'a> {
+    pub(super) fn fire(&mut self, device: &mut Device, at: usize) {
+        match at {
+            3 => part_of_wo(device, self.wo, self.up, 1),
+            4 => wide::lines_view(self.keep).to_dm_view(&mut device.tdma, self.kept.view_mut()),
+            0 => {
+                part_of_wo(device, self.wo, self.up, 2);
+                wide::lines_view(self.put).to_dm_view(&mut device.tdma, self.added.view_mut());
+            }
+            1 => (),
+            5 => {
+                if let Some((src, dst)) = self.late.as_mut() {
+                    wide::lines_view(src).to_dm_view(&mut device.tdma, dst.view_mut());
+                }
+            }
+            _ => part_of_wo(device, self.wo, self.up, 3),
+        }
+    }
+}
+
+/// Everything after the projections: the block's result; the state the core leaves goes to `final`,
+/// under the back's projection.
+fn rest<St, S, C, F>(
     device: &mut Device,
     (silu, last): (&front::Dm<f32, m![Grp, Row, Col]>, &front::Dm<f32, m![Grp, Row, Col % 8]>),
-    s: Dm<m![Round, Kd, Vr]>,
-    state: &mut State,
+    s: St,
+    (keep, put): (&RowsWide, &RowsWide),
     (scales, decays, norm, wo): (&Scales, &Decays, &back::Norm, &back::Weights),
     prepared: impl FnOnce(&mut Device),
-    mut meanwhile: impl FnMut(&mut Device, usize),
-) -> DmTensor<bf16, Chip, m![UGrp], m![User # 256], m![Out]> {
+    late: Option<(&RowsWide, &mut wide::Line)>,
+    kept_added: (&mut wide::Line, &mut wide::Line),
+    state: S,
+    core: C,
+    finish: F,
+) -> DmTensor<bf16, Chip, m![UGrp], m![User # 256], m![Out]>
+where
+    C: FnOnce(
+        &mut Device,
+        St,
+        Dm<m![Four, Round, Kd]>,
+        Dm<m![Many, Round, Vr]>,
+        &mut Points,
+    ) -> (Dm<m![Round, Vr]>, St),
+    F: FnOnce(&mut Device, St, S),
+{
     // Through HBM, from where the slices' views load in 8,100 cycles against 25,100 from slice to slice.
     let silu: HbmTensor<f32, Chip, m![Half, Part, Grp, Row, Col]> = silu.to_hbm(&mut device.tdma);
     let last: HbmTensor<f32, Chip, m![Half, Part, Grp, Row, Col % 8]> = last.to_hbm(&mut device.tdma);
@@ -216,24 +348,17 @@ fn rest(
     // Three of a slice's 12 outputs' weights at a time, each under a pass as long as their load (the sums over the state),
     // and the short loads under the shorter passes: whole they kept the passes waiting for 14,000 cycles.
     let mut up: Up<bf16, m![Out % 12, XIn]> = DmTensor::new();
-    let mut part_of_wo = |device: &mut Device, at: usize| {
-        wo.view()
-            .tile::<m![Out % 12 / 3], 1, m![Out / 12, 1 # 4, Out % 3, XIn]>(at)
-            .to_dm_view(&mut device.tdma, up.view_mut().tile::<m![Out % 12 / 3], 1, m![1 #{!} 4, Out % 3, XIn]>(at));
+    part_of_wo(device, wo, &mut up, 0);
+    let (kept_line, added_line) = kept_added;
+    let mut points = Points {
+        wo,
+        up: &mut up,
+        keep,
+        put,
+        kept: kept_line,
+        added: added_line,
+        late,
     };
-    part_of_wo(device, 0);
-    let (s, o) = flat(device, s, &keys, &all, |device, at| match at {
-        3 => part_of_wo(device, 1),
-        4 => meanwhile(device, 0),
-        0 => {
-            part_of_wo(device, 2);
-            meanwhile(device, 1);
-        }
-        1 => (),
-        5 => meanwhile(device, 2),
-        _ => part_of_wo(device, 3),
-    });
-    back::back(device, &up, &o, &z, norm, |device| {
-        s.view().to_hbm_view(&mut device.tdma, state.view_mut());
-    })
+    let (o, s) = core(device, s, keys, all, &mut points);
+    back::back(device, &up, &o, &z, norm, |device| finish(device, s, state))
 }

@@ -89,7 +89,7 @@ fn numbers(py: Python<'_>, key: u32, pages: Vec<u32>, states: Vec<u32>, every: u
 fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f64)>, Error> {
     use engine::decoder::{
         mistral5_attend, mistral5_attend_loads, mistral5_attn_block, mistral5_dense, mistral5_engine, mistral5_exchange, mistral5_meet, mistral5_meet_prompt, mistral5_layer_pair, mistral5_gdp_half, mistral5_expert, mistral5_experts, mistral5_experts_half, mistral5_experts_half_prompt, mistral5_experts_prompt, mistral5_experts_sum, mistral5_front, mistral5_index_front, mistral5_index_prompt_front, mistral5_attn_prompt_wide, mistral5_index_prompt_mask, mistral5_index_scan,
-        mistral5_gdp, mistral5_gdp16, mistral5_gdp_block, mistral5_gdp_blocks, mistral5_gdp_flat, mistral5_gdp_front4, mistral5_gdp_prompt,
+        mistral5_gdp, mistral5_gdp16, mistral5_gdp_block, mistral5_gdp_blocks, mistral5_gdp_flat, mistral5_gdp_front4, mistral5_gdp_one4, mistral5_gdp_prompt,
         mistral5_gdp_prompt_back, mistral5_gdp_prompt_prep, mistral5_gdp_read, mistral5_index_scores, mistral5_prompt_dense, mistral5_prompt_rows, mistral5_attn_prompt, mistral5_head, mistral5_join,
         mistral5_layer, mistral5_loads, mistral5_route, mistral5_shared,
         mistral5_wide,
@@ -106,6 +106,7 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
                 "attnblock" => mistral5_attn_block::check(device).await,
                 "indexscores" => mistral5_index_scores::check(device).await,
                 "gdpfour" => mistral5_gdp_flat::check4x4(device).await,
+                "gdpone4" => mistral5_gdp_one4::check(device).await,
                 "expert" => mistral5_expert::check(device).await,
                 "experts" => mistral5_experts::check(device).await,
                 "front" => mistral5_front::check(device).await,

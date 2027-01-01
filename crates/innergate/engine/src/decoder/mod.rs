@@ -89,6 +89,7 @@ pub mod mistral5_prompt_dense;
 pub mod mistral5_prompt_rows;
 pub mod mistral5_gdp_half;
 pub mod mistral5_gdp_one;
+pub mod mistral5_gdp_one4;
 pub mod mistral5_gdp_prompt;
 pub mod mistral5_gdp_prompt_back;
 pub mod mistral5_gdp_prompt_prep;
