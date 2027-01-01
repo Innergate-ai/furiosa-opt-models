@@ -21,6 +21,8 @@ from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 
 if TYPE_CHECKING:
+    from vllm.v1.structured_output import StructuredOutputManager
+    from vllm.v1.structured_output.backend_types import StructuredOutputGrammar
     from vllm.v1.request import Request
 
 CHUNK = 128
@@ -94,6 +96,29 @@ class AsyncChunkedScheduler(_Chunked, AsyncScheduler):
 NUMBERS: dict[str, int] = {}
 
 
+def _grammar(manager: StructuredOutputManager, request: Request) -> StructuredOutputGrammar:
+    """A second grammar of the request, in its start state. Not by vLLM's own `compile_grammar` for guidance, which passes the
+    text through the backend: two threads could swap theirs."""
+    from vllm.v1.structured_output.backend_guidance import GuidanceBackend, GuidanceGrammar, serialize_guidance_grammar
+
+    backend = manager.backend
+    if not isinstance(backend, GuidanceBackend):
+        return manager._create_grammar(request)
+    import llguidance
+
+    kind, text = request.structured_output_request.structured_output_key
+    text = serialize_guidance_grammar(
+        kind, text, backend.disable_any_whitespace, backend.disable_additional_properties
+    )
+    grammar = GuidanceGrammar(
+        ll_matcher=llguidance.LLMatcher(backend.ll_tokenizer, text),
+        ll_tokenizer=backend.ll_tokenizer,
+        vocab_size=backend.vocab_size,
+    )
+    grammar.check_error()
+    return grammar
+
+
 class _Mistral5:
     """NemoChonk Nano's chips always step ahead, and keep the pages and states that vLLM's prefix cache counts on.
 
@@ -106,6 +131,8 @@ class _Mistral5:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._seeds: dict[str, int] = {}
+        # Whether a request's grammar holds from its first token on, or from the end of its reasoning.
+        self._constrained: dict[str, bool] = {}
         interval = self.cache_config.prefix_cache_retention_interval
         # Without an interval vLLM keeps the state after every block.
         self._every = 1 if interval is None else interval // self.block_size
@@ -121,11 +148,45 @@ class _Mistral5:
             request = self.requests[req_id]
             if req_id in begun:
                 known = list(request.all_token_ids[: begun[req_id]])
-                engine.introduce(self._key(request), known, self._sampling(request))
+                engine.introduce(self._key(request), known, self._sampling(request), self._guide(request))
             if req_id in begun or request.num_output_tokens == 0:
                 pages, states = self.kv_cache_manager.get_block_ids(req_id)[:2]
                 engine.numbers(self._key(request), pages, states, self._every)
         return output
+
+    def get_grammar_bitmask(self, scheduler_output):
+        # The engine has asked the grammars itself, steps ago. vLLM's own still checks every token that comes back.
+        return None
+
+    def _update_after_schedule(self, scheduler_output) -> None:
+        super()._update_after_schedule(scheduler_output)
+        # No token has to be back before the next one can be chosen.
+        scheduler_output.pending_structured_output_tokens = False
+
+    def _guide(self, request: Request):
+        """What the engine asks for the tokens that may come next; none if any may."""
+        structured = request.structured_output_request
+        if structured is None:
+            return None
+        from innergate_opt_vllm.guide import Guide
+
+        manager = self.structured_output_manager
+        prompt = list(request.prompt_token_ids or [])
+        if request.request_id not in self._constrained:
+            # As vLLM decides it, before any token: later it notes the end of the reasoning in the request.
+            self._constrained[request.request_id] = manager._get_constraint_start(request, ()) == 0
+        ended = None
+        if not self._constrained[request.request_id]:
+            # A parser of its own: the request's belongs to vLLM's side, which is some tokens behind.
+            reasoner = manager.reasoner_cls(tokenizer=manager.tokenizer, **(structured.reasoning_parser_kwargs or {}))
+            ended = reasoner.is_reasoning_end_streaming
+        return Guide(
+            compile=lambda: _grammar(manager, request),
+            allocate=lambda: manager.backend.allocate_token_bitmask(1),
+            ended=ended,
+            prompt=prompt,
+            output=list(request.output_token_ids),
+        )
 
     def _sampling(self, request: Request) -> tuple[float, float, int, float, int] | None:
         """How the engine draws the request's tokens; none if it takes the best."""
@@ -137,8 +198,9 @@ class _Mistral5:
         return params.temperature, params.top_p, max(params.top_k, 0), params.min_p, seed % 2**64
 
     def _not_ready(self) -> frozenset[str]:
-        for gone in self._seeds.keys() - self.requests.keys():
-            del self._seeds[gone]
+        for kept in (self._seeds, self._constrained):
+            for gone in kept.keys() - self.requests.keys():
+                del kept[gone]
         for gone in NUMBERS.keys() - self.requests.keys():
             del NUMBERS[gone]
         return super()._not_ready()

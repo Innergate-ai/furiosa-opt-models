@@ -108,8 +108,8 @@ def fit_grammar() -> None:
 
 def free_chat() -> None:
     """Lets chat without a grammar where the grammar asks nothing: vLLM's Mistral parser gives every request one, though
-    with a free choice of tools and no JSON it takes any text, only shaping the calls the model makes anyway. The engine
-    returns its greedy token and takes no grammar, so with one no chat would be served."""
+    with a free choice of tools and no JSON it takes any text, only shaping the calls the model makes anyway. A grammar
+    costs every step some work, and the engine reads all scores for it."""
     from vllm.parser.mistral import MistralParser
 
     given = MistralParser.adjust_request

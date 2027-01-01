@@ -4,7 +4,8 @@
 //! A step's streams go from the first chip to the second over the host. Every launch is awaited: this is the version
 //! that must be right; overlapping comes after it.
 
-use super::mistral5_sample::Sampling;
+use super::mistral5_guide::Guided;
+use super::mistral5_sample::{Allowed, Sampling, choose};
 use super::mistral5_attn_block::{self as attn, Attention};
 use super::mistral5_attn_prompt as attn_prompt;
 use super::mistral5_dense::{self as dense, dense16};
@@ -619,6 +620,8 @@ pub struct Stage {
     pub(super) pages: Pages,
     /// How each user of the group that steps draws its tokens; without, it takes the best.
     pub(super) how: [Option<Sampling>; USERS],
+    /// What lets only some tokens come for it.
+    pub(super) guides: [Option<Arc<Guided>>; USERS],
     /// The logits of a step's users, for those who draw.
     logits: Option<HugeBuf>,
 }
@@ -679,7 +682,7 @@ impl Stage {
         } else {
             None
         };
-        Ok(Self { blocks, room, head, prompt: None, leads: [0.0; USERS], moved: None, pages: Pages::new(pages, PLACES), how: [None; USERS], logits: None })
+        Ok(Self { blocks, room, head, prompt: None, leads: [0.0; USERS], moved: None, pages: Pages::new(pages, PLACES), how: [None; USERS], guides: Default::default(), logits: None })
     }
 
     /// Forgets every user.
@@ -751,12 +754,18 @@ impl Stage {
         Ok(positions)
     }
 
-    /// The next token of each user after the last [`Stage::run`]: the best, the lowest of equals, or as `how` says.
-    /// `positions`: of these tokens' users, for the draw.
+    /// The next token of each user after the last [`Stage::run`]: the best, the lowest of equals, or as `how` and `guides`
+    /// say. `positions`: of these tokens' users, for the draw.
     pub(super) async fn next(&mut self, device: &mut Device, positions: &[usize; USERS], times: &mut Times) -> io::Result<[usize; USERS]> {
         let mut tokens = self.best(device, times).await?;
-        let Some(head) = self.head.as_ref().filter(|_| self.how.iter().any(Option::is_some)) else { return Ok(tokens) };
         let started = Instant::now();
+        let mut allowed: [Option<Arc<Allowed>>; USERS] = Default::default();
+        for (allowed, guide) in allowed.iter_mut().zip(&self.guides) {
+            *allowed = guide.as_ref().map_or(Ok(None), |guide| guide.allowed())?;
+        }
+        let waited = started.elapsed();
+        let own = |user: usize| self.how[user].is_some() || allowed[user].is_some();
+        let Some(head) = self.head.as_ref().filter(|_| (0..USERS).any(own)) else { return Ok(tokens) };
         // [token / 512, row, token % 512]: the first 16 of 32 rows are the users'.
         const RUN: usize = USERS * 512 * 4;
         // Into ordinary memory these 16 MB took longer than all else a draw needs.
@@ -764,24 +773,12 @@ impl Stage {
         let parts = (0..512).map(|high| (&head.logits, 2 * high * RUN..(2 * high + 1) * RUN)).collect();
         fetch(device, parts, buffer).await?;
         let (logits, how, fetched): (&[u8], _, _) = (buffer, &self.how, started.elapsed());
-        tokens.par_iter_mut().enumerate().for_each(|(user, token)| {
-            let Some(how) = how[user] else { return };
+        tokens.par_iter_mut().enumerate().filter(|&(user, _)| how[user].is_some() || allowed[user].is_some()).for_each(|(user, token)| {
             let run = |high: usize| &logits[high * RUN + user * 512 * 4..][..512 * 4];
-            let value = |bytes: &[u8]| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            let tops: Vec<f32> = (0..512).map(|high| run(high).chunks_exact(4).map(value).fold(f32::MIN, f32::max)).collect();
-            let most = tops.iter().copied().fold(f32::MIN, f32::max);
-            let best = value(&run(*token / 512)[*token % 512 * 4..][..4]);
-            if best != most {
-                eprintln!("nemochonk: the best token {} of place {user} has {best}, but another has {most}", *token);
-            }
-            let least = how.least(most, &tops);
-            let mut near = Vec::with_capacity(1 << 14);
-            for high in (0..512).filter(|&high| tops[high] >= least) {
-                near.extend(run(high).chunks_exact(4).map(value).enumerate().map(|(low, logit)| ((high * 512 + low) as u32, logit)).filter(|&(_, logit)| logit >= least));
-            }
-            *token = how.draw(&mut near, positions[user]);
+            *token = choose(run, 512, how[user].as_ref(), allowed[user].as_deref(), positions[user]);
         });
-        times.push(("the logits' way to the host", fetched.as_secs_f64() * 1e6));
+        times.push(("waiting for grammars", waited.as_secs_f64() * 1e6));
+        times.push(("the logits' way to the host", (fetched - waited).as_secs_f64() * 1e6));
         times.push(("host's draws", (started.elapsed() - fetched).as_secs_f64() * 1e6));
         Ok(tokens)
     }

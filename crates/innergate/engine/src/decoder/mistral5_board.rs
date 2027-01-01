@@ -4,8 +4,10 @@
 
 use super::mistral5_pages::texts;
 use super::mistral5_prefix::{Keep, Prefixes, Slot};
+use super::mistral5_guide::Guided;
 use super::mistral5_sample::Sampling;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::io;
 
 /// Users of a chip, and a prompt's tokens a chunk, as the engine has them.
@@ -67,6 +69,8 @@ pub(super) struct User {
     introduced: bool,
     /// How it draws its tokens; without, it takes the best.
     how: Option<Sampling>,
+    /// What lets only some tokens come.
+    guide: Option<Arc<Guided>>,
     /// The scheduler's numbers for the prompt's pages and for the states after them; 0 for none.
     pages: Vec<u32>,
     states: Vec<u32>,
@@ -117,7 +121,7 @@ pub(super) enum Turn {
     /// Moves a user to its place on its chip: from its place in a pair, or with no token read.
     Admit { chip: usize, from: Option<(usize, usize)>, row: usize },
     /// A step of both: every place's token and position, and how it draws the next.
-    Step { tokens: [[usize; USERS]; CHIPS], at: [[usize; USERS]; CHIPS], how: [[Option<Sampling>; USERS]; CHIPS] },
+    Step { tokens: [[usize; USERS]; CHIPS], at: [[usize; USERS]; CHIPS], how: [[Option<Sampling>; USERS]; CHIPS], guides: [[Option<Arc<Guided>>; USERS]; CHIPS] },
     /// A chunk of both; one of them may have nothing to read.
     Read([Option<Part>; CHIPS]),
     /// Two chunks of one lone prompt, the first by the chip `ahead`, the next by the other: each has a pair for it. With the
@@ -202,7 +206,7 @@ impl Board {
     pub(super) fn take(&mut self, key: u32, tokens: &[i64], cached: usize, keep: bool) -> io::Result<()> {
         let introduced = self.users.get_mut(&key).is_some_and(|user| std::mem::take(&mut user.introduced));
         if cached == 0 && !introduced {
-            self.introduce(key, Vec::new(), None);
+            self.introduce(key, Vec::new(), None, None);
             self.users.entry(key).and_modify(|user| user.introduced = false);
         }
         let user = self.users.get_mut(&key).ok_or_else(|| io::Error::other("a continued user has left the chips"))?;
@@ -228,7 +232,7 @@ impl Board {
 
     /// A new user, or one that starts anew, whose first call brings only what follows `prompt`: the scheduler has found
     /// that much in its cache.
-    pub(super) fn introduce(&mut self, key: u32, prompt: Vec<usize>, how: Option<Sampling>) {
+    pub(super) fn introduce(&mut self, key: u32, prompt: Vec<usize>, how: Option<Sampling>, guide: Option<Arc<Guided>>) {
         self.leave(key);
         self.count += 1;
         let user = User {
@@ -241,6 +245,7 @@ impl Board {
             taken: (0, 0),
             introduced: true,
             how,
+            guide,
             pages: Vec::new(),
             states: Vec::new(),
             texts: Vec::new(),
@@ -396,19 +401,22 @@ impl Board {
     fn step(&mut self) -> Turn {
         let (mut tokens, mut at, mut numbers) = ([[0; USERS]; CHIPS], [[0; USERS]; CHIPS], [[0; USERS]; CHIPS]);
         let mut how = [[None; USERS]; CHIPS];
+        let mut guides: [[Option<Arc<Guided>>; USERS]; CHIPS] = Default::default();
         for (chip, row, user) in self.placed() {
             how[chip][row] = user.how;
             if let Some(next) = user.next.filter(|&(_, at)| at < WINDOW) {
                 ((tokens[chip][row], at[chip][row]), numbers[chip][row]) = (next, user.number);
+                guides[chip][row] = user.guide.clone();
             }
         }
         self.under_way = numbers.map(Some);
-        Turn::Step { tokens, at, how }
+        Turn::Step { tokens, at, how, guides }
     }
 
     /// A place for a user whose first step is due, the oldest first.
     fn admit(&mut self) -> Option<Turn> {
-        let due = self.users.values().filter(|user| user.next.is_some());
+        // Nor before its grammar is made: all users step together, and would wait for it.
+        let due = self.users.values().filter(|user| user.next.is_some() && user.guide.as_ref().is_none_or(|guide| guide.ready()));
         let mut due: Vec<(u64, Phase)> = due
             .filter(|user| matches!(user.phase, Phase::Read { chip, pair, .. } if self.current[chip] != Some(pair)) || user.phase == Phase::Prompt && user.prompt.is_empty())
             .map(|user| (user.number, user.phase))
@@ -1041,7 +1049,7 @@ mod tests {
     fn mistral5_board_goes_on_after_what_was_read() {
         let mut board = Board::default();
         let mut turn = |board: &mut Board, key: u32, found: usize, length: usize| {
-            board.introduce(key, vec![5; found], None);
+            board.introduce(key, vec![5; found], None, None);
             let numbers = |first: u32| -> Vec<u32> { (0..(length / PAGE) as u32).map(|at| first + at).collect() };
             board.numbers(key, &numbers(100), &numbers(200), 0);
             board.take(key, &vec![5; length - found], found, false).unwrap();
@@ -1057,7 +1065,7 @@ mod tests {
         assert_eq!(turn(&mut board, 4, 6 * PAGE, 7 * PAGE + 1), ["wave 0 0 0=14337 after 6"]);
         assert_eq!(turn(&mut board, 5, 7 * PAGE, 7 * PAGE + 1), ["read 0=14337+0 after 7 -"]);
         // Another text under the same numbers is read from its start, whatever the scheduler found.
-        board.introduce(6, vec![6; 7 * PAGE], None);
+        board.introduce(6, vec![6; 7 * PAGE], None, None);
         board.numbers(6, &(100..107).collect::<Vec<_>>(), &(200..207).collect::<Vec<_>>(), 0);
         board.take(6, &[6; 10], 7 * PAGE, false).unwrap();
         assert!(!board.ready(6, true));
@@ -1066,6 +1074,36 @@ mod tests {
 
     /// Conversations that grow and branch, a scheduler that gives numbers away again, and chips that do the board's jobs
     /// later, each at its own pace: pages and states are there when a chip comes to them, and no pool runs out.
+    /// A user whose grammar is not made yet gets no place, and those who came later step meanwhile.
+    #[test]
+    fn mistral5_board_waits_for_a_grammar() {
+        use super::super::mistral5_guide::{Asker, Guide, Guided};
+        struct Any;
+        impl Guide for Any {
+            fn first(&mut self) -> io::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn after(&mut self, _: usize) -> io::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+        }
+        let guide = Guided::new(Box::new(Any));
+        let mut board = Board::default();
+        board.introduce(1, Vec::new(), None, Some(guide.clone()));
+        board.introduce(2, Vec::new(), None, None);
+        for key in [1, 2] {
+            board.take(key, &[5], 0, true).unwrap();
+        }
+        assert!(matches!(board.turn(), Some(Turn::Admit { .. })));
+        assert!(matches!(board.turn(), Some(Turn::Step { ref guides, .. }) if guides.as_flattened().iter().all(Option::is_none)));
+        assert!(board.users[&1].phase == Phase::Prompt && matches!(board.users[&2].phase, Phase::Steps { .. }));
+        Asker::start(64, || ()).unwrap().ask(&guide, None);
+        guide.allowed().unwrap();
+        (0..CHIPS).for_each(|chip| board.stepped(chip, &[7; USERS]));
+        assert!(matches!(board.turn(), Some(Turn::Admit { .. })));
+        assert!(matches!(board.turn(), Some(Turn::Step { ref guides, .. }) if guides.as_flattened().iter().flatten().count() == 1));
+    }
+
     #[test]
     fn mistral5_board_keeps_what_the_chips_have() {
         use super::super::mistral5_pages::Pages;
@@ -1105,7 +1143,7 @@ mod tests {
                     let hashes = texts(talk);
                     let given: [Vec<u32>; 2] = [1, 2].map(|kind| hashes.iter().map(|&text| number(text.wrapping_mul(kind) | 1)).collect());
                     let found = random(hashes.len() + 1) * PAGE;
-                    board.introduce(key, talk[..found].to_vec(), None);
+                    board.introduce(key, talk[..found].to_vec(), None, None);
                     board.numbers(key, &given[0], &given[1], [0, 1, 4][seed as usize % 3]);
                     let rest: Vec<i64> = talk[found..].iter().map(|&token| token as i64).collect();
                     if rest.is_empty() {
