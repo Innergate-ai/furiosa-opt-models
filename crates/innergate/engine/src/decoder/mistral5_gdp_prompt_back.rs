@@ -132,9 +132,17 @@ fn gate_and_norm(device: &mut Device, o: &BlockOut, z: &BlockOut, norm: &Norm) -
 
 /// Every row over 16 slices, a copy in each of a cluster's 16 rings.
 fn spread(device: &mut Device, x: &R<bf16, m![Blk, Tok, Vr]>) -> Spread {
-    let mut once: DmTensor<bf16, Chip, m![Two], m![Blk, Hh % 4, Vc / 2], m![Tok, Hg, Hh / 4, Vc % 2, Vr]> =
-        DmTensor::new();
-    x.view().to_dm_view(&mut device.tdma, once.view_mut());
+    // Through HBM: the slice to slice copy took 26,200 cycles with no pass beside it. The store writes
+    // x in its own order, 2 KB a run; the load brings it back into `once`, and the pass below spreads
+    // it over the rings.
+    let xh: HbmTensor<bf16, Chip, m![Hg, Two, Hh # 16, Vc, Blk, Tok, Vr]> = x.to_hbm(&mut device.tdma);
+    // SAFETY: h = (Hh / 4) outer of (Hh % 4), then its four pad heads; vc = (Vc / 2) outer of
+    // (Vc % 2): the same cells in the same order as the store wrote them.
+    let src = unsafe {
+        xh.view().reshape::<Chip, m![Hg, Two, (Hh / 4, Hh % 4) # 16, Vc / 2, Vc % 2, Blk, Tok, Vr]>()
+    };
+    let once: DmTensor<bf16, Chip, m![Two], m![Blk, Hh % 4, Vc / 2], m![Tok, Hg, Hh / 4, Vc % 2, Vr]> =
+        src.to_dm(&mut device.tdma);
     device
         .main
         .begin(once.view())
@@ -196,16 +204,19 @@ pub fn gdp_prompt_back(
     out: &mut PromptOut,
 ) {
     let x = gate_and_norm(device, o, z, norm);
-    let weights: Up<bf16, m![Dozen, Hg, Hh, Vc, Vr]> = wo.to_dm(&mut device.tdma);
     let rows = spread(device, &x);
+    // The weights load runs under the spread's switch pass, not before it: 16,104 cycles of it hide
+    // under the 13,063.
+    let weights: Up<bf16, m![Dozen, Hg, Hh, Vc, Vr]> = wo.to_dm(&mut device.tdma);
     let mut y: Up<bf16, m![Blk, Tok, Dozen]> = DmTensor::new();
     #[unroll]
     for block in 0..16 {
         project(device, &weights, &rows, &mut y, block);
     }
-    // A whole row a slice, so that the store writes long runs.
-    let mut whole: DmTensor<bf16, Chip, m![Two], m![Blk, Tok, 1 # 2], m![Copy, Ring, Dozen]> = DmTensor::new();
-    y.view().to_dm_view(&mut device.tdma, whole.view_mut());
+    // Through HBM: y in its own order, 6 KB a run on the store; the load into `whole` is the risk.
+    let yh: HbmTensor<bf16, Chip, m![Two, Copy, Ring, Blk, Tok, Dozen]> = y.to_hbm(&mut device.tdma);
+    let whole: DmTensor<bf16, Chip, m![Two], m![Blk, Tok, 1 # 2], m![Copy, Ring, Dozen]> =
+        yh.view().to_dm::<m![Two], m![Blk, Tok, 1 # 2], m![Copy, Ring, Dozen]>(&mut device.tdma);
     whole.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
 
