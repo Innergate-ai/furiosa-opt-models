@@ -162,6 +162,10 @@ const STEPS: usize = 0;
 /// seconds. `NEMO_STEP_MS` sets other milliseconds.
 const STEP_EVERY: Duration = Duration::from_millis(150);
 
+/// A short prompt waits at most so long for others to be read with, while users decode; see [`Board::gathers`]. The user's
+/// choice; `NEMO_GATHER_MS` sets other milliseconds, 0 none.
+const GATHER: Duration = Duration::from_millis(500);
+
 /// The first chip's thread says at every block whether both step there.
 enum Aside {
     Tells(Sender<Option<Arc<Turn>>>),
@@ -515,7 +519,11 @@ fn first(mut side: Side, shared: &Arc<Shared>, jobs: &Sender<Arc<Turn>>) -> io::
                 if let Some(turn) = board.turn() {
                     break turn;
                 }
-                board = shared.changed.wait(board).unwrap_or_else(PoisonError::into_inner);
+                board = match board.gathers() {
+                    // Time passing is a change too.
+                    Some(rest) => shared.changed.wait_timeout(board, rest).unwrap_or_else(PoisonError::into_inner).0,
+                    None => shared.changed.wait(board).unwrap_or_else(PoisonError::into_inner),
+                };
             }
         };
         side.own.tally.waits += started.elapsed();
@@ -627,6 +635,8 @@ impl Server {
 
         let shared = Arc::new(Shared::default());
         shared.lock().pages = pages();
+        let gather = std::env::var("NEMO_GATHER_MS").ok().and_then(|ms| ms.parse().ok());
+        shared.lock().gather = gather.map_or(GATHER, Duration::from_millis);
         // A weak one: the thread ends with the server.
         let bell = Arc::downgrade(&shared);
         let asker = Asker::start(VOCAB, move || {

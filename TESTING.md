@@ -68,6 +68,7 @@ It listens on 127.0.0.1 without a key. Up to 32 requests run at once; more wait.
 - **Prefix caching is on.** A follow-up reads only what is new, from the last whole block of 2,048 tokens on. A text that shares only its start with an earlier one goes on from the last 16,384 tokens they share (`NEMO_STATE_EVERY`). `--no-enable-prefix-caching` turns it off.
 - **The same prompt may get another answer, even at temperature 0**, where two tokens are nearly equal: the experts' outputs are added in an order that depends on what else is in the step. We have seen it for a prompt sent alone, too.
 - **A long prompt slows the other users down while it is read**: each of them gets a token about every 170 ms, and the prompt takes about 20% longer. `NEMO_STEP_MS` (150) sets how often they step: more favours prompts, also many short ones at once.
+- **A short prompt waits up to half a second for others to be read with**, if users are decoding: a chunk of prompts takes nearly as long for one as for four. `NEMO_GATHER_MS` (500) changes it, 0 turns it off.
 - `NEMO_LOG=1` prints every five seconds what either chip did; `NEMO_SPANS=16` where the time of every 16th chunk and step went, at a small cost.
 
 The two cards work side by side: each has 16 of the users and half of every expert. A prompt that comes alone is read by both, a chunk each.
