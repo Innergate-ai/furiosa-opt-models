@@ -72,7 +72,9 @@ pub(super) struct User {
     how: Option<Sampling>,
     /// What lets only some tokens come.
     guide: Option<Arc<Guided>>,
-    /// The scheduler's numbers for the prompt's pages and for the states after them; 0 for none.
+    /// Whether the scheduler keeps the prompt's pages.
+    kept: bool,
+    /// [`Prefixes::names`] of the prompt's pages and of the states after them.
     pages: Vec<u32>,
     states: Vec<u32>,
     /// [`texts`] of the whole prompt, once it waits.
@@ -253,20 +255,18 @@ impl Board {
             pages: Vec::new(),
             states: Vec::new(),
             texts: Vec::new(),
+            kept: false,
             came: Instant::now(),
         };
         self.users.insert(key, user);
     }
 
-    /// The scheduler's numbers for a user's pages and the states after them so far. It takes numbers away again when it
-    /// needs a state no more: what it once gave counts.
+    /// The scheduler keeps a user's pages: so do we, under numbers of our own ([`Prefixes::names`]).
     /// `every`: so many pages the scheduler looks for a state to have been kept, besides where prompts part and end.
-    pub(super) fn numbers(&mut self, key: u32, pages: &[u32], states: &[u32], every: usize) {
+    pub(super) fn numbers(&mut self, key: u32, pages: &[u32], _states: &[u32], every: usize) {
         self.every = every;
-        let Some(user) = self.users.get_mut(&key) else { return };
-        for (own, given) in [(&mut user.pages, pages), (&mut user.states, states)] {
-            own.resize(own.len().max(given.len()), 0);
-            own.iter_mut().zip(given).filter(|(_, given)| **given != 0).for_each(|(own, given)| *own = *given);
+        if let Some(user) = self.users.get_mut(&key) {
+            user.kept |= !pages.is_empty();
         }
     }
 
@@ -487,6 +487,10 @@ impl Board {
         for user in self.users.values_mut().filter(|user| user.waits()) {
             if user.texts.len() != user.prompt.len() / PAGE {
                 user.texts = texts(&user.prompt);
+                if user.kept {
+                    user.pages = self.prefixes.names(&user.texts);
+                    user.states.clone_from(&user.pages);
+                }
             }
             most = most.max(user.prompt.len() / PAGE + 2);
         }
@@ -1124,6 +1128,14 @@ mod tests {
         // One chip has read further: it goes on alone.
         assert_eq!(turn(&mut board, 4, 6 * PAGE, 7 * PAGE + 1), ["wave 0 0 0=14337 after 6"]);
         assert_eq!(turn(&mut board, 5, 7 * PAGE, 7 * PAGE + 1), ["read 0=14337+0 after 7 -"]);
+        // The scheduler's numbers do not count: after an answer that ran into a new page it offers that page, which no chip
+        // has read, and of the states only the last.
+        board.introduce(7, vec![5; 7 * PAGE], None, None);
+        board.numbers(7, &(900..907).collect::<Vec<_>>(), &[0, 0, 0, 0, 0, 0, 950], 0);
+        board.take(7, &[5; 1], 7 * PAGE, false).unwrap();
+        assert!(!board.ready(7, true));
+        assert_eq!(run(&mut board, 1), ["read 0=14337+0 after 7 -"]);
+        board.leave(7);
         // Another text under the same numbers is read from its start, whatever the scheduler found.
         board.introduce(6, vec![6; 7 * PAGE], None, None);
         board.numbers(6, &(100..107).collect::<Vec<_>>(), &(200..207).collect::<Vec<_>>(), 0);
