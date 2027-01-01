@@ -313,13 +313,13 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     };
     let unit = |r: u64| (r >> 40) as f64 / (1u64 << 24) as f64;
 
-    // The four users' caches, one region each, random bytes: the probes load them and compute
-    // nothing, so no byte needs to be a number.
+    // The four users' caches, one region each, random finite FP8 values: a NaN would
+    // count as wrong.
     let pool_bytes = User::SIZE * REGION;
     let key_pool = HbmBuffer::alloc(device, pool_bytes).map_err(other)?;
     let value_pool = HbmBuffer::alloc(device, pool_bytes).map_err(other)?;
-    let keys: Vec<u8> = (0..pool_bytes).map(|_| (next() >> 32) as u8).collect();
-    let values: Vec<u8> = (0..pool_bytes).map(|_| (next() >> 32) as u8).collect();
+    let keys: Vec<u8> = (0..pool_bytes).map(|_| ((next() >> 32) % 0x78) as u8).collect();
+    let values: Vec<u8> = (0..pool_bytes).map(|_| ((next() >> 32) % 0x78) as u8).collect();
     {
         let mut key = key_pool.alias(..).map_err(other)?;
         let mut value = value_pool.alias(..).map_err(other)?;
