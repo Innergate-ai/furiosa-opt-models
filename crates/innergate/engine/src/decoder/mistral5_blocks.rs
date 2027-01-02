@@ -7,6 +7,9 @@ pub const BLOCK_ROWS: usize = 8;
 pub const LAUNCH_BLOCKS: usize = 64;
 pub const MAX_BLOCKS: usize = 192;
 
+/// The picks of a row that is nobody's: it takes no place in a block, and its `place`s are 0, for weights of 0.
+pub const NOBODY: [i32; PICKS] = [-1; PICKS];
+
 /// The picks of `R` rows as blocks, at most `M`, in launches of `L`.
 pub struct Blocks<const R: usize = ROWS, const M: usize = MAX_BLOCKS, const L: usize = LAUNCH_BLOCKS> {
     /// Launches of `L` blocks.
@@ -34,7 +37,8 @@ pub fn sort<const R: usize, const M: usize, const L: usize>(picks: &[[i32; PICKS
     assert!(live <= R, "live rows {live} > {R}");
 
     let mut count = [0u8; EXPERTS];
-    for r in 0..live {
+    let nobody = |r: usize| picks[r] == NOBODY;
+    for r in (0..live).filter(|&r| !nobody(r)) {
         for p in 0..PICKS {
             let e = picks[r][p];
             assert!(
@@ -67,6 +71,10 @@ pub fn sort<const R: usize, const M: usize, const L: usize>(picks: &[[i32; PICKS
     let mut cursor = [0u16; EXPERTS]; // slots used within expert e
     let mut first = [u8::MAX; M];
     for r in 0..live {
+        if nobody(r) {
+            out.place[r] = [0; PICKS];
+            continue;
+        }
         for p in 0..PICKS {
             let e = picks[r][p] as usize;
             let slot = cursor[e];
@@ -128,6 +136,38 @@ mod tests {
 
     fn fresh() -> Blocks {
         Blocks::empty()
+    }
+
+    /// Rows of nobody between the others change no more than their own places.
+    #[test]
+    fn rows_of_nobody_take_no_block() {
+        let mut rng = Xorshift(0x9e3779b97f4a7c15);
+        for it in 0..2000 {
+            let chance = rng.next() % 9;
+            let all: [[i32; PICKS]; 32] = std::array::from_fn(|_| {
+                if rng.next() % 8 < chance {
+                    return NOBODY;
+                }
+                let first = rng.next() as usize % EXPERTS;
+                std::array::from_fn(|p| ((first + p * 37) % [60, EXPERTS][it % 2]) as i32)
+            });
+            let kept: Vec<usize> = (0..32).filter(|&r| all[r] != NOBODY).collect();
+            let mut packed = [[0; PICKS]; 32];
+            kept.iter().enumerate().for_each(|(at, &r)| packed[at] = all[r]);
+            let (mut with, mut without) = (Blocks::<32, 384, 128>::empty(), Blocks::<32, 384, 128>::empty());
+            sort(&all, 32, &mut with);
+            sort(&packed, kept.len(), &mut without);
+            assert_eq!((with.live, with.launches), (without.live, without.launches));
+            assert_eq!(with.expert[..with.live], without.expert[..with.live]);
+            for (at, &r) in kept.iter().enumerate() {
+                assert_eq!(with.place[r], without.place[at]);
+                for p in 0..PICKS {
+                    let (b, place) = (with.place[r][p] as usize / BLOCK_ROWS, with.place[r][p] as usize % BLOCK_ROWS);
+                    assert!(with.expert[b] as i32 == all[r][p] && with.row[b][place] as usize == r);
+                }
+            }
+            assert!((0..32).filter(|r| !kept.contains(r)).all(|r| with.place[r] == [0; PICKS]));
+        }
     }
 
     /// 32 rows in launches of 128: every pick finds its expert and its row, in as few blocks as there can be.

@@ -110,6 +110,11 @@ impl Indexer {
 pub(super) struct Room {
     queries: HbmBuffer,
     attended: HbmBuffer,
+    /// The rows that are somebody's: the heads run for these alone, four a launch whichever they are. The others'
+    /// `attended` is 0, what [`Room::only`] sees to.
+    pub(super) live: [bool; ROWS],
+    /// Where the heads' launch of fewer than four live rows leaves the others' results.
+    waste: HbmBuffer,
     tables: Vec<Table2Kv>,
     pub(super) index: IndexRoom,
 }
@@ -219,8 +224,38 @@ impl Room {
             pickers: (0..ROWS).map(|_| Default::default()).collect(),
             chosen: None,
         };
-        Ok(Self { queries: alloc(device, ROWS * HEADS * 4)?, attended: alloc(device, ROWS * HEADS * 2)?, tables, index })
+        Ok(Self {
+            queries: alloc(device, ROWS * HEADS * 4)?,
+            attended: alloc(device, ROWS * HEADS * 2)?,
+            live: [true; ROWS],
+            waste: alloc(device, (TOGETHER - 1) * HEADS * 2)?,
+            tables,
+            index,
+        })
     }
+
+    /// From here on only the `live` rows are somebody's. No launch may be under way that uses the room.
+    pub(super) async fn only(&mut self, device: &mut Device, live: &[bool; ROWS]) -> io::Result<()> {
+        let zeros = [0u8; HEADS * 2];
+        for row in (0..ROWS).filter(|&row| self.live[row] && !live[row]) {
+            let mut to = self.attended.alias(row * HEADS * 2..(row + 1) * HEADS * 2).map_err(other)?;
+            device.pdma.to_hbm(vec![(&zeros[..], to.slice_mut(0, ..).map_err(other)?)]).await.map_err(other)?;
+        }
+        self.live = *live;
+        Ok(())
+    }
+
+    /// The heads' launches: a live row at each place, and where its result goes, `None` for the waste.
+    fn launches(&self) -> Vec<[(usize, Option<usize>); TOGETHER]> {
+        launches(&self.live)
+    }
+}
+
+/// The live rows by [`TOGETHER`]; the places after the last take its row again and give their results to nobody.
+fn launches(live: &[bool; ROWS]) -> Vec<[(usize, Option<usize>); TOGETHER]> {
+    let rows: Vec<usize> = (0..ROWS).filter(|&row| live[row]).collect();
+    let place = |rows: &[usize], at: usize| rows.get(at).map_or((rows[rows.len() - 1], None), |&row| (row, Some(row)));
+    rows.chunks(TOGETHER).map(|rows| std::array::from_fn(|at| place(rows, at))).collect()
 }
 
 /// Where a step's tokens stand: every block of a chip uses the same.
@@ -385,27 +420,29 @@ impl Attention {
         timed!(times, "attention front", attn_front16, args);
         let picked = self.choose(device, room, cache, positions, rows, times).await?;
 
-        for first in (0..ROWS).step_by(TOGETHER) {
+        for launch in room.launches() {
             let (mut q, mut o): (Vec<Query>, Vec<AttendedRows>) = (Vec::new(), Vec::new());
-            for user in first..first + TOGETHER {
-                q.push(tensor(&room.queries.alias(user * HEADS * 4..(user + 1) * HEADS * 4).map_err(other)?)?);
-                o.push(tensor(&room.attended.alias(user * HEADS * 2..(user + 1) * HEADS * 2).map_err(other)?)?);
+            for (at, &(row, to)) in launch.iter().enumerate() {
+                q.push(tensor(&room.queries.alias(row * HEADS * 4..(row + 1) * HEADS * 4).map_err(other)?)?);
+                // The first place is always somebody's.
+                let (to, row) = to.map_or((&room.waste, at.saturating_sub(1)), |row| (&room.attended, row));
+                o.push(tensor(&to.alias(row * HEADS * 2..(row + 1) * HEADS * 2).map_err(other)?)?);
             }
-            let b = &positions.biases[first..];
+            let b = launch.map(|(row, _)| &positions.biases[row]);
             let [o0, o1, o2, o3] = &mut o[..] else { unreachable!() };
             if let Some(picked) = &picked {
-                let t = &picked[first..];
+                let t = launch.map(|(row, _)| &picked[row]);
                 let args = (
-                    &mut *device, &cache.keys, &cache.values, &t[0], &q[0], &b[0], &t[1], &q[1], &b[1], &t[2], &q[2],
-                    &b[2], &t[3], &q[3], &b[3], o0, o1, o2, o3,
+                    &mut *device, &cache.keys, &cache.values, t[0], &q[0], b[0], t[1], &q[1], b[1], t[2], &q[2], b[2],
+                    t[3], &q[3], b[3], o0, o1, o2, o3,
                 );
                 timed!(times, "attention heads, picked", attend_mqa4_picked, args);
                 continue;
             }
-            let t = |row: usize| &room.tables[positions.held[first + row][0] as usize];
+            let t = launch.map(|(row, _)| &room.tables[positions.held[row][0] as usize]);
             let args = (
-                &mut *device, &cache.keys, &cache.values, t(0), &q[0], &b[0], t(1), &q[1], &b[1], t(2), &q[2], &b[2],
-                t(3), &q[3], &b[3], o0, o1, o2, o3,
+                &mut *device, &cache.keys, &cache.values, t[0], &q[0], b[0], t[1], &q[1], b[1], t[2], &q[2], b[2],
+                t[3], &q[3], b[3], o0, o1, o2, o3,
             );
             timed!(times, "attention heads", attend_mqa4_together, args);
         }
@@ -563,6 +600,18 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_live_row_has_one_place() {
+        for bits in 0..1usize << ROWS {
+            let live: [bool; ROWS] = std::array::from_fn(|row| bits >> row & 1 == 1);
+            let all = launches(&live);
+            assert_eq!(all.len(), live.iter().filter(|&&live| live).count().div_ceil(TOGETHER));
+            let to: Vec<usize> = all.iter().flatten().filter_map(|&(row, to)| to.inspect(|&to| assert_eq!(to, row))).collect();
+            assert_eq!(to, (0..ROWS).filter(|&row| live[row]).collect::<Vec<_>>());
+            assert!(all.iter().all(|launch| launch[0].1.is_some()) && all.iter().flatten().all(|&(row, _)| live[row]));
+        }
+    }
+
     #[test]
     fn mistral5_tiles_of_long_rows_only() {
         // Row 1 has three tiles, row 3 sees all it has, row 4 begins late, row 5 has as many tokens as it sees and one.

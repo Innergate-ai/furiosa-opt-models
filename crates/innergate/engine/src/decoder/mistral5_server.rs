@@ -313,6 +313,7 @@ impl Stepper {
             Turn::Admit { .. } | Turn::Free(_) | Turn::Drop { .. } | Turn::Read(_) | Turn::Wave { .. } => (),
             Turn::Step { tokens, at, how, guides, here, guess } => {
                 (half.stage.how, half.stage.guides) = (how[side], guides[side].clone());
+                half.stage.live = here[side];
                 if *guess {
                     let all = self.leap(half, &tokens[side], &at[side], &here[side])?;
                     shared.lock().stepped(side, &all);
