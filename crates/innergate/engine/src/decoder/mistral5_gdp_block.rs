@@ -20,6 +20,7 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, HostBuffer};
 use rayon::prelude::*;
 use std::io;
+use std::sync::OnceLock;
 
 const ROWS: usize = 16;
 const HIDDEN: usize = 3072;
@@ -146,23 +147,43 @@ fn code(value: f32) -> u8 {
     unsafe { std::mem::transmute::<f8e4m3, u8>(f8e4m3::from_f32(value)) }
 }
 
+/// The FP8 code of `2^power` times every BF16 value, by its bits: value by value a layer took 9 s, the server's start 5 minutes.
+fn table(power: usize) -> &'static [u8] {
+    static TABLES: [OnceLock<Vec<u8>>; 64] = [const { OnceLock::new() }; 64];
+    let times = (power as f32).exp2();
+    TABLES[power].get_or_init(|| (0..=u16::MAX).map(|bits| code(bf16::from_bits(bits).to_f32() * times)).collect())
+}
+
+fn by_table(values: &[u8], power: usize) -> Vec<u8> {
+    let table = table(power);
+    values.par_chunks_exact(2).with_min_len(1 << 16).map(|b| table[usize::from(u16::from_le_bytes([b[0], b[1]]))]).collect()
+}
+
 /// BF16 values as FP8 codes, and the power of two that they stand for a multiple of: the one that brings the largest
 /// value to 448 at most, E4M3's largest.
 pub(super) fn eights(values: &[u8]) -> (Vec<u8>, f32) {
-    let values = floats_of(values);
-    let most = values.iter().fold(0f32, |most, value| most.max(value.abs()));
-    let scale = if most == 0.0 { 1.0 } else { (most / 448.0).log2().ceil().exp2() };
-    (values.into_par_iter().map(|value| code(value / scale)).collect(), scale)
+    let most = most_of(values);
+    let power = if most == 0.0 { 0.0 } else { -(most / 448.0).log2().ceil() };
+    if (0.0..64.0).contains(&power) {
+        return (by_table(values, power as usize), (-power).exp2());
+    }
+    let scale = (-power).exp2();
+    (floats_of(values).into_iter().map(|value| code(value / scale)).collect(), scale)
 }
 
 /// BF16 values as FP8 codes of 64 times each: what the weights trained in FP8 take, whose largest is 5.7 of 7 at most.
 /// A scale a matrix loses nothing against the checkpoint's of every 32 inputs (rms error 0.028 of the values' by either).
 pub(super) fn sixty_fourths(values: &[u8]) -> io::Result<Vec<u8>> {
-    let values = floats_of(values);
-    if values.iter().any(|value| !(value.abs() <= 7.0)) {
+    if !(most_of(values) <= 7.0) {
         return Err(io::Error::other("a weight over 7, or none: FP8 codes of 64 times it do not reach"));
     }
-    Ok(values.into_par_iter().map(|value| code(value * 64.0)).collect())
+    Ok(by_table(values, 6))
+}
+
+/// The largest BF16 value without its sign, by its bits, which order as the values do; not a number is above them all.
+fn most_of(values: &[u8]) -> f32 {
+    let bits = values.par_chunks_exact(2).with_min_len(1 << 16).map(|b| u16::from_le_bytes([b[0], b[1]]) & 0x7fff).max();
+    bf16::from_bits(bits.unwrap_or(0)).to_f32()
 }
 
 /// The same of values, for the checks.
@@ -698,5 +719,27 @@ mod tests {
         for (seen, times) in seen.iter().zip([1, 1, 8, 8]) {
             assert!(seen.iter().all(|&n| n == times));
         }
+    }
+}
+
+#[cfg(test)]
+mod eight_tests {
+    use super::*;
+
+    #[test]
+    fn tables_code_as_value_by_value() {
+        for most in [5.7f32, 0.9, 0.013, 1e-5] {
+            let values: Vec<u8> = (0..40_000)
+                .map(|at| bf16::from_f32(((at * 7919 % 40_009) as f32 / 20_000.0 - 1.0) * most))
+                .flat_map(|value| value.to_bits().to_le_bytes())
+                .collect();
+            let (codes, scale) = eights(&values);
+            let one_by_one: Vec<u8> = floats_of(&values).into_iter().map(|value| code(value / scale)).collect();
+            assert!(codes == one_by_one && most / scale <= 449.0 && most / scale > 223.0, "{most}");
+            let plain: Vec<u8> = floats_of(&values).into_iter().map(|value| code(value * 64.0)).collect();
+            assert!(sixty_fourths(&values).unwrap() == plain, "{most}");
+        }
+        let over = [7.5f32, f32::NAN, f32::INFINITY, -8.0];
+        assert!(over.iter().all(|value| sixty_fourths(&bf16::from_f32(*value).to_bits().to_le_bytes()).is_err()));
     }
 }
