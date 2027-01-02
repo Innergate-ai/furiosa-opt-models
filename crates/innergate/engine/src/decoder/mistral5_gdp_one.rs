@@ -174,6 +174,9 @@ where
         }
     });
     drop(coef);
+    // The sub unit rests until the rows come.
+    let b0 = beside(device, &w0);
+    let b1 = beside(device, &w1);
     // Through HBM: slice to slice took 10,684 cycles.
     let read: HbmTensor<bf16, Chip, m![Rows, Hidden]> = read.to_hbm(&mut device.tdma);
     // SAFETY: row 8 Grp + Row, the same order.
@@ -188,25 +191,28 @@ where
     let rows = front::to_all(device, &pieces);
     let mut x: front::Dm<bf16, m![Grp, Col, Row]> = DmTensor::new();
     let lanes = front::lanes(device, &rows, 0);
-    front::project8(device, &w0, &lanes, &mut x, (0, 0));
-    front::project8(device, &w1, &lanes, &mut x, (0, 1));
+    front::project8(device, &b0, &lanes, &mut x, (0, 0));
+    front::project8(device, &b1, &lanes, &mut x, (0, 1));
     part(device, weights, &mut w3, 3);
-    front::project8(device, &w2, &lanes, &mut x, (0, 2));
+    let b2 = beside(device, &w2);
+    front::project8(device, &b2, &lanes, &mut x, (0, 2));
     part(device, weights, &mut w4, 4);
-    front::project8(device, &w3, &lanes, &mut x, (0, 3));
+    let b3 = beside(device, &w3);
+    front::project8(device, &b3, &lanes, &mut x, (0, 3));
     let s = state_load(device, &mut state);
-    front::project8(device, &w4, &lanes, &mut x, (0, 4));
+    let b4 = beside(device, &w4);
+    front::project8(device, &b4, &lanes, &mut x, (0, 4));
     drop(lanes);
     let lanes = front::lanes(device, &rows, 1);
-    front::project8(device, &w0, &lanes, &mut x, (1, 0));
-    front::project8(device, &w1, &lanes, &mut x, (1, 1));
-    front::project8(device, &w2, &lanes, &mut x, (1, 2));
+    front::project8(device, &b0, &lanes, &mut x, (1, 0));
+    front::project8(device, &b1, &lanes, &mut x, (1, 1));
+    front::project8(device, &b2, &lanes, &mut x, (1, 2));
     let gathered = window(device, &mut tail);
-    front::project8(device, &w3, &lanes, &mut x, (1, 3));
+    front::project8(device, &b3, &lanes, &mut x, (1, 3));
     let taps: front::Dm<f32, m![Tap, Col, Same]> = taps.to_dm(&mut device.tdma);
-    front::project8(device, &w4, &lanes, &mut x, (1, 4));
+    front::project8(device, &b4, &lanes, &mut x, (1, 4));
     drop(lanes);
-    drop((w0, w1, w2, w3, w4));
+    drop((w0, w1, w2, w3, w4, b0, b1, b2, b3, b4));
     let (silu, last, carried) = conv(device, &x, &taps, gathered);
     let prepared = move |device: &mut Device| prepared(device, carried, tail);
     let mut kept: wide::Line = DmTensor::new();
@@ -234,6 +240,20 @@ where
 
 /// Eight of the slices' 40 outputs' weights.
 type Weights8 = front::Dm<f8e4m3, m![Col % 8, In]>;
+
+/// FP8 weights as BF16, on the sub unit beside the main one's passes and under the next part's load: through the fetch's
+/// table a projection takes 4,433 cycles, from BF16 2,131.
+fn beside(device: &mut Device, weights: &Weights8) -> front::Dm<bf16, m![Col % 8, In]> {
+    device
+        .sub
+        .begin(weights.view())
+        .fetch::<m![Col % 8, In / 8], m![In % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Col % 8, In / 8], m![In % 8]>()
+        .cast::<bf16, m![In % 8 # 16]>()
+        .commit_trim::<m![In % 8]>()
+        .commit()
+}
 
 fn part(device: &mut Device, weights: &front::Weights, to: &mut Weights8, block: usize) {
     weights

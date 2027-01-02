@@ -67,7 +67,7 @@ pub(super) type Lanes = TrfTensor<bf16, Chip, m![Half], m![Part], m![Row], m![In
 /// [`project`] of eight of a slice's outputs.
 pub(super) fn project8(
     device: &mut Device,
-    weights: &Dm<f8e4m3, m![Col % 8, In]>,
+    weights: &Dm<bf16, m![Col % 8, In]>,
     lanes: &Lanes,
     x: &mut Dm<bf16, m![Grp, Col, Row]>,
     (group, block): (usize, usize),
@@ -75,8 +75,7 @@ pub(super) fn project8(
     device
         .main
         .begin(weights.view())
-        .fetch::<m![Col % 8, In / 32], m![In % 32]>()
-        .fetch_table_lookup::<bf16>()
+        .fetch::<m![Col % 8, In / 16], m![In % 16]>()
         .collect::<m![Col % 8, In / 16], m![In % 16]>()
         .contract_outer::<m![Col % 8, In / 32], m![In % 32], _, _, _>(lanes)
         .contract_packet::<m![1]>()
