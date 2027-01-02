@@ -476,7 +476,7 @@ impl Side {
             _ => self.own.users(&mut self.half, &self.readings, turn, shared)?,
         }
         if self.log {
-            self.own.tally.show(side, &mut self.shown);
+            self.own.tally.show(side, self.half.seat.chip.memory().usage().available >> 20, &mut self.shown);
         }
         Ok(())
     }
@@ -560,11 +560,11 @@ struct Tally {
 
 impl Tally {
     /// Prints it every five seconds, and starts anew.
-    fn show(&mut self, side: usize, shown: &mut Instant) {
+    fn show(&mut self, side: usize, free: usize, shown: &mut Instant) {
         if shown.elapsed() > Duration::from_secs(5) {
             let t = std::mem::replace(self, Self { count: self.count, ..Self::default() });
             eprintln!(
-                "nemochonk: chip {side} in {:.1?}: {} steps in {:.1?} ({} within chunks), {} with guesses of {} tokens in {:.1?}, {} chunks of {} tokens in {:.1?}, {} moves in {:.1?}, waited {:.1?}",
+                "nemochonk: chip {side} in {:.1?}: {} steps in {:.1?} ({} within chunks), {} with guesses of {} tokens in {:.1?}, {} chunks of {} tokens in {:.1?}, {} moves in {:.1?}, waited {:.1?}, {free} MiB free",
                 shown.elapsed(), t.steps.0, t.steps.1, t.between, t.guessed.0, t.guessed.1, t.guessed.2, t.chunks.0, t.tokens, t.chunks.1, t.moves.0, t.moves.1, t.waits
             );
             *shown = Instant::now();
