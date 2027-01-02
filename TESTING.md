@@ -88,3 +88,5 @@ Measured through the server on two cards, pieces of ordinary text, 2026-12-31 an
 | two prompts of 120,000 tokens at once | first tokens after 87 and 90 s |
 | one prompt of 400,000 tokens | first token after 197 s, then 71 ms a token |
 | one prompt of 1,048,000 tokens | first token after 621 s, then 128 ms a token |
+
+To run it as a service (start, stop, status, restart after a crash): [OPERATIONS.md](OPERATIONS.md).
