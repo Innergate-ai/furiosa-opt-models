@@ -21,6 +21,7 @@ or the like. Ending `watch` leaves the server running.
 | `CTX` | `1048576` | longest prompt and answer together, in tokens |
 | `FOLDER` | `~/.cache/nemochonk-serve` | the model's folder as vLLM wants it, made at every start |
 | `NEMO_STATE_EVERY` | `16384` | see `serve_nemochonk.sh` |
+| `NEMO_STEP_MS` | `100` | while prompts are read, the others step every so many milliseconds: more favours first tokens and long prompts, less the answers under way |
 | `STATE` | `~/.nemochonk` | pid file and one log a start; old logs are never deleted |
 | `WAIT` | `900` | seconds until a start counts as failed; the server is then left as it is |
 | `WATCH_EVERY` | `15` | seconds between two looks; four failures of `/health` in a row mean a restart |

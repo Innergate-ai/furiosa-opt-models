@@ -194,7 +194,7 @@ const STEPS: usize = 0;
 
 /// The users who decode get a step at least so often while prompts are read: between two blocks of a chunk, which takes
 /// seconds. `NEMO_STEP_MS` sets other milliseconds.
-const STEP_EVERY: Duration = Duration::from_millis(150);
+const STEP_EVERY: Duration = Duration::from_millis(100);
 
 /// A short prompt waits at most so long for others to be read with, while users decode; see [`Board::gathers`]. The user's
 /// choice; `NEMO_GATHER_MS` sets other milliseconds, 0 none.
