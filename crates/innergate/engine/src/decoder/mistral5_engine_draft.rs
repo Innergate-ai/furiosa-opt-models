@@ -93,6 +93,11 @@ impl Draft {
             quiet: false,
         })
     }
+
+    /// Nobody sits any more, and nobody's state is wanted.
+    pub(super) fn forget(&mut self) {
+        self.seats = Seats::new();
+    }
 }
 
 impl Half {
@@ -382,21 +387,28 @@ pub async fn check_leap_rows(device: &mut Device) -> io::Result<Vec<(String, f64
     // Every token's row and best token, by chip, user and place in the text.
     type Rows = Vec<(Vec<f32>, usize)>;
     let mut times = [Times::queued(), Times::queued()];
-    let normal = |twins: &mut pair::Twins, places: [usize; SEATS], at: usize, times: &mut [Times; 2]| -> io::Result<[Vec<(Vec<f32>, usize)>; 2]> {
+    let normal = |twins: &mut pair::Twins, places: [usize; SEATS], busy: bool, at: usize, times: &mut [Times; 2]| -> io::Result<[Vec<(Vec<f32>, usize)>; 2]> {
         let mut tokens = [[1; USERS]; 2];
         all().for_each(|(side, user)| tokens[side][places[user]] = text(side, user, at));
         let mut ats = [0; USERS];
+        if busy {
+            // The other places have texts of their own, from other tokens on.
+            for (side, place) in (0..2).flat_map(|side| (0..USERS).map(move |place| (side, place))).filter(|(_, place)| !places.contains(place)) {
+                let text = &texts[(side + place) % texts.len()].2;
+                (tokens[side][place], ats[place]) = (text[(at + 31 * (place + 1)) % text.len()], at);
+            }
+        }
         places.iter().for_each(|&place| ats[place] = at);
         let next = twins.step(0, [embeds(&tokens[0])?, embeds(&tokens[1])?], [&ats; 2], times, None)?;
         let rows = twins.head_rows()?;
         Ok(std::array::from_fn(|side| places.iter().map(|&place| (row_of(&rows[side], place), next[side][place])).collect()))
     };
     let mut whole = Vec::new();
-    for places in [[3, 0, 14, 9], [8, 5, 1, 12]] {
+    for (places, busy) in [([3, 0, 14, 9], false), ([8, 5, 1, 12], false), ([3, 0, 14, 9], true)] {
         twins.reset().await?;
         let mut kept: [[Rows; SEATS]; 2] = Default::default();
         for at in 0..END {
-            for (side, rows) in normal(&mut twins, places, at, &mut times)?.into_iter().enumerate() {
+            for (side, rows) in normal(&mut twins, places, busy, at, &mut times)?.into_iter().enumerate() {
                 rows.into_iter().zip(&mut kept[side]).for_each(|(row, kept)| kept.push(row));
             }
         }
@@ -415,12 +427,13 @@ pub async fn check_leap_rows(device: &mut Device) -> io::Result<Vec<(String, f64
     for (side, user) in all() {
         for at in 200..END {
             add("normal step, other places".into(), &whole[0][side][user][at], &whole[1][side][user][at]);
+            add("normal step, neighbours".into(), &whole[0][side][user][at], &whole[2][side][user][at]);
         }
     }
     const AT: [usize; SEATS] = [3, 0, 14, 9];
     twins.reset().await?;
     for at in 0..200 {
-        normal(&mut twins, AT, at, &mut times)?;
+        normal(&mut twins, AT, false, at, &mut times)?;
     }
     {
         let range = 200..300;

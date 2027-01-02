@@ -746,6 +746,9 @@ impl Stage {
     /// Forgets every user.
     pub async fn reset(&mut self, device: &mut Device) -> io::Result<()> {
         (0..PLACES).for_each(|place| self.pages.release(place));
+        if let Some(draft) = &mut self.draft {
+            draft.forget();
+        }
         for block in &mut self.blocks {
             match &mut block.mixer {
                 Mixer::Gdp(weights, memories) => {
