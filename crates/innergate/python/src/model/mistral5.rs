@@ -19,6 +19,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(ready, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(introduce, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(numbers, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(guessed, module)?)?;
     Ok(())
 }
 
@@ -84,13 +85,19 @@ fn numbers(py: Python<'_>, key: u32, pages: Vec<u32>, states: Vec<u32>, every: u
     py.detach(|| engine::decoder::mistral5_server::numbers(key, &pages, &states, every));
 }
 
+/// What came of guessed tokens since the last call: users' steps with guesses, the guesses, and how many held, by their place.
+#[pyo3::pyfunction]
+fn guessed(py: Python<'_>) -> (usize, usize, Vec<usize>) {
+    let guessed = py.detach(engine::decoder::mistral5_server::guessed);
+    (guessed.steps, guessed.guesses, guessed.held.to_vec())
+}
+
 /// One kernel's check by name: (what, value) pairs, a second launch's microseconds among them.
 #[pyo3::pyfunction]
 fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f64)>, Error> {
     use engine::decoder::{
         mistral5_attend, mistral5_attend_loads, mistral5_attn_block, mistral5_dense, mistral5_engine, mistral5_exchange, mistral5_meet, mistral5_meet_prompt, mistral5_layer_pair, mistral5_gdp_half, mistral5_expert, mistral5_experts, mistral5_experts_half, mistral5_experts_half_prompt, mistral5_experts_prompt, mistral5_experts_sum, mistral5_front, mistral5_index_front, mistral5_index_prompt_front, mistral5_attn_prompt_wide, mistral5_index_prompt_mask, mistral5_index_scan,
-        mistral5_gdp, mistral5_gdp16, mistral5_gdp_block, mistral5_gdp_blocks, mistral5_gdp_flat, mistral5_gdp_prompt,
-        mistral5_gdp_prompt_back, mistral5_gdp_prompt_prep, mistral5_gdp_read, mistral5_index_scores, mistral5_prompt_dense, mistral5_prompt_rows, mistral5_attn_prompt, mistral5_head, mistral5_join,
+        mistral5_gdp, mistral5_gdp16, mistral5_gdp_block, mistral5_gdp_blocks, mistral5_gdp_flat, mistral5_gdp_front4, mistral5_gdp_prompt, mistral5_gdp_prompt_back, mistral5_gdp_prompt_prep, mistral5_gdp_read, mistral5_index_scores, mistral5_prompt_dense, mistral5_prompt_rows, mistral5_attn_prompt, mistral5_head, mistral5_join, mistral5_draft_enter, mistral5_gdp_move, mistral5_gdp_one4,
         mistral5_layer, mistral5_loads, mistral5_route, mistral5_shared,
         mistral5_wide,
     };
@@ -105,6 +112,10 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
                 "dense" => mistral5_dense::check(device).await,
                 "attnblock" => mistral5_attn_block::check(device).await,
                 "indexscores" => mistral5_index_scores::check(device).await,
+                "gdpfour" => mistral5_gdp_flat::check4x4(device).await,
+                "draftenter" => mistral5_draft_enter::check(device).await,
+                "gdpmove" => mistral5_gdp_move::check(device).await,
+                "gdpone4" => mistral5_gdp_one4::check(device).await,
                 "expert" => mistral5_expert::check(device).await,
                 "experts" => mistral5_experts::check(device).await,
                 "front" => mistral5_front::check(device).await,
@@ -128,6 +139,7 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
                 "gdpone" => mistral5_gdp_block::check_block(device).await,
                 "gdpblocks" => mistral5_gdp_blocks::check(device).await,
                 "gdp16" => mistral5_gdp16::check(device).await,
+                "gdpfront4" => mistral5_gdp_front4::check(device).await,
                 "head" => mistral5_head::check(device).await,
                 "route" => mistral5_route::check(device).await,
                 "gdpprompt" => mistral5_gdp_prompt::check(device).await,
@@ -146,6 +158,12 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
                 "promptdense" => mistral5_prompt_dense::check(device).await,
                 "text" => mistral5_engine::check(device).await,
                 "textpair" => mistral5_engine::pair::check(device).await,
+                "leap" => mistral5_engine::draft::check_leap(device).await,
+                "leaprows" => mistral5_engine::draft::check_leap_rows(device).await,
+                "leapblocks" => mistral5_engine::draft::check_leap_blocks(device).await,
+                "neighbours" => mistral5_engine::draft::check_neighbours(device).await,
+                "parting" => mistral5_engine::draft::check_parting(device).await,
+                "guess" => mistral5_engine::draft::check_guess(device).await,
                 "readpair" => mistral5_engine::pair::check_read(device).await,
                 "readlone" => mistral5_engine::pair::check_lone(device).await,
                 "resume" => mistral5_engine::pair::check_resume(device).await,

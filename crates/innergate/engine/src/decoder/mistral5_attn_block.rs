@@ -38,6 +38,10 @@ pub(super) const QUERY: usize = 512;
 const TILE: usize = 8192;
 /// The users of a launch of the heads.
 const TOGETHER: usize = 4;
+/// How many of the latest tokens a row sees in a ring, its own among them: the rest of the page may be written over
+/// by the other 15 rows of a launch.
+#[allow(dead_code)]
+pub(super) const RING: usize = PAGE - ROWS; // 2032
 
 pub(super) fn bytes(name: &str) -> io::Result<Vec<u8>> {
     let folder = std::env::var("NEMO_ATTN").map_err(|_| io::Error::other("NEMO_ATTN names no folder"))?;
@@ -249,6 +253,20 @@ fn masks(at: &[usize; ROWS], from: &[usize; ROWS], listed: bool) -> Vec<u8> {
     all
 }
 
+/// The biases of a ring of the user's latest tokens: as [`masks`]'s, but a row sees the tokens `max(0, at + 1 - RING)`
+/// to `at`, its own among them, and token `n` lies in entry `n % PAGE`: 0.0 there and -1e30 elsewhere.
+#[allow(dead_code)]
+fn ring_masks(at: &[usize; ROWS]) -> Vec<u8> {
+    let mut all = (-1e30f32).to_le_bytes().repeat(ROWS * 2048);
+    for (row, &at) in at.iter().enumerate() {
+        // The window's tokens, each in its entry; a large at only wraps the entries.
+        for n in at.saturating_add(1).saturating_sub(RING)..=at {
+            all[row * 2048 * 4 + (n % PAGE) * 4..][..4].fill(0);
+        }
+    }
+    all
+}
+
 impl Positions {
     /// Sixteen tokens of the user with `pages` from its `first`th on. The kernels treat them as 16 users' tokens: all are
     /// cached before any attends, and each sees the entries up to its own.
@@ -273,24 +291,50 @@ impl Positions {
             at.iter().zip(&held).flat_map(|(&at, held)| ((pages::entry(held, at) * size) as i32).to_le_bytes()).collect()
         };
         let (key_bytes, offset_bytes, all_bytes) = (offsets(KEY), offsets(ENTRY), masks(at, from, listed));
-        let (mut keys, mut offsets, mut all) = (
-            alloc(device, key_bytes.len())?,
-            alloc(device, offset_bytes.len())?,
-            alloc(device, all_bytes.len())?,
-        );
-        let pairs = vec![
-            (&key_bytes[..], keys.slice_mut(0, ..).map_err(other)?),
-            (&offset_bytes[..], offsets.slice_mut(0, ..).map_err(other)?),
-            (&all_bytes[..], all.slice_mut(0, ..).map_err(other)?),
-        ];
-        device.pdma.to_hbm(pairs).await.map_err(other)?;
-        let mut biases = Vec::new();
-        for row in 0..ROWS {
-            biases.push(tensor(&all.alias(row * 2048 * 4..(row + 1) * 2048 * 4).map_err(other)?)?);
-        }
+        let (keys, offsets, biases) = place(device, &key_bytes, &offset_bytes, &all_bytes).await?;
         let entries = from.iter().copied().zip(at.iter().copied()).collect();
         Ok(Self { offsets, biases, held, group, entries, keys, listed })
     }
+
+    /// Row `r`'s token is its user's `at[r]`th, counted from 0, and goes to entry `at[r] % PAGE` of the single page
+    /// `page[r]`: the attention has no position encoding, so the order of the entries in the page does not matter, and
+    /// the page is a ring of the user's latest [`RING`] tokens. A large `at` is no error: the entry wraps.
+    #[allow(dead_code)]
+    pub(super) async fn ring(device: &mut Device, at: &[usize; ROWS], page: &[u32; ROWS]) -> io::Result<Self> {
+        let held: Vec<Vec<u32>> = page.iter().map(|&p| vec![p]).collect();
+        let offsets = |size: usize| -> Vec<u8> {
+            held.iter().zip(at).flat_map(|(held, &at)| ((pages::entry(held, at % PAGE) * size) as i32).to_le_bytes()).collect()
+        };
+        let (key_bytes, offset_bytes, all_bytes) = (offsets(KEY), offsets(ENTRY), ring_masks(at));
+        let (keys, offsets, biases) = place(device, &key_bytes, &offset_bytes, &all_bytes).await?;
+        let entries = at.iter().map(|&at| (0, at % PAGE)).collect();
+        Ok(Self { offsets, biases, held, group: 0, entries, keys, listed: false })
+    }
+}
+
+/// The offsets and the biases on the chip: the keys' and the offsets' buffers, and one tensor of 2048 biases per row.
+async fn place(
+    device: &mut Device,
+    key_bytes: &[u8],
+    offset_bytes: &[u8],
+    all_bytes: &[u8],
+) -> io::Result<(HbmBuffer, HbmBuffer, Vec<Bias2>)> {
+    let (mut keys, mut offsets, mut all) = (
+        alloc(device, key_bytes.len())?,
+        alloc(device, offset_bytes.len())?,
+        alloc(device, all_bytes.len())?,
+    );
+    let pairs = vec![
+        (key_bytes, keys.slice_mut(0, ..).map_err(other)?),
+        (offset_bytes, offsets.slice_mut(0, ..).map_err(other)?),
+        (all_bytes, all.slice_mut(0, ..).map_err(other)?),
+    ];
+    device.pdma.to_hbm(pairs).await.map_err(other)?;
+    let mut biases = Vec::new();
+    for row in 0..ROWS {
+        biases.push(tensor(&all.alias(row * 2048 * 4..(row + 1) * 2048 * 4).map_err(other)?)?);
+    }
+    Ok((keys, offsets, biases))
 }
 
 /// A block's pools of pages, which [`super::mistral5_pages`] gives to the users.
@@ -571,6 +615,62 @@ mod tests {
             let at = std::array::from_fn(|row| ats[row % ats.len()]);
             let from = std::array::from_fn(|row| (row * 7919) % (at[row] + 1));
             assert_eq!(masks(&at, &from, listed), old(&at, &from, listed), "listed {listed}, mixed rows");
+        }
+    }
+
+    use super::{PAGE, RING, ring_masks};
+
+    /// The entries the window's tokens lie in, each once, in entry order: token `n` in entry `n % PAGE`.
+    fn ring_sees(first: usize, at: usize) -> Vec<usize> {
+        let mut sees: Vec<usize> = (first..=at).map(|n| n % PAGE).collect();
+        sees.sort_unstable();
+        sees
+    }
+
+    /// The entries a row's mask shows as seen: those whose bias is 0.0.
+    fn mask_entries(mask: &[u8], row: usize) -> Vec<usize> {
+        (0..PAGE).filter(|&e| mask[row * PAGE * 4 + e * 4..][..4] == 0f32.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn mistral5_ring_masks() {
+        // At 0 the window is the token alone.
+        let mask = ring_masks(&[0; ROWS]);
+        assert_eq!(mask.len(), ROWS * PAGE * 4);
+        for row in 0..ROWS {
+            assert_eq!(mask_entries(&mask, row), vec![0]);
+        }
+        // At 2031 the row sees all its 2032 tokens; at 2032 the first one leaves the window.
+        for (at, first) in [(2031, 0), (2032, 1)] {
+            let mask = ring_masks(&[at; ROWS]);
+            assert_eq!(mask_entries(&mask, 0), ring_sees(first, at), "at {at}");
+        }
+        // At 5000 the window is tokens 5000 - 2032 + 1 = 2969 up to 5000: 2969 % 2048 = 921 up to the page's end,
+        // then 0 up to 5000 % 2048 = 904. The 16 entries 905..920, in which no token of the window lies, are dark.
+        let mask = ring_masks(&[5000; ROWS]);
+        assert_eq!(mask_entries(&mask, 0), (0..=904).chain(921..=2047).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn mistral5_ring_launches() {
+        // One user's tokens, written 16 at a time to a ring of PAGE entries, as the launches of a chip write them.
+        let mut ring = [usize::MAX; PAGE];
+        let mut next = 0;
+        for _ in 0..400 {
+            let at = std::array::from_fn(|row| next + row);
+            for row in 0..ROWS {
+                ring[at[row] % PAGE] = at[row];
+            }
+            let mask = ring_masks(&at);
+            for row in 0..ROWS {
+                let first = at[row].saturating_add(1).saturating_sub(RING);
+                // The row's visible entries are exactly the window's tokens, each once, and the ring holds it there.
+                assert_eq!(mask_entries(&mask, row), ring_sees(first, at[row]), "launch, row {row}, at {}", at[row]);
+                for n in first..=at[row] {
+                    assert_eq!(ring[n % PAGE], n);
+                }
+            }
+            next += ROWS;
         }
     }
 }

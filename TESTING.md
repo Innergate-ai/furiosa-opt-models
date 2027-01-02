@@ -69,6 +69,7 @@ It listens on 127.0.0.1 without a key. Up to 32 requests run at once; more wait.
 - **The same prompt may get another answer, even at temperature 0**, where two tokens are nearly equal: the experts' outputs are added in an order that depends on what else is in the step. We have seen it for a prompt sent alone, too.
 - **A long prompt slows the other users down while it is read**: each of them gets a token about every 170 ms, and the prompt takes about 20% longer. `NEMO_STEP_MS` (150) sets how often they step: more favours prompts, also many short ones at once.
 - **A short prompt waits up to half a second for others to be read with**, if users are decoding: a chunk of prompts takes nearly as long for one as for four. `NEMO_GATHER_MS` (500) changes it, 0 turns it off.
+- **Guessing ahead is vLLM's own option and off by default** (experimental): `--speculative-config '{"method": "mtp", "num_speculative_tokens": 2}'`, 1 to 3 tokens a step; 2 was the fastest with coding requests. The chips guess with the model's draft layer and take wrong guesses back themselves, so vLLM's scheduler and its metrics do not see guesses. It works while at most 4 users a chip are decoding and none has a JSON schema or a forced tool; otherwise the normal step runs. Other methods are refused.
 - `NEMO_LOG=1` prints every five seconds what either chip did; `NEMO_SPANS=16` where the time of every 16th chunk and step went, at a small cost.
 
 The two cards work side by side: each has 16 of the users and half of every expert. A prompt that comes alone is read by both, a chunk each.

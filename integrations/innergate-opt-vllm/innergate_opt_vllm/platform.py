@@ -77,9 +77,10 @@ class FuriosaPlatform(Platform):
             AutoConfig.register("qwen4_moe_text", qwen4_config.Qwen4MoeTextConfig)
             AutoConfig.register("qwen4_moe_vision", qwen4_config.Qwen4MoeVisionConfig)
         if "mistral5_text" not in CONFIG_MAPPING:
-            from innergate_opt_vllm.mistral5_config import Mistral5TextConfig
+            from innergate_opt_vllm.mistral5_config import Mistral5TextConfig, name_draft_layer
 
             AutoConfig.register("mistral5_text", Mistral5TextConfig)
+            name_draft_layer()
 
     @classmethod
     @override
@@ -114,6 +115,10 @@ class FuriosaPlatform(Platform):
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         model_config = vllm_config.model_config
         parallel_config = vllm_config.parallel_config
+        if model_config and model_config.hf_text_config.model_type == "mistral5_text":
+            from innergate_opt_vllm import mistral5_config
+
+            mistral5_config.guess_ahead(vllm_config)
         if vllm_config.speculative_config is not None:
             # Proposers draft from each step's accepted tokens on the host, so steps never overlap.
             vllm_config.scheduler_config.async_scheduling = False

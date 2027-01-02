@@ -5,9 +5,12 @@
 
 use super::mistral5_gdp::{Hg, Hh, Kd, Vc, Vr};
 use super::mistral5_gdp_back::{self as back, gdp_back16};
-use super::mistral5_gdp_flat::{ChannelsAll, KeysAll, Many, OutputAll, gdp_flat16};
+use super::mistral5_gdp_flat::{ChannelsAll, KeysAll, Many, OutputAll, Places, gdp_flat16};
 use super::mistral5_gdp_front::{self as front, gdp_front16};
+use super::mistral5_gdp_front4::{Froms, Runs};
+use super::mistral5_gdp_move::{self as home, state_home16, tail_home16, tail_out16};
 use super::mistral5_gdp_one::{gdp_block_next16, gdp_block16};
+use super::mistral5_gdp_one4::{gdp_block_next4x4, gdp_block4x4};
 use super::mistral5_gdp_prep::{self as prep, gdp_prep16};
 use super::mistral5_gdp16::{Round, State, Two};
 use super::mistral5_layer::{compare, floats, halves, other, read};
@@ -208,6 +211,74 @@ pub(super) struct Gdp {
     pub(super) decays: HbmBuffer,
     pub(super) norm: HbmBuffer,
     pub(super) wo: HbmBuffer,
+    /// For steps with guessed tokens.
+    pub(super) pools: Option<Pools>,
+}
+
+/// The bytes of 16 users' states, of their last three projections, and of the runs a step with guessed tokens leaves.
+const STATES: usize = ROWS * HEADS * VALUE * KEY * 4;
+const OLDS: usize = PARTS * ROWS * 3 * COLS * 2;
+const RUNS: usize = PARTS * 4 * 8 * COLS * 2;
+
+/// Where a step with guessed tokens finds and leaves the users' states and projections, as [`super::mistral5_guess`]
+/// numbers them: a part that these steps write, the normal step's, and another that they write in turn with the first.
+pub(super) struct Pools {
+    states: HbmBuffer,
+    olds: HbmBuffer,
+}
+
+/// Where its four users start in the [`Pools`], the same for every block, and the part that it writes.
+pub(super) struct Starts {
+    pub(super) second: bool,
+    pub(super) states: HbmBuffer,
+    pub(super) olds: HbmBuffer,
+}
+
+impl Pools {
+    /// Empty, the first states in the place of `memory`'s, which must be before its first token too.
+    pub(super) async fn new(device: &mut Device, memory: &mut Memory) -> io::Result<Self> {
+        let states = upload(device, vec![0; 3 * STATES]).await?;
+        memory.state = states.alias(STATES..2 * STATES).map_err(other)?;
+        Ok(Self { states, olds: upload(device, vec![0; OLDS + 2 * RUNS]).await? })
+    }
+
+    /// What a step reads that writes the part `second` or the other, and the part that it writes: states, and projections.
+    fn parts(&self, second: bool) -> io::Result<[(HbmBuffer, HbmBuffer); 2]> {
+        let of = |all: &HbmBuffer, run: usize, own: usize| -> io::Result<(HbmBuffer, HbmBuffer)> {
+            let (from, to) = if second { (0..run + own, run + own..2 * run + own) } else { (run..2 * run + own, 0..run) };
+            Ok((all.alias(from).map_err(other)?, all.alias(to).map_err(other)?))
+        };
+        Ok([of(&self.states, STATES, STATES)?, of(&self.olds, RUNS, OLDS)?])
+    }
+
+    /// The normal step's projections to where the other step finds them.
+    pub(super) async fn out(&self, device: &mut Device, memory: &Memory, times: &mut Times) -> io::Result<()> {
+        let (tail, mut olds): (front::Tail, home::Olds) = (tensor(&memory.tail)?, tensor(&self.olds.alias(RUNS..RUNS + OLDS).map_err(other)?)?);
+        timed!(times, "projections out", tail_out16, (&mut *device, &tail, &mut olds));
+        Ok(())
+    }
+
+    /// Every user's state and projections to the normal step's places, from where the tables of bytes say, in what the next
+    /// step reads, which writes `second`. That part takes the states on their way, and `straight` is the table from there.
+    pub(super) async fn home(
+        &self,
+        device: &mut Device,
+        memory: &Memory,
+        second: bool,
+        (states, straight, olds): (&HbmBuffer, &HbmBuffer, &HbmBuffer),
+        times: &mut Times,
+    ) -> io::Result<()> {
+        // Of the users that did not leave, the newest projections are still the normal step's.
+        self.out(device, memory, times).await?;
+        let [(pool, between), (runs, _)] = self.parts(second)?;
+        let (states, straight): (home::StatePlaces, home::StatePlaces) = (tensor(states)?, tensor(straight)?);
+        let olds: home::OldPlaces = tensor(olds)?;
+        let (mut way, mut state, mut tail): (State, State, front::Tail) = (tensor(&between)?, tensor(&memory.state)?, tensor(&memory.tail)?);
+        timed!(times, "states home", state_home16, (&mut *device, &pool, &states, &mut way));
+        timed!(times, "states home", state_home16, (&mut *device, &between, &straight, &mut state));
+        timed!(times, "projections home", tail_home16, (&mut *device, &runs, &olds, &mut tail));
+        Ok(())
+    }
 }
 
 /// What goes from kernel to kernel; every block of a chip uses the same.
@@ -271,6 +342,7 @@ impl Gdp {
             decays: upload(device, le(decays)).await?,
             norm: upload(device, norm).await?,
             wo: upload(device, bytes("wo.bf16")?).await?,
+            pools: None,
         };
         Ok((gdp, window))
     }
@@ -353,6 +425,47 @@ impl Gdp {
             &mut tail, &mut state, &mut to, &mut rows,
         );
         timed!(times, "recurrence", gdp_block_next16, args);
+        Ok(())
+    }
+}
+
+impl Gdp {
+    /// [`Gdp::block`] for four tokens of each of four users, token `v` of user `u` in row `4 v + u`, from `starts`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn block4(
+        &self,
+        device: &mut Device,
+        ends: &Ends<'_>,
+        starts: &Starts,
+        from: &HbmBuffer,
+        to: &HbmBuffer,
+        rows: &HbmBuffer,
+        times: &mut Times,
+    ) -> io::Result<()> {
+        let pools = self.pools.as_ref().ok_or_else(|| io::Error::other("a recurrence without room for guesses"))?;
+        let [(pool, after), (before, runs)] = pools.parts(starts.second)?;
+        let (mut after, mut runs): (State, Runs) = (tensor(&after)?, tensor(&runs)?);
+        let (at, olds): (Places, Froms) = (tensor(&starts.states)?, tensor(&starts.olds)?);
+        let (coef, norm): (RowsWide, RowsHidden) = (tensor(ends.coef)?, tensor(ends.norm)?);
+        let (keep, put): (RowsWide, RowsWide) = (tensor(ends.keep)?, tensor(ends.put)?);
+        let (weights, taps): (front::Weights, front::Taps) = (tensor(&self.weights)?, tensor(&self.taps)?);
+        let (scales, decays): (prep::Scales, prep::Decays) = (tensor(&self.scales)?, tensor(&self.decays)?);
+        let (by, wo): (back::Norm, back::Weights) = (tensor(&self.norm)?, tensor(&self.wo)?);
+        let (from, mut to): (RowsWide, Written) = (tensor(from)?, tensor(to)?);
+        let Some((next, last)) = ends.next else {
+            let args = (
+                &mut *device, &coef, &norm, &keep, &put, &weights, &taps, &scales, &decays, &by, &wo, &from, &before,
+                &olds, &mut runs, &pool, &at, &mut after, &mut to,
+            );
+            timed!(times, "recurrence, guesses", gdp_block4x4, args);
+            return Ok(());
+        };
+        let (next, last, mut rows): (RowsWide, RowsHidden, RowsHidden) = (tensor(next)?, tensor(last)?, tensor(rows)?);
+        let args = (
+            &mut *device, &coef, &norm, &keep, &put, &weights, &taps, &scales, &decays, &by, &wo, &next, &last, &from,
+            &before, &olds, &mut runs, &pool, &at, &mut after, &mut to, &mut rows,
+        );
+        timed!(times, "recurrence, guesses", gdp_block_next4x4, args);
         Ok(())
     }
 }

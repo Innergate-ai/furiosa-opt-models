@@ -9,10 +9,16 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 from transformers.configuration_utils import PreTrainedConfig
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 
 
 class Mistral5TextConfig(PreTrainedConfig):
@@ -159,3 +165,65 @@ def free_chat() -> None:
 
 if __name__ == "__main__":
     folder(Path(sys.argv[1]), Path(sys.argv[2]))
+
+
+def name_draft_layer() -> None:
+    """Tells vLLM that NemoChonk's checkpoint has a draft layer: it takes `method: mtp` only for models on a list of its own,
+    which it keeps in this function."""
+    from vllm.config.speculative import SpeculativeConfig
+
+    known = SpeculativeConfig.hf_config_override
+
+    def override(hf_config: PreTrainedConfig) -> PreTrainedConfig:
+        if hf_config.model_type == "mistral5_text":
+            # One layer, run once a guess.
+            hf_config.model_type = "mtp"
+            hf_config.update({"n_predict": 1})
+            return hf_config
+        return known(hf_config)
+
+    SpeculativeConfig.hf_config_override = staticmethod(override)
+
+
+def guess_ahead(vllm_config: VllmConfig) -> None:
+    """Takes `--speculative-config` over for the engine, whose chips guess tokens and take wrong ones back themselves,
+    the recurrent states included. vLLM's scheduler keeps planning one token a call, without drafts: the engine hands
+    it the tokens of a step one after the other. Refuses what the engine would not honor."""
+    from innergate_opt_vllm.admission import Refused
+
+    settings = vllm_config.speculative_config
+    if settings is None:
+        return
+    if settings.method != "mtp":
+        raise Refused("speculative_config.method", "guesses NemoChonk's tokens with its own draft layer only: method=mtp")
+    target = vllm_config.model_config
+    if settings.model not in (None, target.model, target.model_weights):
+        raise Refused("speculative_config.model", "takes no other draft model for NemoChonk than the checkpoint's own layer")
+    count = settings.num_speculative_tokens
+    if count is None or not 1 <= count <= 3:
+        raise Refused("speculative_config.num_speculative_tokens", "guesses 1 to 3 tokens a step for NemoChonk")
+    if settings.rejection_sample_method != "standard":
+        raise Refused(
+            "speculative_config.rejection_sample_method",
+            "requires speculative_config.rejection_sample_method=standard",
+        )
+    if settings.uses_dynamic_speculative_decoding():
+        raise Refused(
+            "speculative_config.num_speculative_tokens_per_batch_size",
+            "takes no num_speculative_tokens_per_batch_size for NemoChonk: the engine guesses with up to 4 users a chip",
+        )
+    os.environ["NEMO_GUESS_TOKENS"] = str(count)
+    vllm_config.speculative_config = None
+    count_guesses(count)
+
+
+def count_guesses(count: int) -> None:
+    """vLLM's metrics have the counters of guessed tokens although its scheduler guesses none; `scheduling` fills them."""
+    from vllm.v1.metrics.loggers import PrometheusStatLogger
+    from vllm.v1.spec_decode.metrics import SpecDecodingProm
+
+    class Guesses(SpecDecodingProm):
+        def __init__(self, speculative_config: object, *args: object, **kwargs: object) -> None:
+            super().__init__(speculative_config or SimpleNamespace(num_speculative_tokens=count), *args, **kwargs)
+
+    PrometheusStatLogger._spec_decoding_cls = Guesses

@@ -24,7 +24,7 @@ pub(in crate::decoder) struct Half {
 
 /// What the chips' launches share.
 pub(in crate::decoder) struct Common {
-    between: PairRoom,
+    pub(super) between: PairRoom,
     prompts: PairPromptRoom,
     /// Every block's norm of the experts' sums, if it has experts.
     norms: Vec<Option<Both>>,
@@ -143,16 +143,29 @@ impl Half {
         streams: Vec<u8>,
         at: &[usize; USERS],
         times: &mut Times,
-        mut seen: Option<&mut Vec<Vec<u8>>>,
+        seen: Option<&mut Vec<Vec<u8>>>,
     ) -> io::Result<[usize; USERS]> {
+        let positions = self.stage.enter(&mut self.seat.chip, group, streams, at, times).await?;
+        self.through(common, group, &positions, None, times, seen).await?;
+        self.stage.next(&mut self.seat.chip, at, times).await
+    }
+
+    /// The streams that entered, through all blocks: a token of each user of `group`, or with `starts` four tokens of four.
+    pub(super) async fn through(
+        &mut self,
+        common: &Common,
+        group: usize,
+        positions: &attn::Positions,
+        starts: Option<&gdp::Starts>,
+        times: &mut Times,
+        mut seen: Option<&mut Vec<Vec<u8>>>,
+    ) -> io::Result<()> {
         let Self { seat, stage } = self;
-        let positions = stage.enter(&mut seat.chip, group, streams, at, times).await?;
-        let users_at = *at;
         let Stage { blocks, room, .. } = &mut *stage;
         let mut chosen = false;
         for at in 0..blocks.len() {
             let (block, after) = (&mut blocks[at..]).split_first_mut().expect("a block");
-            block.mix(&mut seat.chip, room, group, &positions, chosen, times).await?;
+            block.mix(&mut seat.chip, room, group, positions, starts, chosen, times).await?;
             chosen = false;
             if let Forward::Moe(moe, _, _, writer) = &block.forward {
                 shared::gather(seat, &common.between, times).await?;
@@ -175,7 +188,7 @@ impl Half {
                 seen.push(read(&mut seat.chip, &room.streams.0).await?);
             }
         }
-        stage.next(&mut seat.chip, &users_at, times).await
+        Ok(())
     }
 
     /// A chunk of this chip's two prompts, as [`Stage::read`], through all blocks; without one it only lends its half of
@@ -392,6 +405,101 @@ impl Twins {
         Ok(Self { halves, common: Common { between, prompts, norms, waves, mail } })
     }
 
+    /// The draft layer too, on both chips, for `count` guesses a step.
+    pub(in crate::decoder) fn load_draft(&mut self, checkpoint: &Checkpoint, count: usize) -> io::Result<()> {
+        let load = |half: &mut Half| {
+            let parts = half.seat.side * PARTS / 2..(half.seat.side + 1) * PARTS / 2;
+            let chip = &mut half.seat.chip;
+            let mut draft = block_on(draft::Draft::load(chip, checkpoint, parts))?;
+            draft.count = count;
+            half.stage.draft = Some(draft);
+            for block in &mut half.stage.blocks {
+                if let Mixer::Gdp(weights, memories) = &mut block.mixer {
+                    weights.pools = Some(block_on(gdp::Pools::new(chip, &mut memories[0]))?);
+                }
+            }
+            Ok(())
+        };
+        let [one, two] = &mut self.halves;
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| load(two));
+            joined(load(one), second.join())
+        })?;
+        Ok(())
+    }
+
+    /// [`Half::guess`] of both, a thread each, for the tokens of every row.
+    pub(super) fn guess(
+        &mut self,
+        checkpoint: &Checkpoint,
+        tokens: [[usize; USERS]; 2],
+        at: [&[usize; USERS]; 2],
+        page: [&[u32; USERS]; 2],
+        times: &mut [Times; 2],
+    ) -> io::Result<[[usize; USERS]; 2]> {
+        // Of the three streams' rows the first.
+        let rows = |tokens: &[usize]| -> io::Result<Vec<u8>> {
+            Ok(embed(checkpoint, tokens)?.chunks_exact(HIDDEN * 2).step_by(STREAMS).flatten().copied().collect())
+        };
+        let (rows1, rows2) = (rows(&tokens[0])?, rows(&tokens[1])?);
+        let ([one, two], common, [times1, times2]) = (&mut self.halves, &self.common, times);
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| block_on(two.guess(common, &rows2, at[1], page[1], times2)));
+            joined(block_on(one.guess(common, &rows1, at[0], page[0], times1)), second.join())
+        })
+    }
+
+    /// [`Half::leap`] of both, a thread each.
+    pub(super) fn leap(&mut self, embed: draft::Embed<'_>, fed: [&[draft::Fed]; 2], times: &mut [Times; 2]) -> io::Result<[Vec<draft::Gained>; 2]> {
+        let ([one, two], common, [times1, times2]) = (&mut self.halves, &self.common, times);
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| block_on(two.leap(common, embed, fed[1], |_| false, times2)));
+            joined(block_on(one.leap(common, embed, fed[0], |_| false, times1)), second.join())
+        })
+    }
+
+    /// The rows that the head read last, 16 a chip.
+    pub(super) fn head_rows(&mut self) -> io::Result<[Vec<u8>; 2]> {
+        let mut out = [Vec::new(), Vec::new()];
+        for (half, out) in self.halves.iter_mut().zip(&mut out) {
+            let head = half.stage.head.as_ref().ok_or_else(|| io::Error::other("no head"))?;
+            *out = block_on(read(&mut half.seat.chip, &head.rows.alias(..ROWS16).map_err(other)?))?;
+        }
+        Ok(out)
+    }
+
+    /// The rows and the best tokens of the last step with guesses, if it was to keep them.
+    pub(super) fn seen_rows(&mut self) -> io::Result<[(Vec<u8>, [usize; USERS]); 2]> {
+        let of = |half: &Half| half.stage.draft.as_ref().and_then(|draft| draft.seen.clone()).ok_or_else(|| io::Error::other("nothing seen"));
+        Ok([of(&self.halves[0])?, of(&self.halves[1])?])
+    }
+
+    /// Lets every step with guesses keep its rows for [`Twins::seen_rows`].
+    pub(super) fn keep_rows(&mut self) {
+        self.halves.iter_mut().filter_map(|half| half.stage.draft.as_mut()).for_each(|draft| draft.seen = Some(Default::default()));
+    }
+
+    /// Whether steps with guesses make no new ones.
+    pub(super) fn keep_quiet(&mut self, quiet: bool) {
+        self.halves.iter_mut().filter_map(|half| half.stage.draft.as_mut()).for_each(|draft| draft.quiet = quiet);
+    }
+
+    /// Lets steps with guesses keep the streams after every block, and gives those of the last.
+    pub(super) fn keep_blocks(&mut self) {
+        self.halves.iter_mut().filter_map(|half| half.stage.draft.as_mut()).for_each(|draft| draft.blocks = Some(Vec::new()));
+    }
+
+    pub(super) fn seen_blocks(&mut self) -> io::Result<[Vec<Vec<u8>>; 2]> {
+        let of = |half: &mut Half| half.stage.draft.as_mut().and_then(|draft| draft.blocks.take()).ok_or_else(|| io::Error::other("nothing seen"));
+        let [one, two] = &mut self.halves;
+        Ok([of(one)?, of(two)?])
+    }
+
+    /// [`Half::rise`] of both.
+    pub(super) fn rise(&mut self, times: &mut [Times; 2]) -> io::Result<()> {
+        self.halves.iter_mut().zip(times).try_for_each(|(half, times)| block_on(half.rise(times)))
+    }
+
     /// Each chip's part, for its own thread.
     pub(in crate::decoder) fn split(self) -> ([Half; 2], Common) {
         (self.halves, self.common)
@@ -501,7 +609,7 @@ fn timers(queue: bool) -> [Times; 2] {
 }
 
 /// What the two threads' spans add up to, by kind.
-fn kinds(report: &mut Vec<(String, f64)>, what: &str, times: [Times; 2]) {
+pub(super) fn kinds(report: &mut Vec<(String, f64)>, what: &str, times: [Times; 2]) {
     for (side, times) in times.into_iter().enumerate() {
         let (count, us) = times.submitted;
         report.push((format!("{what} us, chip {side}: {count} launches' submissions"), us));

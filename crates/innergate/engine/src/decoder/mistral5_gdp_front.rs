@@ -31,7 +31,7 @@ pub type Plain = HbmTensor<f32, Chip, m![Half, Part, Grp, Row, Col % 8]>;
 /// The rows in pieces, once in each cluster.
 pub(super) type Pieces = DmTensor<bf16, Chip, m![Half], m![Grp, Row, In / 16 % 16], m![In / 256, In % 16]>;
 
-fn load_rows(device: &mut Device, rows: &RowsIn) -> Dm<bf16, m![Grp, Row, In]> {
+pub(super) fn load_rows(device: &mut Device, rows: &RowsIn) -> Dm<bf16, m![Grp, Row, In]> {
     let pieces: Pieces = rows.to_dm(&mut device.tdma);
     to_all(device, &pieces)
 }
@@ -91,7 +91,7 @@ pub(super) fn project8(
 }
 
 /// Eight users' projections, rounded, into the convolution's last tap.
-fn project(
+pub(super) fn project(
     device: &mut Device,
     weights: &Dm<bf16, m![Col, In]>,
     rows: &Dm<bf16, m![Grp, Row, In]>,

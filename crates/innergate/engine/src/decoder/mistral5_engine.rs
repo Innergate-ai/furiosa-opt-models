@@ -4,6 +4,8 @@
 //! A step's streams go from the first chip to the second over the host. Every launch is awaited: this is the version
 //! that must be right; overlapping comes after it.
 
+#[allow(unused_imports)] // `timed!` in the modules below names it so
+use super::qwen4_arena;
 use super::mistral5_guide::Guided;
 use super::mistral5_sample::{Allowed, Sampling, choose};
 use super::mistral5_attn_block::{self as attn, Attention};
@@ -33,6 +35,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+#[path = "mistral5_engine_draft.rs"]
+pub mod draft;
 #[path = "mistral5_engine_pair.rs"]
 pub mod pair;
 
@@ -200,9 +204,13 @@ fn three(values: Vec<f32>) -> io::Result<[f32; STREAMS]> {
 
 impl Reader {
     async fn load(device: &mut Device, checkpoint: &Checkpoint, logit: &str, norm: &str) -> io::Result<Self> {
-        let factors = three(checkpoint.values(logit)?)?.map(sigmoid);
+        Self::of(device, three(checkpoint.values(logit)?)?.map(sigmoid), checkpoint.bf16(norm)?).await
+    }
+
+    /// Reads the streams' sum by `factors`, normed by `norm`.
+    async fn of(device: &mut Device, factors: [f32; 3], norm: Vec<u8>) -> io::Result<Self> {
         let coef = upload(device, spread(factors)).await?;
-        let norm = upload(device, checkpoint.bf16(norm)?.repeat(USERS)).await?;
+        let norm = upload(device, norm.repeat(USERS)).await?;
         Ok(Self { coef, norm, by: upload(device, once(factors)).await? })
     }
 
@@ -231,6 +239,11 @@ impl Writer {
         let forget = three(checkpoint.values(&format!("{prefix}.writer.discount.retention_logit"))?)?;
         let put = three(checkpoint.values(&format!("{prefix}.writer.write_logit"))?)?;
         let (keep, put) = (forget.map(|x| 1.0 - checkpoint.forget * sigmoid(-x)), put.map(|x| 2.0 * sigmoid(x)));
+        Self::of(device, keep, put).await
+    }
+
+    /// Every stream becomes `keep` of itself and `put` of what is written.
+    async fn of(device: &mut Device, keep: [f32; 3], put: [f32; 3]) -> io::Result<Self> {
         let by = upload(device, once(keep.into_iter().zip(put).flat_map(|(keep, put)| [keep, put]))).await?;
         Ok(Self { keep: upload(device, spread(keep)).await?, put: upload(device, spread(put)).await?, by })
     }
@@ -295,6 +308,8 @@ struct Block {
 
 /// The letters of a block and its numbers among the checkpoint's layers: the mixer's, and a dense layer's.
 struct Shape {
+    /// The layer that guesses tokens, `mtp_layers.0`: an attention with experts and plain residuals instead of streams.
+    draft: bool,
     attention: bool,
     mixer: usize,
     dense: Option<usize>,
@@ -310,6 +325,7 @@ fn shapes(pattern: &[u8]) -> io::Result<Vec<Shape>> {
         }
         let next = pattern.get(at + 1);
         shapes.push(Shape {
+            draft: false,
             attention: pattern[at] == b'*',
             mixer: at,
             dense: (next == Some(&b'-')).then_some(at + 1),
@@ -328,23 +344,29 @@ impl Block {
         pages: usize,
         parts: std::ops::Range<usize>,
     ) -> io::Result<Self> {
-        let p = format!("layers.{}", shape.mixer);
+        let p = if shape.draft { "mtp_layers.0".to_string() } else { format!("layers.{}", shape.mixer) };
         let weight = |name: &str| checkpoint.bf16(&format!("{p}.{name}.weight"));
         let floats = |name: &str| -> io::Result<Vec<u8>> {
             Ok(checkpoint.values(&format!("{p}.attention.{name}"))?.into_iter().flat_map(f32::to_le_bytes).collect())
         };
-        let connection = format!("{p}.attention_connection");
-        let reader = format!("{connection}.reader.read_logit");
-        let reader = Reader::load(device, checkpoint, &reader, &format!("{p}.attention_norm.weight")).await?;
-        let writer = Writer::load(device, checkpoint, &connection).await?;
+        let norm = format!("{p}.attention_norm.weight");
+        // Without streams the residual is the first, and the second keeps what went into the layer, for the router.
+        let (reader, writer) = if shape.draft {
+            (Reader::of(device, [1.0, 0.0, 0.0], checkpoint.bf16(&norm)?).await?, Writer::of(device, [1.0; 3], [1.0, 0.0, 0.0]).await?)
+        } else {
+            let connection = format!("{p}.attention_connection");
+            let reader = format!("{connection}.reader.read_logit");
+            (Reader::load(device, checkpoint, &reader, &norm).await?, Writer::load(device, checkpoint, &connection).await?)
+        };
         // The names of `gdp_case.py`, `attn_case.py` and `layer_case.py`.
         let mixer = if shape.attention {
             let read: Read<'_> = &|name| match name.strip_suffix(".bf16") {
                 Some(name) => weight(&format!("attention.{name}")),
                 None => checkpoint.bf16(&format!("{p}.attention.{name}")),
             };
-            let indexer = attn::Indexer::load(device, read).await?;
-            let weights = Attention::load(device, read, Some(indexer)).await?;
+            // The draft layer sees no more than a page: nothing to choose.
+            let indexer = if shape.draft { None } else { Some(attn::Indexer::load(device, read).await?) };
+            let weights = Attention::load(device, read, indexer).await?;
             Mixer::Attention(weights, attn::Cache::empty(device, pages).await?)
         } else {
             let read: Read<'_> = &|name| match name {
@@ -406,14 +428,25 @@ impl Block {
                 // The first matrix's parts are its rows' runs already.
                 Ok(Some(if m == 0 { (codes, scales, gain) } else { (by_part(&codes, 2048), by_part(&scales, 128), gain) }))
             })?;
-            let connection = format!("{p}.ffn_connection");
-            let (shortcut, reader) = (format!("{p}.shortcut_moe_reader.read_logit"), format!("{connection}.reader.read_logit"));
-            Forward::Moe(
-                Box::new(Moe::load(device, read, bank).await?),
-                Reader::load(device, checkpoint, &shortcut, &format!("{p}.shortcut_moe_pre_norm.weight")).await?,
-                Reader::load(device, checkpoint, &reader, &format!("{p}.ffn_norm.weight")).await?,
-                Writer::load(device, checkpoint, &connection).await?,
-            )
+            let moe = Box::new(Moe::load(device, read, bank).await?);
+            let norms = [format!("{p}.shortcut_moe_pre_norm.weight"), format!("{p}.ffn_norm.weight")];
+            if shape.draft {
+                Forward::Moe(
+                    moe,
+                    Reader::of(device, [0.0, 1.0, 0.0], checkpoint.bf16(&norms[0])?).await?,
+                    Reader::of(device, [1.0, 0.0, 0.0], checkpoint.bf16(&norms[1])?).await?,
+                    Writer::of(device, [1.0; 3], [1.0, 0.0, 0.0]).await?,
+                )
+            } else {
+                let connection = format!("{p}.ffn_connection");
+                let (shortcut, reader) = (format!("{p}.shortcut_moe_reader.read_logit"), format!("{connection}.reader.read_logit"));
+                Forward::Moe(
+                    moe,
+                    Reader::load(device, checkpoint, &shortcut, &norms[0]).await?,
+                    Reader::load(device, checkpoint, &reader, &norms[1]).await?,
+                    Writer::load(device, checkpoint, &connection).await?,
+                )
+            }
         } else {
             Forward::None
         };
@@ -421,13 +454,15 @@ impl Block {
     }
 
     /// A step's block up to its experts: the mixer, and a dense layer, are done and written; of experts the router's
-    /// choice is, unless it was `chosen` already, and their rows are in the room's `rows`.
+    /// choice is, unless it was `chosen` already, and their rows are in the room's `rows`. With `starts` the rows are four
+    /// tokens of each of four users.
     async fn mix(
         &mut self,
         device: &mut Device,
         room: &mut Room,
         group: usize,
         positions: &attn::Positions,
+        starts: Option<&gdp::Starts>,
         chosen: bool,
         times: &mut Times,
     ) -> io::Result<()> {
@@ -449,7 +484,10 @@ impl Block {
                     put: &self.writer.put,
                     next: next.map(|reader| (&reader.coef, &reader.norm)),
                 };
-                weights.block(device, &ends, &memories[group], &held.0, &held.1, rows, times).await?;
+                match starts {
+                    Some(starts) => weights.block4(device, &ends, starts, &held.0, &held.1, rows, times).await?,
+                    None => weights.block(device, &ends, &memories[group], &held.0, &held.1, rows, times).await?,
+                }
                 std::mem::swap(&mut held.0, &mut held.1);
             }
             Mixer::Attention(weights, cache) => {
@@ -628,6 +666,8 @@ pub struct Stage {
     blocks: Vec<Block>,
     room: Room,
     head: Option<Head>,
+    /// What guesses tokens, if it was asked for.
+    draft: Option<draft::Draft>,
     /// Made by the first prompt.
     prompt: Option<PromptRoom>,
     /// How far every user's last best token led the second.
@@ -700,17 +740,23 @@ impl Stage {
         } else {
             None
         };
-        Ok(Self { blocks, room, head, prompt: None, leads: [0.0; USERS], moved: None, pages: Pages::new(pages, PLACES), how: [None; USERS], guides: Default::default(), logits: None })
+        Ok(Self { blocks, room, head, draft: None, prompt: None, leads: [0.0; USERS], moved: None, pages: Pages::new(pages, PLACES), how: [None; USERS], guides: Default::default(), logits: None })
     }
 
     /// Forgets every user.
     pub async fn reset(&mut self, device: &mut Device) -> io::Result<()> {
         (0..PLACES).for_each(|place| self.pages.release(place));
+        if let Some(draft) = &mut self.draft {
+            draft.forget();
+        }
         for block in &mut self.blocks {
             match &mut block.mixer {
-                Mixer::Gdp(_, memories) => {
-                    for memory in memories {
+                Mixer::Gdp(weights, memories) => {
+                    for memory in memories.iter_mut() {
                         *memory = gdp::Memory::empty(device).await?;
+                    }
+                    if let Some(pools) = &mut weights.pools {
+                        *pools = gdp::Pools::new(device, &mut memories[0]).await?;
                     }
                 }
                 Mixer::Attention(..) => (),
@@ -733,7 +779,7 @@ impl Stage {
         let positions = self.enter(device, group, streams, at, times).await?;
         let Self { blocks, room, .. } = self;
         for block in blocks {
-            block.mix(device, room, group, &positions, false, times).await?;
+            block.mix(device, room, group, &positions, None, false, times).await?;
             if let Forward::Moe(weights, ..) = &block.forward {
                 weights.run(device, &room.moe, &room.rows, &room.result, times).await?;
                 block.add(device, room, times).await?;
@@ -806,6 +852,12 @@ impl Stage {
         let head = self.head.as_ref().ok_or_else(|| io::Error::other("this stage has no head"))?;
         let first = head.rows.alias(..USERS * HIDDEN * 2).map_err(other)?;
         head.reader.run(device, &self.room.streams.0, &first, times).await?;
+        self.top(device, times).await
+    }
+
+    /// The best token by the head of each of the rows that it has.
+    async fn top(&mut self, device: &mut Device, times: &mut Times) -> io::Result<[usize; USERS]> {
+        let head = self.head.as_ref().ok_or_else(|| io::Error::other("this stage has no head"))?;
         let (weights, rows): (head::Weights, head::HeadRows) = (tensor(&head.weights)?, tensor(&head.rows)?);
         let (mut out, mut largest): (head::HeadLogits, head::HeadBest) = (tensor(&head.logits)?, tensor(&head.largest)?);
         timed!(times, "head", head32, (&mut *device, &weights, &rows, &mut out, &mut largest));
@@ -1045,6 +1097,19 @@ impl Stage {
     /// Gives back the attentions' memory of a place of `group` whose user has left; [`WAITING`]'s are the pairs' places.
     pub fn free(&mut self, group: usize, user: usize) {
         self.pages.release(group * USERS + user);
+        self.part(group, user);
+    }
+
+    /// Whether it can step with guesses.
+    pub(super) fn drafts(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    /// The draft layer forgets who had the place.
+    fn part(&mut self, group: usize, user: usize) {
+        if let Some(draft) = self.draft.as_mut().filter(|_| group == 0) {
+            draft.leave(user);
+        }
     }
 
     /// Ends the prompts: the decode step goes on from here.
@@ -1190,6 +1255,7 @@ impl Stage {
         group: usize,
         user: usize,
     ) -> io::Result<()> {
+        self.part(group, user);
         // What the place gets: the state of every recurrence, the entries of every attention. Then the prompts' tails and
         // the group's, of every recurrence.
         let (mut from, mut tails) = (Vec::new(), Vec::new());
