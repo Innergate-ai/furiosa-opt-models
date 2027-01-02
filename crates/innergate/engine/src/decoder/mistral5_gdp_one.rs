@@ -233,7 +233,7 @@ where
 }
 
 /// Eight of the slices' 40 outputs' weights.
-type Weights8 = front::Dm<bf16, m![Col % 8, In]>;
+type Weights8 = front::Dm<f8e4m3, m![Col % 8, In]>;
 
 fn part(device: &mut Device, weights: &front::Weights, to: &mut Weights8, block: usize) {
     weights
@@ -243,7 +243,7 @@ fn part(device: &mut Device, weights: &front::Weights, to: &mut Weights8, block:
 }
 
 /// Three of a slice's 12 outputs' weights, one quarter of `wo`, into its place under a pass.
-pub(super) fn part_of_wo(device: &mut Device, wo: &back::Weights, up: &mut Up<bf16, m![Out % 12, XIn]>, at: usize) {
+pub(super) fn part_of_wo(device: &mut Device, wo: &back::Weights, up: &mut Up<f8e4m3, m![Out % 12, XIn]>, at: usize) {
     wo.view()
         .tile::<m![Out % 12 / 3], 1, m![Out / 12, 1 # 4, Out % 3, XIn]>(at)
         .to_dm_view(&mut device.tdma, up.view_mut().tile::<m![Out % 12 / 3], 1, m![1 #{!} 4, Out % 3, XIn]>(at));
@@ -255,7 +255,7 @@ pub(super) fn part_of_wo(device: &mut Device, wo: &back::Weights, up: &mut Up<bf
 /// passes, through [`flat4`]'s own.
 pub(super) struct Points<'a> {
     wo: &'a back::Weights,
-    up: &'a mut Up<bf16, m![Out % 12, XIn]>,
+    up: &'a mut Up<f8e4m3, m![Out % 12, XIn]>,
     keep: &'a RowsWide,
     put: &'a RowsWide,
     kept: &'a mut wide::Line,
@@ -347,7 +347,7 @@ where
 
     // Three of a slice's 12 outputs' weights at a time, each under a pass as long as their load (the sums over the state),
     // and the short loads under the shorter passes: whole they kept the passes waiting for 14,000 cycles.
-    let mut up: Up<bf16, m![Out % 12, XIn]> = DmTensor::new();
+    let mut up: Up<f8e4m3, m![Out % 12, XIn]> = DmTensor::new();
     part_of_wo(device, wo, &mut up, 0);
     let (kept_line, added_line) = kept_added;
     let mut points = Points {

@@ -6,7 +6,7 @@
 use super::mistral5_blocks::{self, BLOCK_ROWS, Blocks, EXPERTS, LAUNCH_BLOCKS, MAX_BLOCKS, PICKS, ROWS};
 use super::mistral5_experts::{self as experts, experts16x1, experts16x2, experts16x4, offsets, put};
 use super::mistral5_front::{self as front, front16};
-use super::mistral5_gdp_block::{Read, Times, alloc, timed, upload};
+use super::mistral5_gdp_block::{Read, Times, alloc, sixty_fourths, timed, upload};
 use super::mistral5_join::{self as join, join16};
 use super::mistral5_experts_prompt::{self as many, experts_prompt16x4};
 use super::mistral5_experts_sum::{self as summed, experts_sum512};
@@ -299,7 +299,7 @@ impl Moe {
             codes: [upload(device, c1).await?, upload(device, c2).await?],
             scales: [upload(device, s1).await?, upload(device, s2).await?],
             gains: upload(device, gains.into_iter().flat_map(f32::to_le_bytes).collect()).await?,
-            shared: [upload(device, bytes("w1.bf16")?).await?, upload(device, grouped).await?],
+            shared: [upload(device, sixty_fourths(&bytes("w1.bf16")?)?).await?, upload(device, sixty_fourths(&grouped)?).await?],
             norm: upload(device, bytes("norm.bf16")?.repeat(ROWS)).await?,
             up: upload(device, bytes("up.bf16")?).await?,
             prompt: [

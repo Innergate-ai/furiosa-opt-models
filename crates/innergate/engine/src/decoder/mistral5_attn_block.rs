@@ -7,7 +7,7 @@ use super::mistral5_attend::{PickedTable, Table2Kv, attend_mqa4_picked};
 use super::mistral5_attend_together::attend_mqa4_together;
 use super::mistral5_attn_ends::{self as ends, attn_back16, attn_front16};
 use super::mistral5_engine::fetch;
-use super::mistral5_gdp_block::{Read, Times, alloc, le, timed, upload};
+use super::mistral5_gdp_block::{Read, Times, alloc, le, sixty_fourths, timed, upload};
 use super::mistral5_index_front::{self as index, indexfront};
 use super::mistral5_index_scores::{self as scores, index_scores_slots};
 use super::mistral5_layer::{compare, floats, halves, other, read};
@@ -359,9 +359,9 @@ impl Attention {
         let mut cache = bytes("wk.bf16")?;
         cache.extend(bytes("wv.bf16")?);
         Ok(Self {
-            query: upload(device, bytes("wq.bf16")?).await?,
+            query: upload(device, sixty_fourths(&bytes("wq.bf16")?)?).await?,
             cache: upload(device, cache).await?,
-            back: upload(device, bytes("wo.bf16")?).await?,
+            back: upload(device, sixty_fourths(&bytes("wo.bf16")?)?).await?,
             indexer,
         })
     }

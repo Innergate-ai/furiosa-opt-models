@@ -73,7 +73,7 @@ pub fn gdp_front4x4(
     plain: &mut Plain,
 ) {
     let rows = front::load_rows(device, rows);
-    let weights: Dm<bf16, m![Col, In]> = weights.to_dm(&mut device.tdma);
+    let weights: Dm<f8e4m3, m![Col, In]> = weights.to_dm(&mut device.tdma);
     let mut x: Dm<bf16, m![Grp, Col, Row]> = DmTensor::new();
     front::project(device, &weights, &rows, &mut x, 0);
     let mut run = olds(device, before, from);
@@ -261,7 +261,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         .collect();
     let taps: Vec<u8> = (0..Half::SIZE * Part::SIZE * Tap::SIZE * Col::SIZE)
         .flat_map(|_| {
-            let tap = (2.0 * unit(next()) - 1.0) as f32;
+            let tap = (2.0 * unit(next()) - 1.0) as f32 / 64.0;
             std::iter::repeat_n(tap.to_le_bytes(), Eight::SIZE).flatten()
         })
         .collect();
@@ -292,7 +292,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     }
 
     // The chip's tables.
-    let weights_buf = super::mistral5_gdp_block::upload(device, weights).await?;
+    let weights_buf = super::mistral5_gdp_block::upload(device, super::mistral5_gdp_block::sixty_fourths(&weights)?).await?;
     let taps_buf = super::mistral5_gdp_block::upload(device, taps).await?;
     let before = super::mistral5_gdp_block::upload(device, before_bytes).await?;
     let from_buf = super::mistral5_gdp_block::upload(device, froms).await?;

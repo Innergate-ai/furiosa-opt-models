@@ -336,10 +336,10 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     }
 
     // The chip's tables and the four-token tensors.
-    let weights_buf = super::mistral5_gdp_block::upload(device, weights).await?;
+    let weights_buf = super::mistral5_gdp_block::upload(device, super::mistral5_gdp_block::sixty_fourths(&weights)?).await?;
     let taps_buf = super::mistral5_gdp_block::upload(device, taps).await?;
     let norm_buf = super::mistral5_gdp_block::upload(device, norm).await?;
-    let wo_buf = super::mistral5_gdp_block::upload(device, wo).await?;
+    let wo_buf = super::mistral5_gdp_block::upload(device, super::mistral5_gdp_block::sixty_fourths(&wo)?).await?;
     let scales_buf = super::mistral5_gdp_block::upload(device, scales).await?;
     let decays_buf = super::mistral5_gdp_block::upload(device, decays).await?;
     let olds_buf = super::mistral5_gdp_block::upload(device, olds).await?;

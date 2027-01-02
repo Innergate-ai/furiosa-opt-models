@@ -22,8 +22,8 @@ type Dm<T, E> = DmTensor<T, Chip, Cl, Sl, E>;
 /// Eight neighbouring outputs of `wo` a slice, three slices of four.
 type OutSl = m![Out / 8 % 64, Out / 1024 # 4];
 
-/// `wq`.
-pub type QueryW = HbmTensor<bf16, Chip, m![Kv, G, D, In]>;
+/// `wq`, FP8 codes of 64 times its values (`mistral5_gdp_block::sixty_fourths`).
+pub type QueryW = HbmTensor<f8e4m3, Chip, m![Kv, G, D, In]>;
 /// `wk`, then `wv`.
 pub type CacheW = HbmTensor<bf16, Chip, m![Which, D, In]>;
 /// The 16 users' queries side by side: a user's is `qwen4_attn::Query`.
@@ -32,8 +32,8 @@ pub type Queries = HbmTensor<f32, Chip, m![Grp, Row, Kv, G, D]>;
 pub type Offsets = HbmTensor<i32, Chip, m![Grp, Row]>;
 /// The 16 users' `qwen4_attn::AttendedRows` side by side.
 pub type Attended = HbmTensor<bf16, Chip, m![Grp, Row, Heads]>;
-/// `wo`.
-pub type BackW = HbmTensor<bf16, Chip, m![Out, Heads]>;
+/// `wo`, as [`QueryW`].
+pub type BackW = HbmTensor<f8e4m3, Chip, m![Out, Heads]>;
 pub type RowsOut = HbmTensor<bf16, Chip, m![Grp, Row, Out]>;
 
 fn load_rows(device: &mut Device, rows: &RowsIn) -> Dm<bf16, m![Grp, Row, In]> {
@@ -71,7 +71,7 @@ fn lanes(device: &mut Device, rows: &Dm<bf16, m![Grp, Row, In]>, group: usize) -
 /// Eight users' queries of a slice, over 16.
 fn queries(
     device: &mut Device,
-    weights: &Dm<bf16, m![Eight, In]>,
+    weights: &Dm<f8e4m3, m![Eight, In]>,
     lanes: &Lanes,
     out: &mut Dm<f32, m![Grp, Row, Eight]>,
     group: usize,
@@ -79,7 +79,8 @@ fn queries(
     device
         .main
         .begin(weights.view())
-        .fetch::<m![Eight, In / 16], m![In % 16]>()
+        .fetch::<m![Eight, In / 32], m![In % 32]>()
+        .fetch_table_lookup::<bf16>()
         .collect::<m![Eight, In / 16], m![In % 16]>()
         .contract_outer::<m![Eight, In / 32], m![In % 32], _, _, _>(lanes)
         .contract_packet::<m![1]>()
@@ -88,7 +89,7 @@ fn queries(
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_narrow_split::<m![Eight, Row / 4], m![Row % 4]>()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0625f32)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0625f32 / 64.0)
         .vector_widen_concat::<m![Eight], m![Row]>()
         .vector_final()
         .transpose::<m![Eight / 2, Row], m![Eight % 2 # 8]>()
@@ -133,9 +134,9 @@ pub fn attn_front16(
     value_pool: &mut HbmBuffer,
 ) {
     let rows = load_rows(device, rows);
-    let weights: DmTensor<bf16, Chip, m![Kv], m![G, D / 8], m![D % 8, In]> = query_weights.to_dm(&mut device.tdma);
+    let weights: DmTensor<f8e4m3, Chip, m![Kv], m![G, D / 8], m![D % 8, In]> = query_weights.to_dm(&mut device.tdma);
     // SAFETY: the same bytes under the slices' own names.
-    let weights: Dm<bf16, m![Eight, In]> = unsafe { weights.reshape() };
+    let weights: Dm<f8e4m3, m![Eight, In]> = unsafe { weights.reshape() };
     let few: DmTensor<bf16, Chip, m![Which], m![D / 8, 1 # 8], m![D % 8, In]> = cache_weights.to_dm(&mut device.tdma);
     // SAFETY: as above; what the other seven slices of eight hold is computed with and never read.
     let few: Dm<bf16, m![Eight, In]> = unsafe { few.reshape() };
@@ -171,7 +172,7 @@ pub fn attn_front16(
         .from_dm(&mut device.tdma, values);
 }
 
-type BackDm<E> = DmTensor<bf16, Chip, m![Out / 512 % 2], OutSl, E>;
+type BackDm<E, T = bf16> = DmTensor<T, Chip, m![Out / 512 % 2], OutSl, E>;
 
 /// The back of the attention for 16 users.
 #[device(chip = 1)]
@@ -190,7 +191,7 @@ pub fn attn_back16(device: &mut Device, attended: &Attended, weights: &BackW, ou
         .collect::<m![Heads / 256, Grp, Row, Heads / 16 % 16], m![Heads % 16]>()
         .commit_trim::<m![Heads % 16]>()
         .commit();
-    let weights: BackDm<m![Out % 8, Heads]> = weights.to_dm(&mut device.tdma);
+    let weights: BackDm<m![Out % 8, Heads], f8e4m3> = weights.to_dm(&mut device.tdma);
     let mut y: BackDm<m![Grp, Row, Out % 8]> = DmTensor::new();
     for group in 0..2 {
         let lanes: TrfTensor<bf16, Chip, m![Out / 512 % 2], OutSl, m![Row], m![Heads]> = device
@@ -202,12 +203,19 @@ pub fn attn_back16(device: &mut Device, attended: &Attended, weights: &BackW, ou
         device
             .main
             .begin(weights.view())
-            .fetch::<m![Out % 8, Heads / 16], m![Heads % 16]>()
+            .fetch::<m![Out % 8, Heads / 32], m![Heads % 32]>()
+            .fetch_table_lookup::<bf16>()
             .collect::<m![Out % 8, Heads / 16], m![Heads % 16]>()
             .contract_outer::<m![Out % 8, Heads / 32], m![Heads % 32], _, _, _>(&lanes)
             .contract_packet::<m![1]>()
             .contract_time::<m![Out % 8]>()
             .contract_lane::<m![Out % 8], m![Row]>(LaneMode::Interleaved)
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Out % 8, Row / 4], m![Row % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 1.0f32 / 64.0)
+            .vector_widen_concat::<m![Out % 8], m![Row]>()
+            .vector_final()
             .cast::<bf16, m![Row # 16]>()
             .transpose::<m![Out % 8 / 4, Row], m![Out % 4 # 16]>()
             .commit_trim::<m![Out % 4]>()

@@ -16,7 +16,7 @@ type Chip = m![1];
 pub(super) type Dm<D, E> = DmTensor<D, Chip, m![Half], m![Part], E>;
 
 /// A slice's 40 outputs, one run of 240 KB.
-pub type Weights = HbmTensor<bf16, Chip, m![Half, Part, Col, In]>;
+pub type Weights = HbmTensor<f8e4m3, Chip, m![Half, Part, Col, In]>;
 /// The convolution's taps, eight equal values each; tap 3 takes the current token.
 pub type Taps = HbmTensor<f32, Chip, m![Half, Part, Tap, Col, Eight]>;
 /// `mistral5_shared::RowsIn`.
@@ -67,7 +67,7 @@ pub(super) type Lanes = TrfTensor<bf16, Chip, m![Half], m![Part], m![Row], m![In
 /// [`project`] of eight of a slice's outputs.
 pub(super) fn project8(
     device: &mut Device,
-    weights: &Dm<bf16, m![Col % 8, In]>,
+    weights: &Dm<f8e4m3, m![Col % 8, In]>,
     lanes: &Lanes,
     x: &mut Dm<bf16, m![Grp, Col, Row]>,
     (group, block): (usize, usize),
@@ -75,7 +75,8 @@ pub(super) fn project8(
     device
         .main
         .begin(weights.view())
-        .fetch::<m![Col % 8, In / 16], m![In % 16]>()
+        .fetch::<m![Col % 8, In / 32], m![In % 32]>()
+        .fetch_table_lookup::<bf16>()
         .collect::<m![Col % 8, In / 16], m![In % 16]>()
         .contract_outer::<m![Col % 8, In / 32], m![In % 32], _, _, _>(lanes)
         .contract_packet::<m![1]>()
@@ -93,7 +94,7 @@ pub(super) fn project8(
 /// Eight users' projections, rounded, into the convolution's last tap.
 pub(super) fn project(
     device: &mut Device,
-    weights: &Dm<bf16, m![Col, In]>,
+    weights: &Dm<f8e4m3, m![Col, In]>,
     rows: &Dm<bf16, m![Grp, Row, In]>,
     x: &mut Dm<bf16, m![Grp, Col, Row]>,
     group: usize,
@@ -107,7 +108,8 @@ pub(super) fn project(
     device
         .main
         .begin(weights.view())
-        .fetch::<m![Col, In / 16], m![In % 16]>()
+        .fetch::<m![Col, In / 32], m![In % 32]>()
+        .fetch_table_lookup::<bf16>()
         .collect::<m![Col, In / 16], m![In % 16]>()
         .contract_outer::<m![Col, In / 32], m![In % 32], _, _, _>(&lanes)
         .contract_packet::<m![1]>()
@@ -145,7 +147,7 @@ pub(super) fn front(
     ahead: impl FnOnce(&mut Device),
 ) -> (Dm<f32, m![Grp, Row, Col]>, Dm<f32, m![Grp, Row, Col % 8]>) {
     let rows = load_rows(device, rows);
-    let weights: Dm<bf16, m![Col, In]> = weights.to_dm(&mut device.tdma);
+    let weights: Dm<f8e4m3, m![Col, In]> = weights.to_dm(&mut device.tdma);
     ahead(device);
     let mut x: Dm<bf16, m![Grp, Col, Row]> = DmTensor::new();
     project(device, &weights, &rows, &mut x, 0);

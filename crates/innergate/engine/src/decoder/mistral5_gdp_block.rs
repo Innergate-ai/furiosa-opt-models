@@ -18,6 +18,7 @@ use super::mistral5_wide::{RowsHidden, RowsWide, Written, wide_read_rows16, wide
 use super::qwen4_arena::{Pending, tensor};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, HostBuffer};
+use rayon::prelude::*;
 use std::io;
 
 const ROWS: usize = 16;
@@ -140,7 +141,46 @@ pub(super) fn le(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
     values.into_iter().flat_map(f32::to_le_bytes).collect()
 }
 
-/// The projections' weights, the taps and the last three tokens as `gdp_front16` reads them.
+fn code(value: f32) -> u8 {
+    // SAFETY: the type is its one byte; this version of the crate gives no way to read it.
+    unsafe { std::mem::transmute::<f8e4m3, u8>(f8e4m3::from_f32(value)) }
+}
+
+/// BF16 values as FP8 codes, and the power of two that they stand for a multiple of: the one that brings the largest
+/// value to 448 at most, E4M3's largest.
+pub(super) fn eights(values: &[u8]) -> (Vec<u8>, f32) {
+    let values = floats_of(values);
+    let most = values.iter().fold(0f32, |most, value| most.max(value.abs()));
+    let scale = if most == 0.0 { 1.0 } else { (most / 448.0).log2().ceil().exp2() };
+    (values.into_par_iter().map(|value| code(value / scale)).collect(), scale)
+}
+
+/// BF16 values as FP8 codes of 64 times each: what the weights trained in FP8 take, whose largest is 5.7 of 7 at most.
+/// A scale a matrix loses nothing against the checkpoint's of every 32 inputs (rms error 0.028 of the values' by either).
+pub(super) fn sixty_fourths(values: &[u8]) -> io::Result<Vec<u8>> {
+    let values = floats_of(values);
+    if values.iter().any(|value| !(value.abs() <= 7.0)) {
+        return Err(io::Error::other("a weight over 7, or none: FP8 codes of 64 times it do not reach"));
+    }
+    Ok(values.into_par_iter().map(|value| code(value * 64.0)).collect())
+}
+
+/// The same of values, for the checks.
+pub(super) fn codes(values: &[bf16]) -> Vec<f8e4m3> {
+    values.iter().map(|value| f8e4m3::from_f32(value.to_f32() * 64.0)).collect()
+}
+
+/// For the checks: the values that [`sixty_fourths`]'s codes stand for.
+pub(super) fn on_the_grid(value: bf16) -> bf16 {
+    bf16::from_f32(f32::from(f8e4m3::from_f32(value.to_f32() * 64.0)) / 64.0)
+}
+
+fn floats_of(bytes: &[u8]) -> Vec<f32> {
+    bytes.chunks_exact(2).map(|b| bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32()).collect()
+}
+
+/// The projections' weights, the taps and the last three tokens as `gdp_front16` reads them. The weights are FP8 with a
+/// power of two a row, which the taps carry: projections and tails are the real ones over it, exactly.
 pub(super) fn front_tables(bytes: Read<'_>) -> io::Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let mut mixed = bytes("wq.bf16")?;
     mixed.extend(bytes("wk.bf16")?);
@@ -148,7 +188,7 @@ pub(super) fn front_tables(bytes: Read<'_>) -> io::Result<(Vec<u8>, Vec<u8>, Vec
     let (gate, decay, beta) = (bytes("wo_gate.bf16")?, bytes("w_decay.bf16")?, bytes("w_beta.bf16")?);
     let (taps, tail) = (floats(&bytes("taps.f32")?), bytes("tail.bf16")?);
     let run = HIDDEN * 2;
-    let mut weights = vec![0u8; PARTS * COLS * run];
+    let mut weights = vec![0u8; PARTS * COLS * HIDDEN];
     let mut all_taps = vec![0f32; PARTS * 4 * COLS * 8];
     let mut window = vec![0u8; PARTS * 3 * ROWS * COLS * 2];
     for part in 0..PARTS {
@@ -161,20 +201,22 @@ pub(super) fn front_tables(bytes: Read<'_>) -> io::Result<(Vec<u8>, Vec<u8>, Vec
                 Some(Output::Decay(row)) => (&decay, row),
                 Some(Output::Beta(row)) => (&beta, row),
             };
-            weights[(part * COLS + col) * run..][..run].copy_from_slice(&matrix[row * run..][..run]);
+            let (codes, scale) = eights(&matrix[row * run..][..run]);
+            weights[(part * COLS + col) * HIDDEN..][..HIDDEN].copy_from_slice(&codes);
             for tap in 0..4 {
                 let value = match found {
                     Some(Output::Mixed(row)) => taps[row * 4 + tap],
                     _ => f32::from(u8::from(tap == 3)),
                 };
-                all_taps[((part * 4 + tap) * COLS + col) * 8..][..8].fill(value);
+                all_taps[((part * 4 + tap) * COLS + col) * 8..][..8].fill(value * scale);
             }
             if let Some(Output::Mixed(row)) = found {
                 for (tap, user) in (0..3).flat_map(|tap| (0..ROWS).map(move |user| (tap, user))) {
                     // [Part, Tap, Grp, Col, Row]
                     let at = (((part * 3 + tap) * 2 + user / 8) * COLS + col) * 8 + user % 8;
                     let from = (user * 3 + tap) * MIXED + row;
-                    window[at * 2..][..2].copy_from_slice(&tail[from * 2..][..2]);
+                    let value = bf16::from_bits(u16::from_le_bytes([tail[from * 2], tail[from * 2 + 1]])).to_f32();
+                    window[at * 2..][..2].copy_from_slice(&bf16::from_f32(value / scale).to_bits().to_le_bytes());
                 }
             }
         }
@@ -329,7 +371,10 @@ impl Gdp {
         let of = |values: &[f32], at: usize| if at / 8 % 16 < 12 { values[at / 256 * 12 + at / 8 % 16] } else { 0.0 };
         let decays = (0..users).flat_map(|at| [of(&bias, at), of(&rate, at)]).flat_map(|v| [v; 8]);
         // [Hg, Two, Hh # 16, Vc, Vr]
-        let file = bytes("norm.bf16")?;
+        // `wo` is FP8 with one power of two, which the norm's weights carry: what goes into it is multiplied, exactly.
+        let (wo, scale) = eights(&bytes("wo.bf16")?);
+        let file: Vec<u8> =
+            floats_of(&bytes("norm.bf16")?).into_iter().flat_map(|v| bf16::from_f32(v * scale).to_bits().to_le_bytes()).collect();
         let mut norm = vec![0u8; 2 * 2 * 16 * VALUE * 2];
         for (at, run) in norm.chunks_exact_mut(VALUE * 2).enumerate().filter(|(at, _)| at % 16 < 12) {
             run.copy_from_slice(&file[(at / 32 * 12 + at % 16) * VALUE * 2..][..VALUE * 2]);
@@ -341,7 +386,7 @@ impl Gdp {
             scales: upload(device, le(scales)).await?,
             decays: upload(device, le(decays)).await?,
             norm: upload(device, norm).await?,
-            wo: upload(device, bytes("wo.bf16")?).await?,
+            wo: upload(device, wo).await?,
             pools: None,
         };
         Ok((gdp, window))

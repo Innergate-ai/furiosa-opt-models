@@ -29,7 +29,7 @@ pub type BlockOut = HbmTensor<f32, Chip, m![Two, Hg, Hh, Vc, Blk, Tok, Vr]>;
 /// `mistral5_gdp_back::Norm`.
 pub type Norm = HbmTensor<bf16, Chip, m![Hg, Two, Hh # 16, Vc, Vr]>;
 /// `mistral5_gdp_back::Weights`.
-pub type Weights = HbmTensor<bf16, Chip, m![Copy, Ring, Dozen, Hg, Hh, Vc, Vr]>;
+pub type Weights = HbmTensor<f8e4m3, Chip, m![Copy, Ring, Dozen, Hg, Hh, Vc, Vr]>;
 /// The rows, 128 tokens of a prompt, then of the other.
 pub type PromptOut = HbmTensor<bf16, Chip, m![Two, Blk, Tok, Copy, Ring, Dozen]>;
 
@@ -37,7 +37,7 @@ pub type PromptOut = HbmTensor<bf16, Chip, m![Two, Blk, Tok, Copy, Ring, Dozen]>
 type HalfUp<D, E> = DmTensor<D, Chip, Cl, m![Copy, Ring], E>;
 type HalfSpread = DmTensor<bf16, Chip, Cl, m![Copy, Hh % 4, Vc / 2], m![Blk, Tok, Two, Hh / 4, Vc % 2, Vr]>;
 /// A head group's inputs of `wo`.
-pub type HalfWeights = HbmTensor<bf16, Chip, m![Copy, Ring, Dozen, Hh, Vc, Vr]>;
+pub type HalfWeights = HbmTensor<f8e4m3, Chip, m![Copy, Ring, Dozen, Hh, Vc, Vr]>;
 /// Two pairs of prompts.
 pub type HalfOut = HbmTensor<bf16, Chip, m![Hg, Two, Blk, Tok, Copy, Ring, Dozen]>;
 
@@ -156,6 +156,30 @@ fn spread(device: &mut Device, x: &R<bf16, m![Blk, Tok, Vr]>) -> Spread {
         .commit()
 }
 
+/// FP8 weights as BF16, once for all the passes that read them: through the table a pass takes twice as long.
+fn widened(device: &mut Device, weights: &Up<f8e4m3, m![Dozen, Hg, Hh, Vc, Vr]>) -> Up<bf16, m![Dozen, Hg, Hh, Vc, Vr]> {
+    device
+        .main
+        .begin(weights.view())
+        .fetch::<m![Dozen, Hg, Hh, Vc / 4], m![Vc % 4, Vr]>()
+        .fetch_table_lookup::<bf16>()
+        .collect::<m![Dozen, Hg, Hh, Vc / 2], m![Vc % 2, Vr]>()
+        .commit_trim::<m![Vc % 2, Vr]>()
+        .commit()
+}
+
+/// FP8 weights as BF16, once for all the passes that read them: through the table a pass takes twice as long.
+fn widened_half(device: &mut Device, weights: &HalfUp<f8e4m3, m![Dozen, Hh, Vc, Vr]>) -> HalfUp<bf16, m![Dozen, Hh, Vc, Vr]> {
+    device
+        .main
+        .begin(weights.view())
+        .fetch::<m![Dozen, Hh, Vc / 4], m![Vc % 4, Vr]>()
+        .fetch_table_lookup::<bf16>()
+        .collect::<m![Dozen, Hh, Vc / 2], m![Vc % 2, Vr]>()
+        .commit_trim::<m![Vc % 2, Vr]>()
+        .commit()
+}
+
 /// Eight tokens' up-projection, rounded.
 fn project(
     device: &mut Device,
@@ -207,7 +231,8 @@ pub fn gdp_prompt_back(
     let rows = spread(device, &x);
     // The weights load runs under the spread's switch pass, not before it: 16,104 cycles of it hide
     // under the 13,063.
-    let weights: Up<bf16, m![Dozen, Hg, Hh, Vc, Vr]> = wo.to_dm(&mut device.tdma);
+    let weights: Up<f8e4m3, m![Dozen, Hg, Hh, Vc, Vr]> = wo.to_dm(&mut device.tdma);
+    let weights = widened(device, &weights);
     let mut y: Up<bf16, m![Blk, Tok, Dozen]> = DmTensor::new();
     #[unroll]
     for block in 0..16 {
@@ -288,8 +313,9 @@ pub fn gdp_prompt_back_half(
     out: &mut HalfOut,
 ) {
     let x = gate_and_norm(device, o, z, norm);
-    let weights: HalfUp<bf16, m![Dozen, Hh, Vc, Vr]> = wo.to_dm(&mut device.tdma);
+    let weights: HalfUp<f8e4m3, m![Dozen, Hh, Vc, Vr]> = wo.to_dm(&mut device.tdma);
     let rows = spread_half(device, &x);
+    let weights = widened_half(device, &weights);
     let mut y: HalfUp<bf16, m![Two, Blk, Tok, Dozen]> = DmTensor::new();
     #[unroll]
     for block in 0..16 {

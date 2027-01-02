@@ -5,9 +5,9 @@
 //! launch: a prompt a cluster, every slice two of the 512 logits and four of the 768 latent values in one pass of the
 //! rows past their weights (`mistral5_stream`), then a row a slice for the choice.
 
-use super::mistral5_gdp_block::{Times, alloc, timed, upload};
+use super::mistral5_gdp_block::{Times, alloc, on_the_grid, sixty_fourths, timed, upload};
 use super::mistral5_gdp_prompt::{Blk, Half, In, PromptRows, Quad, Sub, Tok, Two, random_rows};
-use super::mistral5_stream::{Lane, Lanes, OnceOf, lanes, lanes_of, once, sums, sums_of};
+use super::mistral5_stream::{Lane, Lanes, OnceOf, lanes, lanes_of, lanes_of_eights, once, sums, sums_of};
 use super::mistral5_layer::{floats, halves, ints, read};
 use super::mistral5_prompt_rows::{Copy, Dozen, Halves, Joined, Ring, Up, both_halves};
 use super::mistral5_route::{Exp, Top, choose, route_row10};
@@ -23,18 +23,18 @@ type Dm<D, E> = DmTensor<D, Chip, m![Half], m![Quad, Sub], E>;
 type Middle = m![Two, Blk, Tok, Three, Eight];
 
 /// `mistral5_dense::W1` and `W2`.
-pub type W1 = HbmTensor<bf16, Chip, m![Half, Quad, Sub, Three, Eight, In]>;
-pub type W2 = HbmTensor<bf16, Chip, m![Half, Quad, Sub, Copy, Ring, Dozen, Three, Eight]>;
+pub type W1 = HbmTensor<f8e4m3, Chip, m![Half, Quad, Sub, Three, Eight, In]>;
+pub type W2 = HbmTensor<f8e4m3, Chip, m![Half, Quad, Sub, Copy, Ring, Dozen, Three, Eight]>;
 
 /// Every slice's `w1` rows of its middle values `8 part ..`.
-fn eight_weights(device: &mut Device, w1: &W1, part: usize) -> Dm<bf16, m![Eight, In]> {
+fn eight_weights(device: &mut Device, w1: &W1, part: usize) -> Dm<f8e4m3, m![Eight, In]> {
     w1.view().tile::<m![Three], 1, m![Half, Quad, Sub, 1 # 3, Eight, In]>(part).to_dm(&mut device.tdma)
 }
 
 /// They go into the registers (named here and not at the load: `mistral5_gdp_prompt`).
-fn hold(device: &mut Device, w1: &Dm<bf16, m![Eight, In]>) -> Lanes {
+fn hold(device: &mut Device, w1: &Dm<f8e4m3, m![Eight, In]>) -> Lanes {
     // SAFETY: eight middle values are eight lanes.
-    lanes(device, unsafe { w1.view().reshape::<Chip, m![Half], m![Quad, Sub], m![Lane, In]>() })
+    lanes_of_eights(device, unsafe { w1.view().reshape::<Chip, m![Half], m![Quad, Sub], m![Lane, In]>() })
 }
 
 /// `bf16((16 bf16(max(tanh(h / 16), 0)))^2)` of eight middle values.
@@ -47,7 +47,7 @@ fn activate(device: &mut Device, h: &Dm<f32, m![Two, Blk, Tok, Lane]>, a: &mut D
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_narrow_split::<m![Two, Blk, Tok, Lane / 4], m![Lane % 4]>()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0625f32)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0625f32 / 64.0)
         .vector_fp_unary(FpUnaryOp::Tanh)
         .vector_widen_concat::<m![Two, Blk, Tok], m![Lane]>()
         .vector_clip(ClipBinaryOpF32::Max, 0.0f32)
@@ -68,12 +68,30 @@ fn activate(device: &mut Device, h: &Dm<f32, m![Two, Blk, Tok, Lane]>, a: &mut D
         .vector_narrow_split::<m![Two, Blk, Tok, Lane / 4], m![Lane % 4]>()
         .vector_stash()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 256.0f32)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 256.0f32 / 64.0)
         .vector_widen_concat::<m![Two, Blk, Tok], m![Lane]>()
         .vector_final()
         .cast::<bf16, m![Lane # 16]>()
         .commit_trim::<m![Lane]>()
         .commit_view(a.tile::<m![Three], 1, m![Two, Blk, Tok, 1 #{!} 3, Lane]>(part));
+}
+
+axes![Run = 2304, Code = 32];
+
+/// FP8 weights as BF16, once for the 32 blocks that read them: eight a packet through the table took the pass over them
+/// a quarter longer (dense256 510,253 -> 585,451 cycles).
+fn widened(device: &mut Device, weights: &Dm<f8e4m3, m![Copy, Ring, Dozen, Three, Eight]>) -> Dm<bf16, m![Copy, Ring, Dozen, Three, Eight]> {
+    // SAFETY (both): the same values in the same order, 32 a run.
+    let runs = unsafe { weights.view().reshape::<Chip, m![Half], m![Quad, Sub], m![Run, Code]>() };
+    let wide: Dm<bf16, m![Run, Code]> = device
+        .main
+        .begin(runs)
+        .fetch::<m![Run], m![Code]>()
+        .fetch_table_lookup::<bf16>()
+        .collect::<m![Run, Code / 16], m![Code % 16]>()
+        .commit_trim::<m![Code % 16]>()
+        .commit();
+    unsafe { wide.reshape() }
 }
 
 /// The dense layer over 256 rows, before the clusters' halves are added.
@@ -92,13 +110,14 @@ pub fn dense256(device: &mut Device, w1: &W1, w2: &W2, rows: &PromptRows, out: &
     activate(device, &h, &mut a, 0);
     let held = hold(device, &second);
     let h = sums(device, &rows, &held, 1.0);
-    let w2: Dm<bf16, m![Copy, Ring, Dozen, Three, Eight]> = w2.to_dm(&mut device.tdma);
+    let w2: Dm<f8e4m3, m![Copy, Ring, Dozen, Three, Eight]> = w2.to_dm(&mut device.tdma);
     drop(held);
     activate(device, &h, &mut a, 1);
     let held = hold(device, &third);
     let h = sums(device, &rows, &held, 1.0);
     drop(held);
     activate(device, &h, &mut a, 2);
+    let w2 = widened(device, &w2);
     let lanes: TrfTensor<bf16, Chip, m![Half], m![Quad, Sub], m![Tok], m![Two, Blk, Three, Eight # 16]> = device
         .sub
         .begin(a.view())
@@ -230,7 +249,8 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     };
     let f = |v: &bf16| f64::from(v.to_f32());
     let round = |v: f64| f64::from(bf16::from_f32(v as f32).to_f32());
-    let (w1, w2) = (random(MID * WIDTH, 0.02), random(MID * WIDTH, 0.01));
+    let mut weights = |scale| random(MID * WIDTH, scale).into_iter().map(on_the_grid).collect::<Vec<bf16>>();
+    let (w1, w2) = (weights(0.02), weights(0.01));
     let rows = random(ROWS * WIDTH, 2.0);
     let (gate, down) = (random(EXPERTS * WIDTH, 0.05), random(LATENT * WIDTH, 0.05));
     let bias: Vec<f32> = random(EXPERTS, 0.2).iter().map(|v| v.to_f32()).collect();
@@ -262,7 +282,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     };
     let (logits, latent_want) = (product(&gate), product(&down));
 
-    let (w1_on, w2_on) = (upload(device, as_bytes(&w1)).await?, upload(device, as_bytes(&w2)).await?);
+    let (w1_on, w2_on) = (upload(device, sixty_fourths(&as_bytes(&w1))?).await?, upload(device, sixty_fourths(&as_bytes(&w2))?).await?);
     let rows_on = upload(device, as_bytes(&rows)).await?;
     let (gate_on, down_on) = (upload(device, as_bytes(&gate)).await?, upload(device, as_bytes(&down)).await?);
     let biases: Vec<u8> = bias.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>().repeat(ROWS);

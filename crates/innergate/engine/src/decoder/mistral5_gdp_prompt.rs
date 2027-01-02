@@ -10,7 +10,7 @@ use super::mistral5_gdp_block::{Times, alloc, front_tables, le, timed, upload};
 use super::mistral5_gdp_front::{self as front, gdp_front16};
 use super::mistral5_layer::{floats, read};
 use super::qwen4_arena::tensor;
-use super::mistral5_stream::{Lane, Lanes, lanes, Once, rounded};
+use super::mistral5_stream::{Lane, Lanes, lanes_of_eights, Once, rounded};
 use furiosa_opt_std::prelude::*;
 use std::io;
 
@@ -21,9 +21,9 @@ type Dm<D, E> = DmTensor<D, Chip, m![Half], m![Quad, Sub], E>;
 type Lines = Dm<f32, m![Two, Blk, Tok, Col]>;
 
 /// [`front::Weights`].
-pub type Weights = HbmTensor<bf16, Chip, m![Half, Quad, Sub, Col, In]>;
+pub type Weights = HbmTensor<f8e4m3, Chip, m![Half, Quad, Sub, Col, In]>;
 /// A head group's weights, and the rows of two pairs of prompts.
-pub type HalfWeights = HbmTensor<bf16, Chip, m![Quad, Sub, Col, In]>;
+pub type HalfWeights = HbmTensor<f8e4m3, Chip, m![Quad, Sub, Col, In]>;
 pub type FourPrompts = HbmTensor<bf16, Chip, m![Half, Two, Blk, Tok, In]>;
 /// The convolution's taps, tap 3 for the current token.
 pub type PromptTaps = HbmTensor<f32, Chip, m![Half, Quad, Sub, Tap, Col]>;
@@ -59,7 +59,7 @@ pub(super) fn spread(device: &mut Device, rows: &PromptRows) -> Spread {
 }
 
 /// Every slice's weights of its outputs `8 part ..`.
-fn eight_weights(device: &mut Device, weights: &Weights, part: usize) -> Dm<bf16, m![Col % 8, In]> {
+fn eight_weights(device: &mut Device, weights: &Weights, part: usize) -> Dm<f8e4m3, m![Col % 8, In]> {
     weights
         .view()
         .tile::<m![Col / 8], 1, m![Half, Quad, Sub, 1 # 5, Col % 8, In]>(part)
@@ -67,15 +67,15 @@ fn eight_weights(device: &mut Device, weights: &Weights, part: usize) -> Dm<bf16
 }
 
 /// The same of a head group's weights, for both clusters.
-fn eight_of_half(device: &mut Device, weights: &HalfWeights, part: usize) -> Dm<bf16, m![Col % 8, In]> {
+fn eight_of_half(device: &mut Device, weights: &HalfWeights, part: usize) -> Dm<f8e4m3, m![Col % 8, In]> {
     weights.view().tile::<m![Col / 8], 1, m![Quad, Sub, 1 # 5, Col % 8, In]>(part).to_dm(&mut device.tdma)
 }
 
 /// They go into the registers. The axis changes its name here and not at the load: commands go out in order, and a new
 /// name waits for the load, so the pass between them would too.
-fn hold(device: &mut Device, weights: &Dm<bf16, m![Col % 8, In]>) -> Lanes {
+fn hold(device: &mut Device, weights: &Dm<f8e4m3, m![Col % 8, In]>) -> Lanes {
     // SAFETY: eight outputs are eight lanes.
-    lanes(device, unsafe { weights.view().reshape::<Chip, m![Half], m![Quad, Sub], m![Lane, In]>() })
+    lanes_of_eights(device, unsafe { weights.view().reshape::<Chip, m![Half], m![Quad, Sub], m![Lane, In]>() })
 }
 
 /// Eight of every token's outputs behind the four tokens before them.
