@@ -16,7 +16,10 @@ DEVICES=${DEVICES:-0,1}; PORT=${PORT:-8000}; CTX=${CTX:-1048576}; FOLDER=${FOLDE
 [[ $DEVICES =~ ^[0-9]+,[0-9]+$ ]] || { echo "DEVICES must name two NPUs, as 0,1"; exit 1; }
 python -m innergate_opt_vllm.mistral5_config "$MODEL" "$FOLDER"
 export VLLM_ENABLE_V1_MULTIPROCESSING=0 FURIOSA_VISIBLE_CHIPS=$DEVICES FURIOSA_PAIR=$DEVICES
+# vLLM refuses an interval without caching.
+CACHE=(--enable-prefix-caching --prefix-cache-retention-interval "${NEMO_STATE_EVERY:-16384}")
+for option in "$@"; do [[ $option != --no-enable-prefix-caching ]] || CACHE=(); done
 exec vllm serve "$FOLDER" --host 127.0.0.1 --port "$PORT" --served-model-name nemochonk \
   --config-format hf --tokenizer-mode mistral --generation-config vllm --override-generation-config '{"temperature": 0}' \
-  --max-model-len "$CTX" --block-size 2048 --max-num-seqs 32 --max-num-batched-tokens 4096 --enable-prefix-caching --prefix-cache-retention-interval ${NEMO_STATE_EVERY:-16384} \
+  --max-model-len "$CTX" --block-size 2048 --max-num-seqs 32 --max-num-batched-tokens 4096 ${CACHE[@]+"${CACHE[@]}"} \
   --reasoning-parser mistral --enable-auto-tool-choice --tool-call-parser mistral "$@"
