@@ -169,7 +169,7 @@ impl Half {
             chosen = false;
             if let Forward::Moe(moe, _, _, writer) = &block.forward {
                 shared::gather(seat, &common.between, times).await?;
-                shared::run(seat, moe, &room.moe, &common.between, &room.rows, times).await?;
+                shared::run(seat, moe, &room.moe, &common.between, &room.rows, &room.attention.live, times).await?;
                 // The next layer's choice goes with this one's end: the host sorts it while the next mixer runs.
                 if let Some(Forward::Moe(next, shortcut, ..)) = after.first().map(|block| &block.forward) {
                     let turn =

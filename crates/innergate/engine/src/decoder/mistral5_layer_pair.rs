@@ -146,6 +146,7 @@ pub(super) async fn gather(seat: &mut Seat, between: &PairRoom, times: &mut Time
 }
 
 /// This chip's rows `f` through the experts, after [`gather`], up to the sums of both chips; how many blocks the experts took for both chips.
+/// Only its `live` rows have any: the others' sums are 0.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     seat: &mut Seat,
@@ -153,14 +154,22 @@ pub(super) async fn run(
     room: &Room,
     between: &PairRoom,
     f: &HbmBuffer,
+    live: &[bool; ROWS],
     times: &mut Times,
 ) -> io::Result<usize> {
     let started = Instant::now();
     let side = seat.side;
     let fetched = read(&mut seat.chip, &room.choice).await?;
     // One value in 8 a pick.
-    let picks: Vec<i32> = ints(&fetched[..CHOICE]).into_iter().step_by(8).collect();
-    let weights: Vec<f32> = floats(&fetched[CHOICE..]).into_iter().step_by(8).collect();
+    let mut picks: Vec<i32> = ints(&fetched[..CHOICE]).into_iter().step_by(8).collect();
+    let mut weights: Vec<f32> = floats(&fetched[CHOICE..]).into_iter().step_by(8).collect();
+    if let Some(e) = picks.iter().find(|&&e| !(0..EXPERTS as i32).contains(&e)) {
+        return Err(io::Error::other(format!("the router chose expert {e}")));
+    }
+    for row in (0..ROWS).filter(|&row| !live[row]) {
+        picks[row * PICKS..][..PICKS].copy_from_slice(&mistral5_blocks::NOBODY);
+        weights[row * PICKS..][..PICKS].fill(0.0);
+    }
     let (picks2, weights2, _) = seat.trade(picks.clone(), weights.clone(), Vec::new())?;
     // The first chip's users first, on both chips: a row's place must be the same.
     let (picks, shares) = match side {
@@ -169,9 +178,6 @@ pub(super) async fn run(
     };
     let mut chosen = [[0i32; PICKS]; ALL];
     chosen.as_flattened_mut().copy_from_slice(&picks);
-    if let Some(e) = picks.iter().find(|&&e| !(0..EXPERTS as i32).contains(&e)) {
-        return Err(io::Error::other(format!("the router chose expert {e}")));
-    }
     let mut blocks = AllBlocks::empty();
     mistral5_blocks::sort(&chosen, ALL, &mut blocks);
     let uploaded = upload(&mut seat.chip, tables(&blocks, &shares, side)).await?;
@@ -475,7 +481,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
                         let started = Instant::now();
                         moe.route(&mut seat.chip, &room, &r, &mut times).await?;
                         gather(&mut seat, between, &mut times).await?;
-                        let blocks = run(&mut seat, &moe, &room, between, &f, &mut times).await?;
+                        let blocks = run(&mut seat, &moe, &room, between, &f, &[true; ROWS], &mut times).await?;
                         end(&mut seat, &moe, &room, between, &out, &mut times).await?;
                         times.finish().await?;
                         whole.push(started.elapsed().as_secs_f64() * 1e6);

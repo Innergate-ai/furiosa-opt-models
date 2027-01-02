@@ -141,6 +141,7 @@ impl Half {
         let bytes = normed(embeddings, &draft.embedding);
         chip.pdma.to_hbm(vec![(&bytes[..], draft.both.slice_mut(0, ..ROWS16).map_err(other)?)]).await.map_err(other)?;
         let positions = attn::Positions::ring(chip, at, page).await?;
+        room.attention.only(chip, &page.map(|page| page != NOBODY)).await?;
         times.push(("a guess's tokens to the chip", started.elapsed().as_secs_f64() * 1e6));
         let rows = head.rows.alias(..ROWS16).map_err(other)?;
         let (linear, norm): (enter::Weights, RowsHidden) = (tensor(&draft.linear)?, tensor(&draft.hidden)?);
@@ -150,7 +151,7 @@ impl Half {
         draft.block.mix(chip, room, 0, &positions, None, false, times).await?;
         let Forward::Moe(moe, ..) = &draft.block.forward else { unreachable!("made so") };
         shared::gather(seat, &common.between, times).await?;
-        shared::run(seat, moe, &room.moe, &common.between, &room.rows, times).await?;
+        shared::run(seat, moe, &room.moe, &common.between, &room.rows, &room.attention.live, times).await?;
         shared::end(seat, moe, &room.moe, &common.between, &room.result, times).await?;
         draft.block.add(&mut seat.chip, room, times).await?;
         draft.out.run(&mut seat.chip, &room.streams.0, &rows, times).await?;
@@ -192,17 +193,21 @@ impl Half {
             seats.push(seat.ok_or_else(|| io::Error::other("more users with guesses than seats"))?);
         }
         let (mut tokens, mut at, mut held) = ([0; USERS], [0; USERS], vec![vec![FILLING]; USERS]);
+        // The rows behind a user's guesses only fill its four: nothing after them in the step looks back at them.
+        let mut live = [false; USERS];
         for (fed, &seat) in fed.iter().zip(&seats) {
             pages.ensure(fed.place, usize::MAX, fed.at + DEPTH)?;
             for v in 0..DEPTH {
                 let row = SEATS * v + seat;
                 (tokens[row], at[row], held[row]) = (fed.tokens[v], fed.at + v, pages.of(fed.place).to_vec());
+                live[row] = v <= fed.guesses;
             }
         }
         // Rows of nobody write to different entries of the filling.
         (0..USERS).filter(|&row| held[row] == [FILLING]).for_each(|row| at[row] = row);
         room.streams.0 = upload(chip, embed(&tokens)?).await?;
         let positions = attn::Positions::new(chip, &at, &[0; USERS], held, 0).await?;
+        room.attention.only(chip, &live).await?;
         let second = draft.seats.writes_second();
         let olds = draft.seats.old_offsets().into_iter().map(|at| seen_byte(at as usize, second) as i32);
         let starts = gdp::Starts {

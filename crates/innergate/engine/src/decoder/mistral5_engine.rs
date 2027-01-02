@@ -676,6 +676,8 @@ pub struct Stage {
     moved: Option<HugeBuf>,
     /// Which pages of every attention's pool a user has.
     pub(super) pages: Pages,
+    /// The users of the next step whose places are somebody's; nobody looks at what the others' rows come to.
+    pub(super) live: [bool; USERS],
     /// How each user of the group that steps draws its tokens; without, it takes the best.
     pub(super) how: [Option<Sampling>; USERS],
     /// What lets only some tokens come for it.
@@ -740,7 +742,7 @@ impl Stage {
         } else {
             None
         };
-        Ok(Self { blocks, room, head, draft: None, prompt: None, leads: [0.0; USERS], moved: None, pages: Pages::new(pages, PLACES), how: [None; USERS], guides: Default::default(), logits: None })
+        Ok(Self { blocks, room, head, draft: None, prompt: None, leads: [0.0; USERS], moved: None, pages: Pages::new(pages, PLACES), live: [true; USERS], how: [None; USERS], guides: Default::default(), logits: None })
     }
 
     /// Forgets every user.
@@ -814,6 +816,7 @@ impl Stage {
             lists.push(self.pages.of(group * USERS + user).to_vec());
         }
         let positions = attn::Positions::new(device, at, &[0; USERS], lists, group).await?;
+        self.room.attention.only(device, &self.live).await?;
         times.push(("positions to the chip", started.elapsed().as_secs_f64() * 1e6));
         Ok(positions)
     }
