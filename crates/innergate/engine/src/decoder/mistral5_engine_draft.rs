@@ -25,6 +25,9 @@ pub(super) struct Draft {
     out: Reader,
     both: HbmBuffer,
     seats: Seats,
+    /// How many of its tokens the layer has had of each place's user. They are its entries' numbers: without an encoding
+    /// of positions a text may begin anywhere, and have gaps where the normal step went on.
+    had: [usize; PLACES],
     /// For a check: the rows that the head read in the last step with guesses, and the tokens of all of them.
     pub(super) seen: Option<(Vec<u8>, [usize; USERS])>,
     /// The same of the streams after every block.
@@ -34,22 +37,22 @@ pub(super) struct Draft {
 }
 
 /// What a user brings to a step with guessed tokens.
-pub(super) struct Fed {
+pub(in crate::decoder) struct Fed {
     /// Its place of the normal step.
-    pub(super) place: usize,
+    pub(in crate::decoder) place: usize,
     /// How many tokens were before these.
-    pub(super) at: usize,
+    pub(in crate::decoder) at: usize,
     /// Its next token, and the `guesses` after it; the rest is anything.
-    pub(super) tokens: [usize; DEPTH],
-    pub(super) guesses: usize,
+    pub(in crate::decoder) tokens: [usize; DEPTH],
+    pub(in crate::decoder) guesses: usize,
     /// How many new tokens it may have at most.
-    pub(super) most: usize,
+    pub(in crate::decoder) most: usize,
 }
 
 /// What it has from it: the new tokens, and guesses at those after them.
-pub(super) struct Gained {
-    pub(super) tokens: Vec<usize>,
-    pub(super) guesses: [usize; DEPTH - 1],
+pub(in crate::decoder) struct Gained {
+    pub(in crate::decoder) tokens: Vec<usize>,
+    pub(in crate::decoder) guesses: [usize; DEPTH - 1],
 }
 
 fn table(values: impl IntoIterator<Item = i32>) -> Vec<u8> {
@@ -57,7 +60,7 @@ fn table(values: impl IntoIterator<Item = i32>) -> Vec<u8> {
 }
 
 /// A token's row of the embedding, in each of the streams.
-pub(super) type Embed<'a> = &'a (dyn Fn(&[usize]) -> io::Result<Vec<u8>> + Sync);
+pub(in crate::decoder) type Embed<'a> = &'a (dyn Fn(&[usize]) -> io::Result<Vec<u8>> + Sync);
 
 /// Of every token's streams the first.
 fn once_each(streams: &[u8]) -> Vec<u8> {
@@ -88,6 +91,7 @@ impl Draft {
             out: Reader::of(device, [1.0, 0.0, 0.0], checkpoint.bf16("mtp_norm.weight")?).await?,
             both: alloc(device, 2 * ROWS16)?,
             seats: Seats::new(),
+            had: [0; PLACES],
             seen: None,
             blocks: None,
             quiet: false,
@@ -97,6 +101,19 @@ impl Draft {
     /// Nobody sits any more, and nobody's state is wanted.
     pub(super) fn forget(&mut self) {
         self.seats = Seats::new();
+        self.had = [0; PLACES];
+    }
+
+    /// The user in `place` is gone, wherever its state was.
+    pub(super) fn leave(&mut self, place: usize) {
+        self.seats.leave(place);
+        self.had[place] = 0;
+    }
+
+    /// Whoever sits and is not among `places` is gone.
+    pub(super) fn only(&mut self, places: &[usize]) {
+        let gone: Vec<usize> = self.seats.seated().map(|(_, place)| place).filter(|place| !places.contains(place)).collect();
+        gone.into_iter().for_each(|place| self.leave(place));
     }
 }
 
@@ -140,7 +157,7 @@ impl Half {
     /// A step for up to four users, each its next token and guesses at those after it, and then new guesses. A user that is
     /// not among them stands still, and [`Half::rise`] comes before its next normal step. An end token is what `last` says.
     /// The other half must step so too.
-    pub(super) async fn leap(
+    pub(in crate::decoder) async fn leap(
         &mut self,
         common: &Common,
         embed: Embed<'_>,
@@ -231,8 +248,15 @@ impl Half {
         // The first guess's launches also bring the draft layer's entries of all kept tokens, each from the model's own row.
         let mut page = [NOBODY; USERS];
         let mut next = picked;
+        let mut had = [0; PLACES];
+        if let Some(draft) = &mut stage.draft {
+            had = draft.had;
+            fed.iter().zip(&seats).for_each(|(fed, &seat)| draft.had[fed.place] += kept[seat] + 1);
+        }
+        // Rows of nobody write to different entries.
+        let mut at: [usize; USERS] = std::array::from_fn(|row| row);
         for (fed, &seat) in fed.iter().zip(&seats) {
-            (0..=kept[seat]).for_each(|v| page[SEATS * v + seat] = fed.place as u32);
+            (0..=kept[seat]).for_each(|v| (at[SEATS * v + seat], page[SEATS * v + seat]) = (had[fed.place] + v, fed.place as u32));
         }
         for depth in 0..DEPTH - 1 {
             next = self.guess(common, &once_each(&embed(&next)?), &at, &page, times).await?;
@@ -240,14 +264,21 @@ impl Half {
             for ((fed, &seat), gained) in fed.iter().zip(&seats).zip(&mut gained) {
                 let row = SEATS * kept[seat] + seat;
                 gained.guesses[depth] = next[row];
-                (at[row], page[row]) = (fed.at + kept[seat] + depth + 1, fed.place as u32);
+                (at[row], page[row]) = (had[fed.place] + kept[seat] + depth + 1, fed.place as u32);
             }
         }
         Ok(gained)
     }
 
+    /// Who steps with guesses and is not in one of `places` is gone.
+    pub(in crate::decoder) fn only(&mut self, places: &[usize]) {
+        if let Some(draft) = &mut self.stage.draft {
+            draft.only(places);
+        }
+    }
+
     /// All users' states back to where the normal step has them.
-    pub(super) async fn rise(&mut self, times: &mut Times) -> io::Result<()> {
+    pub(in crate::decoder) async fn rise(&mut self, times: &mut Times) -> io::Result<()> {
         let Self { seat, stage } = self;
         let Stage { draft: Some(draft), blocks, .. } = &mut *stage else { return Ok(()) };
         if draft.seats.seated().next().is_none() {
@@ -297,22 +328,18 @@ pub async fn check_leap(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
                 let (_, prompt, tokens) = text(side, user);
                 if at < *prompt { tokens[at] } else { said[side][user][at - prompt] }
             };
-            let (mut tokens, mut at, mut page) = ([[1; USERS]; 2], [[0; USERS]; 2], [[NOBODY; USERS]; 2]);
+            let (mut tokens, mut at) = ([[1; USERS]; 2], [[0; USERS]; 2]);
             let here: Vec<_> = (0..2).flat_map(|side| (0..users).map(move |user| (side, user))).filter(|&(side, user)| text(side, user).1 >= wait).collect();
             for &(side, user) in &here {
                 (tokens[side][AT[user]], at[side][AT[user]]) = (token(said, side, user, done[side][user]), done[side][user]);
-                page[side][AT[user]] = AT[user] as u32;
             }
             let next = twins.step(0, [embeds(&tokens[0])?, embeds(&tokens[1])?], [&at[0], &at[1]], &mut slow, None)?;
-            let mut follow = next;
             for &(side, user) in &here {
                 done[side][user] += 1;
                 if done[side][user] >= text(side, user).1 {
                     said[side][user].push(next[side][AT[user]]);
                 }
-                follow[side][AT[user]] = token(said, side, user, done[side][user]);
             }
-            twins.guess(&checkpoint, follow, [&at[0], &at[1]], [&page[0], &page[1]], &mut slow)?;
             Ok(())
         };
         let longest = (0..2).flat_map(|side| (0..users).map(move |user| text(side, user).1)).max().unwrap_or(0);

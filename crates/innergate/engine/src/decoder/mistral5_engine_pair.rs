@@ -406,7 +406,7 @@ impl Twins {
     }
 
     /// The draft layer too, on both chips.
-    pub(super) fn load_draft(&mut self, checkpoint: &Checkpoint) -> io::Result<()> {
+    pub(in crate::decoder) fn load_draft(&mut self, checkpoint: &Checkpoint) -> io::Result<()> {
         let load = |half: &mut Half| {
             let parts = half.seat.side * PARTS / 2..(half.seat.side + 1) * PARTS / 2;
             let chip = &mut half.seat.chip;

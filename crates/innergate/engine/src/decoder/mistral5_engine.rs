@@ -1097,6 +1097,19 @@ impl Stage {
     /// Gives back the attentions' memory of a place of `group` whose user has left; [`WAITING`]'s are the pairs' places.
     pub fn free(&mut self, group: usize, user: usize) {
         self.pages.release(group * USERS + user);
+        self.part(group, user);
+    }
+
+    /// Whether it can step with guesses.
+    pub(super) fn drafts(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    /// The draft layer forgets who had the place.
+    fn part(&mut self, group: usize, user: usize) {
+        if let Some(draft) = self.draft.as_mut().filter(|_| group == 0) {
+            draft.leave(user);
+        }
     }
 
     /// Ends the prompts: the decode step goes on from here.
@@ -1242,6 +1255,7 @@ impl Stage {
         group: usize,
         user: usize,
     ) -> io::Result<()> {
+        self.part(group, user);
         // What the place gets: the state of every recurrence, the entries of every attention. Then the prompts' tails and
         // the group's, of every recurrence.
         let (mut from, mut tails) = (Vec::new(), Vec::new());

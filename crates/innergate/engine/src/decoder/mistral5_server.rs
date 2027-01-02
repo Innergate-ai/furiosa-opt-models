@@ -10,8 +10,10 @@
 //!
 //! [`super::mistral5_board`] knows who is where and decides.
 
-use super::mistral5_board::{Begin, Board, CHIPS, From, PAIRS, Part, Place, ROWS, Turn, USERS, WINDOW, lone};
+use super::mistral5_board::{Begin, Board, CHIPS, From, LEAP, PAIRS, Part, Place, ROWS, Turn, USERS, WINDOW, lone};
+use super::mistral5_engine::draft::Fed;
 use super::mistral5_engine::pair::{Common, Half, Twins, mailed};
+use super::mistral5_guess::{DEPTH, SEATS};
 use super::mistral5_guide::{Asker, Guide, Guided};
 use super::mistral5_prefix::Keep;
 use super::mistral5_sample::Sampling;
@@ -37,7 +39,7 @@ const CALL_ROWS: usize = 4096;
 const VOCAB: usize = 262_144;
 /// Tokens a prompt's rows come in groups of.
 const TOKENS: usize = 128;
-const _: () = assert!(CHUNK == 2 * ROWS && USERS == engine::USERS);
+const _: () = assert!(CHUNK == 2 * ROWS && USERS == engine::USERS && LEAP == DEPTH);
 
 /// What the scheduler counts, in place of the memory, which the chips' threads hold: a page of an attention's pool, or a
 /// user's state of a recurrence, rounded up. The bytes are what vLLM makes of the config, a key and a value of 256 in BF16
@@ -184,6 +186,8 @@ struct Stepper {
     /// When the last step began, and how long a chunk may go on after it.
     last: Instant,
     every: Duration,
+    /// Guesses at the tokens after the next of each place's user, from its last step with guesses.
+    guesses: [Option<[usize; DEPTH - 1]>; USERS],
 }
 
 impl Stepper {
@@ -192,6 +196,9 @@ impl Stepper {
         // The launches stay queued: only the host's work and its waits have times.
         let (started, mut times) = (Instant::now(), Times::queued());
         self.last = started;
+        // Whoever stepped with guesses goes back to its place.
+        self.guesses = [None; USERS];
+        block_on(half.rise(&mut times))?;
         let streams = embed(&self.files, tokens)?;
         let next = block_on(half.step(&self.common, STEPS, streams, at, &mut times, None))?;
         if self.spans != 0 && self.tally.count % self.spans == 0 {
@@ -199,6 +206,37 @@ impl Stepper {
         }
         self.tally.steps = (self.tally.steps.0 + 1, self.tally.steps.1 + started.elapsed());
         Ok(next)
+    }
+
+    /// A step with guesses for the users in the places that are `here`, and everybody's new tokens.
+    fn leap(&mut self, half: &mut Half, tokens: &[usize; USERS], at: &[usize; USERS], here: &[bool; USERS]) -> io::Result<[Vec<usize>; USERS]> {
+        self.tally.count += 1;
+        let (started, mut times) = (Instant::now(), Times::queued());
+        self.last = started;
+        let places: Vec<usize> = (0..USERS).filter(|&place| here[place]).collect();
+        let fed: Vec<Fed> = places.iter().map(|&place| {
+            let guesses = self.guesses[place];
+            let mut own = [tokens[place]; DEPTH];
+            own[1..].copy_from_slice(&guesses.unwrap_or([tokens[place]; DEPTH - 1]));
+            Fed { place, at: at[place], tokens: own, guesses: guesses.map_or(0, |guesses| guesses.len()), most: DEPTH }
+        }).collect();
+        // Who sits and does not step has reached the end of its window.
+        half.only(&places);
+        let files = self.files.clone();
+        // What comes after an end token is the scheduler's to drop, as in the normal step.
+        let gained = block_on(half.leap(&self.common, &|tokens| embed(&files, tokens), &fed, |_| false, &mut times))?;
+        let mut all: [Vec<usize>; USERS] = Default::default();
+        self.guesses = [None; USERS];
+        for (place, gained) in places.into_iter().zip(gained) {
+            self.tally.guessed.1 += gained.tokens.len();
+            self.guesses[place] = Some(gained.guesses);
+            all[place] = gained.tokens;
+        }
+        if self.spans != 0 && self.tally.count % self.spans == 0 {
+            eprintln!("nemochonk: a step with guesses of chip {}, {:.1?}, on the host, ms: {}", half.seat.side, started.elapsed(), sums(times));
+        }
+        self.tally.guessed = (self.tally.guessed.0 + 1, self.tally.guessed.1, self.tally.guessed.2 + started.elapsed());
+        Ok(all)
     }
 
     /// Between two blocks of a chunk: users come and go, and all step if it is time. `readings`: of all pairs but the chunk's.
@@ -224,13 +262,25 @@ impl Stepper {
         match turn {
             Turn::Admit { chip, from, row } if *chip == side => {
                 let started = Instant::now();
+                self.guesses[*row] = None;
                 admit(half, readings, *from, *row)?;
                 self.tally.moves = (self.tally.moves.0 + 1, self.tally.moves.1 + started.elapsed());
             }
-            Turn::Free(place @ (Place::Row { chip, .. } | Place::Pair { chip, .. })) if *chip == side => free(half, *place),
+            Turn::Free(place @ (Place::Row { chip, .. } | Place::Pair { chip, .. })) if *chip == side => {
+                if let Place::Row { row, .. } = place {
+                    self.guesses[*row] = None;
+                }
+                free(half, *place);
+            }
             Turn::Admit { .. } | Turn::Free(_) | Turn::Drop { .. } | Turn::Read(_) | Turn::Wave { .. } => (),
-            Turn::Step { tokens, at, how, guides, .. } => {
+            Turn::Step { tokens, at, how, guides, here, guess } => {
                 (half.stage.how, half.stage.guides) = (how[side], guides[side].clone());
+                if *guess {
+                    let all = self.leap(half, &tokens[side], &at[side], &here[side])?;
+                    shared.lock().stepped(side, &all);
+                    shared.changed.notify_all();
+                    return Ok(());
+                }
                 let next = self.step(half, &tokens[side], &at[side])?;
                 if let Some(asker) = shared.asker.get() {
                     guides[side].iter().zip(next).for_each(|(guide, token)| guide.iter().for_each(|guide| asker.ask(guide, Some(token))));
@@ -446,6 +496,17 @@ impl Side {
             let mut at = [0; USERS];
             at[0] = if far == 0 { 0 } else { far + TOKENS };
             self.own.step(&mut self.half, &[1; USERS], &at)?;
+            if self.half.stage.drafts() {
+                // Into both parts of the pools, with and without guesses, and home again; then from home, one user and four.
+                for users in [1, SEATS] {
+                    let here = std::array::from_fn(|row| row < users);
+                    for turn in 1..=3 {
+                        let at = at.map(|at| at + turn * DEPTH);
+                        self.own.leap(&mut self.half, &[1; USERS], &at, &here)?;
+                    }
+                    block_on(self.half.rise(&mut Times::queued()))?;
+                }
+            }
             (0..USERS).for_each(|row| free(&mut self.half, Place::Row { chip: 0, row }));
             free(&mut self.half, Place::Pair { chip: 0, pair: 0 });
         }
@@ -484,6 +545,8 @@ impl Drop for Ending {
 #[derive(Default)]
 struct Tally {
     steps: (u32, Duration),
+    /// Steps with guesses, and the tokens of them.
+    guessed: (u32, usize, Duration),
     chunks: (u32, Duration),
     /// Of the prompts in the chunks.
     tokens: usize,
@@ -501,8 +564,8 @@ impl Tally {
         if shown.elapsed() > Duration::from_secs(5) {
             let t = std::mem::replace(self, Self { count: self.count, ..Self::default() });
             eprintln!(
-                "nemochonk: chip {side} in {:.1?}: {} steps in {:.1?} ({} within chunks), {} chunks of {} tokens in {:.1?}, {} moves in {:.1?}, waited {:.1?}",
-                shown.elapsed(), t.steps.0, t.steps.1, t.between, t.chunks.0, t.tokens, t.chunks.1, t.moves.0, t.moves.1, t.waits
+                "nemochonk: chip {side} in {:.1?}: {} steps in {:.1?} ({} within chunks), {} with guesses of {} tokens in {:.1?}, {} chunks of {} tokens in {:.1?}, {} moves in {:.1?}, waited {:.1?}",
+                shown.elapsed(), t.steps.0, t.steps.1, t.between, t.guessed.0, t.guessed.1, t.guessed.2, t.chunks.0, t.tokens, t.chunks.1, t.moves.0, t.moves.1, t.waits
             );
             *shown = Instant::now();
         }
@@ -597,7 +660,12 @@ impl Server {
         if count != ATTENTION + RECURRENCES {
             return Err(other(format!("the checkpoint has {count} blocks")));
         }
-        let twins = Twins::load_on(Pair::beside(device, [one, two])?, &files, pages())?;
+        // So many users of a chip at most step with guesses; 0: no draft layer.
+        let guesses = std::env::var("NEMO_DRAFT").ok().and_then(|users| users.parse().ok()).unwrap_or(0).min(SEATS);
+        let mut twins = Twins::load_on(Pair::beside(device, [one, two])?, &files, pages())?;
+        if guesses > 0 {
+            twins.load_draft(&files)?;
+        }
         let spans = std::env::var("NEMO_SPANS").ok().and_then(|spans| spans.parse().ok()).unwrap_or(0);
         let (halves, common) = twins.split();
         let (files, common) = (Arc::new(files), Arc::new(common));
@@ -614,6 +682,7 @@ impl Server {
                 aside: asides.next().expect("one a chip"),
                 last: Instant::now(),
                 every,
+                guesses: [None; USERS],
             },
             readings: Default::default(),
             prompts: Default::default(),
@@ -638,6 +707,7 @@ impl Server {
 
         let shared = Arc::new(Shared::default());
         shared.lock().pages = pages();
+        shared.lock().guesses = guesses;
         shared.lock().ends = std::env::var("NEMO_ENDS").map_or(true, |ends| ends != "0");
         let gather = std::env::var("NEMO_GATHER_MS").ok().and_then(|ms| ms.parse().ok());
         shared.lock().gather = gather.map_or(GATHER, Duration::from_millis);
