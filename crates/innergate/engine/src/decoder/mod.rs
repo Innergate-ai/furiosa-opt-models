@@ -44,6 +44,7 @@ pub mod mistral5_attend;
 pub mod mistral5_attend_together;
 pub mod mistral5_attn_block;
 pub mod mistral5_attn_ends;
+pub mod mistral5_attn_turn;
 pub mod mistral5_attn_prompt;
 pub mod mistral5_attn_prompt_wide;
 pub mod mistral5_exchange;
