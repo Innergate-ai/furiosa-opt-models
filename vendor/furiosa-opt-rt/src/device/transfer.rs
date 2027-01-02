@@ -288,6 +288,10 @@ struct TransferContext {
 impl TransferContext {
     fn inline(&self, pairs: &[Pair<'_>]) -> Result<bool> {
         let pieces = self.plan(Direction::Write, pairs)?;
+        // More than one transfer's: the slots of the other way split them. `stores` below holds no more and would panic.
+        if pieces.len() > SLOT {
+            return Ok(false);
+        }
         let mut acquire = std::pin::pin!(self.driver.dma.acquire());
         let std::task::Poll::Ready(result) = acquire.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
             return Ok(false);
@@ -938,6 +942,20 @@ mod tests {
         let mut write = Box::pin(device.write([((&bytes[..]).into(), buffer.slice_mut(..).unwrap())]));
         assert_eq!(write.as_mut().poll(&mut context), Poll::Ready(Ok(())));
         assert!(fake.pending().is_empty(), "a small write moves through the window");
+    }
+
+    /// A small write in more pieces than a slot takes goes in several, and every byte arrives.
+    #[test]
+    fn writes_small_bytes_in_more_pieces_than_a_slot() {
+        const PIECES: usize = SLOT + 32;
+        const SIZE: usize = 16;
+        let device = crate::test::device(&[0], 8);
+        let buffer = device.alloc(Kind::Dram, PIECES * 2 * SIZE).unwrap();
+        let bytes: Vec<[u8; SIZE]> = (0..PIECES).map(|at| [at as u8; SIZE]).collect();
+        const { assert!(PIECES * SIZE <= MMIO_WRITE_LIMIT) };
+        let to = (0..PIECES).map(|at| BufferSliceMut(buffer.slice(at * 2 * SIZE..(at * 2 + 1) * SIZE).unwrap()));
+        let mut write = Box::pin(device.write(bytes.iter().map(|bytes| bytes[..].into()).zip(to)));
+        assert_eq!(write.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Ready(Ok(())));
     }
 
     /// A submitted transfer crosses slot boundaries after its observer is dropped.
