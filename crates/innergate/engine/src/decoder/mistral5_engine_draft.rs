@@ -569,6 +569,72 @@ pub async fn check_leap_blocks(device: &mut Device) -> io::Result<Vec<(String, f
     Ok(report)
 }
 
+/// What neighbours do to a user in one normal step from the same state: a step with the other 12 places of a chip empty
+/// against the same step with other texts there. By block the users whose streams first differ there, how far at the most,
+/// and how far these are apart after the last block: a rounding begins near 1e-5, another's data would not.
+pub async fn check_neighbours(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    let need = |name: &str| std::env::var(name).map_err(|_| io::Error::other(format!("{name} is not set")));
+    let checkpoint = Checkpoint::open(Path::new(&need("NEMO_MODEL")?))?;
+    let texts = guesses(Path::new(&need("NEMO_GUESSES")?))?;
+    let count = shapes(&checkpoint.pattern)?.len();
+    let mut twins = pair::Twins::load(device, &checkpoint, CHECK_PAGES)?;
+    const AT: [usize; SEATS] = [3, 0, 14, 9];
+    const ROW: usize = STREAMS * HIDDEN * 2;
+    let text = |side: usize, seat: usize, at: usize| { let text = &texts[(seat + side) % texts.len()].2; text[at % text.len()] };
+    let all = || (0..2).flat_map(|side| (0..SEATS).map(move |user| (side, user)));
+    let mut times = [Times::queued(), Times::queued()];
+    let normal = |twins: &mut pair::Twins, busy: bool, at: usize, times: &mut [Times; 2], seen: Option<&mut [Vec<Vec<u8>>; 2]>| -> io::Result<[[usize; USERS]; 2]> {
+        let (mut tokens, mut ats) = ([[1; USERS]; 2], [0; USERS]);
+        if busy {
+            (0..2).for_each(|side| (0..USERS).for_each(|place| tokens[side][place] = text(side, place, 31 * (place + 1))));
+        }
+        for (side, user) in all() {
+            (tokens[side][AT[user]], ats[AT[user]]) = (text(side, user, at), at);
+        }
+        twins.step(0, [embed(&checkpoint, &tokens[0])?, embed(&checkpoint, &tokens[1])?], [&ats; 2], times, seen)
+    };
+    let row = |blocks: &[Vec<u8>], block: usize, at: usize| -> Vec<f32> {
+        halves(&blocks[block][at * ROW..(at + 1) * ROW]).into_iter().map(bf16::to_f32).collect()
+    };
+    let apart = |one: &[f32], two: &[f32]| {
+        let (d, size) = one.iter().zip(two).fold((0f64, 0f64), |(d, size), (&a, &b)| (d + f64::from(a - b).powi(2), size + f64::from(a).powi(2)));
+        (d / size).sqrt()
+    };
+    let (mut first, mut grown, mut steps, mut others) = (vec![Vec::new(); count + 1], vec![(0.0f64, 0.0f64, 0usize); count], 0, 0);
+    for start in [0, 5, 20, 40, 60, 90, 120, 160, 200, 250] {
+        let mut both = Vec::new();
+        for busy in [false, true] {
+            twins.reset().await?;
+            for at in 0..start {
+                normal(&mut twins, false, at, &mut times, None)?;
+            }
+            let mut seen = [Vec::new(), Vec::new()];
+            let next = normal(&mut twins, busy, start, &mut times, Some(&mut seen))?;
+            both.push((seen, next));
+        }
+        for (side, user) in all() {
+            let far: Vec<f64> = (0..count).map(|block| apart(&row(&both[0].0[side], block, AT[user]), &row(&both[1].0[side], block, AT[user]))).collect();
+            let at = far.iter().position(|&d| d != 0.0).unwrap_or(count);
+            first[at].push((far.get(at).copied().unwrap_or(0.0), far[count - 1]));
+            for block in at..count {
+                let to = &mut grown[block];
+                *to = (to.0 + far[block], to.1.max(far[block]), to.2 + 1);
+            }
+            steps += 1;
+            others += usize::from(both[0].1[side][AT[user]] != both[1].1[side][AT[user]]);
+        }
+    }
+    let mut report = vec![(format!("other best tokens of {steps}"), others as f64), ("users without any difference".into(), first[count].len() as f64)];
+    for (block, found) in first[..count].iter().enumerate().filter(|(_, found)| !found.is_empty()) {
+        let most = |of: fn(&(f64, f64)) -> f64| found.iter().map(of).fold(0.0, f64::max);
+        report.push((format!("block {block}: {} users first differ here; the most there {:.1e}, the most at the end", found.len(), most(|f| f.0)), most(|f| f.1)));
+    }
+    for (block, (sum, most, n)) in grown.into_iter().enumerate().filter(|(_, grown)| grown.2 > 0) {
+        report.push((format!("after block {block}: {n} users differ, mean {:.1e}, most", sum / n as f64), most));
+    }
+    Ok(report)
+}
+
 /// Row `at` of BF16 rows.
 fn row_of(rows: &[u8], at: usize) -> Vec<f32> {
     halves(&rows[at * HIDDEN * 2..(at + 1) * HIDDEN * 2]).into_iter().map(bf16::to_f32).collect()
