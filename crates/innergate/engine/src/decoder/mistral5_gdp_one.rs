@@ -46,14 +46,14 @@ pub fn gdp_block16(
         tail,
         state,
         |device, state| state.to_dm(&mut device.tdma),
-        (false, |device, tail| {
+        |device, tail| {
             let mut window: front::Window = DmTensor::new();
             tail.view().to_dm_view(
                 &mut device.tdma,
                 window.view_mut().tile::<m![Tap], 3, m![Tap = 3 #{!} 4, Grp, Col, Row]>(0),
             );
             window
-        }),
+        },
         |device, x, taps, window| front::convolve(device, x, window, taps, |_, _| ()),
         |device, window, tail| front::keep_tail(device, &window, tail),
         None,
@@ -99,14 +99,14 @@ pub fn gdp_block_next16(
         tail,
         state,
         |device, state| state.to_dm(&mut device.tdma),
-        (false, |device, tail| {
+        |device, tail| {
             let mut window: front::Window = DmTensor::new();
             tail.view().to_dm_view(
                 &mut device.tdma,
                 window.view_mut().tile::<m![Tap], 3, m![Tap = 3 #{!} 4, Grp, Col, Row]>(0),
             );
             window
-        }),
+        },
         |device, x, taps, window| front::convolve(device, x, window, taps, |_, _| ()),
         |device, window, tail| front::keep_tail(device, &window, tail),
         Some((&next_coef, &mut coef)),
@@ -127,8 +127,7 @@ pub fn gdp_block_next16(
 /// The block's work up to the written streams; the projections' weights come in five parts under everything that does
 /// not wait for them. The three places where [`super::mistral5_gdp_one4`]'s block of four users of four tokens differs
 /// take a hook each: the state's load (`state_load`, under the first group's last projection, with `state` for the
-/// 16-user block and none for the four), the window's (`window`, at the second group's end, or right after the
-/// state with `early`: the four users' gather takes 21,500 cycles, which everything waited for at the end), and the convolution
+/// 16-user block and none for the four), the window's (`window`, at the second group's end), and the convolution
 /// (`conv`, after all ten projections, returning what the tail store keeps). `late`'s lines load under the
 /// recurrence's passes, as do the up-projection's four parts; `core` is the recurrence itself, `flat` or four
 /// `flat4`; `final` takes the state the core left, under the back's projection.
@@ -141,7 +140,7 @@ pub(super) fn block<St, W, T, Ta, S, C, F>(
     mut tail: Ta,
     mut state: S,
     state_load: impl FnOnce(&mut Device, &mut S) -> St,
-    (early, window): (bool, impl FnOnce(&mut Device, &mut Ta) -> W),
+    window: impl FnOnce(&mut Device, &mut Ta) -> W,
     conv: impl FnOnce(
         &mut Device,
         &front::Dm<bf16, m![Grp, Col, Row]>,
@@ -200,23 +199,15 @@ where
     part(device, weights, &mut w4, 4);
     let b3 = beside(device, &w3);
     front::project8(device, &b3, &lanes, &mut x, (0, 3));
-    let b4 = beside(device, &w4);
     let s = state_load(device, &mut state);
-    let mut window = Some(window);
-    let mut gathered = None;
-    if early {
-        gathered = window.take().map(|window| window(device, &mut tail));
-    }
+    let b4 = beside(device, &w4);
     front::project8(device, &b4, &lanes, &mut x, (0, 4));
     drop(lanes);
     let lanes = front::lanes(device, &rows, 1);
     front::project8(device, &b0, &lanes, &mut x, (1, 0));
     front::project8(device, &b1, &lanes, &mut x, (1, 1));
     front::project8(device, &b2, &lanes, &mut x, (1, 2));
-    if let Some(window) = window.take() {
-        gathered = Some(window(device, &mut tail));
-    }
-    let gathered = gathered.expect("the window comes at one of two places");
+    let gathered = window(device, &mut tail);
     front::project8(device, &b3, &lanes, &mut x, (1, 3));
     let taps: front::Dm<f32, m![Tap, Col, Same]> = taps.to_dm(&mut device.tdma);
     front::project8(device, &b4, &lanes, &mut x, (1, 4));

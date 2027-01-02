@@ -67,11 +67,8 @@ pub fn gdp_block4x4(
                 .by_byte_offsets(state_from)
                 .to_dm(&mut device.tdma)
         },
-        (true, |device, _| front4::gathered(device, olds, old_from)),
-        |device, x, taps, old| {
-            let run = front4::olds(device, old);
-            front4::conv4(device, x, taps, run, |_, _| ())
-        },
+        |device, _| front4::olds(device, olds, old_from),
+        |device, x, taps, run| front4::conv4(device, x, taps, run, |_, _| ()),
         |device, run, _| run.view().to_hbm_view(&mut device.tdma, runs.view_mut()),
         None,
         |device, s, keys, all, points| flat4x4_core(device, s, keys, all, points, after),
@@ -122,11 +119,8 @@ pub fn gdp_block_next4x4(
                 .by_byte_offsets(state_from)
                 .to_dm(&mut device.tdma)
         },
-        (true, |device, _| front4::gathered(device, olds, old_from)),
-        |device, x, taps, old| {
-            let run = front4::olds(device, old);
-            front4::conv4(device, x, taps, run, |_, _| ())
-        },
+        |device, _| front4::olds(device, olds, old_from),
+        |device, x, taps, run| front4::conv4(device, x, taps, run, |_, _| ()),
         |device, run, _| run.view().to_hbm_view(&mut device.tdma, runs.view_mut()),
         Some((&next_coef, &mut coef)),
         |device, s, keys, all, points| flat4x4_core(device, s, keys, all, points, after),
