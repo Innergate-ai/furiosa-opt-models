@@ -47,11 +47,14 @@ pub(super) fn froms(kept: &[usize; 4]) -> Vec<i32> {
         .collect()
 }
 
+/// Every user's old three projections. 21,500 cycles of the transfer engine, and the next transfer asked for waits for it
+/// with everything after: ask early, and for [`olds`] when they are needed.
+pub(super) fn gathered(device: &mut Device, before: &HbmBuffer, from: &Froms) -> Dm<bf16, m![User, Three, Col]> {
+    HbmTensorView::<bf16, Chip, m![Col]>::gather_buffer(before).by_byte_offsets(from).to_dm(&mut device.tdma)
+}
+
 /// A run with every user's old three projections in its first places.
-pub(super) fn olds(device: &mut Device, before: &HbmBuffer, from: &Froms) -> Dm<bf16, m![User, Seven, Col]> {
-    let old: Dm<bf16, m![User, Three, Col]> = HbmTensorView::<bf16, Chip, m![Col]>::gather_buffer(before)
-        .by_byte_offsets(from)
-        .to_dm(&mut device.tdma);
+pub(super) fn olds(device: &mut Device, old: Dm<bf16, m![User, Three, Col]>) -> Dm<bf16, m![User, Seven, Col]> {
     // SAFETY: the run's first three places, in order.
     let old: Dm<bf16, m![User, Seven = 3, Col]> = unsafe { old.reshape() };
     let mut run: Dm<bf16, m![User, Seven, Col]> = DmTensor::new();
@@ -76,7 +79,8 @@ pub fn gdp_front4x4(
     let weights: Dm<f8e4m3, m![Col, In]> = weights.to_dm(&mut device.tdma);
     let mut x: Dm<bf16, m![Grp, Col, Row]> = DmTensor::new();
     front::project(device, &weights, &rows, &mut x, 0);
-    let mut run = olds(device, before, from);
+    let old = gathered(device, before, from);
+    let run = olds(device, old);
     let taps: Dm<f32, m![Tap, Col, Eight]> = taps.to_dm(&mut device.tdma);
     front::project(device, &weights, &rows, &mut x, 1);
     let (silu, last, _) = conv4(device, &x, &taps, run, |device, run| {
