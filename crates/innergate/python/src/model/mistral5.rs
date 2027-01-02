@@ -148,6 +148,7 @@ fn check(py: Python<'_>, device: &Device, kernel: &str) -> Result<Vec<(String, f
                 "gdpback" => mistral5_gdp_prompt_back::check(device).await,
                 "gdpread" => mistral5_gdp_read::check(device).await,
                 "gdpends" => mistral5_gdp_read::check_ends(device).await,
+                "gdplone" => mistral5_gdp_read::check_lone(device).await,
                 "textread" => mistral5_engine::check_read(device).await,
                 "long" => mistral5_engine::check_long(device).await,
                 "longread" => mistral5_engine::check_long_read(device).await,

@@ -10,7 +10,7 @@ use super::mistral5_engine::fetch;
 use super::mistral5_gdp_block::{self as block, Gdp, Memory, Times, alloc, le, timed, upload};
 use super::mistral5_gdp_blocks::{self as blocks, gdp_recur_blocks};
 use super::mistral5_gdp_coefs::{self as coefs, block_masks, gdp_block_coefs};
-use super::mistral5_gdp_prompt::{self as front, gdp_prompt_front, random_rows};
+use super::mistral5_gdp_prompt::{self as front, gdp_prompt_front, gdp_prompt_front_lone, random_rows};
 use super::mistral5_gdp_prompt_back::{self as back, gdp_prompt_back};
 use super::mistral5_gdp_prompt_prep::{self as prep, Prepared, gdp_prompt_prep};
 use super::mistral5_layer::{floats, other, read};
@@ -32,7 +32,8 @@ const COLS: usize = 40;
 /// Two prompts' tails: `mistral5_gdp_prompt::PromptTail`.
 pub(super) const TAIL: usize = PARTS * 2 * 4 * COLS * 4;
 
-/// What goes from kernel to kernel, and the tables that are the same for every block of the model.
+/// What goes from kernel to kernel, and the tables that are the same for every block of the model. What the recurrence
+/// takes and gives has room for a third prompt behind the two: [`Gdp::read_lone`]'s second launch begins at the second.
 pub(super) struct Room {
     activated: HbmBuffer,
     plain: HbmBuffer,
@@ -54,20 +55,31 @@ impl Room {
             activated: alloc(device, PARTS * 2 * TOKENS * COLS * 4)?,
             plain: alloc(device, PARTS * 2 * TOKENS * 8 * 4)?,
             made: Prepared {
-                queries: alloc(device, 2 * HEADS * TOKENS * 128 * 4)?,
-                keys: alloc(device, 2 * HEADS * TOKENS * 3 * 128 * 4)?,
-                values: alloc(device, values * 3)?,
+                queries: third(device, 2 * HEADS * TOKENS * 128 * 4).await?,
+                keys: third(device, 2 * HEADS * TOKENS * 3 * 128 * 4).await?,
+                values: third(device, values * 3).await?,
                 gates: alloc(device, 2 * HEADS * 16 * 4 * 24 * 4)?,
                 z: alloc(device, values)?,
             },
-            coefs: alloc(device, 2 * HEADS * 16 * 36 * 24 * 4)?,
-            o: alloc(device, values)?,
+            coefs: third(device, 2 * HEADS * 16 * 36 * 24 * 4).await?,
+            o: third(device, values).await?,
             last: upload(device, vec![0; 2 * TOKENS * HIDDEN * 2]).await?,
             ended: empty_tail(device).await?,
             units: upload(device, le(unit).repeat(PARTS)).await?,
             masks: upload(device, le(block_masks())).await?,
         })
     }
+}
+
+/// A buffer of `size` bytes for two prompts, and zeros for a third.
+async fn third(device: &mut Device, size: usize) -> io::Result<HbmBuffer> {
+    upload(device, vec![0; size / 2 * 3]).await
+}
+
+/// Two prompts' part of [`third`]'s buffer from prompt `from` on.
+fn two(buffer: &HbmBuffer, from: usize) -> io::Result<HbmBuffer> {
+    let one = buffer.size() / 3;
+    buffer.alias(from * one..(from + 2) * one).map_err(other)
 }
 
 /// The tail before a prompt's first token.
@@ -119,6 +131,75 @@ pub(super) fn decode_tail(prompt: Option<(&[u8], usize)>, decode: &mut [u8], use
 }
 
 impl Gdp {
+    /// 256 tokens of one text, user `2 pair`'s, after those before, as two times [`Gdp::read`] gives them: only the
+    /// recurrence itself takes them one 128 after the other, the second from the second place on. What the other place of
+    /// both of its launches makes is overwritten, or stays behind the two; so does the state of user `2 pair + 1`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn read_lone(
+        &self,
+        device: &mut Device,
+        room: &Room,
+        memory: &Memory,
+        pair: usize,
+        tail: &HbmBuffer,
+        rows: &HbmBuffer,
+        out: &HbmBuffer,
+        times: &mut Times,
+    ) -> io::Result<()> {
+        let (w, t, r): (front::Weights, front::PromptTaps, front::PromptRows) =
+            (tensor(&self.weights)?, tensor(&self.prompt_taps)?, tensor(rows)?);
+        let mut tail: front::PromptTail = tensor(tail)?;
+        let (mut a, mut p): (front::PromptActivated, front::PromptPlain) = (tensor(&room.activated)?, tensor(&room.plain)?);
+        timed!(times, "prompt front", gdp_prompt_front_lone, (&mut *device, &w, &t, &r, &mut tail, &mut a, &mut p));
+        self.prepare(device, room, [TOKENS; 2], times).await?;
+        self.recur(device, room, memory, pair, 0, times).await?;
+        self.recur(device, room, memory, pair, 1, times).await?;
+        self.back(device, room, out, times).await
+    }
+
+    /// From the front's outputs to what the recurrence takes, of prompts that end after `ends` of their tokens here.
+    async fn prepare(&self, device: &mut Device, room: &Room, ends: [usize; 2], times: &mut Times) -> io::Result<()> {
+        let made = &room.made;
+        let (heads, rest, p): (prep::Heads, prep::Rest, prep::Scalars) =
+            (tensor(&room.activated)?, tensor(&room.activated)?, tensor(&room.plain)?);
+        let (scales, decays, units): (prep::Scales, prep::Decays, prep::Units) =
+            (tensor(&self.scales)?, tensor(&self.decays)?, tensor(&room.units)?);
+        let (queries, keys) = (two(&made.queries, 0)?, two(&made.keys, 0)?);
+        let (mut q, mut k): (prep::BlockQueries, prep::BlockKeys) = (tensor(&queries)?, tensor(&keys)?);
+        let (mut v, mut g): (prep::BlockValues, prep::BlockGates) = (tensor(&two(&made.values, 0)?)?, tensor(&made.gates)?);
+        let mut z: prep::BlockZ = tensor(&made.z)?;
+        let args = (&mut *device, &heads, &rest, &p, &scales, &decays, &units, &mut q, &mut k, &mut v, &mut g, &mut z);
+        timed!(times, "prompt prep", gdp_prompt_prep, args);
+        if ends != [TOKENS; 2] {
+            stand_still(device, &made.gates, ends).await?;
+        }
+        let (q, k): (coefs::BlockQueries, coefs::BlockKeys) = (tensor(&queries)?, tensor(&keys)?);
+        let (g, masks): (coefs::BlockGates, coefs::BlockMasks) = (tensor(&made.gates)?, tensor(&room.masks)?);
+        let mut c: coefs::BlockCoefs = tensor(&two(&room.coefs, 0)?)?;
+        timed!(times, "prompt factors", gdp_block_coefs, (&mut *device, &q, &k, &g, &masks, &mut c));
+        Ok(())
+    }
+
+    /// The recurrence of the two prompts in the places from `from` on, over the states of users `2 pair` and `2 pair + 1`.
+    async fn recur(&self, device: &mut Device, room: &Room, memory: &Memory, pair: usize, from: usize, times: &mut Times) -> io::Result<()> {
+        let made = &room.made;
+        let (q, k): (blocks::BlockQueries, blocks::BlockKeys) = (tensor(&two(&made.queries, from)?)?, tensor(&two(&made.keys, from)?)?);
+        let (v, c): (blocks::BlockValues, blocks::BlockCoefs) = (tensor(&two(&made.values, from)?)?, tensor(&two(&room.coefs, from)?)?);
+        let mut s: blocks::PairState = tensor(&pair_state(memory, pair)?)?;
+        let mut o: blocks::BlockOut = tensor(&two(&room.o, from)?)?;
+        timed!(times, "prompt recurrence", gdp_recur_blocks, (&mut *device, &mut s, &q, &k, &v, &c, &mut o));
+        Ok(())
+    }
+
+    /// From the recurrence's outputs to the rows that the streams take.
+    async fn back(&self, device: &mut Device, room: &Room, out: &HbmBuffer, times: &mut Times) -> io::Result<()> {
+        let (o, z): (back::BlockOut, back::BlockOut) = (tensor(&two(&room.o, 0)?)?, tensor(&room.made.z)?);
+        let (norm, wo): (back::Norm, back::Weights) = (tensor(&self.norm)?, tensor(&self.wo)?);
+        let mut y: back::PromptOut = tensor(out)?;
+        timed!(times, "prompt back", gdp_prompt_back, (&mut *device, &o, &z, &norm, &wo, &mut y));
+        Ok(())
+    }
+
     /// 128 tokens of each of two users, after those before: `rows` `[prompt, token, value]` to `out`, the state in place.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn read(
@@ -150,7 +231,6 @@ impl Gdp {
         ends: [usize; 2],
         times: &mut Times,
     ) -> io::Result<Option<Vec<u8>>> {
-        let made = &room.made;
         let within = |end: usize| (1..TOKENS).contains(&end);
         // A prompt of fewer tokens here than a tail has keeps some of the tail before.
         let before = if ends.iter().any(|end| (1..WINDOW).contains(end)) { read(device, tail).await? } else { Vec::new() };
@@ -160,34 +240,9 @@ impl Gdp {
         let (mut a, mut p): (front::PromptActivated, front::PromptPlain) = (tensor(&room.activated)?, tensor(&room.plain)?);
         timed!(times, "prompt front", gdp_prompt_front, (&mut *device, &w, &t, &r, &mut tail, &mut a, &mut p));
 
-        let (heads, rest, p): (prep::Heads, prep::Rest, prep::Scalars) =
-            (tensor(&room.activated)?, tensor(&room.activated)?, tensor(&room.plain)?);
-        let (scales, decays, units): (prep::Scales, prep::Decays, prep::Units) =
-            (tensor(&self.scales)?, tensor(&self.decays)?, tensor(&room.units)?);
-        let (mut q, mut k): (prep::BlockQueries, prep::BlockKeys) = (tensor(&made.queries)?, tensor(&made.keys)?);
-        let (mut v, mut g): (prep::BlockValues, prep::BlockGates) = (tensor(&made.values)?, tensor(&made.gates)?);
-        let mut z: prep::BlockZ = tensor(&made.z)?;
-        let args = (&mut *device, &heads, &rest, &p, &scales, &decays, &units, &mut q, &mut k, &mut v, &mut g, &mut z);
-        timed!(times, "prompt prep", gdp_prompt_prep, args);
-        if ends != [TOKENS; 2] {
-            stand_still(device, &made.gates, ends).await?;
-        }
-
-        let (q, k): (coefs::BlockQueries, coefs::BlockKeys) = (tensor(&made.queries)?, tensor(&made.keys)?);
-        let (g, masks): (coefs::BlockGates, coefs::BlockMasks) = (tensor(&made.gates)?, tensor(&room.masks)?);
-        let mut c: coefs::BlockCoefs = tensor(&room.coefs)?;
-        timed!(times, "prompt factors", gdp_block_coefs, (&mut *device, &q, &k, &g, &masks, &mut c));
-
-        let (q, k): (blocks::BlockQueries, blocks::BlockKeys) = (tensor(&made.queries)?, tensor(&made.keys)?);
-        let (v, c): (blocks::BlockValues, blocks::BlockCoefs) = (tensor(&made.values)?, tensor(&room.coefs)?);
-        let mut s: blocks::PairState = tensor(&pair_state(memory, pair)?)?;
-        let mut o: blocks::BlockOut = tensor(&room.o)?;
-        timed!(times, "prompt recurrence", gdp_recur_blocks, (&mut *device, &mut s, &q, &k, &v, &c, &mut o));
-
-        let (o, z): (back::BlockOut, back::BlockOut) = (tensor(&room.o)?, tensor(&made.z)?);
-        let (norm, wo): (back::Norm, back::Weights) = (tensor(&self.norm)?, tensor(&self.wo)?);
-        let mut y: back::PromptOut = tensor(out)?;
-        timed!(times, "prompt back", gdp_prompt_back, (&mut *device, &o, &z, &norm, &wo, &mut y));
+        self.prepare(device, room, ends, times).await?;
+        self.recur(device, room, memory, pair, 0, times).await?;
+        self.back(device, room, out, times).await?;
         if !ends.into_iter().any(within) {
             return Ok(None);
         }
@@ -265,6 +320,54 @@ async fn stand_still(device: &mut Device, gates: &HbmBuffer, ends: [usize; 2]) -
         }
     }
     put(device, gates, &parts).await
+}
+
+/// One text's 512 tokens (NEMO_GDP), 128 at a time as [`Gdp::read`] takes them and 256 at a time as [`Gdp::read_lone`],
+/// from a state and tail of 256 tokens before: the rows, the state and the tail. The control: with other first tokens.
+pub async fn check_lone(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    const PAIR_AT: usize = 3;
+    const HALF: usize = TOKENS * HIDDEN * 2;
+    let gdp = Gdp::load(device, &block::bytes).await?.0;
+    let room = Room::new(device).await?;
+    // Six times 128 rows of the text; then four that stand in the second place, and one for the control.
+    let rows = random_rows(11 * TOKENS);
+    let half = |at: usize| &rows[at * HALF..][..HALF];
+    let (mut left, mut report) = (Vec::new(), Vec::new());
+    for way in 0..3 {
+        let memory = Memory::empty(device).await?;
+        let (tail, out) = (empty_tail(device).await?, alloc(device, 2 * HALF)?);
+        let (mut got, mut us) = (Vec::new(), 0.0);
+        for at in 0..2 {
+            let first = if way == 2 && at == 0 { 10 } else { at };
+            let part = upload(device, [half(first), half(6 + at)].concat()).await?;
+            gdp.read(device, &room, &memory, PAIR_AT, &tail, &part, &out, &mut Times::new()).await?;
+        }
+        for group in 0..2 {
+            let mut times = Times::new();
+            if way == 0 {
+                for at in [2 + 2 * group, 3 + 2 * group] {
+                    let part = upload(device, [half(at), half(4 + at)].concat()).await?;
+                    gdp.read(device, &room, &memory, PAIR_AT, &tail, &part, &out, &mut times).await?;
+                    got.extend_from_slice(&read(device, &out).await?[..HALF]);
+                }
+            } else {
+                let part = upload(device, [half(2 + 2 * group), half(3 + 2 * group)].concat()).await?;
+                gdp.read_lone(device, &room, &memory, PAIR_AT, &tail, &part, &out, &mut times).await?;
+                got.extend(read(device, &out).await?);
+            }
+            us = times.spans.iter().map(|(_, us)| us).sum();
+        }
+        let state = read(device, &pair_state(&memory, PAIR_AT)?).await?[..STATE].to_vec();
+        left.push([got, state, one_tail(&read(device, &tail).await?, 0)]);
+        report.push((format!("us for 256 tokens, {}", ["128 at a time", "at once", "at once, control"][way]), us));
+    }
+    for (what, at) in [("rows", 0), ("state", 1), ("tail", 2)] {
+        let differ = |way: usize| left[0][at].iter().zip(&left[way][at]).filter(|(a, b)| a != b).count() as f64;
+        report.push((format!("{what}: bytes that differ"), differ(1)));
+        report.push((format!("{what}: bytes that are not 0"), left[1][at].iter().filter(|&&byte| byte != 0).count() as f64));
+        report.push((format!("{what}: control, bytes that differ (the tail none, the others many)"), differ(2)));
+    }
+    Ok(report)
 }
 
 /// Prompts that end within a group (NEMO_GDP): 128 random rows and then `ends` more, behind them other random rows, against
@@ -494,8 +597,8 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
 
     // The factors of the last 128 tokens against the host's, from the keys, queries and gates on the chip.
     let of = |bytes: Vec<u8>| -> Vec<f64> { floats(&bytes).into_iter().map(f64::from).collect() };
-    let (keys, queries) = (of(read(device, &room.made.keys).await?), of(read(device, &room.made.queries).await?));
-    let (gates, made) = (of(read(device, &room.made.gates).await?), of(read(device, &room.coefs).await?));
+    let (keys, queries) = (of(read(device, &self::two(&room.made.keys, 0)?).await?), of(read(device, &self::two(&room.made.queries, 0)?).await?));
+    let (gates, made) = (of(read(device, &room.made.gates).await?), of(read(device, &self::two(&room.coefs, 0)?).await?));
     let names = ["the inverse", "X", "p", "b", "T of the last", "p of the tokens"];
     // Of the even and of the odd blocks.
     let mut worst = [[0f64; 6]; 2];

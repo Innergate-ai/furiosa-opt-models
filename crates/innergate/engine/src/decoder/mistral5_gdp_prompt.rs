@@ -136,9 +136,33 @@ fn two_taps(
     unsafe { sum.reshape() }
 }
 
-/// What either form of the front does; `$eight` loads eight outputs' weights.
+/// The last four tokens of the first place, as those before the second's: for one text whose next 128 tokens stand there.
+fn follow(device: &mut Device, window: &mut Dm<f32, m![Two, Win, Col]>) {
+    let last: Dm<f32, m![Win = 4, Col]> = device
+        .main
+        .begin(window.view().tile::<m![Two], 1, m![1 # 2, Win, Col]>(0).tile::<m![Win], 4, m![1 # 2, Win = 4 # 132, Col]>(128))
+        .fetch::<m![Win = 4, Col / 8], m![Col % 8]>()
+        .collect::<m![Win = 4, Col / 8], m![Col % 8]>()
+        .commit_trim::<m![Col % 8]>()
+        .commit();
+    device
+        .main
+        .begin(last.view())
+        .fetch::<m![Win = 4, Col / 8], m![Col % 8]>()
+        .collect::<m![Win = 4, Col / 8], m![Col % 8]>()
+        .commit_trim::<m![Col % 8]>()
+        .commit_view(
+            window
+                .view_mut()
+                .tile::<m![Two], 1, m![1 #{!} 2, Win, Col]>(1)
+                .tile::<m![Win], 4, m![1 #{!} 2, Win = 4 #{!} 132, Col]>(0),
+        );
+}
+
+/// What every form of the front does; `$eight` loads eight outputs' weights. `$lone`: whether the second place goes on
+/// where the first ends.
 macro_rules! front {
-    ($device:ident, $eight:ident, $weights:ident, $taps:ident, $rows:ident, $tail:ident, $activated:ident, $plain:ident) => {
+    ($device:ident, $eight:ident, $weights:ident, $taps:ident, $rows:ident, $tail:ident, $activated:ident, $plain:ident, $lone:literal) => {
         let rows: Once = $rows.to_dm(&mut $device.tdma);
         let mut window: Dm<f32, m![Two, Win, Col]> = DmTensor::new();
         // Eight outputs at a time: the next weights load under this pass.
@@ -172,12 +196,26 @@ macro_rules! front {
         let x = rounded($device, &rows, &held, 1.0);
         drop(held);
         behind($device, &x, &mut window, 4);
+        if $lone {
+            follow($device, &mut window);
+        }
         let older = two_taps($device, &window, &taps, 0);
         let newer = two_taps($device, &window, &taps, 2);
-        window
-            .view()
-            .tile::<m![Win], 4, m![Two, Win = 4 # 132, Col]>(128)
-            .to_hbm_view(&mut $device.tdma, $tail.view_mut());
+        if $lone {
+            window
+                .view()
+                .tile::<m![Two], 1, m![1 # 2, Win, Col]>(1)
+                .tile::<m![Win], 4, m![1 # 2, Win = 4 # 132, Col]>(128)
+                .to_hbm_view(
+                    &mut $device.tdma,
+                    $tail.view_mut().tile::<m![Two], 1, m![Half, Quad, Sub, 1 #{!} 2, Win = 4, Col]>(0),
+                );
+        } else {
+            window
+                .view()
+                .tile::<m![Win], 4, m![Two, Win = 4 # 132, Col]>(128)
+                .to_hbm_view(&mut $device.tdma, $tail.view_mut());
+        }
         let mixed: Lines = $device
             .main
             .begin_interleaved::<Side, _, _, _, _, _>(older.view(), newer.view())
@@ -229,7 +267,22 @@ pub fn gdp_prompt_front(
     activated: &mut PromptActivated,
     plain: &mut PromptPlain,
 ) {
-    front!(device, eight_weights, weights, taps, rows, tail, activated, plain);
+    front!(device, eight_weights, weights, taps, rows, tail, activated, plain, false);
+}
+
+/// [`gdp_prompt_front`] for 256 tokens of one text, the second 128 in the second place: what it gives for them one 128
+/// after the other. Of `tail` only the first place counts, before and after.
+#[device(chip = 1)]
+pub fn gdp_prompt_front_lone(
+    device: &mut Device,
+    weights: &Weights,
+    taps: &PromptTaps,
+    rows: &PromptRows,
+    tail: &mut PromptTail,
+    activated: &mut PromptActivated,
+    plain: &mut PromptPlain,
+) {
+    front!(device, eight_weights, weights, taps, rows, tail, activated, plain, true);
 }
 
 /// The front of 12 of the 24 heads for 128 tokens of FOUR prompts, when two chips have half of the heads each: a pair of
@@ -245,7 +298,7 @@ pub fn gdp_prompt_front_half(
     activated: &mut PromptActivated,
     plain: &mut PromptPlain,
 ) {
-    front!(device, eight_of_half, weights, taps, rows, tail, activated, plain);
+    front!(device, eight_of_half, weights, taps, rows, tail, activated, plain, false);
 }
 
 /// `count` rows of values in -1..1, BF16.
