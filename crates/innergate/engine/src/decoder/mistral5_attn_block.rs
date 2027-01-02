@@ -9,6 +9,9 @@ use super::mistral5_attn_ends::{self as ends, attn_back16, attn_front16};
 use super::mistral5_engine::fetch;
 use super::mistral5_gdp_block::{Read, Times, alloc, le, sixty_fourths, timed, upload};
 use super::mistral5_index_front::{self as index, indexfront};
+use super::mistral5_attn_turn::attn_turn16;
+use super::mistral5_gdp_block::Ends;
+use super::mistral5_wide::{RowsHidden, RowsWide, Written};
 use super::mistral5_index_scores::{self as scores, index_scores_slots};
 use super::mistral5_layer::{compare, floats, halves, other, read};
 use super::mistral5_pages::{self as pages, PAGE};
@@ -413,6 +416,44 @@ impl Attention {
         out: &HbmBuffer,
         times: &mut Times,
     ) -> io::Result<()> {
+        self.heads(device, room, cache, positions, rows, times).await?;
+        let (o, wo): (ends::Attended, ends::BackW) = (tensor(&room.attended)?, tensor(&self.back)?);
+        let mut y: ends::RowsOut = tensor(out)?;
+        timed!(times, "attention back", attn_back16, (&mut *device, &o, &wo, &mut y));
+        Ok(())
+    }
+
+    /// [`Attn::run`]'s last launch after [`Attn::heads`], with the write of its result into the streams `from`, to `to`,
+    /// and the read after it, into `rows`: `ends` has what both take.
+    pub(super) async fn turn(
+        &self,
+        device: &mut Device,
+        room: &Room,
+        ends: &Ends<'_>,
+        (from, to): (&HbmBuffer, &HbmBuffer),
+        rows: &HbmBuffer,
+        times: &mut Times,
+    ) -> io::Result<()> {
+        let (coef, norm) = ends.next.ok_or_else(|| io::Error::other("an attention's turn without a read after it"))?;
+        let (o, wo): (ends::Attended, ends::BackW) = (tensor(&room.attended)?, tensor(&self.back)?);
+        let (keep, put, coef): (RowsWide, RowsWide, RowsWide) = (tensor(ends.keep)?, tensor(ends.put)?, tensor(coef)?);
+        let (norm, from): (RowsHidden, RowsWide) = (tensor(norm)?, tensor(from)?);
+        let (mut to, mut rows): (Written, RowsHidden) = (tensor(to)?, tensor(rows)?);
+        let args = (&mut *device, &o, &wo, &keep, &put, &coef, &norm, &from, &mut to, &mut rows);
+        timed!(times, "attention's turn", attn_turn16, args);
+        Ok(())
+    }
+
+    /// The attention up to what its heads gathered.
+    pub(super) async fn heads(
+        &self,
+        device: &mut Device,
+        room: &mut Room,
+        cache: &mut Cache,
+        positions: &Positions,
+        rows: &HbmBuffer,
+        times: &mut Times,
+    ) -> io::Result<()> {
         let (wq, wkv): (ends::QueryW, ends::CacheW) = (tensor(&self.query)?, tensor(&self.cache)?);
         let (a, at): (RowsIn, ends::Offsets) = (tensor(rows)?, tensor(&positions.offsets)?);
         let mut q: ends::Queries = tensor(&room.queries)?;
@@ -446,10 +487,6 @@ impl Attention {
             );
             timed!(times, "attention heads", attend_mqa4_together, args);
         }
-
-        let (o, wo): (ends::Attended, ends::BackW) = (tensor(&room.attended)?, tensor(&self.back)?);
-        let mut y: ends::RowsOut = tensor(out)?;
-        timed!(times, "attention back", attn_back16, (&mut *device, &o, &wo, &mut y));
         Ok(())
     }
 

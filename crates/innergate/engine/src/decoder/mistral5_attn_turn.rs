@@ -110,7 +110,6 @@ pub async fn check(device: &mut Device) -> std::io::Result<Vec<(String, f64)>> {
     let old_held: RowsWide = tensor(&old_streams)?;
     let mut old_next: RowsHidden = tensor(&old_rows)?;
     let mut new_out: Written = tensor(&new_streams)?;
-    let new_held: RowsWide = tensor(&new_streams)?;
     let mut new_next: RowsHidden = tensor(&new_rows)?;
     let (mut old_us, mut new_us) = (Vec::new(), Vec::new());
     for _ in 0..10 {
