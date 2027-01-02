@@ -12,6 +12,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from transformers.configuration_utils import PreTrainedConfig
@@ -213,3 +214,16 @@ def guess_ahead(vllm_config: VllmConfig) -> None:
         )
     os.environ["NEMO_GUESS_TOKENS"] = str(count)
     vllm_config.speculative_config = None
+    count_guesses(count)
+
+
+def count_guesses(count: int) -> None:
+    """vLLM's metrics have the counters of guessed tokens although its scheduler guesses none; `scheduling` fills them."""
+    from vllm.v1.metrics.loggers import PrometheusStatLogger
+    from vllm.v1.spec_decode.metrics import SpecDecodingProm
+
+    class Guesses(SpecDecodingProm):
+        def __init__(self, speculative_config: object, *args: object, **kwargs: object) -> None:
+            super().__init__(speculative_config or SimpleNamespace(num_speculative_tokens=count), *args, **kwargs)
+
+    PrometheusStatLogger._spec_decoding_cls = Guesses

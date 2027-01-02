@@ -154,6 +154,22 @@ class _Mistral5:
                 engine.numbers(self._key(request), pages, states, self._every)
         return output
 
+    def make_stats(self, spec_decoding_stats=None, *args, **kwargs):
+        """vLLM's counters of guessed tokens, which the engine guesses and checks: a step's tokens come back one a call."""
+        count = int(os.environ.get("NEMO_GUESS_TOKENS") or 0)
+        if count and self.log_stats:
+            from vllm.v1.spec_decode.metrics import SpecDecodingStats
+
+            steps, guesses, held = importlib.import_module("furiosa_opt_engine.mistral5").guessed()
+            if steps:
+                spec_decoding_stats = SpecDecodingStats.new(count)
+                spec_decoding_stats.num_drafts = steps
+                spec_decoding_stats.num_draft_tokens = guesses
+                spec_decoding_stats.num_accepted_tokens = sum(held)
+                spec_decoding_stats.num_accepted_tokens_per_pos = held[:count]
+                spec_decoding_stats.num_draft_tokens_per_pos = [steps] * count
+        return super().make_stats(spec_decoding_stats, *args, **kwargs)
+
     def get_grammar_bitmask(self, scheduler_output):
         # The engine has asked the grammars itself, steps ago. vLLM's own still checks every token that comes back.
         return None

@@ -157,6 +157,33 @@ pub fn ready(keys: &[u32], last: &[bool], patience: Duration) -> Vec<bool> {
     }
 }
 
+/// What came of guesses since the last time somebody asked, for vLLM's counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Guessed {
+    /// Users' steps that had guesses, and the guesses.
+    pub steps: usize,
+    pub guesses: usize,
+    /// How many of them held, by their place after the step's token.
+    pub held: [usize; DEPTH - 1],
+}
+
+impl Guessed {
+    /// A user's step: of `guesses` the first `held` were right.
+    fn note(&mut self, guesses: usize, held: usize) {
+        if guesses > 0 {
+            (self.steps, self.guesses) = (self.steps + 1, self.guesses + guesses);
+            self.held[..held].iter_mut().for_each(|of| *of += 1);
+        }
+    }
+}
+
+static GUESSED: Mutex<Guessed> = Mutex::new(Guessed { steps: 0, guesses: 0, held: [0; DEPTH - 1] });
+
+/// [`Guessed`] of both chips since the last call.
+pub fn guessed() -> Guessed {
+    std::mem::take(&mut *GUESSED.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
 /// The place of a chip's group of users that steps; the prompts' is [`engine::WAITING`].
 const STEPS: usize = 0;
 
@@ -229,6 +256,10 @@ impl Stepper {
         let gained = block_on(half.leap(&self.common, &|tokens| embed(&files, tokens), &fed, |_| false, &mut times))?;
         let mut all: [Vec<usize>; USERS] = Default::default();
         self.guesses = [None; USERS];
+        {
+            let mut guessed = GUESSED.lock().unwrap_or_else(PoisonError::into_inner);
+            fed.iter().zip(&gained).for_each(|(fed, gained)| guessed.note(fed.guesses, gained.tokens.len().saturating_sub(1)));
+        }
         for (place, gained) in places.into_iter().zip(gained) {
             self.tally.guessed.1 += gained.tokens.len();
             self.guesses[place] = Some(gained.guesses);
@@ -709,6 +740,8 @@ impl Server {
         })?;
         eprintln!("nemochonk: chips {one} and {two} side by side, {} users, warm in {:.1?}, free {:?}", CHIPS * USERS, started.elapsed(), free(&sides));
 
+        // The first runs' were nobody's.
+        guessed();
         let shared = Arc::new(Shared::default());
         shared.lock().pages = pages();
         shared.lock().guesses = if count > 0 { SEATS } else { 0 };

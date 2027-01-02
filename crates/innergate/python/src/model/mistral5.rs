@@ -19,6 +19,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(pyo3::wrap_pyfunction!(ready, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(introduce, module)?)?;
     module.add_function(pyo3::wrap_pyfunction!(numbers, module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(guessed, module)?)?;
     Ok(())
 }
 
@@ -82,6 +83,13 @@ fn introduce(py: Python<'_>, key: u32, prompt: Vec<usize>, sampling: Option<(f32
 #[pyo3::pyfunction]
 fn numbers(py: Python<'_>, key: u32, pages: Vec<u32>, states: Vec<u32>, every: usize) {
     py.detach(|| engine::decoder::mistral5_server::numbers(key, &pages, &states, every));
+}
+
+/// What came of guessed tokens since the last call: users' steps with guesses, the guesses, and how many held, by their place.
+#[pyo3::pyfunction]
+fn guessed(py: Python<'_>) -> (usize, usize, Vec<usize>) {
+    let guessed = py.detach(engine::decoder::mistral5_server::guessed);
+    (guessed.steps, guessed.guesses, guessed.held.to_vec())
 }
 
 /// One kernel's check by name: (what, value) pairs, a second launch's microseconds among them.
