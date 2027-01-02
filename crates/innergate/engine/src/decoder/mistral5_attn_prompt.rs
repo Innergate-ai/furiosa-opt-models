@@ -49,6 +49,18 @@ pub type BothGathered = HbmTensor<bf16, Chip, m![Two, Blk, Tok, Heads]>;
 /// `PromptRows` by the outputs' names.
 pub type RowsOut = HbmTensor<bf16, Chip, m![Two, Blk, Tok, Copy, Ring, Dozen]>;
 
+/// FP8 weights as BF16, once for all the passes that read them: through the table a pass takes twice as long.
+fn widened_queries(device: &mut Device, weights: &Dm<f8e4m3, m![Eight, In]>) -> Dm<bf16, m![Eight, In]> {
+    device
+        .main
+        .begin(weights.view())
+        .fetch::<m![Eight, In / 32], m![In % 32]>()
+        .fetch_table_lookup::<bf16>()
+        .collect::<m![Eight, In / 16], m![In % 16]>()
+        .commit_trim::<m![In % 16]>()
+        .commit()
+}
+
 /// Eight tokens' queries, and their keys and values.
 #[allow(clippy::too_many_arguments)]
 fn front_block(
@@ -88,7 +100,7 @@ fn front_block(
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_narrow_split::<m![Eight, Tok / 4], m![Tok % 4]>()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0625f32)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0625f32 / 64.0)
         .vector_widen_concat::<m![Eight], m![Tok]>()
         .vector_final()
         .cast::<bf16, m![Tok # 16]>()
@@ -135,12 +147,13 @@ pub fn attn_prompt_front(
     value1: &mut Added,
 ) {
     let rows = spread(device, rows);
-    let weights: DmTensor<bf16, Chip, m![Kv], m![G, D / 8], m![D % 8, In]> = query_weights.to_dm(&mut device.tdma);
+    let weights: DmTensor<f8e4m3, Chip, m![Kv], m![G, D / 8], m![D % 8, In]> = query_weights.to_dm(&mut device.tdma);
     // SAFETY: the same bytes under the slices' own names.
-    let weights: Dm<bf16, m![Eight, In]> = unsafe { weights.reshape() };
+    let weights: Dm<f8e4m3, m![Eight, In]> = unsafe { weights.reshape() };
     let few: DmTensor<bf16, Chip, m![Which], m![D], m![In]> = cache_weights.to_dm(&mut device.tdma);
     // SAFETY: as above.
     let few: Dm<bf16, m![In]> = unsafe { few.reshape() };
+    let weights = widened_queries(device, &weights);
     let mut q: Dm<bf16, m![Two, Blk, Tok, Eight]> = DmTensor::new();
     let mut kv: Dm<bf16, m![Two, Blk, Tok]> = DmTensor::new();
     #[unroll]
@@ -350,8 +363,20 @@ pub fn attn_prompt_heads(
 }
 
 /// Twelve neighbouring outputs a slice, a user a cluster.
-type Back<E> = DmTensor<bf16, Chip, m![Two], m![Copy, Ring], E>;
+type Back<E, T = bf16> = DmTensor<T, Chip, m![Two], m![Copy, Ring], E>;
 type BackRows = DmTensor<bf16, Chip, m![Two], m![Copy, Heads / 16 % 16], m![Blk, Tok, Heads / 256, Heads % 16]>;
+
+/// FP8 weights as BF16, once for all the passes that read them: through the table a pass takes twice as long.
+fn widened_back(device: &mut Device, weights: &Back<m![Dozen, Heads], f8e4m3>) -> Back<m![Dozen, Heads]> {
+    device
+        .main
+        .begin(weights.view())
+        .fetch::<m![Dozen, Heads / 32], m![Heads % 32]>()
+        .fetch_table_lookup::<bf16>()
+        .collect::<m![Dozen, Heads / 16], m![Heads % 16]>()
+        .commit_trim::<m![Heads % 16]>()
+        .commit()
+}
 
 fn back_block(
     device: &mut Device,
@@ -380,6 +405,12 @@ fn back_block(
         .contract_packet::<m![1]>()
         .contract_time::<m![Dozen]>()
         .contract_lane::<m![Dozen], m![Tok]>(LaneMode::Interleaved)
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Dozen, Tok / 4], m![Tok % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 1.0f32 / 64.0)
+        .vector_widen_concat::<m![Dozen], m![Tok]>()
+        .vector_final()
         .cast::<bf16, m![Tok # 16]>()
         .transpose::<m![Dozen / 4, Tok], m![Dozen % 4 # 16]>()
         .commit_trim::<m![Dozen % 4]>()
@@ -391,7 +422,7 @@ fn back_block(
 pub fn attn_prompt_back(device: &mut Device, gathered: &BothGathered, weights: &BackW, out: &mut RowsOut) {
     // SAFETY: 3,072 outputs are 16 x 16 x 12 in order.
     let weights = unsafe { weights.view().reshape::<Chip, m![Copy, Ring, Dozen, Heads]>() };
-    let weights: Back<m![Dozen, Heads]> = weights.to_dm(&mut device.tdma);
+    let weights: Back<m![Dozen, Heads], f8e4m3> = weights.to_dm(&mut device.tdma);
     let once: DmTensor<bf16, Chip, m![Two], m![Blk, Heads / 16 % 16], m![Tok, Heads / 256, Heads % 16]> =
         gathered.to_dm(&mut device.tdma);
     let rows: BackRows = device
@@ -405,6 +436,7 @@ pub fn attn_prompt_back(device: &mut Device, gathered: &BothGathered, weights: &
         .collect::<m![Tok, Heads / 256, Blk], m![Heads % 16]>()
         .commit_trim::<m![Heads % 16]>()
         .commit();
+    let weights = widened_back(device, &weights);
     let mut y: Back<m![Blk, Tok, Dozen]> = DmTensor::new();
     #[unroll]
     for block in 0..16 {

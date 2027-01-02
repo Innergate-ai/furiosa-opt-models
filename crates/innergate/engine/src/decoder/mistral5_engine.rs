@@ -405,7 +405,7 @@ impl Block {
             }
             let reader = format!("{connection}.reader.read_logit");
             Forward::Dense(
-                [upload(device, w1).await?, upload(device, w2).await?],
+                [upload(device, gdp::sixty_fourths(&w1)?).await?, upload(device, gdp::sixty_fourths(&w2)?).await?],
                 Reader::load(device, checkpoint, &reader, &format!("{q}.ffn_norm.weight")).await?,
                 Writer::load(device, checkpoint, &connection).await?,
             )

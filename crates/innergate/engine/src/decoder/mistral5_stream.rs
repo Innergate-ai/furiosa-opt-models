@@ -76,3 +76,20 @@ streamed!(sums_of, OnceOf, LanesOf, SumsOf, [Blk], |pipe| pipe.commit_trim::<m![
 streamed!(rounded, Once, Lanes, Dm<bf16, m![Two, Blk, Tok, Lane]>, [Two, Blk], |pipe| {
     pipe.cast::<bf16, m![Lane # 16]>().commit_trim::<m![Lane]>().commit()
 });
+
+/// [`lanes`] of FP8 weights. They go through BF16: only the main unit reads through the table, and only BF16 contracts
+/// with rows.
+pub(super) fn lanes_of_eights(
+    device: &mut Device,
+    weights: DmTensorView<'_, f8e4m3, Chip, m![Half], m![Quad, Sub], m![Lane, In]>,
+) -> Lanes {
+    let wide: DmTensor<bf16, Chip, m![Half], m![Quad, Sub], m![Lane, In]> = device
+        .main
+        .begin(weights)
+        .fetch::<m![Lane, In / 32], m![In % 32]>()
+        .fetch_table_lookup::<bf16>()
+        .collect::<m![Lane, In / 16], m![In % 16]>()
+        .commit_trim::<m![In % 16]>()
+        .commit();
+    lanes(device, wide.view())
+}

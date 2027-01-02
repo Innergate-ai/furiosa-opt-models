@@ -18,7 +18,7 @@ pub(super) type Up<D, E> = DmTensor<D, Chip, m![1 # 2], m![Out / 12], E>;
 /// The norm's weights, once for each user of a pair.
 pub type Norm = HbmTensor<bf16, Chip, m![Hg, Two, Hh # 16, Vc, Vr]>;
 /// `wo`.
-pub type Weights = HbmTensor<bf16, Chip, m![Out, In]>;
+pub type Weights = HbmTensor<f8e4m3, Chip, m![Out, In]>;
 pub type RowsOut = HbmTensor<bf16, Chip, m![UGrp, User, Out]>;
 
 /// `x`: the gated outputs, each head at root mean square 1, times the norm's weights.
@@ -124,7 +124,7 @@ fn spread(
 /// Eight users' up-projection, rounded.
 fn project(
     device: &mut Device,
-    weights: &Up<bf16, m![Out % 12, In]>,
+    weights: &Up<f8e4m3, m![Out % 12, In]>,
     x: &Up<bf16, m![UGrp, User, In]>,
     y: &mut Up<bf16, m![UGrp, User, Out % 12]>,
     group: usize,
@@ -138,7 +138,8 @@ fn project(
     device
         .main
         .begin(weights.view())
-        .fetch::<m![Out % 12, In / 16], m![In % 16]>()
+        .fetch::<m![Out % 12, In / 32], m![In % 32]>()
+        .fetch_table_lookup::<bf16>()
         .collect::<m![Out % 12, In / 16], m![In % 16]>()
         .contract_outer::<m![Out % 12, In / 32], m![In % 32], _, _, _>(&lanes)
         .contract_packet::<m![1]>()
@@ -153,7 +154,7 @@ fn project(
 /// The back of the recurrence for 16 users.
 #[device(chip = 1)]
 pub fn gdp_back16(device: &mut Device, o: &OutputAll, z: &OutputAll, norm: &Norm, wo: &Weights, out: &mut RowsOut) {
-    let weights: Up<bf16, m![Out % 12, In]> = wo.to_dm(&mut device.tdma);
+    let weights: Up<f8e4m3, m![Out % 12, In]> = wo.to_dm(&mut device.tdma);
     let o: Dm<m![Round, Vr]> = o.to_dm(&mut device.tdma);
     let z: Dm<m![Round, Vr]> = z.to_dm(&mut device.tdma);
     let y = back(device, &weights, &o, &z, norm, |_| ());
@@ -163,7 +164,7 @@ pub fn gdp_back16(device: &mut Device, o: &OutputAll, z: &OutputAll, norm: &Norm
 /// [`gdp_back16`] between its loads and its store; what `meanwhile` stores goes out under the projection.
 pub(super) fn back(
     device: &mut Device,
-    weights: &Up<bf16, m![Out % 12, In]>,
+    weights: &Up<f8e4m3, m![Out % 12, In]>,
     o: &Dm<m![Round, Vr]>,
     z: &Dm<m![Round, Vr]>,
     norm: &Norm,

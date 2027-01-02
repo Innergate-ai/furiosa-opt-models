@@ -6,9 +6,9 @@
 //! registers from rows spread as the recurrence's front spreads them; the clusters' halves of its sums meet in
 //! [`join256`], which adds the routed experts' normed sums through the up-projection, a prompt a cluster.
 
-use super::mistral5_gdp_block::{Times, alloc, le, timed, upload};
+use super::mistral5_gdp_block::{Times, alloc, le, on_the_grid, sixty_fourths, timed, upload};
 use super::mistral5_gdp_prompt::{Blk, Half, In, PromptRows, Quad, Sub, Tok, Two, random_rows};
-use super::mistral5_stream::{Lane, lanes, once, sums};
+use super::mistral5_stream::{Lane, lanes_of_eights, once, sums};
 use super::mistral5_layer::{floats, halves, read};
 use super::qwen4_arena::tensor;
 use furiosa_opt_std::prelude::*;
@@ -153,8 +153,8 @@ pub fn wide_write256(device: &mut Device, by: &WriteBy, streams: &Wide, u: &Prom
 type Dm<D, E> = DmTensor<D, Chip, m![Half], m![Quad, Sub], E>;
 
 /// `mistral5_shared::W1` and `W2`.
-pub type W1 = HbmTensor<bf16, Chip, m![Half, Quad, Sub, Eight, In]>;
-pub type W2 = HbmTensor<bf16, Chip, m![Half, Quad, Sub, Copy, Ring, Dozen, Eight]>;
+pub type W1 = HbmTensor<f8e4m3, Chip, m![Half, Quad, Sub, Eight, In]>;
+pub type W2 = HbmTensor<f8e4m3, Chip, m![Half, Quad, Sub, Copy, Ring, Dozen, Eight]>;
 /// The clusters' halves of the shared expert's sums.
 pub type Halves = HbmTensor<f32, Chip, m![Half, Two, Copy, Ring, Blk, Dozen, Tok]>;
 
@@ -168,7 +168,7 @@ fn activate(device: &mut Device, h: &Dm<f32, m![Two, Blk, Tok, Eight]>) -> Dm<bf
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_narrow_split::<m![Two, Blk, Tok, Eight / 4], m![Eight % 4]>()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0625f32)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0625f32 / 64.0)
         .vector_fp_unary(FpUnaryOp::Tanh)
         .vector_widen_concat::<m![Two, Blk, Tok], m![Eight]>()
         .vector_clip(ClipBinaryOpF32::Max, 0.0f32)
@@ -187,7 +187,7 @@ fn activate(device: &mut Device, h: &Dm<f32, m![Two, Blk, Tok, Eight]>) -> Dm<bf
         .vector_narrow_split::<m![Two, Blk, Tok, Eight / 4], m![Eight % 4]>()
         .vector_stash()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 256.0f32)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 256.0f32 / 64.0)
         .vector_widen_concat::<m![Two, Blk, Tok], m![Eight]>()
         .vector_final()
         .cast::<bf16, m![Eight # 16]>()
@@ -195,18 +195,36 @@ fn activate(device: &mut Device, h: &Dm<f32, m![Two, Blk, Tok, Eight]>) -> Dm<bf
         .commit()
 }
 
+axes![Run = 768, Code = 32];
+
+/// FP8 weights as BF16, once for the 32 blocks that read them: eight a packet through the table took the pass over them
+/// a quarter longer (dense256 510,253 -> 585,451 cycles).
+fn widened(device: &mut Device, weights: &Dm<f8e4m3, m![Copy, Ring, Dozen, Eight]>) -> Dm<bf16, m![Copy, Ring, Dozen, Eight]> {
+    // SAFETY (both): the same values in the same order, 32 a run.
+    let runs = unsafe { weights.view().reshape::<Chip, m![Half], m![Quad, Sub], m![Run, Code]>() };
+    let wide: Dm<bf16, m![Run, Code]> = device
+        .main
+        .begin(runs)
+        .fetch::<m![Run], m![Code]>()
+        .fetch_table_lookup::<bf16>()
+        .collect::<m![Run, Code / 16], m![Code % 16]>()
+        .commit_trim::<m![Code % 16]>()
+        .commit();
+    unsafe { wide.reshape() }
+}
+
 /// The shared expert over 256 rows, before the clusters' halves are added.
 #[device(chip = 1)]
 pub fn shared256(device: &mut Device, w1: &W1, w2: &W2, rows: &PromptRows, out: &mut Halves) {
     let rows = once(device, rows);
-    let w1: Dm<bf16, m![Eight, In]> = w1.to_dm(&mut device.tdma);
+    let w1: Dm<f8e4m3, m![Eight, In]> = w1.to_dm(&mut device.tdma);
     // SAFETY: the eight middle values are the lanes.
-    let w1 = unsafe { w1.view().reshape::<Chip, m![Half], m![Quad, Sub], m![Lane, In]>() };
-    let lanes = lanes(device, w1);
+    let lanes = lanes_of_eights(device, unsafe { w1.view().reshape::<Chip, m![Half], m![Quad, Sub], m![Lane, In]>() });
     // Under the pass that follows.
-    let w2: Dm<bf16, m![Copy, Ring, Dozen, Eight]> = w2.to_dm(&mut device.tdma);
+    let w2: Dm<f8e4m3, m![Copy, Ring, Dozen, Eight]> = w2.to_dm(&mut device.tdma);
     let h = sums(device, &rows, &lanes, 1.0);
     drop(lanes);
+    let w2 = widened(device, &w2);
     // SAFETY: as above.
     let h: Dm<f32, m![Two, Blk, Tok, Eight]> = unsafe { h.reshape() };
     let a = activate(device, &h);
@@ -357,7 +375,8 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let norm = random(WIDTH, 1.0);
     let (read_by, write_by) = ([0.25f32, 0.5, 0.875], [0.9f32, 0.31, 0.95, 1.2, 0.99, 0.07]);
     let u = random(ROWS * WIDTH, 1.0);
-    let (w1, w2) = (random(MID * WIDTH, 0.02), random(MID * WIDTH, 0.01));
+    let mut weights = |scale| random(MID * WIDTH, scale).into_iter().map(on_the_grid).collect::<Vec<bf16>>();
+    let (w1, w2) = (weights(0.02), weights(0.01));
     let rows = random(ROWS * WIDTH, 2.0);
     let (latents, up) = (random(ROWS * LATENT, 2.0), random(WIDTH * LATENT, 0.05));
 
@@ -398,7 +417,7 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let (norm_on, u_on) = (upload(device, as_bytes(&norm)).await?, upload(device, as_bytes(&u)).await?);
     let eight = |values: &[f32]| le(values.iter().flat_map(|&v| [v, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0]).collect::<Vec<_>>());
     let (read_on, write_on) = (upload(device, eight(&read_by)).await?, upload(device, eight(&write_by)).await?);
-    let (w1_on, w2_on) = (upload(device, as_bytes(&w1)).await?, upload(device, as_bytes(&w2)).await?);
+    let (w1_on, w2_on) = (upload(device, sixty_fourths(&as_bytes(&w1))?).await?, upload(device, sixty_fourths(&as_bytes(&w2))?).await?);
     let (rows_on, latents_on) = (upload(device, as_bytes(&rows)).await?, upload(device, as_bytes(&latents)).await?);
     let up_on = upload(device, as_bytes(&up)).await?;
     let read_out = alloc(device, ROWS * WIDTH * 2)?;

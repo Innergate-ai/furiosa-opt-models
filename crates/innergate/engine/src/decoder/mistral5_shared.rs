@@ -14,6 +14,7 @@
 //! outermost, are read back with that axis inside the slice and added. A slice ends with 12 neighbouring outputs of
 //! every row, as `mistral5_join::join16` projects them.
 
+use super::mistral5_gdp_block::{codes, on_the_grid};
 use super::qwen4_arena::tensor;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
@@ -28,9 +29,10 @@ type Sl = m![Mid / 8 % 256];
 type Dm<D, E> = DmTensor<D, Chip, Cl, Sl, E>;
 
 /// `w1` [4096 out, 3072 in]: a slice's 8 rows are one 48 KB run.
-pub type W1 = HbmTensor<bf16, Chip, m![Mid, In]>;
+/// The weights are FP8 codes of 64 times their values (`mistral5_gdp_block::sixty_fourths`).
+pub type W1 = HbmTensor<f8e4m3, Chip, m![Mid, In]>;
 /// `w2` [3072 out, 4096 in], grouped by 8 middle values: a slice's [3072, 8] is one 48 KB run.
-pub type W2 = HbmTensor<bf16, Chip, m![Mid / 8, Out, Mid % 8]>;
+pub type W2 = HbmTensor<f8e4m3, Chip, m![Mid / 8, Out, Mid % 8]>;
 /// The 16 rows, two groups of 8.
 pub type RowsIn = HbmTensor<bf16, Chip, m![Grp, Row, In]>;
 /// The 16 rows' FP32 sums, 12 neighbouring outputs of every row together: a slice stores 768 bytes in one run. The reader adds them
@@ -79,7 +81,7 @@ fn rows_trf(
 /// the FP32 sums committed to the group's slice of `h`.
 fn up_tile(
     device: &mut Device,
-    w1: &Dm<bf16, m![Mid % 8, In]>,
+    w1: &Dm<f8e4m3, m![Mid % 8, In]>,
     rows: &TrfTensor<bf16, Chip, Cl, Sl, m![Row], m![In]>,
     h: &mut Dm<f32, m![Grp, Row, Mid % 8]>,
     group: usize,
@@ -87,7 +89,8 @@ fn up_tile(
     device
         .main
         .begin(w1.view())
-        .fetch::<m![Mid % 8, In / 16], m![In % 16]>()
+        .fetch::<m![Mid % 8, In / 32], m![In % 32]>()
+        .fetch_table_lookup::<bf16>()
         .collect::<m![Mid % 8, In / 16], m![In % 16]>()
         .contract_outer::<m![Mid % 8, In / 32, 1], m![In % 32], _, _, _>(rows)
         .contract_packet::<m![1]>()
@@ -112,7 +115,7 @@ fn activate(
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_narrow_split::<m![Grp, Row, Mid % 8 / 4], m![Mid % 4]>()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0625f32)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0625f32 / 64.0)
         .vector_fp_unary(FpUnaryOp::Tanh)
         .vector_widen_concat::<m![Grp, Row], m![Mid % 8]>()
         .vector_clip(ClipBinaryOpF32::Max, 0.0f32)
@@ -131,7 +134,7 @@ fn activate(
         .vector_narrow_split::<m![Grp, Row, Mid % 8 / 4], m![Mid % 4]>()
         .vector_stash()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 256.0f32)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 256.0f32 / 64.0)
         .vector_widen_concat::<m![Grp, Row], m![Mid % 8]>()
         .vector_final()
         .cast::<bf16, m![Mid % 8 # 16]>()
@@ -145,7 +148,7 @@ fn activate(
 /// the cluster's 256 slices onto 12 outputs a slice, committed to the group's slice of `sums`.
 fn down_tile(
     device: &mut Device,
-    w2: &Dm<bf16, m![Out, Mid % 8]>,
+    w2: &Dm<f8e4m3, m![Out, Mid % 8]>,
     a: &Dm<bf16, m![Grp, Row, Mid % 8]>,
     sums: &mut Sums,
     group: usize,
@@ -160,6 +163,7 @@ fn down_tile(
         .main
         .begin(w2.view())
         .fetch::<m![Out, 1], m![Mid % 8]>()
+        .fetch_table_lookup::<bf16>()
         .collect::<m![Out, 1], m![Mid % 8 # 16]>()
         .contract_outer::<m![Out, 1, 1], m![1, Mid % 8 # 16], _, _, _>(&lanes)
         .contract_packet::<m![1]>()
@@ -186,7 +190,7 @@ pub fn shared16(
     scratch: &mut Scratch,
     out: &mut RowsOut,
 ) {
-    let w1_dm: Dm<bf16, m![Mid % 8, In]> = w1.to_dm(&mut device.tdma);
+    let w1_dm: Dm<f8e4m3, m![Mid % 8, In]> = w1.to_dm(&mut device.tdma);
     let spread = load_rows(device, rows);
     let mut h: Dm<f32, m![Grp, Row, Mid % 8]> = DmTensor::new();
     let lanes0 = rows_trf(device, &spread, 0);
@@ -194,7 +198,7 @@ pub fn shared16(
     // `w2`'s load queued behind the first contraction: a load overlaps only the pass written just
     // before it. The DM copy is one contiguous 48 KB run a slice; the contraction's collect pads
     // each 8-input packet to 16.
-    let w2_dm: Dm<bf16, m![Out, Mid % 8]> = w2.to_dm(&mut device.tdma);
+    let w2_dm: Dm<f8e4m3, m![Out, Mid % 8]> = w2.to_dm(&mut device.tdma);
     let lanes1 = rows_trf(device, &spread, 1);
     up_tile(device, &w1_dm, &lanes1, &mut h, 1);
     let a = activate(device, &h);
@@ -246,11 +250,11 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let mut uniform = |lo: f32, hi: f32| bf16::from_f32(lo + (hi - lo) * ((next() % 65536) as f32 / 65536.0));
     // `w1` about +-0.02, `w2` about +-0.01, the rows about +-2: `h` spans tens, so `tanh` covers
     // its bend.
-    let w1_v: Vec<bf16> = (0..mid * inp).map(|_| uniform(-0.02, 0.02)).collect();
+    let w1_v: Vec<bf16> = (0..mid * inp).map(|_| on_the_grid(uniform(-0.02, 0.02))).collect();
     // `w2` in its HBM order: [Mid / 8, Out, Mid % 8], the middle values grouped by 8; the logical
     // [Out, Mid] order stays for the host reference.
     let (w2_v, w2_logical): (Vec<bf16>, Vec<bf16>) = {
-        let logical: Vec<bf16> = (0..outs * mid).map(|_| uniform(-0.01, 0.01)).collect();
+        let logical: Vec<bf16> = (0..outs * mid).map(|_| on_the_grid(uniform(-0.01, 0.01))).collect();
         let mut laid = vec![bf16::from_f32(0.0); outs * mid];
         for g in 0..mid / 8 {
             for o in 0..outs {
@@ -262,8 +266,8 @@ pub async fn check(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
         (laid, logical)
     };
     let rows_v: Vec<bf16> = (0..Grp::SIZE * Row::SIZE * inp).map(|_| uniform(-2.0, 2.0)).collect();
-    let w1 = put(device, w1_v.clone()).await?;
-    let w2 = put(device, w2_v.clone()).await?;
+    let w1 = put(device, codes(&w1_v)).await?;
+    let w2 = put(device, codes(&w2_v)).await?;
     let rows = put(device, rows_v.clone()).await?;
     let size = Grp::SIZE * Row::SIZE * outs * 4;
     let out_buffer = HbmBuffer::alloc(device, size).map_err(other)?;
