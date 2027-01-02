@@ -541,6 +541,8 @@ impl Board {
         })?;
         let row = (0..USERS).find(|&row| self.placed().all(|(other, taken, _)| (other, taken) != (chip, row)))?;
         self.users.values_mut().filter(|user| user.number == number).for_each(|user| user.phase = Phase::Steps { chip, row });
+        // The rest was for the texts of others: a new one may be easy to guess.
+        (self.trial.rest, self.trial.pause) = (0, 0);
         self.release(number);
         Some(Turn::Admit { chip, from, row })
     }
@@ -1318,6 +1320,22 @@ mod tests {
         for _ in 0..17 {
             assert!(step_with(&mut board, 1));
         }
+    }
+
+    /// A rest ends when a user joins: what the others write says nothing of its text.
+    #[test]
+    fn mistral5_board_a_new_user_ends_the_rest() {
+        let mut board = Board { worth: 1.5, guesses: LEAP, ..Board::default() };
+        seat(&mut board, 1, 0, 0);
+        for _ in 0..17 {
+            assert!(step_with(&mut board, 1));
+        }
+        assert!(!step_with(&mut board, 1));
+        assert!(board.trial.rest > 0);
+        board.take(2, &[8], 0, true).unwrap();
+        step_with(&mut board, 3);
+        assert!(matches!(board.users[&2].phase, Phase::Steps { .. }));
+        assert!(step_with(&mut board, 3));
     }
 
     /// Users that get 1 and 2 tokens have 1.5 on average, not 1.
