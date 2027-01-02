@@ -29,6 +29,8 @@ pub(super) struct Draft {
     pub(super) seen: Option<(Vec<u8>, [usize; USERS])>,
     /// The same of the streams after every block.
     pub(super) blocks: Option<Vec<Vec<u8>>>,
+    /// For a check: no guesses.
+    pub(super) quiet: bool,
 }
 
 /// What a user brings to a step with guessed tokens.
@@ -88,6 +90,7 @@ impl Draft {
             seats: Seats::new(),
             seen: None,
             blocks: None,
+            quiet: false,
         })
     }
 }
@@ -217,6 +220,9 @@ impl Half {
         }
         stage.draft.as_mut().expect("seen above").seats.stepped(&kept);
 
+        if stage.draft.as_ref().is_some_and(|draft| draft.quiet) {
+            return Ok(gained);
+        }
         // The first guess's launches also bring the draft layer's entries of all kept tokens, each from the model's own row.
         let mut page = [NOBODY; USERS];
         let mut next = picked;
@@ -462,9 +468,10 @@ pub async fn check_leap_rows(device: &mut Device) -> io::Result<Vec<(String, f64
     Ok(report)
 }
 
-/// One step with guesses against the normal steps of the same four tokens, after the same 200 and 201 normal steps: by block
-/// and by token the distance of the streams, a mean of the eight users. A block whose first token's distance is not the
-/// other kind of step's fault shows in `again`, the normal steps taken twice.
+/// Steps with guesses one after the other, from token 200 on, against the normal steps of the same tokens: of every step
+/// and user the first block whose streams differ in any bit, the distance there, and that after the last block. Users keep
+/// 4, 3, 2 and 1 tokens of a step, in turn. Once without guesses between the steps, once with them, and once with a way
+/// home and back before every step.
 pub async fn check_leap_blocks(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let need = |name: &str| std::env::var(name).map_err(|_| io::Error::other(format!("{name} is not set")));
     let checkpoint = Checkpoint::open(Path::new(&need("NEMO_MODEL")?))?;
@@ -495,42 +502,55 @@ pub async fn check_leap_blocks(device: &mut Device) -> io::Result<Vec<(String, f
         let (d, size) = one.iter().zip(two).fold((0f64, 0f64), |(d, size), (&a, &b)| (d + f64::from(a - b).powi(2), size + f64::from(a).powi(2)));
         (d / size).sqrt()
     };
+    const STEPS: usize = 4;
     let mut report = Vec::new();
-    // The normal steps, twice; the second time in other places.
-    let mut whole: Vec<Vec<[Vec<Vec<u8>>; 2]>> = Vec::new();
-    let places = [AT, [8, 5, 1, 12]];
-    for places in places {
-        twins.reset().await?;
-        for at in 0..200 {
-            normal(&mut twins, places, at, &mut times, None)?;
-        }
-        let mut steps = Vec::new();
-        for v in 0..DEPTH {
-            let mut seen = [Vec::new(), Vec::new()];
-            normal(&mut twins, places, 200 + v, &mut times, Some(&mut seen))?;
-            steps.push(seen);
-        }
-        whole.push(steps);
-    }
     twins.reset().await?;
     for at in 0..200 {
         normal(&mut twins, AT, at, &mut times, None)?;
     }
-    twins.keep_blocks();
-    let fed = [0, 1].map(|side| -> Vec<Fed> {
-        (0..SEATS).map(|user| Fed { place: AT[user], at: 200, tokens: std::array::from_fn(|v| text(side, user, 200 + v)), guesses: DEPTH - 1, most: DEPTH }).collect()
-    });
-    twins.leap(&embeds, [&fed[0], &fed[1]], &mut times)?;
-    let leapt = twins.seen_blocks()?;
-    for (block, what) in letters.iter().enumerate() {
-        for v in 0..DEPTH {
-            let (mut sum, mut again) = (0.0, 0.0);
-            for (side, user) in all() {
-                let own = row(&whole[0][v][side], block, AT[user]);
-                sum += apart(&own, &row(&leapt[side], block, SEATS * v + user));
-                again += apart(&own, &row(&whole[1][v][side], block, places[1][user]));
+    let mut whole = Vec::new();
+    for at in 200..200 + STEPS * DEPTH {
+        let mut seen = [Vec::new(), Vec::new()];
+        normal(&mut twins, AT, at, &mut times, Some(&mut seen))?;
+        whole.push(seen);
+    }
+    for (what, quiet, home) in [("no guesses", true, false), ("guesses", false, false), ("home between, no guesses", true, true)] {
+        twins.reset().await?;
+        for at in 0..200 {
+            normal(&mut twins, AT, at, &mut times, None)?;
+        }
+        twins.keep_quiet(quiet);
+        let mut done = [[200; SEATS]; 2];
+        for step in 0..STEPS {
+            twins.keep_blocks();
+            let fed = [0, 1].map(|side| -> Vec<Fed> {
+                (0..SEATS).map(|user| {
+                    let at = done[side][user];
+                    Fed { place: AT[user], at, tokens: std::array::from_fn(|v| text(side, user, at + v)), guesses: DEPTH - 1, most: 1 + (user + step) % DEPTH }
+                }).collect()
+            });
+            let gained = twins.leap(&embeds, [&fed[0], &fed[1]], &mut times)?;
+            let leapt = twins.seen_blocks()?;
+            if home {
+                twins.rise(&mut times)?;
             }
-            report.push((format!("block {block:2} {what}, token {v}: {:.2e}, again", sum / 8.0), again / 8.0));
+            for (side, user) in all() {
+                let (mut first, mut last): (Option<(usize, usize, f64)>, f64) = (None, 0.0);
+                for v in 0..DEPTH {
+                    for block in 0..letters.len() {
+                        let d = apart(&row(&whole[done[side][user] - 200 + v][side], block, AT[user]), &row(&leapt[side], block, SEATS * v + user));
+                        if d != 0.0 && first.is_none_or(|(at, ..)| block < at) {
+                            first = Some((block, v, d));
+                        }
+                        if block + 1 == letters.len() {
+                            last = last.max(d);
+                        }
+                    }
+                }
+                done[side][user] += gained[side][user].tokens.len();
+                let at = first.map_or("none".to_string(), |(block, v, d)| format!("block {block} {}, token {v}, {d:.1e}", letters[block]));
+                report.push((format!("{what}, step {step}, chip {side}, user {user}, keeps {}: first {at}; after the last block", gained[side][user].tokens.len()), last));
+            }
         }
     }
     Ok(report)

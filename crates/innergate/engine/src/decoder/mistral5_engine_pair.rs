@@ -477,6 +477,11 @@ impl Twins {
         self.halves.iter_mut().filter_map(|half| half.stage.draft.as_mut()).for_each(|draft| draft.seen = Some(Default::default()));
     }
 
+    /// Whether steps with guesses make no new ones.
+    pub(super) fn keep_quiet(&mut self, quiet: bool) {
+        self.halves.iter_mut().filter_map(|half| half.stage.draft.as_mut()).for_each(|draft| draft.quiet = quiet);
+    }
+
     /// Lets steps with guesses keep the streams after every block, and gives those of the last.
     pub(super) fn keep_blocks(&mut self) {
         self.halves.iter_mut().filter_map(|half| half.stage.draft.as_mut()).for_each(|draft| draft.blocks = Some(Vec::new()));
