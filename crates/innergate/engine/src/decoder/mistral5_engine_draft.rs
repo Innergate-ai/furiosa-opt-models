@@ -635,6 +635,83 @@ pub async fn check_neighbours(device: &mut Device) -> io::Result<Vec<(String, f6
     Ok(report)
 }
 
+/// Where a user's numbers part from those it has alone, over 300 normal steps: with neighbours who have texts of their own
+/// from the start; and, for the measure, alone again but with the last bit of one value of its 50th token's embedding
+/// turned. By user the first step and block that differ, in how many values and how far; and for both what becomes of it
+/// over the last 200 steps.
+pub async fn check_parting(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
+    const END: usize = 300;
+    let need = |name: &str| std::env::var(name).map_err(|_| io::Error::other(format!("{name} is not set")));
+    let checkpoint = Checkpoint::open(Path::new(&need("NEMO_MODEL")?))?;
+    let texts = guesses(Path::new(&need("NEMO_GUESSES")?))?;
+    let count = shapes(&checkpoint.pattern)?.len();
+    let mut twins = pair::Twins::load(device, &checkpoint, CHECK_PAGES)?;
+    const AT: [usize; SEATS] = [3, 0, 14, 9];
+    const ROW: usize = STREAMS * HIDDEN * 2;
+    let text = |side: usize, seat: usize, at: usize| { let text = &texts[(seat + side) % texts.len()].2; text[at % text.len()] };
+    let all = || (0..2).flat_map(|side| (0..SEATS).map(move |user| (side, user)));
+    let mut times = [Times::queued(), Times::queued()];
+    let apart = |one: &[u8], two: &[u8]| {
+        let (one, two) = (halves(one), halves(two));
+        let (d, size) = one.iter().zip(&two).fold((0f64, 0f64), |(d, size), (a, b)| (d + f64::from(a.to_f32() - b.to_f32()).powi(2), size + f64::from(a.to_f32()).powi(2)));
+        (d / size).sqrt()
+    };
+    // Alone: of every step and user all blocks' streams, and the best token.
+    let mut alone: Vec<Vec<(Vec<Vec<u8>>, usize)>> = Vec::new();
+    let mut report = Vec::new();
+    for (run, what) in ["alone", "neighbours", "a bit turned"].into_iter().enumerate() {
+        twins.reset().await?;
+        let mut first: Vec<Option<String>> = vec![None; 2 * SEATS];
+        let (mut sum, mut most, mut others, mut n) = (0.0, 0.0f64, 0, 0);
+        for at in 0..END {
+            let (mut tokens, mut ats) = ([[1; USERS]; 2], [0; USERS]);
+            if run == 1 {
+                (0..2).for_each(|side| (0..USERS).for_each(|place| tokens[side][place] = text(side, place, at + 31 * (place + 1))));
+                ats = [at; USERS];
+            }
+            for (side, user) in all() {
+                (tokens[side][AT[user]], ats[AT[user]]) = (text(side, user, at), at);
+            }
+            let mut streams = [embed(&checkpoint, &tokens[0])?, embed(&checkpoint, &tokens[1])?];
+            if run == 2 && at == 50 {
+                all().for_each(|(side, user)| streams[side][AT[user] * ROW + 200] ^= 1);
+            }
+            let mut seen = [Vec::new(), Vec::new()];
+            let next = twins.step(0, streams, [&ats; 2], &mut times, Some(&mut seen))?;
+            let own: Vec<(Vec<Vec<u8>>, usize)> = all().map(|(side, user)| {
+                let row = AT[user] * ROW..(AT[user] + 1) * ROW;
+                (seen[side].iter().map(|block| block[row.clone()].to_vec()).collect(), next[side][AT[user]])
+            }).collect();
+            if run == 0 {
+                alone.push(own);
+                continue;
+            }
+            for (who, (own, quiet)) in own.iter().zip(&alone[at]).enumerate() {
+                if first[who].is_none() && let Some(block) = (0..count).find(|&block| own.0[block] != quiet.0[block]) {
+                    let (a, b) = (halves(&own.0[block]), halves(&quiet.0[block]));
+                    let values = a.iter().zip(&b).filter(|(a, b)| a != b).count();
+                    let steps = a.iter().zip(&b).map(|(a, b)| a.to_bits().abs_diff(b.to_bits())).max().unwrap_or(0);
+                    let (here, end) = (apart(&quiet.0[block], &own.0[block]), apart(&quiet.0[count - 1], &own.0[count - 1]));
+                    first[who] = Some(format!("step {at}, block {block}: {values} of {} values by {steps} last places at most, {here:.1e} apart; after the last block", a.len()));
+                    report.push((format!("{what}, user {who}: {}", first[who].as_deref().unwrap_or_default()), end));
+                }
+                if at >= 100 {
+                    let d = apart(&quiet.0[count - 1], &own.0[count - 1]);
+                    (sum, most, n) = (sum + d, most.max(d), n + 1);
+                    others += usize::from(own.1 != quiet.1);
+                }
+            }
+        }
+        if run > 0 {
+            report.push((format!("{what}: users that part"), first.iter().flatten().count() as f64));
+            report.push((format!("{what}: steps 100 to {END}, mean distance after the last block"), sum / n as f64));
+            report.push((format!("{what}: the largest"), most));
+            report.push((format!("{what}: other best tokens of {n}"), others as f64));
+        }
+    }
+    Ok(report)
+}
+
 /// Row `at` of BF16 rows.
 fn row_of(rows: &[u8], at: usize) -> Vec<f32> {
     halves(&rows[at * HIDDEN * 2..(at + 1) * HIDDEN * 2]).into_iter().map(bf16::to_f32).collect()
