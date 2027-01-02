@@ -550,10 +550,14 @@ impl Block {
                 let memory = &memories[reading.group];
                 // A lone prompt's tail from where it ends: the filling's launches would leave theirs.
                 let mut own = None;
-                // A lone prompt's rows go one 128 after the other through the first place. What the second place makes of
-                // the 128 after them is overwritten by the next launch, or lies behind the chunk's rows.
+                // A lone prompt's rows go 256 at once where they are all its own and no state within them is wanted. Else one
+                // 128 after the other through the first place: what the second place makes of the 128 after them is
+                // overwritten by the next launch, or lies behind the chunk's rows.
                 let (launches, step) = if reading.lone { (2 * groups, WIDE_BYTES / 2) } else { (groups, WIDE_BYTES) };
-                for at in 0..launches {
+                let mut next = 0;
+                while next < launches {
+                    let at = next;
+                    next += 1;
                     let of = |rows: &HbmBuffer| rows.alias(at * step..at * step + WIDE_BYTES).map_err(other);
                     let first = [reading.done_of(0) + at * gdp_read::TOKENS, reading.done_of(1) + at * gdp_read::TOKENS];
                     let mut ends = std::array::from_fn(|which| reading.ends[which].saturating_sub(first[which]).min(gdp_read::TOKENS));
@@ -577,6 +581,16 @@ impl Block {
                         };
                         states.extend_from_slice(state);
                         tails.extend(gdp_read::one_tail(both, which));
+                    }
+                    let behind = first[0] + 2 * gdp_read::TOKENS;
+                    let middle = (0, first[0] + gdp_read::TOKENS);
+                    if reading.lone && at % 2 == 0 && behind <= reading.ends[0] && !reading.marks.contains(&middle) {
+                        next += 1;
+                        weights.read_lone(device, gdp, memory, reading.pair, tail, &of(rows)?, &of(result)?, times).await?;
+                        if behind == reading.ends[0] {
+                            own = Some(read(device, tail).await?);
+                        }
+                        continue;
                     }
                     let left = weights.read_until(device, gdp, memory, reading.pair, tail, &of(rows)?, &of(result)?, ends, times).await?;
                     for which in 0..if reading.lone { 1 } else { 2 } {
