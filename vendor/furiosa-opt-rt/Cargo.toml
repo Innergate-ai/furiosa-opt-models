@@ -1,4 +1,4 @@
-# furiosa-opt-rt of furiosa-opt-preview 23031dbc (Apache-2.0, see LICENSE and NOTICE) with two changes (innergate,
+# furiosa-opt-rt of furiosa-opt-preview 23031dbc (Apache-2.0, see LICENSE and NOTICE) with three changes (innergate,
 # 2026-12-27; src/function/slots.rs and src/function/completion.rs): a function counts its launches in flight, and
 # collecting finished work passes over functions with none. Every host transfer walks all loaded functions, 16 slots
 # each, so with the hundreds of kernels a server holds a 4 KB read took ~85 us instead of ~27.
@@ -6,6 +6,8 @@
 # those chips is a share of one pair: both chips together, over the first FURIOSA_PAIR_BYTES of each, or either alone, over
 # the rest. The shares use the same mailboxes, so their launches run in the order they were submitted, and
 # buffer::at_address lets one share name memory another placed, at the same address on its own chips.
+# Third change (2027-01-02; transfer): a small write in more than 64 pieces goes the slots' way; it panicked with a
+# CapacityError whenever the transfer queue had room at once.
 # When the pinned revision of furiosa-opt-preview moves, take its furiosa-opt-rt and put this change on it again, or
 # drop this copy and the [patch] in the workspace's Cargo.toml if the walk is gone.
 [package]
