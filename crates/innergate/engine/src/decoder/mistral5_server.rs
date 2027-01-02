@@ -229,13 +229,13 @@ impl Stepper {
             }
             Turn::Free(place @ (Place::Row { chip, .. } | Place::Pair { chip, .. })) if *chip == side => free(half, *place),
             Turn::Admit { .. } | Turn::Free(_) | Turn::Drop { .. } | Turn::Read(_) | Turn::Wave { .. } => (),
-            Turn::Step { tokens, at, how, guides } => {
+            Turn::Step { tokens, at, how, guides, .. } => {
                 (half.stage.how, half.stage.guides) = (how[side], guides[side].clone());
                 let next = self.step(half, &tokens[side], &at[side])?;
                 if let Some(asker) = shared.asker.get() {
                     guides[side].iter().zip(next).for_each(|(guide, token)| guide.iter().for_each(|guide| asker.ask(guide, Some(token))));
                 }
-                shared.lock().stepped(side, &next);
+                shared.lock().stepped(side, &next.map(|token| vec![token]));
                 shared.changed.notify_all();
             }
         }
