@@ -6,6 +6,8 @@
 # FOLDER   where a config.json for vLLM and links to MODEL_DIR's files go; default ~/.cache/nemochonk-serve
 # NEMO_STATE_EVERY  a prompt's running state is kept after every so many tokens (a multiple of 2048), about 36 MB of host memory each, for later
 #          texts with the same start; default 16384. --no-enable-prefix-caching turns all reuse off.
+# Guessing ahead with the model's own draft layer is vLLM's option, off without it (experimental; used while at most 4 users a chip decode,
+#          none of them with a JSON schema or a forced tool): --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'
 # Run it in the Python environment the vLLM plugin was installed into. Text only; a request takes temperature, top_p, top_k, min_p and seed
 # (without a temperature: 0), JSON schemas and forced tool calls; no logprobs or penalties.
 set -euo pipefail

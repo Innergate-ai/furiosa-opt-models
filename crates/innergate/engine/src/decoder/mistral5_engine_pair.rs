@@ -405,12 +405,14 @@ impl Twins {
         Ok(Self { halves, common: Common { between, prompts, norms, waves, mail } })
     }
 
-    /// The draft layer too, on both chips.
-    pub(in crate::decoder) fn load_draft(&mut self, checkpoint: &Checkpoint) -> io::Result<()> {
+    /// The draft layer too, on both chips, for `count` guesses a step.
+    pub(in crate::decoder) fn load_draft(&mut self, checkpoint: &Checkpoint, count: usize) -> io::Result<()> {
         let load = |half: &mut Half| {
             let parts = half.seat.side * PARTS / 2..(half.seat.side + 1) * PARTS / 2;
             let chip = &mut half.seat.chip;
-            half.stage.draft = Some(block_on(draft::Draft::load(chip, checkpoint, parts))?);
+            let mut draft = block_on(draft::Draft::load(chip, checkpoint, parts))?;
+            draft.count = count;
+            half.stage.draft = Some(draft);
             for block in &mut half.stage.blocks {
                 if let Mixer::Gdp(weights, memories) = &mut block.mixer {
                     weights.pools = Some(block_on(gdp::Pools::new(chip, &mut memories[0]))?);

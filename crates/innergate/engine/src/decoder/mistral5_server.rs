@@ -188,6 +188,8 @@ struct Stepper {
     every: Duration,
     /// Guesses at the tokens after the next of each place's user, from its last step with guesses.
     guesses: [Option<[usize; DEPTH - 1]>; USERS],
+    /// How many of them are made.
+    count: usize,
 }
 
 impl Stepper {
@@ -218,7 +220,7 @@ impl Stepper {
             let guesses = self.guesses[place];
             let mut own = [tokens[place]; DEPTH];
             own[1..].copy_from_slice(&guesses.unwrap_or([tokens[place]; DEPTH - 1]));
-            Fed { place, at: at[place], tokens: own, guesses: guesses.map_or(0, |guesses| guesses.len()), most: DEPTH }
+            Fed { place, at: at[place], tokens: own, guesses: if guesses.is_some() { self.count } else { 0 }, most: DEPTH }
         }).collect();
         // Who sits and does not step has reached the end of its window.
         half.only(&places);
@@ -660,11 +662,12 @@ impl Server {
         if count != ATTENTION + RECURRENCES {
             return Err(other(format!("the checkpoint has {count} blocks")));
         }
-        // So many users of a chip at most step with guesses; 0: no draft layer.
-        let guesses = std::env::var("NEMO_DRAFT").ok().and_then(|users| users.parse().ok()).unwrap_or(0).min(SEATS);
+        // How many tokens a step guesses for the next one; 0: no draft layer. The plugin sets it from vLLM's
+        // `--speculative-config` (innergate_opt_vllm.mistral5_config.guess_ahead).
+        let count = std::env::var("NEMO_GUESS_TOKENS").ok().and_then(|count| count.parse().ok()).unwrap_or(0).min(DEPTH - 1);
         let mut twins = Twins::load_on(Pair::beside(device, [one, two])?, &files, pages())?;
-        if guesses > 0 {
-            twins.load_draft(&files)?;
+        if count > 0 {
+            twins.load_draft(&files, count)?;
         }
         let spans = std::env::var("NEMO_SPANS").ok().and_then(|spans| spans.parse().ok()).unwrap_or(0);
         let (halves, common) = twins.split();
@@ -683,6 +686,7 @@ impl Server {
                 last: Instant::now(),
                 every,
                 guesses: [None; USERS],
+                count,
             },
             readings: Default::default(),
             prompts: Default::default(),
@@ -707,7 +711,7 @@ impl Server {
 
         let shared = Arc::new(Shared::default());
         shared.lock().pages = pages();
-        shared.lock().guesses = guesses;
+        shared.lock().guesses = if count > 0 { SEATS } else { 0 };
         shared.lock().ends = std::env::var("NEMO_ENDS").map_or(true, |ends| ends != "0");
         let gather = std::env::var("NEMO_GATHER_MS").ok().and_then(|ms| ms.parse().ok());
         shared.lock().gather = gather.map_or(GATHER, Duration::from_millis);

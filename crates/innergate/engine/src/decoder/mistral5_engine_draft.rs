@@ -34,6 +34,8 @@ pub(super) struct Draft {
     pub(super) blocks: Option<Vec<Vec<u8>>>,
     /// For a check: no guesses.
     pub(super) quiet: bool,
+    /// How many guesses a step makes for the next, 1 to 3: a run of the layer each.
+    pub(super) count: usize,
 }
 
 /// What a user brings to a step with guessed tokens.
@@ -49,7 +51,7 @@ pub(in crate::decoder) struct Fed {
     pub(in crate::decoder) most: usize,
 }
 
-/// What it has from it: the new tokens, and guesses at those after them.
+/// What it has from it: the new tokens, and guesses at those after them, as many as the layer makes ([`Draft::count`]).
 pub(in crate::decoder) struct Gained {
     pub(in crate::decoder) tokens: Vec<usize>,
     pub(in crate::decoder) guesses: [usize; DEPTH - 1],
@@ -95,6 +97,7 @@ impl Draft {
             seen: None,
             blocks: None,
             quiet: false,
+            count: DEPTH - 1,
         })
     }
 
@@ -248,8 +251,9 @@ impl Half {
         // The first guess's launches also bring the draft layer's entries of all kept tokens, each from the model's own row.
         let mut page = [NOBODY; USERS];
         let mut next = picked;
-        let mut had = [0; PLACES];
+        let (mut had, mut count) = ([0; PLACES], 0);
         if let Some(draft) = &mut stage.draft {
+            count = draft.count;
             had = draft.had;
             fed.iter().zip(&seats).for_each(|(fed, &seat)| draft.had[fed.place] += kept[seat] + 1);
         }
@@ -258,7 +262,7 @@ impl Half {
         for (fed, &seat) in fed.iter().zip(&seats) {
             (0..=kept[seat]).for_each(|v| (at[SEATS * v + seat], page[SEATS * v + seat]) = (had[fed.place] + v, fed.place as u32));
         }
-        for depth in 0..DEPTH - 1 {
+        for depth in 0..count {
             next = self.guess(common, &once_each(&embed(&next)?), &at, &page, times).await?;
             page = [NOBODY; USERS];
             for ((fed, &seat), gained) in fed.iter().zip(&seats).zip(&mut gained) {
@@ -308,7 +312,7 @@ pub async fn check_leap(device: &mut Device) -> io::Result<Vec<(String, f64)>> {
     let checkpoint = Checkpoint::open(Path::new(&need("NEMO_MODEL")?))?;
     let texts = guesses(Path::new(&need("NEMO_GUESSES")?))?;
     let mut twins = pair::Twins::load(device, &checkpoint, CHECK_PAGES)?;
-    twins.load_draft(&checkpoint)?;
+    twins.load_draft(&checkpoint, DEPTH - 1)?;
     let embeds = |tokens: &[usize]| embed(&checkpoint, tokens);
     // Places of the normal step that are not the seats' numbers, and other texts on the second chip.
     const AT: [usize; SEATS] = [3, 0, 14, 9];
@@ -406,7 +410,7 @@ pub async fn check_leap_rows(device: &mut Device) -> io::Result<Vec<(String, f64
     let checkpoint = Checkpoint::open(Path::new(&need("NEMO_MODEL")?))?;
     let texts = guesses(Path::new(&need("NEMO_GUESSES")?))?;
     let mut twins = pair::Twins::load(device, &checkpoint, CHECK_PAGES)?;
-    twins.load_draft(&checkpoint)?;
+    twins.load_draft(&checkpoint, DEPTH - 1)?;
     twins.keep_rows();
     let embeds = |tokens: &[usize]| embed(&checkpoint, tokens);
     let text = |side: usize, seat: usize, at: usize| texts[(seat + side) % texts.len()].2[at];
@@ -520,7 +524,7 @@ pub async fn check_leap_blocks(device: &mut Device) -> io::Result<Vec<(String, f
         format!("{}{}", if shape.attention { "attention" } else { "recurrence" }, if shape.moe { "+experts" } else if shape.dense.is_some() { "+dense" } else { "" })
     }).collect();
     let mut twins = pair::Twins::load(device, &checkpoint, CHECK_PAGES)?;
-    twins.load_draft(&checkpoint)?;
+    twins.load_draft(&checkpoint, DEPTH - 1)?;
     twins.keep_rows();
     let embeds = |tokens: &[usize]| embed(&checkpoint, tokens);
     let text = |side: usize, seat: usize, at: usize| texts[(seat + side) % texts.len()].2[at];
@@ -768,7 +772,7 @@ pub async fn check_guess(device: &mut Device) -> io::Result<Vec<(String, f64)>> 
     let mut texts = guesses(Path::new(&need("NEMO_GUESSES")?))?;
     texts.truncate(USERS);
     let mut twins = pair::Twins::load(device, &checkpoint, CHECK_PAGES)?;
-    twins.load_draft(&checkpoint)?;
+    twins.load_draft(&checkpoint, DEPTH - 1)?;
     let longest = texts.iter().map(|text| text.2.len()).max().unwrap_or(0);
     let who = |side: usize, user: usize| -> Option<usize> {
         let user = if side == 0 { user } else { USERS - 1 - user };
