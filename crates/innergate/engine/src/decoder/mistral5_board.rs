@@ -168,6 +168,56 @@ struct Wave {
     left: usize,
 }
 
+/// Whether the steps with guesses pay for themselves, and when the board rests from them. A step costs about 1.6 times
+/// a normal one, so it pays only if the users get enough tokens of it.
+#[derive(Default)]
+struct Trial {
+    /// Steps counted in this trial.
+    counted: usize,
+    /// Normal steps still to come before the next trial.
+    rest: usize,
+    /// The length of the last rest.
+    pause: usize,
+    /// The last step was one with guesses.
+    warm: bool,
+    /// Tokens that came of these steps, and how many users' steps they were.
+    sum: usize,
+    users: usize,
+    /// Chips that told of the step under way.
+    reported: usize,
+    /// Whether the step under way is counted.
+    counts: bool,
+}
+
+impl Trial {
+    /// Steps of a trial before its verdict.
+    const TRIAL: usize = 16;
+    /// The first rest when the guesses do not pay.
+    const REST: usize = 32;
+    /// The longest rest.
+    const LONGEST: usize = 256;
+
+    /// One chip told of the step under way: `sum` tokens for `took` users. A trial of [`Self::TRIAL`] steps has its verdict by
+    /// the mean of all its users' steps: guesses that do not pay bring a rest, twice as long as the one before.
+    fn told(&mut self, sum: usize, took: usize, worth: f32) {
+        (self.sum, self.users, self.reported) = (self.sum + sum, self.users + took, self.reported + 1);
+        if self.reported < CHIPS {
+            return;
+        }
+        (self.counts, self.counted) = (false, self.counted + 1);
+        if self.counted < Self::TRIAL {
+            return;
+        }
+        if (self.sum as f32) < worth * self.users as f32 {
+            self.pause = (self.pause * 2).clamp(Self::REST, Self::LONGEST);
+            self.rest = self.pause;
+        } else {
+            self.pause = 0;
+        }
+        (self.counted, self.sum, self.users) = (0, 0, 0);
+    }
+}
+
 /// The users and what the chips do for them.
 #[derive(Default)]
 pub(super) struct Board {
@@ -201,6 +251,10 @@ pub(super) struct Board {
     pub(super) gather: Duration,
     /// The most users of a chip with whom a step may have guesses. 0: never, then everything is as today.
     pub(super) guesses: usize,
+    /// The tokens a user must get of a step with guesses on average. 0.0 (Default): always guess where the rules allow it.
+    pub(super) worth: f32,
+    /// Whether the steps with guesses pay, and when the board rests from them.
+    trial: Trial,
     pub(super) failed: Option<String>,
     pub(super) closing: bool,
 }
@@ -437,7 +491,15 @@ impl Board {
         let (mut tokens, mut at, mut numbers, mut here) = ([[0; USERS]; CHIPS], [[0; USERS]; CHIPS], [[0; USERS]; CHIPS], [[false; USERS]; CHIPS]);
         let mut how = [[None; USERS]; CHIPS];
         let mut guides: [[Option<Arc<Guided>>; USERS]; CHIPS] = Default::default();
-        let guess = self.guesses > 0 && self.guessing();
+        let could = self.guesses > 0 && self.guessing();
+        let guess = could && self.trial.rest == 0;
+        if could && self.trial.rest > 0 {
+            // A normal step that would have been one with guesses; only these shorten the rest.
+            self.trial.rest -= 1;
+        }
+        let trial = &mut self.trial;
+        // A step after a normal one has no guesses to check, and always gives one token.
+        (trial.counts, trial.warm, trial.reported) = (guess && trial.warm, guess, 0);
         for (chip, row, user) in self.placed() {
             how[chip][row] = user.how;
             if let Some(next) = user.next.filter(|&(_, at)| at < WINDOW) {
@@ -765,6 +827,7 @@ impl Board {
     /// its next goes on after the last. An empty list changes nothing.
     pub(super) fn stepped(&mut self, chip: usize, tokens: &[Vec<usize>; USERS]) {
         let Some(numbers) = self.under_way[chip].take() else { return };
+        let (mut sum, mut took) = (0, 0);
         for user in self.users.values_mut() {
             if let Phase::Steps { chip: own, row } = user.phase {
                 if let Some((_, at)) = user.next.filter(|_| own == chip && numbers[row] == user.number) {
@@ -772,8 +835,14 @@ impl Board {
                     if let Some(&last) = tokens[row].last() {
                         user.next = Some((last, at + tokens[row].len()));
                     }
+                    if !tokens[row].is_empty() {
+                        (sum, took) = (sum + tokens[row].len(), took + 1);
+                    }
                 }
             }
+        }
+        if self.trial.counts {
+            self.trial.told(sum, took, self.worth);
         }
     }
 }
@@ -1008,6 +1077,27 @@ mod tests {
         guess
     }
 
+    /// A user in its place on a chip, as if it had been admitted.
+    fn seat(board: &mut Board, key: u32, chip: usize, row: usize) {
+        board.take(key, &[9], 0, true).unwrap();
+        board.users.get_mut(&key).unwrap().phase = Phase::Steps { chip, row };
+    }
+
+    /// One step of the board, as the chips would do it, every user getting `got` tokens and taking them back so that the
+    /// board goes on, and whether the step had guesses. Jobs that are no steps on the way pass by.
+    fn step_with(board: &mut Board, got: usize) -> bool {
+        loop {
+            let turn = board.turn().expect("a step was due");
+            if let Turn::Step { guess, tokens, .. } = turn {
+                (0..CHIPS).for_each(|chip| board.stepped(chip, &tokens[chip].map(|token| vec![token + 1; got])));
+                for key in board.users.keys().copied().collect::<Vec<_>>() {
+                    while board.token(key).is_some() {}
+                }
+                return guess;
+            }
+        }
+    }
+
     /// With no guesses allowed, no step has any, however the users step.
     #[test]
     fn mistral5_board_never_guesses_without_a_number() {
@@ -1137,6 +1227,128 @@ mod tests {
         // With room for exactly LEAP tokens: guesses again.
         board.users.get_mut(&2).unwrap().next = Some((9, WINDOW - LEAP));
         assert!(guess(&mut board));
+    }
+
+    /// With nothing that the guesses must pay for, every step has guesses, however the users do.
+    #[test]
+    fn mistral5_board_guesses_always_when_nothing_is_worth() {
+        let mut board = Board { guesses: LEAP, ..Board::default() };
+        seat(&mut board, 1, 0, 0);
+        for _ in 0..100 {
+            assert!(step_with(&mut board, 1));
+        }
+    }
+
+    /// Guesses that pay for themselves bring no rest, however long the users step.
+    #[test]
+    fn mistral5_board_guesses_that_pay_never_rest() {
+        let mut board = Board { worth: 1.5, guesses: LEAP, ..Board::default() };
+        seat(&mut board, 1, 0, 0);
+        for _ in 0..200 {
+            assert!(step_with(&mut board, 3));
+        }
+    }
+
+    /// Guesses that do not pay rest the board, and each rest that follows a bad one is twice as long, to 256.
+    #[test]
+    fn mistral5_board_guesses_that_do_not_pay_rest_longer_each_time() {
+        let mut board = Board { worth: 1.5, guesses: LEAP, ..Board::default() };
+        seat(&mut board, 1, 0, 0);
+        // The first step has no guesses to check, and the 16 after it tell the board that the guesses do not pay.
+        for _ in 0..17 {
+            assert!(step_with(&mut board, 1));
+        }
+        for rest in [32, 64, 128, 256, 256] {
+            for _ in 0..rest {
+                assert!(!step_with(&mut board, 1));
+            }
+            for _ in 0..17 {
+                assert!(step_with(&mut board, 1));
+            }
+        }
+    }
+
+    /// After a rest, users that get more tokens make the guesses pay again, and the guessing goes on; when they get
+    /// fewer tokens again, the first rest is 32 as it was the first time.
+    #[test]
+    fn mistral5_board_guesses_that_pay_again_go_on_and_that_turn_bad_rest_32() {
+        let mut board = Board { worth: 1.5, guesses: LEAP, ..Board::default() };
+        seat(&mut board, 1, 0, 0);
+        for _ in 0..17 {
+            assert!(step_with(&mut board, 1));
+        }
+        // The rest goes on with 3 tokens to every user.
+        for _ in 0..32 {
+            assert!(!step_with(&mut board, 3));
+        }
+        // The trial after the rest finds that they pay: the guessing goes on.
+        for _ in 0..17 + 16 {
+            assert!(step_with(&mut board, 3));
+        }
+        // When the users get 1 token again, the guesses turn bad, and the first rest is 32 as it was.
+        for _ in 0..16 {
+            assert!(step_with(&mut board, 1));
+        }
+        for _ in 0..32 {
+            assert!(!step_with(&mut board, 1));
+        }
+    }
+
+    /// Steps that could not have guesses at all do not shorten the rest: a fifth user on a chip keeps them away.
+    #[test]
+    fn mistral5_board_a_rest_goes_on_while_no_step_could_guess() {
+        let mut board = Board { worth: 1.5, guesses: LEAP, ..Board::default() };
+        (1..5).for_each(|key| seat(&mut board, key, 0, key as usize - 1));
+        for _ in 0..17 {
+            assert!(step_with(&mut board, 1));
+        }
+        for _ in 0..10 {
+            assert!(!step_with(&mut board, 1));
+        }
+        // A fifth on the chip: more than the guesses allow, so no step could guess, and the rest goes on untouched.
+        seat(&mut board, 5, 0, 4);
+        for _ in 0..50 {
+            assert!(!step_with(&mut board, 1));
+        }
+        board.leave(5);
+        // The rest goes on where it was: 22 more normal steps, then the trial.
+        for _ in 0..22 {
+            assert!(!step_with(&mut board, 1));
+        }
+        for _ in 0..17 {
+            assert!(step_with(&mut board, 1));
+        }
+    }
+
+    /// Users that get 1 and 2 tokens have 1.5 on average, not 1.
+    #[test]
+    fn mistral5_board_guesses_pay_by_the_mean_of_all() {
+        for (worth, pays) in [(1.45, true), (1.55, false)] {
+            let mut board = Board { worth, guesses: LEAP, ..Board::default() };
+            (1..5).for_each(|key| seat(&mut board, key, (key as usize - 1) / 2, (key as usize - 1) % 2));
+            let mut all = true;
+            for _ in 0..40 {
+                let Some(Turn::Step { guess, .. }) = board.turn() else { panic!("a step was due") };
+                all &= guess;
+                (0..CHIPS).for_each(|chip| board.stepped(chip, &std::array::from_fn(|row| vec![7; 1 + row % 2])));
+                (1..5).for_each(|key| while board.token(key).is_some() {});
+            }
+            assert_eq!(all, pays, "worth {worth}");
+        }
+    }
+
+    /// One chip has no user: the means come from the users of the other chip alone.
+    #[test]
+    fn mistral5_board_the_mean_comes_from_the_chip_that_has_users() {
+        let mut board = Board { worth: 1.5, guesses: LEAP, ..Board::default() };
+        seat(&mut board, 1, 0, 0);
+        for _ in 0..17 {
+            assert!(step_with(&mut board, 1));
+        }
+        // The mean of the one user is below what the guesses must pay: the board rests 32.
+        for _ in 0..32 {
+            assert!(!step_with(&mut board, 1));
+        }
     }
 
     /// A user that leaves during its step gives its tokens to nobody, and the one that takes its place keeps what it had.
