@@ -492,10 +492,20 @@ impl Block {
             }
             Mixer::Attention(weights, cache) => {
                 self.reader.run(device, &held.0, rows, times).await?;
-                weights.run(device, attention, cache, positions, rows, result, times).await?;
-                self.writer.run(device, held, result, times).await?;
                 if let Some(reader) = next {
-                    reader.run(device, &held.0, rows, times).await?;
+                    weights.heads(device, attention, cache, positions, rows, times).await?;
+                    let ends = gdp::Ends {
+                        coef: &self.reader.coef,
+                        norm: &self.reader.norm,
+                        keep: &self.writer.keep,
+                        put: &self.writer.put,
+                        next: Some((&reader.coef, &reader.norm)),
+                    };
+                    weights.turn(device, attention, &ends, (&held.0, &held.1), rows, times).await?;
+                    std::mem::swap(&mut held.0, &mut held.1);
+                } else {
+                    weights.run(device, attention, cache, positions, rows, result, times).await?;
+                    self.writer.run(device, held, result, times).await?;
                 }
             }
         }
