@@ -174,9 +174,12 @@ pub fn attn_front16(
 
 type BackDm<E, T = bf16> = DmTensor<T, Chip, m![Out / 512 % 2], OutSl, E>;
 
-/// The back of the attention for 16 users.
-#[device(chip = 1)]
-pub fn attn_back16(device: &mut Device, attended: &Attended, weights: &BackW, out: &mut RowsOut) {
+/// [`attn_back16`]'s work up to the whole rows, without its store to HBM.
+pub(super) fn back_rows(
+    device: &mut Device,
+    attended: &Attended,
+    weights: &BackW,
+) -> DmTensor<bf16, Chip, m![Grp], m![Row # 256], m![Out]> {
     let pieces: DmTensor<bf16, Chip, m![Out / 512 % 2], m![Grp, Row, Heads / 16 % 16], m![Heads / 256, Heads % 16]> =
         attended.to_dm(&mut device.tdma);
     let rows: BackDm<m![Grp, Row, Heads]> = device
@@ -223,5 +226,12 @@ pub fn attn_back16(device: &mut Device, attended: &Attended, weights: &BackW, ou
     }
     let mut whole: DmTensor<bf16, Chip, m![Grp], m![Row # 256], m![Out]> = DmTensor::new();
     y.view().to_dm_view(&mut device.tdma, whole.view_mut());
+    whole
+}
+
+/// The back of the attention for 16 users.
+#[device(chip = 1)]
+pub fn attn_back16(device: &mut Device, attended: &Attended, weights: &BackW, out: &mut RowsOut) {
+    let whole = back_rows(device, attended, weights);
     whole.view().to_hbm_view(&mut device.tdma, out.view_mut());
 }
