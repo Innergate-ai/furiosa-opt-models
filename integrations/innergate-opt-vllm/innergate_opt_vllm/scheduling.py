@@ -12,6 +12,7 @@ once the prompt ran: no step waits for a prompt.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import os
 import secrets
@@ -119,6 +120,11 @@ def _grammar(manager: StructuredOutputManager, request: Request) -> StructuredOu
     return grammar
 
 
+def _owner(salt: str | None) -> int:
+    """The engine's number for those who share a cache: requests with the same `cache_salt`, or all without one."""
+    return int.from_bytes(hashlib.sha256(salt.encode()).digest()[:8], "little") if salt else 0
+
+
 class _Mistral5:
     """NemoChonk Nano's chips always step ahead, and keep the pages and states that vLLM's prefix cache counts on.
 
@@ -148,7 +154,7 @@ class _Mistral5:
             request = self.requests[req_id]
             if req_id in begun:
                 known = list(request.all_token_ids[: begun[req_id]])
-                engine.introduce(self._key(request), known, self._sampling(request), self._guide(request))
+                engine.introduce(self._key(request), known, self._sampling(request), self._guide(request), _owner(request.cache_salt))
             if req_id in begun or request.num_output_tokens == 0:
                 pages, states = self.kv_cache_manager.get_block_ids(req_id)[:2]
                 engine.numbers(self._key(request), pages, states, self._every)

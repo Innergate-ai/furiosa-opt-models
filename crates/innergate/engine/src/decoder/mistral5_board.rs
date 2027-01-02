@@ -2,7 +2,7 @@
 //! 2026-12-31). A user stays on the chip that reads its prompt; both step at once, and read a chunk of a pair each at
 //! once. It touches no chip, and needs nothing but `std`: `rustc --test` runs its tests alone.
 
-use super::mistral5_pages::{texts, texts_by};
+use super::mistral5_pages::texts_of;
 use super::mistral5_prefix::{Keep, Prefixes, Slot};
 use super::mistral5_guide::Guided;
 use super::mistral5_sample::Sampling;
@@ -76,6 +76,8 @@ pub(super) struct User {
     how: Option<Sampling>,
     /// What lets only some tokens come.
     guide: Option<Arc<Guided>>,
+    /// Whose cache the prompt goes on from and is kept in, 0 for everybody's.
+    owner: u64,
     /// Whether the scheduler keeps the prompt's pages.
     kept: bool,
     /// [`Prefixes::names`] of the prompt's pages and of the states after them.
@@ -319,6 +321,7 @@ impl Board {
             introduced: true,
             how,
             guide,
+            owner: 0,
             pages: Vec::new(),
             states: Vec::new(),
             texts: Vec::new(),
@@ -327,6 +330,11 @@ impl Board {
             came: Instant::now(),
         };
         self.users.insert(key, user);
+    }
+
+    /// The introduced user shares what the chips keep only with others of the same `owner`.
+    pub(super) fn own(&mut self, key: u32, owner: u64) {
+        self.users.entry(key).and_modify(|user| user.owner = owner);
     }
 
     /// The scheduler keeps a user's pages: so do we, under numbers of our own ([`Prefixes::names`]).
@@ -577,14 +585,14 @@ impl Board {
         let mut most = 0;
         for user in self.users.values_mut().filter(|user| user.waits()) {
             if user.texts.len() != user.prompt.len() / PAGE {
-                user.texts = texts(&user.prompt);
+                user.texts = texts_of(user.owner, &user.prompt, PAGE);
                 if user.kept {
                     user.pages = self.prefixes.names(&user.texts);
                     user.states.clone_from(&user.pages);
                 }
             }
             if self.ends && user.kept && user.ends.len() != user.prompt.len() / GRAIN {
-                user.ends = texts_by(&user.prompt, GRAIN);
+                user.ends = texts_of(user.owner, &user.prompt, GRAIN);
             }
             most = most.max(user.prompt.len() / PAGE + 2);
         }
@@ -1652,9 +1660,31 @@ mod tests {
         assert!(matches!(board.turn(), Some(Turn::Step { ref guides, .. }) if guides.as_flattened().iter().flatten().count() == 1));
     }
 
+    /// Equal prompts of two owners have no name in common, for whole pages nor for the ends between; of one owner all.
+    #[test]
+    fn mistral5_board_owners_share_nothing() {
+        let mut board = Board { pages: 90, ends: true, ..Board::default() };
+        for (key, owner) in [(1, 0), (2, 7), (3, 8), (4, 7)] {
+            board.introduce(key, Vec::new(), None, None);
+            board.own(key, owner);
+            board.numbers(key, &[1, 2, 3], &[1, 2, 3], 1);
+            board.take(key, &vec![5; 3 * PAGE + 1], 0, true).unwrap();
+        }
+        board.make_room();
+        let names = |key: u32| (&board.users[&key].texts, &board.users[&key].ends, &board.users[&key].pages);
+        assert_eq!((names(2).0.len(), names(2).1.len(), names(2).2.len()), (3, 3 * PAGE / GRAIN, 3));
+        assert_eq!(names(2), names(4));
+        for (one, other) in [(1, 2), (1, 3), (2, 3)] {
+            let (one, other) = (names(one), names(other));
+            assert!(one.0.iter().all(|name| !other.0.contains(name)));
+            assert!(one.1.iter().all(|name| !other.1.contains(name)));
+            assert!(one.2.iter().all(|name| !other.2.contains(name)));
+        }
+    }
+
     #[test]
     fn mistral5_board_keeps_what_the_chips_have() {
-        use super::super::mistral5_pages::Pages;
+        use super::super::mistral5_pages::{texts, texts_by, Pages};
         use std::sync::Arc;
         const POOL: usize = 90;
         let (mut reused, mut read, mut dropped, mut parted, mut least) = (0, 0, 0, 0, POOL);

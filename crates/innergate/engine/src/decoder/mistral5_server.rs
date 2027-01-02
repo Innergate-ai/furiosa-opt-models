@@ -116,13 +116,15 @@ static OPEN: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
 
 /// Tells of a new user, or one that starts anew, whose first call brings only what follows `prompt`; see [`Board::introduce`].
 /// `guide`: what lets only some tokens come for it, if any.
-pub fn introduce(key: u32, prompt: Vec<usize>, how: Option<Sampling>, guide: Option<Box<dyn Guide>>) {
+pub fn introduce(key: u32, prompt: Vec<usize>, how: Option<Sampling>, guide: Option<Box<dyn Guide>>, owner: u64) {
     if let Some(shared) = OPEN.lock().unwrap_or_else(PoisonError::into_inner).clone() {
         let guide = guide.map(Guided::new);
         if let (Some(guide), Some(asker)) = (&guide, shared.asker.get()) {
             asker.ask(guide, None);
         }
-        shared.lock().introduce(key, prompt, how, guide);
+        let mut board = shared.lock();
+        board.introduce(key, prompt, how, guide);
+        board.own(key, owner);
     }
 }
 

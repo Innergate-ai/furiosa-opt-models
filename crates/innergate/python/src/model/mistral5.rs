@@ -67,14 +67,15 @@ impl Guide for Asked {
 /// found that much in its cache. The engine reads again what it does not have. `sampling`: temperature, top-p, top-k (0 for
 /// all), min-p and seed of a user that does not take the best token. `guide`: an object whose `first()` and `after(token)`
 /// give what may come next, a bit a token, or None for anything; called from a thread of the engine's.
+/// `owner`: what the chips keep of its texts serves only users of the same number; 0: all without one.
 #[pyo3::pyfunction]
-#[pyo3(signature = (key, prompt, sampling=None, guide=None))]
-fn introduce(py: Python<'_>, key: u32, prompt: Vec<usize>, sampling: Option<(f32, f32, usize, f32, u64)>, guide: Option<Py<PyAny>>) -> PyResult<()> {
+#[pyo3(signature = (key, prompt, sampling=None, guide=None, owner=0))]
+fn introduce(py: Python<'_>, key: u32, prompt: Vec<usize>, sampling: Option<(f32, f32, usize, f32, u64)>, guide: Option<Py<PyAny>>, owner: u64) -> PyResult<()> {
     let how = sampling.map(|(temperature, top_p, top_k, min_p, seed)| Sampling { temperature, top_p, top_k, min_p, seed });
     if how.is_some_and(|how| !(how.temperature > 0.0 && how.temperature.is_finite() && how.top_p > 0.0 && (0.0..=1.0).contains(&how.min_p))) {
         return Err(pyo3::exceptions::PyValueError::new_err(format!("no way to draw tokens: {how:?}")));
     }
-    py.detach(|| engine::decoder::mistral5_server::introduce(key, prompt, how, guide.map(|guide| Box::new(Asked(guide)) as Box<dyn Guide>)));
+    py.detach(|| engine::decoder::mistral5_server::introduce(key, prompt, how, guide.map(|guide| Box::new(Asked(guide)) as Box<dyn Guide>), owner));
     Ok(())
 }
 

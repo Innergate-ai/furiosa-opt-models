@@ -41,6 +41,11 @@ pub(super) fn texts(tokens: &[usize]) -> Vec<u64> {
 
 /// The same up to the end of every whole `size` tokens.
 pub(super) fn texts_by(tokens: &[usize], size: usize) -> Vec<u64> {
+    texts_of(0, tokens, size)
+}
+
+/// The same for the texts of one `owner`: nobody else's go on from them, equal as they may be. 0: everybody's.
+pub(super) fn texts_of(owner: u64, tokens: &[usize], size: usize) -> Vec<u64> {
     use std::hash::{BuildHasher, Hasher, RandomState};
     static KEY: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
     let page = |hash: &mut u64, page: &[usize]| {
@@ -50,7 +55,7 @@ pub(super) fn texts_by(tokens: &[usize], size: usize) -> Vec<u64> {
         *hash = hasher.finish();
         Some(*hash)
     };
-    tokens.chunks_exact(size).scan(0, page).collect()
+    tokens.chunks_exact(size).scan(owner, page).collect()
 }
 
 impl Pages {
