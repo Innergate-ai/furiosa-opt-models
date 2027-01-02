@@ -35,8 +35,9 @@ use std::time::{Duration, Instant};
 
 /// Rows of a call.
 const CALL_ROWS: usize = 4096;
-/// A step with three guesses took 47 ms and a normal one 29, each further guess 5 (2027-01-02, a user of 500 tokens).
-const GUESS_WORTH: f32 = 1.6;
+/// How much longer than a normal step one with 1, 2 or 3 guesses takes: 38, 42 and 46 ms against 29 after short prompts, 47, 52
+/// and 57 against 39 after 84,000 tokens (2027-01-02). Between the two.
+const GUESS_WORTH: [f32; DEPTH - 1] = [1.25, 1.4, 1.53];
 /// Tokens of the vocabulary.
 const VOCAB: usize = 262_144;
 /// Tokens a prompt's rows come in groups of.
@@ -749,7 +750,7 @@ impl Server {
         shared.lock().guesses = if count > 0 { SEATS } else { 0 };
         // What a step with guesses must bring a user to take less time than normal steps: `NEMO_GUESS_WORTH`, 0 for always.
         let worth = std::env::var("NEMO_GUESS_WORTH").ok().and_then(|worth| worth.parse().ok());
-        shared.lock().worth = worth.unwrap_or(GUESS_WORTH);
+        shared.lock().worth = worth.unwrap_or(GUESS_WORTH[count.max(1) - 1]);
         shared.lock().ends = std::env::var("NEMO_ENDS").map_or(true, |ends| ends != "0");
         let gather = std::env::var("NEMO_GATHER_MS").ok().and_then(|ms| ms.parse().ok());
         shared.lock().gather = gather.map_or(GATHER, Duration::from_millis);
